@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-<h3 align="center">把安全边界、双时态记忆和回滚契约写进运行时，而不是写在提示词里</h3>
+<h3 align="center">面向生产环境的零信任 AIOps 与自主排障平台</h3>
 
-<p align="center">零信任 AIOps 平台 &nbsp;·&nbsp; 因果根因研判 &nbsp;·&nbsp; 双时态认知记忆 &nbsp;·&nbsp; 事务无回退修复</p>
+<p align="center">因果根因定位 &nbsp;·&nbsp; 沙箱自动取证 &nbsp;·&nbsp; 历史状态回溯 &nbsp;·&nbsp; 带回滚保护的变更执行</p>
 
 <p align="center">
   <a href="./README.md">English</a> &nbsp;·&nbsp; <b>简体中文</b>

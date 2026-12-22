@@ -6,9 +6,9 @@
   </picture>
 </p>
 
-<h3 align="center">Zero-trust AIOps &amp; verifiable autonomous SRE platform for production infrastructure</h3>
+<h3 align="center">Zero-trust AIOps platform for automated root-cause analysis and safe remediation</h3>
 
-<p align="center">Causal Root-Cause Analysis &nbsp;·&nbsp; Taint-Tracked Sandbox &nbsp;·&nbsp; Bi-Temporal Memory &nbsp;·&nbsp; Rollback-Guarded Remediation</p>
+<p align="center">Causal RCA &nbsp;·&nbsp; Sandboxed Diagnostics &nbsp;·&nbsp; Bi-Temporal History &nbsp;·&nbsp; Rollback-Guarded Actions</p>
 
 <p align="center">
   <b>English</b> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a>
