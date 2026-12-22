@@ -12,7 +12,7 @@ import '@xyflow/react/dist/style.css';
 import { useTranslation } from 'react-i18next';
 import type { CausalEdge } from '@/ag-ui';
 import { Badge } from '@/design-system';
-import { computeLayoutAsync, type LayoutPositions } from './layoutWorker';
+import { computeLayoutAsync, terminateActiveLayoutWorker, type LayoutPositions } from './layoutWorker';
 
 export interface CausalCanvasProps {
   causalChain: CausalEdge[];
@@ -59,6 +59,30 @@ function statusBorderColor(status: 'critical' | 'warning' | 'healthy'): string {
   return 'var(--status-healthy)';
 }
 
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return;
+    }
+    const mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    const onChange = (event: MediaQueryListEvent) => setReduced(event.matches);
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    return undefined;
+  }, []);
+
+  return reduced;
+}
+
 export function CausalCanvas({
   causalChain,
   mode,
@@ -67,6 +91,7 @@ export function CausalCanvas({
   onSelectEvidence,
 }: CausalCanvasProps) {
   const { t } = useTranslation();
+  const prefersReducedMotion = usePrefersReducedMotion();
   const [asyncPositions, setAsyncPositions] = useState<LayoutPositions>({});
 
   const nodeDescriptors = useMemo(() => {
@@ -112,6 +137,7 @@ export function CausalCanvas({
     });
     return () => {
       cancelled = true;
+      terminateActiveLayoutWorker();
     };
   }, [needsAsyncLayout, nodeDescriptors, causalChain]);
 
@@ -182,7 +208,8 @@ export function CausalCanvas({
         source: edge.fromUrn,
         target: edge.toUrn,
         label: `${edge.relation} [${edge.evidenceId}]`,
-        animated: Boolean(isCausal || isHighlighted),
+        // Avoid continuous idle SVG edge animations; animate only the selected edge when motion is allowed.
+        animated: Boolean(isHighlighted && !prefersReducedMotion),
         className: isHighlighted ? 'causal-edge-highlight' : undefined,
         style: {
           stroke,
@@ -205,7 +232,7 @@ export function CausalCanvas({
         data: { evidenceId: edge.evidenceId },
       };
     });
-  }, [causalChain, mode, highlightedEvidenceId]);
+  }, [causalChain, mode, highlightedEvidenceId, prefersReducedMotion]);
 
   return (
     <div className="flex flex-col rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">

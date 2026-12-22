@@ -1,0 +1,343 @@
+//! Capability-isolated `wasmi` interpreter sandbox for L1 micro-plugins.
+//!
+//! Security invariants:
+//! - Pure-Rust WebAssembly interpreter (no Cranelift/JIT miscompilation surface).
+//! - Zero WASI ambient authority (no filesystem, no network, no environment variables, no clocks).
+//! - Any WASM module declaring imports is rejected at load time.
+//! - Module byte size is capped (`MAX_MODULE_BYTES = 512 KiB`) before parsing/compilation.
+//! - Optional SHA-256 artifact digest verification before compiling/loading bytes.
+//! - Deterministic single-threaded execution (`wasm_memory64(false)`).
+//! - Explicit per-call fuel budget prevents runaway / infinite loops.
+//! - Explicit `StoreLimitsBuilder` linear memory, table, and instance caps bound resource usage.
+//! - Fresh `Store` per invocation prevents cross-call state leakage.
+
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+use wasmi::core::TrapCode;
+use wasmi::{
+    Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, WasmParams,
+    WasmResults,
+};
+
+pub const DEFAULT_FUEL_BUDGET: u64 = 1_000_000;
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+pub const DEFAULT_MAX_TABLE_ELEMENTS: u32 = 1_024;
+pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 256 * 1024; // 256 KiB
+pub const MAX_MODULE_BYTES: usize = 512 * 1024; // 512 KiB
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxLimits {
+    pub fuel_budget: u64,
+    pub max_memory_bytes: usize,
+    pub max_table_elements: u32,
+    pub max_wasm_stack_bytes: usize,
+    pub max_module_bytes: usize,
+    pub max_instances: usize,
+    pub max_memories: usize,
+    pub max_tables: usize,
+}
+
+impl Default for SandboxLimits {
+    fn default() -> Self {
+        Self {
+            fuel_budget: DEFAULT_FUEL_BUDGET,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
+            max_wasm_stack_bytes: DEFAULT_MAX_WASM_STACK_BYTES,
+            max_module_bytes: MAX_MODULE_BYTES,
+            max_instances: 1,
+            max_memories: 1,
+            max_tables: 1,
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum PluginError {
+    #[error("failed to initialize wasmi engine: {0}")]
+    EngineInit(String),
+    #[error("plugin `{name}` size {size_bytes} bytes exceeds maximum {max_bytes} bytes")]
+    ModuleTooLarge {
+        name: String,
+        size_bytes: usize,
+        max_bytes: usize,
+    },
+    #[error("plugin `{plugin}` SHA-256 digest mismatch (expected={expected}, actual={actual})")]
+    DigestMismatch {
+        plugin: String,
+        expected: String,
+        actual: String,
+    },
+    #[error("invalid SHA-256 digest format: {0}")]
+    InvalidDigest(String),
+    #[error("failed to compile plugin module `{name}`: {reason}")]
+    Compile { name: String, reason: String },
+    #[error("plugin `{plugin}` rejected: disallowed import `{module}::{name}` (zero ambient authority enforced)")]
+    DisallowedImport {
+        plugin: String,
+        module: String,
+        name: String,
+    },
+    #[error("plugin instantiation failed: {0}")]
+    Instantiate(String),
+    #[error("plugin export `{0}` not found or signature mismatch")]
+    MissingExport(String),
+    #[error("plugin fuel exhausted (budget={fuel_budget})")]
+    FuelExhausted { fuel_budget: u64 },
+    #[error("plugin linear memory limit exceeded (limit={limit_bytes} bytes, requested={requested_bytes} bytes)")]
+    MemoryLimitExceeded {
+        limit_bytes: usize,
+        requested_bytes: usize,
+    },
+    #[error("plugin execution trapped: {0}")]
+    Execution(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginExecutionResult<T> {
+    pub output: T,
+    pub fuel_consumed: u64,
+    pub fuel_remaining: u64,
+    pub instantiation_time: Duration,
+    pub execution_time: Duration,
+    pub total_time: Duration,
+}
+
+/// Pre-compiled, import-free WASM module validated for capability-free execution.
+#[derive(Clone)]
+pub struct CompiledPlugin {
+    name: String,
+    sha256_hex: String,
+    module: Module,
+}
+
+impl CompiledPlugin {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn sha256_hex(&self) -> &str {
+        &self.sha256_hex
+    }
+
+    pub fn exports(&self) -> Vec<String> {
+        self.module
+            .exports()
+            .map(|export| export.name().to_string())
+            .collect()
+    }
+}
+
+/// Capability-isolated `wasmi` host for executing pure L1 micro-plugins.
+pub struct PluginHost {
+    engine: Engine,
+    linker: Linker<StoreLimits>,
+    limits: SandboxLimits,
+}
+
+impl PluginHost {
+    pub fn new(limits: SandboxLimits) -> Result<Self, PluginError> {
+        let mut config = Config::default();
+        config.consume_fuel(true);
+        config.wasm_memory64(false);
+
+        let engine = Engine::new(&config);
+        // Empty linker: zero host functions, zero WASI, zero filesystem/network/env access.
+        let linker = Linker::new(&engine);
+
+        Ok(Self {
+            engine,
+            linker,
+            limits,
+        })
+    }
+
+    pub fn default_sandbox() -> Result<Self, PluginError> {
+        Self::new(SandboxLimits::default())
+    }
+
+    pub fn limits(&self) -> &SandboxLimits {
+        &self.limits
+    }
+
+    /// Compile and validate a WebAssembly Text (`.wat`) micro-plugin.
+    pub fn compile_wat(
+        &self,
+        name: impl Into<String>,
+        wat_source: &str,
+    ) -> Result<CompiledPlugin, PluginError> {
+        self.compile_bytes(name, wat_source.as_bytes())
+    }
+
+    /// Compile and validate raw WASM binary (or WAT) bytes into a sandboxed module.
+    pub fn compile_bytes(
+        &self,
+        name: impl Into<String>,
+        bytes: &[u8],
+    ) -> Result<CompiledPlugin, PluginError> {
+        self.compile_bytes_with_digest(name, bytes, None)
+    }
+
+    /// Compile and validate raw WASM binary (or WAT) bytes, enforcing `max_module_bytes`
+    /// and optionally verifying the artifact's SHA-256 hex digest prior to compilation.
+    pub fn compile_bytes_with_digest(
+        &self,
+        name: impl Into<String>,
+        bytes: &[u8],
+        expected_sha256_hex: Option<&str>,
+    ) -> Result<CompiledPlugin, PluginError> {
+        let plugin_name = name.into();
+
+        if bytes.len() > self.limits.max_module_bytes {
+            return Err(PluginError::ModuleTooLarge {
+                name: plugin_name,
+                size_bytes: bytes.len(),
+                max_bytes: self.limits.max_module_bytes,
+            });
+        }
+
+        let actual_digest = sha256_hex(bytes);
+        if let Some(expected_raw) = expected_sha256_hex {
+            let expected = expected_raw.trim().to_ascii_lowercase();
+            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(PluginError::InvalidDigest(expected_raw.to_string()));
+            }
+            if !constant_time_eq(actual_digest.as_bytes(), expected.as_bytes()) {
+                return Err(PluginError::DigestMismatch {
+                    plugin: plugin_name,
+                    expected,
+                    actual: actual_digest,
+                });
+            }
+        }
+
+        let module = Module::new(&self.engine, bytes).map_err(|e| PluginError::Compile {
+            name: plugin_name.clone(),
+            reason: e.to_string(),
+        })?;
+
+        if let Some(import) = module.imports().next() {
+            return Err(PluginError::DisallowedImport {
+                plugin: plugin_name,
+                module: import.module().to_string(),
+                name: import.name().to_string(),
+            });
+        }
+
+        Ok(CompiledPlugin {
+            name: plugin_name,
+            sha256_hex: actual_digest,
+            module,
+        })
+    }
+
+    /// Instantiate `plugin` inside a fresh per-call `Store` and invoke a typed exported function.
+    pub fn call_typed<Params, Results>(
+        &self,
+        plugin: &CompiledPlugin,
+        export_name: &str,
+        params: Params,
+    ) -> Result<PluginExecutionResult<Results>, PluginError>
+    where
+        Params: WasmParams,
+        Results: WasmResults,
+    {
+        let total_start = Instant::now();
+        let inst_start = Instant::now();
+
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(self.limits.max_memory_bytes)
+            .table_elements(self.limits.max_table_elements as usize)
+            .instances(self.limits.max_instances)
+            .memories(self.limits.max_memories)
+            .tables(self.limits.max_tables)
+            .trap_on_grow_failure(false)
+            .build();
+
+        let mut store = Store::new(&self.engine, store_limits);
+        store.limiter(|state| state);
+        store
+            .set_fuel(self.limits.fuel_budget)
+            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+
+        let instance_pre = self
+            .linker
+            .instantiate(&mut store, &plugin.module)
+            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+        let instance = instance_pre
+            .start(&mut store)
+            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+
+        let instantiation_time = inst_start.elapsed();
+
+        let func = instance
+            .get_typed_func::<Params, Results>(&mut store, export_name)
+            .map_err(|_| PluginError::MissingExport(export_name.to_string()))?;
+
+        let exec_start = Instant::now();
+        let output = func.call(&mut store, params).map_err(|e| {
+            if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
+                return PluginError::FuelExhausted {
+                    fuel_budget: self.limits.fuel_budget,
+                };
+            }
+            PluginError::Execution(e.to_string())
+        })?;
+        let execution_time = exec_start.elapsed();
+        let total_time = total_start.elapsed();
+
+        let fuel_remaining = store.get_fuel().unwrap_or(0);
+        let fuel_consumed = self.limits.fuel_budget.saturating_sub(fuel_remaining);
+
+        Ok(PluginExecutionResult {
+            output,
+            fuel_consumed,
+            fuel_remaining,
+            instantiation_time,
+            execution_time,
+            total_time,
+        })
+    }
+
+    /// Convenience helper for single-`i32` guest functions.
+    pub fn call_i32(
+        &self,
+        plugin: &CompiledPlugin,
+        export_name: &str,
+        arg: i32,
+    ) -> Result<PluginExecutionResult<i32>, PluginError> {
+        self.call_typed::<i32, i32>(plugin, export_name, arg)
+    }
+
+    /// Convenience helper for 4-argument alert scoring functions `(error_rate_bp, latency_ms, cpu_pct, is_prod) -> score`.
+    pub fn call_i32_4(
+        &self,
+        plugin: &CompiledPlugin,
+        export_name: &str,
+        a: i32,
+        b: i32,
+        c: i32,
+        d: i32,
+    ) -> Result<PluginExecutionResult<i32>, PluginError> {
+        self.call_typed::<(i32, i32, i32, i32), i32>(plugin, export_name, (a, b, c, d))
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    hex::encode(digest)
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}

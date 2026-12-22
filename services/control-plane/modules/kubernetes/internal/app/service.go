@@ -1,0 +1,524 @@
+// Package app implements Kubernetes inventory, rollout inspection, and TNR-guarded actions.
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
+)
+
+// Re-export domain sentinel errors for callers of app.
+var (
+	ErrDeploymentNotFound  = domain.ErrDeploymentNotFound
+	ErrRevisionNotFound    = domain.ErrRevisionNotFound
+	ErrVersionConflict     = domain.ErrVersionConflict
+	ErrSnapshotInvalid     = domain.ErrSnapshotInvalid
+	ErrIdempotencyConflict = domain.ErrIdempotencyConflict
+)
+
+// DeploymentRepository defines the persistence port for Kubernetes deployments.
+type DeploymentRepository interface {
+	Upsert(ctx context.Context, dep domain.Deployment) error
+	GetByURN(ctx context.Context, ws contracts.WorkspaceID, urn string) (domain.Deployment, error)
+	ListByWorkspace(ctx context.Context, ws contracts.WorkspaceID) ([]domain.Deployment, error)
+}
+
+// UpsertDeploymentInput carries attributes to create or update a deployment record.
+type UpsertDeploymentInput struct {
+	WorkspaceID       contracts.WorkspaceID
+	URN               string
+	Cluster           string
+	Namespace         string
+	Name              string
+	Image             string
+	Replicas          int32
+	AvailableReplicas int32
+	Status            domain.DeploymentStatus
+	Labels            map[string]string
+	Pods              []domain.PodSummary
+}
+
+// ScaleInput carries TNR-guarded inputs for scaling a deployment.
+type ScaleInput struct {
+	WorkspaceID    contracts.WorkspaceID
+	URN            string
+	TargetReplicas int32
+	IdempotencyKey string
+	TargetVersion  string
+	PreSnapshotID  string
+	DryRun         bool
+}
+
+// RollbackInput carries TNR-guarded inputs for rolling back a deployment.
+type RollbackInput struct {
+	WorkspaceID    contracts.WorkspaceID
+	URN            string
+	TargetRevision int64
+	IdempotencyKey string
+	TargetVersion  string
+	PreSnapshotID  string
+	DryRun         bool
+}
+
+// MutationResult captures the output of a TNR-guarded Kubernetes action.
+type MutationResult struct {
+	Status      string             `json:"status"` // "ok" | "dry_run_ok"
+	DryRun      bool               `json:"dry_run"`
+	Replayed    bool               `json:"replayed"`
+	PreSnapshot domain.PreSnapshot `json:"pre_snapshot"`
+	Diff        domain.DryRunDiff  `json:"diff"`
+	Deployment  domain.Deployment  `json:"deployment"`
+}
+
+type idempotencyEntry struct {
+	fingerprint string
+	result      MutationResult
+}
+
+// Service coordinates Kubernetes inventory and TNR-guarded remediation operations.
+type Service struct {
+	repo       DeploymentRepository
+	opMu       sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu         sync.RWMutex
+	snapshots  map[string]domain.PreSnapshot
+	idempotent map[string]idempotencyEntry
+}
+
+func NewService(repo DeploymentRepository) *Service {
+	if repo == nil {
+		repo = newMemoryRepo()
+	}
+	return &Service{
+		repo:       repo,
+		snapshots:  make(map[string]domain.PreSnapshot),
+		idempotent: make(map[string]idempotencyEntry),
+	}
+}
+
+func (s *Service) UpsertDeployment(ctx context.Context, in UpsertDeploymentInput) (domain.Deployment, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	now := time.Now().UTC()
+	id, err := newUUID()
+	if err != nil {
+		return domain.Deployment{}, err
+	}
+	version := int64(1)
+	revision := int64(1)
+	var history []domain.RolloutRevision
+	if existing, err := s.repo.GetByURN(ctx, in.WorkspaceID, in.URN); err == nil {
+		id = existing.ID
+		version = existing.Version + 1
+		revision = existing.Revision + 1
+		history = append(history, existing.RolloutHistory...)
+		history = append(history, domain.RolloutRevision{
+			Revision:   revision,
+			Image:      in.Image,
+			Replicas:   in.Replicas,
+			Reason:     "upsert",
+			RecordedAt: now,
+		})
+	}
+	dep, err := domain.NewDeployment(
+		id,
+		in.WorkspaceID,
+		in.URN,
+		in.Cluster,
+		in.Namespace,
+		in.Name,
+		in.Image,
+		in.Replicas,
+		in.AvailableReplicas,
+		revision,
+		in.Status,
+		in.Labels,
+		history,
+		in.Pods,
+		version,
+		now,
+	)
+	if err != nil {
+		return domain.Deployment{}, err
+	}
+	if err := s.repo.Upsert(ctx, dep); err != nil {
+		return domain.Deployment{}, err
+	}
+	return dep, nil
+}
+
+func (s *Service) GetDeployment(ctx context.Context, ws contracts.WorkspaceID, urn string) (domain.Deployment, error) {
+	if err := ws.Validate(); err != nil {
+		return domain.Deployment{}, err
+	}
+	return s.repo.GetByURN(ctx, ws, urn)
+}
+
+func (s *Service) ListDeployments(ctx context.Context, ws contracts.WorkspaceID) ([]domain.Deployment, error) {
+	if err := ws.Validate(); err != nil {
+		return nil, err
+	}
+	items, err := s.repo.ListByWorkspace(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].URN < items[j].URN
+	})
+	return items, nil
+}
+
+func (s *Service) ListClusters(ctx context.Context, ws contracts.WorkspaceID) ([]domain.ClusterSummary, error) {
+	deps, err := s.ListDeployments(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	type agg struct {
+		summary domain.ClusterSummary
+		ns      map[string]struct{}
+	}
+	byCluster := make(map[string]*agg)
+	for _, d := range deps {
+		entry, ok := byCluster[d.Cluster]
+		if !ok {
+			entry = &agg{
+				summary: domain.ClusterSummary{Cluster: d.Cluster},
+				ns:      make(map[string]struct{}),
+			}
+			byCluster[d.Cluster] = entry
+		}
+		entry.summary.DeploymentCount++
+		entry.summary.TotalReplicas += d.Replicas
+		entry.summary.ReadyReplicas += d.AvailableReplicas
+		entry.ns[d.Namespace] = struct{}{}
+	}
+	out := make([]domain.ClusterSummary, 0, len(byCluster))
+	for _, entry := range byCluster {
+		entry.summary.NamespaceCount = len(entry.ns)
+		out = append(out, entry.summary)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Cluster < out[j].Cluster })
+	return out, nil
+}
+
+func (s *Service) ListPods(ctx context.Context, ws contracts.WorkspaceID, deploymentURN string) ([]domain.PodSummary, error) {
+	if deploymentURN != "" {
+		dep, err := s.GetDeployment(ctx, ws, deploymentURN)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]domain.PodSummary, len(dep.Pods))
+		for i, p := range dep.Pods {
+			p.DeploymentURN = dep.URN
+			out[i] = p
+		}
+		return out, nil
+	}
+	deps, err := s.ListDeployments(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.PodSummary, 0)
+	for _, d := range deps {
+		for _, p := range d.Pods {
+			p.DeploymentURN = d.URN
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func (s *Service) GetRolloutHistory(ctx context.Context, ws contracts.WorkspaceID, urn string) ([]domain.RolloutRevision, error) {
+	dep, err := s.GetDeployment(ctx, ws, urn)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.RolloutRevision, len(dep.RolloutHistory))
+	copy(out, dep.RolloutHistory)
+	return out, nil
+}
+
+// CreateSnapshot captures and stores a PreSnapshot for a deployment.
+func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, urn string) (domain.PreSnapshot, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	dep, err := s.GetDeployment(ctx, ws, urn)
+	if err != nil {
+		return domain.PreSnapshot{}, err
+	}
+	id, err := newUUID()
+	if err != nil {
+		return domain.PreSnapshot{}, err
+	}
+	snap := dep.Snapshot("snap-"+id, time.Now().UTC())
+	s.mu.Lock()
+	s.snapshots[snapKey(ws, snap.SnapshotID)] = snap
+	s.mu.Unlock()
+	return snap, nil
+}
+
+func (s *Service) resolvePreSnapshot(ws contracts.WorkspaceID, dep domain.Deployment, snapID string, dryRun bool) (domain.PreSnapshot, string, error) {
+	if snapID == "" {
+		if dryRun {
+			snap := dep.Snapshot("dryrun-preview", time.Now().UTC())
+			return snap, snap.SnapshotID, nil
+		}
+		return domain.PreSnapshot{}, "", fmt.Errorf("%w: pre_snapshot_id is required", ErrSnapshotInvalid)
+	}
+	s.mu.RLock()
+	existingSnap, ok := s.snapshots[snapKey(ws, snapID)]
+	s.mu.RUnlock()
+	if !ok {
+		return domain.PreSnapshot{}, "", fmt.Errorf("%w: unknown snapshot %q", ErrSnapshotInvalid, snapID)
+	}
+	if existingSnap.WorkspaceID != ws || existingSnap.DeploymentURN != dep.URN {
+		return domain.PreSnapshot{}, "", fmt.Errorf("%w: snapshot %q does not belong to deployment %q", ErrSnapshotInvalid, snapID, dep.URN)
+	}
+	if existingSnap.Version != dep.Version || existingSnap.ConfigHash != dep.ConfigHash() {
+		return domain.PreSnapshot{}, "", fmt.Errorf("%w: snapshot %q is stale (snap v%d != current v%d)", ErrSnapshotInvalid, snapID, existingSnap.Version, dep.Version)
+	}
+	return existingSnap, snapID, nil
+}
+
+func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationResult, error) {
+	if err := in.WorkspaceID.Validate(); err != nil {
+		return MutationResult{}, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	idemKey := idemCacheKey(in.WorkspaceID, "scale", in.IdempotencyKey)
+	fp := requestFingerprint(in.WorkspaceID, "scale", in.URN, in.TargetVersion, fmt.Sprintf("replicas=%d|snap=%s", in.TargetReplicas, in.PreSnapshotID))
+	if !in.DryRun && in.IdempotencyKey != "" {
+		s.mu.RLock()
+		entry, ok := s.idempotent[idemKey]
+		s.mu.RUnlock()
+		if ok {
+			if entry.fingerprint != fp {
+				return MutationResult{}, fmt.Errorf("%w: key %q", ErrIdempotencyConflict, in.IdempotencyKey)
+			}
+			prev := entry.result
+			prev.Replayed = true
+			return prev, nil
+		}
+	}
+
+	dep, err := s.repo.GetByURN(ctx, in.WorkspaceID, in.URN)
+	if err != nil {
+		return MutationResult{}, err
+	}
+
+	snap, snapID, err := s.resolvePreSnapshot(in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
+	if err != nil {
+		return MutationResult{}, err
+	}
+
+	diff, err := domain.ValidateScaleGuards(dep, in.TargetReplicas, in.IdempotencyKey, in.TargetVersion, snapID)
+	if err != nil {
+		return MutationResult{}, err
+	}
+
+	if in.DryRun {
+		return MutationResult{
+			Status:      "dry_run_ok",
+			DryRun:      true,
+			PreSnapshot: snap,
+			Diff:        diff,
+			Deployment:  dep,
+		}, nil
+	}
+
+	now := time.Now().UTC()
+	dep.Replicas = in.TargetReplicas
+	dep.AvailableReplicas = in.TargetReplicas
+	dep.Revision++
+	dep.Version++
+	if in.TargetReplicas == 0 {
+		dep.Status = domain.StatusScaledZero
+	} else {
+		dep.Status = domain.StatusHealthy
+	}
+	dep.RolloutHistory = append(dep.RolloutHistory, domain.RolloutRevision{
+		Revision:   dep.Revision,
+		Image:      dep.Image,
+		Replicas:   dep.Replicas,
+		Reason:     fmt.Sprintf("scale:%s", in.IdempotencyKey),
+		RecordedAt: now,
+	})
+	dep.UpdatedAt = now
+	if err := s.repo.Upsert(ctx, dep); err != nil {
+		return MutationResult{}, err
+	}
+
+	res := MutationResult{
+		Status:      "ok",
+		DryRun:      false,
+		PreSnapshot: snap,
+		Diff:        diff,
+		Deployment:  dep,
+	}
+	s.mu.Lock()
+	s.idempotent[idemKey] = idempotencyEntry{fingerprint: fp, result: res}
+	s.mu.Unlock()
+	return res, nil
+}
+
+func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (MutationResult, error) {
+	if err := in.WorkspaceID.Validate(); err != nil {
+		return MutationResult{}, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	idemKey := idemCacheKey(in.WorkspaceID, "rollback", in.IdempotencyKey)
+	fp := requestFingerprint(in.WorkspaceID, "rollback", in.URN, in.TargetVersion, fmt.Sprintf("rev=%d|snap=%s", in.TargetRevision, in.PreSnapshotID))
+	if !in.DryRun && in.IdempotencyKey != "" {
+		s.mu.RLock()
+		entry, ok := s.idempotent[idemKey]
+		s.mu.RUnlock()
+		if ok {
+			if entry.fingerprint != fp {
+				return MutationResult{}, fmt.Errorf("%w: key %q", ErrIdempotencyConflict, in.IdempotencyKey)
+			}
+			prev := entry.result
+			prev.Replayed = true
+			return prev, nil
+		}
+	}
+
+	dep, err := s.repo.GetByURN(ctx, in.WorkspaceID, in.URN)
+	if err != nil {
+		return MutationResult{}, err
+	}
+
+	snap, snapID, err := s.resolvePreSnapshot(in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
+	if err != nil {
+		return MutationResult{}, err
+	}
+
+	rev, diff, err := domain.ValidateRollbackGuards(dep, in.TargetRevision, in.IdempotencyKey, in.TargetVersion, snapID)
+	if err != nil {
+		return MutationResult{}, err
+	}
+
+	if in.DryRun {
+		return MutationResult{
+			Status:      "dry_run_ok",
+			DryRun:      true,
+			PreSnapshot: snap,
+			Diff:        diff,
+			Deployment:  dep,
+		}, nil
+	}
+
+	now := time.Now().UTC()
+	dep.Image = rev.Image
+	dep.Replicas = rev.Replicas
+	dep.AvailableReplicas = rev.Replicas
+	dep.Revision++
+	dep.Version++
+	if rev.Replicas == 0 {
+		dep.Status = domain.StatusScaledZero
+	} else {
+		dep.Status = domain.StatusHealthy
+	}
+	dep.RolloutHistory = append(dep.RolloutHistory, domain.RolloutRevision{
+		Revision:   dep.Revision,
+		Image:      dep.Image,
+		Replicas:   dep.Replicas,
+		Reason:     fmt.Sprintf("rollback_to_rev:%d", rev.Revision),
+		RecordedAt: now,
+	})
+	dep.UpdatedAt = now
+	if err := s.repo.Upsert(ctx, dep); err != nil {
+		return MutationResult{}, err
+	}
+
+	res := MutationResult{
+		Status:      "ok",
+		DryRun:      false,
+		PreSnapshot: snap,
+		Diff:        diff,
+		Deployment:  dep,
+	}
+	s.mu.Lock()
+	s.idempotent[idemKey] = idempotencyEntry{fingerprint: fp, result: res}
+	s.mu.Unlock()
+	return res, nil
+}
+
+func requestFingerprint(ws contracts.WorkspaceID, op, targetURN, targetVersion, params string) string {
+	sum := sha256.Sum256([]byte(ws.String() + "|" + op + "|" + targetURN + "|" + targetVersion + "|" + params))
+	return hex.EncodeToString(sum[:])
+}
+
+func snapKey(ws contracts.WorkspaceID, id string) string {
+	return ws.String() + "|" + id
+}
+
+func idemCacheKey(ws contracts.WorkspaceID, op, key string) string {
+	return ws.String() + "|" + op + "|" + key
+}
+
+type memoryRepo struct {
+	mu   sync.RWMutex
+	deps map[contracts.WorkspaceID]map[string]domain.Deployment
+}
+
+func newMemoryRepo() *memoryRepo {
+	return &memoryRepo{deps: make(map[contracts.WorkspaceID]map[string]domain.Deployment)}
+}
+
+func (m *memoryRepo) Upsert(_ context.Context, dep domain.Deployment) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wsMap, ok := m.deps[dep.WorkspaceID]
+	if !ok {
+		wsMap = make(map[string]domain.Deployment)
+		m.deps[dep.WorkspaceID] = wsMap
+	}
+	wsMap[dep.URN] = dep
+	return nil
+}
+
+func (m *memoryRepo) GetByURN(_ context.Context, ws contracts.WorkspaceID, urn string) (domain.Deployment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if wsMap, ok := m.deps[ws]; ok {
+		if d, found := wsMap[urn]; found {
+			return d, nil
+		}
+	}
+	return domain.Deployment{}, ErrDeploymentNotFound
+}
+
+func (m *memoryRepo) ListByWorkspace(_ context.Context, ws contracts.WorkspaceID) ([]domain.Deployment, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	wsMap := m.deps[ws]
+	out := make([]domain.Deployment, 0, len(wsMap))
+	for _, d := range wsMap {
+		out = append(out, d)
+	}
+	return out, nil
+}
+
+func newUUID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate uuid: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32]), nil
+}

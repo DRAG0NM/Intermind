@@ -158,15 +158,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let seq = wal.append(&encoded)?;
 
                 if let Some(t) = &transport {
-                    match t.send_batch_on_new_stream(&envelope, Some(&codec), true).await {
-                        Ok(Some(WireEnvelope::Ack(ack))) if ack.ok => {
-                            let _ = wal.ack_through(ack.ack_seq.max(seq));
+                    const ACK_READ_TIMEOUT: Duration = Duration::from_secs(5);
+                    match tokio::time::timeout(
+                        ACK_READ_TIMEOUT,
+                        t.send_batch_on_new_stream(&envelope, Some(&codec), true),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Some(WireEnvelope::Ack(ack)))) if ack.ok => {
+                            if ack.ack_seq == 0 || ack.ack_seq > seq {
+                                warn!(
+                                    ack_seq = ack.ack_seq,
+                                    sent_seq = seq,
+                                    "ignoring out-of-range ACK sequence; retaining frame in WAL"
+                                );
+                            } else if let Err(err) = wal.ack_through(ack.ack_seq) {
+                                warn!(error = %err, ack_seq = ack.ack_seq, "failed to persist WAL ACK cursor");
+                            }
                         }
-                        Ok(_) => {
-                            let _ = wal.ack_through(seq);
+                        Ok(Ok(Some(WireEnvelope::Ack(ack)))) => {
+                            warn!(
+                                ack_seq = ack.ack_seq,
+                                sent_seq = seq,
+                                "received negative ACK from gateway; retaining frame in WAL"
+                            );
                         }
-                        Err(err) => {
+                        Ok(Ok(other)) => {
+                            warn!(
+                                seq,
+                                got_reply = other.is_some(),
+                                "unexpected non-ACK response from gateway; retaining frame in WAL"
+                            );
+                        }
+                        Ok(Err(err)) => {
                             error!(error = %err, seq, "telemetry delivery failed; retained in local WAL");
+                        }
+                        Err(_) => {
+                            error!(
+                                seq,
+                                timeout_ms = ACK_READ_TIMEOUT.as_millis() as u64,
+                                "telemetry ACK timed out; retained in local WAL"
+                            );
                         }
                     }
 

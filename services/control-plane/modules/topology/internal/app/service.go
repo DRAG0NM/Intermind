@@ -172,9 +172,18 @@ func (s *Service) UpsertEdge(ctx context.Context, in UpsertEdgeInput) (domain.To
 	return edge, nil
 }
 
+// IndexedTopologyRepository optionally serves k-hop neighbor queries directly
+// from per-workspace adjacency indexes without copying the entire graph.
+type IndexedTopologyRepository interface {
+	GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error)
+}
+
 func (s *Service) GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error) {
 	if err := ws.Validate(); err != nil {
 		return domain.BlastRadiusResult{}, err
+	}
+	if indexed, ok := s.repo.(IndexedTopologyRepository); ok {
+		return indexed.GetNeighbors(ctx, ws, rootURN, hops)
 	}
 	nodes, edges, err := s.repo.ListGraph(ctx, ws)
 	if err != nil {
@@ -193,29 +202,60 @@ func (s *Service) BatchGetNodesByURNs(ctx context.Context, ws contracts.Workspac
 	return s.repo.BatchGetNodesByURNs(ctx, ws, urns)
 }
 
+type wsGraphIndex struct {
+	nodeByURN  map[string]domain.TopologyNode
+	edgesByKey map[string]domain.TopologyEdge
+	outEdges   map[string][]domain.TopologyEdge
+	inEdges    map[string][]domain.TopologyEdge
+}
+
+func newWSGraphIndex() *wsGraphIndex {
+	return &wsGraphIndex{
+		nodeByURN:  make(map[string]domain.TopologyNode),
+		edgesByKey: make(map[string]domain.TopologyEdge),
+		outEdges:   make(map[string][]domain.TopologyEdge),
+		inEdges:    make(map[string][]domain.TopologyEdge),
+	}
+}
+
+func replaceEdgeInSlice(edges []domain.TopologyEdge, updated domain.TopologyEdge) []domain.TopologyEdge {
+	for i := range edges {
+		if edges[i].SourceURN == updated.SourceURN &&
+			edges[i].RelationType == updated.RelationType &&
+			edges[i].TargetURN == updated.TargetURN {
+			edges[i] = updated
+			return edges
+		}
+	}
+	return append(edges, updated)
+}
+
 type memoryRepo struct {
 	mu     sync.RWMutex
-	nodes  map[contracts.WorkspaceID]map[string]domain.TopologyNode
-	edges  map[contracts.WorkspaceID]map[string]domain.TopologyEdge
+	graphs map[contracts.WorkspaceID]*wsGraphIndex
 	outbox []kernel.OutboxRecord
 }
 
 func newMemoryRepo() *memoryRepo {
 	return &memoryRepo{
-		nodes: make(map[contracts.WorkspaceID]map[string]domain.TopologyNode),
-		edges: make(map[contracts.WorkspaceID]map[string]domain.TopologyEdge),
+		graphs: make(map[contracts.WorkspaceID]*wsGraphIndex),
 	}
+}
+
+func (m *memoryRepo) ensureGraphLocked(ws contracts.WorkspaceID) *wsGraphIndex {
+	g, ok := m.graphs[ws]
+	if !ok {
+		g = newWSGraphIndex()
+		m.graphs[ws] = g
+	}
+	return g
 }
 
 func (m *memoryRepo) UpsertNodeWithOutbox(_ context.Context, node domain.TopologyNode, rec kernel.OutboxRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	wsMap, ok := m.nodes[node.WorkspaceID]
-	if !ok {
-		wsMap = make(map[string]domain.TopologyNode)
-		m.nodes[node.WorkspaceID] = wsMap
-	}
-	wsMap[node.URN] = node
+	g := m.ensureGraphLocked(node.WorkspaceID)
+	g.nodeByURN[node.URN] = node
 	m.outbox = append(m.outbox, rec)
 	return nil
 }
@@ -223,13 +263,20 @@ func (m *memoryRepo) UpsertNodeWithOutbox(_ context.Context, node domain.Topolog
 func (m *memoryRepo) UpsertEdgeWithOutbox(_ context.Context, edge domain.TopologyEdge, rec kernel.OutboxRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	wsMap, ok := m.edges[edge.WorkspaceID]
-	if !ok {
-		wsMap = make(map[string]domain.TopologyEdge)
-		m.edges[edge.WorkspaceID] = wsMap
-	}
+	g := m.ensureGraphLocked(edge.WorkspaceID)
 	key := edge.SourceURN + "|" + edge.RelationType + "|" + edge.TargetURN
-	wsMap[key] = edge
+	if _, exists := g.edgesByKey[key]; exists {
+		g.outEdges[edge.SourceURN] = replaceEdgeInSlice(g.outEdges[edge.SourceURN], edge)
+		if edge.TargetURN != edge.SourceURN {
+			g.inEdges[edge.TargetURN] = replaceEdgeInSlice(g.inEdges[edge.TargetURN], edge)
+		}
+	} else {
+		g.outEdges[edge.SourceURN] = append(g.outEdges[edge.SourceURN], edge)
+		if edge.TargetURN != edge.SourceURN {
+			g.inEdges[edge.TargetURN] = append(g.inEdges[edge.TargetURN], edge)
+		}
+	}
+	g.edgesByKey[key] = edge
 	m.outbox = append(m.outbox, rec)
 	return nil
 }
@@ -237,8 +284,8 @@ func (m *memoryRepo) UpsertEdgeWithOutbox(_ context.Context, edge domain.Topolog
 func (m *memoryRepo) GetNodeByURN(_ context.Context, ws contracts.WorkspaceID, urn string) (domain.TopologyNode, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if wsMap, ok := m.nodes[ws]; ok {
-		if n, found := wsMap[urn]; found {
+	if g, ok := m.graphs[ws]; ok {
+		if n, found := g.nodeByURN[urn]; found {
 			return n, nil
 		}
 	}
@@ -248,27 +295,68 @@ func (m *memoryRepo) GetNodeByURN(_ context.Context, ws contracts.WorkspaceID, u
 func (m *memoryRepo) BatchGetNodesByURNs(_ context.Context, ws contracts.WorkspaceID, urns []string) ([]domain.TopologyNode, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	wsMap := m.nodes[ws]
+	g, ok := m.graphs[ws]
+	if !ok {
+		return []domain.TopologyNode{}, nil
+	}
 	out := make([]domain.TopologyNode, 0, len(urns))
 	for _, u := range urns {
-		if n, ok := wsMap[u]; ok {
+		if n, found := g.nodeByURN[u]; found {
 			out = append(out, n)
 		}
 	}
 	return out, nil
 }
 
+func (m *memoryRepo) GetNeighbors(_ context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.graphs[ws]
+	if !ok {
+		return domain.BlastRadiusResult{
+			RootURN: rootURN,
+			Hops:    max(hops, 1),
+			Nodes:   []domain.TopologyNode{},
+			Edges:   []domain.TopologyEdge{},
+		}, nil
+	}
+	return domain.ComputeKHopNeighborsIndexed(
+		rootURN,
+		hops,
+		func(urn string) (domain.TopologyNode, bool) {
+			n, found := g.nodeByURN[urn]
+			return n, found
+		},
+		func(urn string) []domain.TopologyEdge {
+			out := g.outEdges[urn]
+			in := g.inEdges[urn]
+			if len(in) == 0 {
+				return out
+			}
+			if len(out) == 0 {
+				return in
+			}
+			combined := make([]domain.TopologyEdge, 0, len(out)+len(in))
+			combined = append(combined, out...)
+			combined = append(combined, in...)
+			return combined
+		},
+	), nil
+}
+
 func (m *memoryRepo) ListGraph(_ context.Context, ws contracts.WorkspaceID) ([]domain.TopologyNode, []domain.TopologyEdge, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	nMap := m.nodes[ws]
-	nodes := make([]domain.TopologyNode, 0, len(nMap))
-	for _, n := range nMap {
+	g, ok := m.graphs[ws]
+	if !ok {
+		return []domain.TopologyNode{}, []domain.TopologyEdge{}, nil
+	}
+	nodes := make([]domain.TopologyNode, 0, len(g.nodeByURN))
+	for _, n := range g.nodeByURN {
 		nodes = append(nodes, n)
 	}
-	eMap := m.edges[ws]
-	edges := make([]domain.TopologyEdge, 0, len(eMap))
-	for _, e := range eMap {
+	edges := make([]domain.TopologyEdge, 0, len(g.edgesByKey))
+	for _, e := range g.edgesByKey {
 		edges = append(edges, e)
 	}
 	return nodes, edges, nil

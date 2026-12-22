@@ -116,7 +116,29 @@ pub fn attenuate_token(
         .map_err(|e| GuardError::Biscuit(format!("failed to encode attenuated biscuit: {e}")))
 }
 
-/// Verify a Biscuit token offline against the Ed25519 root public key and request context.
+/// Verify a Biscuit token offline against the Ed25519 root public key using the
+/// server wall-clock (`Utc::now()`). Preferred for server/RPC endpoints so callers
+/// cannot roll back expiration checks.
+pub fn verify_biscuit_now(
+    token_b64: &str,
+    root_public_key: &PublicKey,
+    workspace_id: &str,
+    resource_urn: &str,
+    operation: &str,
+) -> BiscuitVerificationResult {
+    verify_biscuit_at(
+        token_b64,
+        root_public_key,
+        workspace_id,
+        resource_urn,
+        operation,
+        Utc::now(),
+    )
+}
+
+/// Verify a Biscuit token offline against the Ed25519 root public key and request context
+/// using an explicit timestamp string. Intended for deterministic unit tests and offline
+/// callers; server endpoints must use `verify_biscuit_now`.
 pub fn verify_biscuit(
     token_b64: &str,
     root_public_key: &PublicKey,
@@ -137,6 +159,25 @@ pub fn verify_biscuit(
         }
     };
 
+    verify_biscuit_at(
+        token_b64,
+        root_public_key,
+        workspace_id,
+        resource_urn,
+        operation,
+        parsed_time,
+    )
+}
+
+/// Verify a Biscuit token offline at an explicit UTC timestamp (internal/test helper).
+pub fn verify_biscuit_at(
+    token_b64: &str,
+    root_public_key: &PublicKey,
+    workspace_id: &str,
+    resource_urn: &str,
+    operation: &str,
+    now: DateTime<Utc>,
+) -> BiscuitVerificationResult {
     let biscuit = match Biscuit::from_base64(token_b64, *root_public_key) {
         Ok(b) => b,
         Err(err) => {
@@ -150,7 +191,7 @@ pub fn verify_biscuit(
     };
 
     let attenuation_depth = biscuit.block_count().saturating_sub(1) as u32;
-    let now_unix = parsed_time.timestamp();
+    let now_unix = now.timestamp();
 
     let mut authorizer = Authorizer::new();
     let code = format!(

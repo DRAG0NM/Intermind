@@ -1,0 +1,23 @@
+{
+  "apiVersion": "intermind.local/v1",
+  "id": "l2-finops-billing-mcp",
+  "name": "FinOps Cloud Billing MCP Connector",
+  "version": "1.0.0",
+  "description": "Read-only L2 external MCP connector stub returning simulated cloud cost summaries. Local server.py is a bearer-authenticated HTTP dev stub; production deployments MUST sit behind an mTLS/SPIFFE reverse proxy.",
+  "tier": "l2_oci_mcp",
+  "capabilities": [
+    {
+      "name": "finops.cloud_cost_summary",
+      "risk_level": "read"
+    }
+  ],
+  "runtime": {
+    "endpoint": "https://l2-finops-billing-mcp.intermind.local:8443/mcp",
+    "transport": "streamable_http_mtls",
+    "auth": {
+      "spiffe_id": "spiffe://intermind.local/plugins/l2-finops-billing-mcp",
+      "biscuit_operations": ["read"]
+    },
+    "health_path": "/healthz"
+  }
+}

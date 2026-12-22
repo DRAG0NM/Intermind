@@ -1,25 +1,45 @@
-# Intermind v1 (v1.0.0) — Zero-Key Offline VCR Demo Harness Image
+# Intermind v1.1 — Multi-Stage Zero-Key Offline VCR Demo Harness Image
 # Build context: v2/ (repository root)
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_LINK_MODE=copy \
+    UV_COMPILE_BYTECODE=1
+
+WORKDIR /app
+
+# Install locked dependencies BEFORE copying application source so layer caching holds.
+COPY services/harness/pyproject.toml services/harness/uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY services/harness/app ./app
+COPY services/harness/evals ./evals
+
+FROM python:3.12-slim-bookworm AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PYTHONPATH=/app \
-    UV_LINK_MODE=copy \
+    PATH="/app/.venv/bin:$PATH" \
     INTERMIND_OFFLINE_VCR_DEMO=true
 
 WORKDIR /app
 
-# Install locked Python runtime dependencies without requiring any LLM API key
-COPY services/harness/pyproject.toml services/harness/uv.lock ./
-COPY services/harness/app ./app
-COPY services/harness/evals ./evals
+# Create dedicated non-root runtime user (no uv binary copied into final image).
+RUN groupadd --system --gid 10001 intermind \
+    && useradd --system --uid 10001 --gid intermind --home-dir /nonexistent --shell /usr/sbin/nologin intermind
 
-RUN uv sync --frozen --no-dev
+COPY --from=builder --chown=intermind:intermind /app/.venv /app/.venv
+COPY --from=builder --chown=intermind:intermind /app/app /app/app
+COPY --from=builder --chown=intermind:intermind /app/evals /app/evals
+
+USER intermind
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=10 \
-    CMD uv run --no-sync python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)" || exit 1
+    CMD ["/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
 
-CMD ["uv", "run", "--no-sync", "uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["/app/.venv/bin/uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

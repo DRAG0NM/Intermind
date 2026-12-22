@@ -1,16 +1,35 @@
 name: intermind
 
 services:
+  # ---------------------------------------------------------------------------
+  # Local development infrastructure (`--profile dev` or `--profile full`)
+  # NOT launched under `--profile demo`. All host ports bind strictly to loopback.
+  # ---------------------------------------------------------------------------
   postgres:
+    profiles: ["dev", "full"]
     image: pgvector/pgvector:pg17
     container_name: intermind-postgres
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 1g
+    cpus: 1.0
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-intermind}
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-intermind_dev}
+      # DEV ONLY default — override via env/.env outside local development.
+      POSTGRES_PASSWORD: ${INTERMIND_DB_PASSWORD:-dev_only_local_postgres_override_me}
+      CP_ROLE_PASSWORD: ${INTERMIND_CP_DB_PASSWORD:-dev_only_local_cp_override_me}
+      HARNESS_ROLE_PASSWORD: ${INTERMIND_HARNESS_DB_PASSWORD:-dev_only_local_harness_override_me}
+      SLEEP_ROLE_PASSWORD: ${INTERMIND_SLEEP_DB_PASSWORD:-dev_only_local_sleep_override_me}
+      PGBOUNCER_DB_PASSWORD: ${INTERMIND_PGBOUNCER_DB_PASSWORD:-dev_only_local_pgbouncer_override_me}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
       - ./init/00_init_schemas_roles.sql:/docker-entrypoint-initdb.d/00_init_schemas_roles.sql:ro
@@ -21,9 +40,19 @@ services:
       retries: 10
 
   pgbouncer:
-    image: edoburu/pgbouncer:latest
+    profiles: ["dev", "full"]
+    image: edoburu/pgbouncer:1.23.1-p3
     container_name: intermind-pgbouncer
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       postgres:
         condition: service_healthy
@@ -31,19 +60,18 @@ services:
       DB_HOST: postgres
       DB_PORT: "5432"
       DB_NAME: ${POSTGRES_DB:-intermind}
-      DB_USER: ${PGBOUNCER_DB_USER:-postgres}
-      DB_PASSWORD: ${POSTGRES_PASSWORD:-intermind_dev}
+      # Dedicated low-privilege role (NOT postgres superuser / BYPASSRLS).
+      DB_USER: ${PGBOUNCER_DB_USER:-pgbouncer_role}
+      DB_PASSWORD: ${INTERMIND_PGBOUNCER_DB_PASSWORD:-dev_only_local_pgbouncer_override_me}
       LISTEN_PORT: "6432"
       # Mandatory transaction pooling; services must use transaction-scoped SET LOCAL.
-      # For production multi-role isolation, run dedicated pools/userlists for cp_role,
-      # harness_role, and sleep_worker_role.
       POOL_MODE: transaction
       AUTH_TYPE: scram-sha-256
       MAX_CLIENT_CONN: "200"
       DEFAULT_POOL_SIZE: "25"
       IGNORE_STARTUP_PARAMETERS: extra_float_digits
     ports:
-      - "${PGBOUNCER_PORT:-6432}:6432"
+      - "127.0.0.1:${PGBOUNCER_PORT:-6432}:6432"
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 || exit 1"]
       interval: 5s
@@ -51,13 +79,23 @@ services:
       retries: 10
 
   nats:
+    profiles: ["dev", "full"]
     image: nats:2.10-alpine
     container_name: intermind-nats
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 512m
+    cpus: 0.5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     command: ["-js", "-sd", "/data", "-m", "8222"]
     ports:
-      - "${NATS_PORT:-4222}:4222"
-      - "${NATS_MONITOR_PORT:-8222}:8222"
+      - "127.0.0.1:${NATS_PORT:-4222}:4222"
+      - "127.0.0.1:${NATS_MONITOR_PORT:-8222}:8222"
     volumes:
       - nats_data:/data
     healthcheck:
@@ -68,7 +106,7 @@ services:
 
   # ---------------------------------------------------------------------------
   # Zero-Key Offline VCR Demo profile (`just demo`)
-  # Boots without Postgres, NATS, or any LLM API keys.
+  # Boots ONLY harness-demo + web-demo without Postgres, NATS, or LLM keys.
   # ---------------------------------------------------------------------------
   harness-demo:
     profiles: ["demo"]
@@ -77,14 +115,23 @@ services:
       dockerfile: deploy/compose/Dockerfile.harness
     container_name: intermind-harness-demo
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 512m
+    cpus: 1.0
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     environment:
       INTERMIND_OFFLINE_VCR_DEMO: "true"
       INTERMIND_DEFAULT_WORKSPACE_ID: "01944000-0000-7000-8000-000000000001"
       INTERMIND_LLM_BUDGET_USD: "0.0"
     ports:
-      - "${DEMO_HARNESS_PORT:-8000}:8000"
+      - "127.0.0.1:${DEMO_HARNESS_PORT:-8000}:8000"
     healthcheck:
-      test: ["CMD-SHELL", "uv run --no-sync python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)\""]
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -100,13 +147,22 @@ services:
         VITE_DEMO_MODE: "false"
     container_name: intermind-web-demo
     restart: unless-stopped
+    security_opt:
+      - "no-new-privileges:true"
+    mem_limit: 128m
+    cpus: 0.5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
     depends_on:
       harness-demo:
         condition: service_healthy
     ports:
-      - "${DEMO_WEB_PORT:-5173}:80"
+      - "127.0.0.1:${DEMO_WEB_PORT:-5173}:8080"
     healthcheck:
-      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1/ >/dev/null || exit 1"]
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/ >/dev/null || exit 1"]
       interval: 10s
       timeout: 3s
       retries: 6

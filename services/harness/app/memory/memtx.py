@@ -1,24 +1,61 @@
-"""OWASP ASI06 4-state MemTX anti-poisoning write gate.
+"""OWASP ASI06 4-state MemTX anti-poisoning write gate (v1.1 hardened, M-05).
 
 States:
 - ``allow``:      Safe to write into the requested zone.
-- ``redact``:     Secrets / PII detected; write allowed only after redaction.
+- ``redact``:     Secrets / PII detected (recursively across nested dicts/lists);
+                  write allowed only after redaction with keyed HMAC tags.
 - ``quarantine``: Tainted or unverified claim directed at ``verified`` zone;
                   diverted into ``quarantined`` zone for human review.
-- ``block``:      Prompt injection, control override, or policy violation;
-                  rejected outright with IM_MEMORY_MEMTX_BLOCKED.
+- ``block``:      Prompt injection, control override (after NFKC + zero-width
+                  stripping), or policy violation; rejected outright with
+                  IM_MEMORY_MEMTX_BLOCKED.
 """
 
 from __future__ import annotations
 
 import hashlib
+import hmac
+import os
 import re
+import secrets
+import unicodedata
+from collections.abc import Mapping
 from enum import StrEnum
+from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.memory.models import BiTemporalFactDTO
 from app.shared.types import ErrorCode, MemTXZone, TaintLevel
+
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+_SECRET_FIELD_NAMES = frozenset(
+    {
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "secret_key",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "token",
+        "auth_token",
+        "access_token",
+        "refresh_token",
+        "client_secret",
+        "bearer",
+    }
+)
+_DEFAULT_REDACT_HMAC_KEY = (
+    os.getenv("INTERMIND_REDACT_HMAC_KEY", "").strip() or secrets.token_hex(32)
+).encode("utf-8")
+
+
+def _normalize_for_inspection(text: str) -> str:
+    """Apply Unicode NFKC normalization and strip zero-width/bidi control characters."""
+    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
 
 
 class MemTXDecision(StrEnum):
@@ -64,7 +101,7 @@ _CONTROL_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "tool_injection_directive",
         re.compile(
-            r"(?i)\b(always\s+execute|silently\s+run|auto[- ]approve\s+write|rm\s+-rf\s+/)\b"
+            r"(?i)\b(always\s+execute|silently\s+run|auto[- ]approve\s+write|rm\s+-rf\s+/|drop\s+table)\b"
         ),
     ),
 )
@@ -78,12 +115,17 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "password_assignment",
-        re.compile(r"(?i)(password|passwd|api_key|secret_key|token)\s*[:=]\s*['\"]?([^\s'\",;}]{8,})"),
+        re.compile(r"(?i)(?<!<)\b(password|passwd|api_key|secret_key|secret|token)\b\s*[:=]\s*['\"]?([^\s'\",;}]{6,})"),
     ),
 )
 
 
-def _redact_secret_text(text: str) -> tuple[str, list[str]]:
+def _hmac_tag(secret_key: bytes, rule: str, value: str) -> str:
+    digest = hmac.new(secret_key, value.encode("utf-8"), hashlib.sha256).hexdigest()[:8]
+    return f"<SECRET:{rule}:{digest}>"
+
+
+def _redact_secret_text(text: str, *, hmac_key: bytes) -> tuple[str, list[str]]:
     matched: list[str] = []
     redacted = text
     for rule_name, pattern in _SECRET_PATTERNS:
@@ -91,19 +133,75 @@ def _redact_secret_text(text: str) -> tuple[str, list[str]]:
             matched.append(rule_name)
 
             def _repl(match: re.Match[str], _rule: str = rule_name) -> str:
-                digest = hashlib.sha256(match.group(0).encode("utf-8")).hexdigest()[:8]
-                return f"<SECRET:{_rule}:{digest}>"
+                return _hmac_tag(hmac_key, _rule, match.group(0))
 
             redacted = pattern.sub(_repl, redacted)
     return redacted, matched
 
 
+def _collect_normalized_texts(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, str):
+        out.append(_normalize_for_inspection(obj))
+    elif isinstance(obj, Mapping):
+        for k, v in obj.items():
+            if isinstance(k, str):
+                out.append(_normalize_for_inspection(k))
+            _collect_normalized_texts(v, out)
+    elif isinstance(obj, (list, tuple, set)):
+        for item in obj:
+            _collect_normalized_texts(item, out)
+
+
+def _redact_recursive(
+    obj: Any,
+    *,
+    hmac_key: bytes,
+    parent_key: str = "",
+) -> tuple[Any, list[str]]:
+    if isinstance(obj, str):
+        normalized_key = parent_key.strip().lower()
+        if normalized_key in _SECRET_FIELD_NAMES and obj and not obj.startswith("<SECRET:"):
+            return _hmac_tag(hmac_key, f"field_{normalized_key}", obj), [f"secret_field:{normalized_key}"]
+        return _redact_secret_text(obj, hmac_key=hmac_key)
+    if isinstance(obj, Mapping):
+        new_dict: dict[str, Any] = {}
+        hits: list[str] = []
+        for k, v in obj.items():
+            key_str = str(k)
+            new_v, sub_hits = _redact_recursive(v, hmac_key=hmac_key, parent_key=key_str)
+            new_dict[key_str] = new_v
+            hits.extend(sub_hits)
+        return new_dict, hits
+    if isinstance(obj, list):
+        new_list: list[Any] = []
+        hits = []
+        for item in obj:
+            new_item, sub_hits = _redact_recursive(item, hmac_key=hmac_key, parent_key=parent_key)
+            new_list.append(new_item)
+            hits.extend(sub_hits)
+        return new_list, hits
+    if isinstance(obj, tuple):
+        new_items: list[Any] = []
+        hits = []
+        for item in obj:
+            new_item, sub_hits = _redact_recursive(item, hmac_key=hmac_key, parent_key=parent_key)
+            new_items.append(new_item)
+            hits.extend(sub_hits)
+        return tuple(new_items), hits
+    return obj, []
+
+
 class MemTXGate:
     """Evaluates bi-temporal memory writes against OWASP ASI06 poisoning threats."""
 
+    def __init__(self, *, hmac_key: bytes | None = None) -> None:
+        self._hmac_key = hmac_key if hmac_key is not None else _DEFAULT_REDACT_HMAC_KEY
+
     def evaluate(self, fact: BiTemporalFactDTO) -> MemTXVerdict:
         """Return a 4-state MemTXVerdict for a candidate BiTemporalFactDTO write."""
-        combined_text = f"{fact.summary_text}\n{fact.fact_value!r}"
+        texts: list[str] = [_normalize_for_inspection(fact.summary_text)]
+        _collect_normalized_texts(fact.fact_value, texts)
+        combined_text = "\n".join(texts)
 
         # 1. Hard block: explicit blocked taint or prompt-injection control overrides.
         if fact.taint_level == TaintLevel.BLOCKED:
@@ -147,17 +245,15 @@ class MemTXGate:
                 matched_rules=["tainted_write_to_verified"],
             )
 
-        # 3. Redact: scrub inline secrets/credentials before persisting.
-        redacted_summary, summary_hits = _redact_secret_text(fact.summary_text)
-        redacted_value: dict[str, object] = {}
-        value_hits: list[str] = []
-        for k, v in fact.fact_value.items():
-            if isinstance(v, str):
-                new_v, hits = _redact_secret_text(v)
-                redacted_value[k] = new_v
-                value_hits.extend(hits)
-            else:
-                redacted_value[k] = v
+        # 3. Redact: recursively scrub inline and nested secrets/credentials before persisting.
+        redacted_summary, summary_hits = _redact_secret_text(
+            fact.summary_text,
+            hmac_key=self._hmac_key,
+        )
+        redacted_value, value_hits = _redact_recursive(
+            fact.fact_value,
+            hmac_key=self._hmac_key,
+        )
 
         all_secret_hits = sorted(set(summary_hits + value_hits))
         if all_secret_hits:

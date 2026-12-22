@@ -16,7 +16,7 @@ required-features = ["grpc"]
 
 [features]
 default = ["grpc"]
-grpc = ["dep:tonic", "dep:prost", "dep:tokio", "dep:tokio-stream"]
+grpc = ["dep:tonic", "dep:prost", "dep:tokio", "dep:tokio-stream", "dep:getrandom"]
 python = ["dep:pyo3"]
 wasm = ["dep:wasm-bindgen"]
 
@@ -42,6 +42,7 @@ tonic = { version = "0.12", optional = true }
 prost = { version = "0.13", optional = true }
 tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
 tokio-stream = { version = "0.1", optional = true, features = ["net"] }
+getrandom = { version = "0.2", optional = true }
 
 # Optional Python bindings (maturin / PyO3)
 pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }

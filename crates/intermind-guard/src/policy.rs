@@ -78,6 +78,8 @@ impl Default for GuardPolicy {
                 .collect(),
                 sensitive_path_patterns: vec![
                     r"(?i)(^|/)(shadow|passwd|sudoers|\.ssh|id_rsa|id_ed25519|kubeconfig|\.env(\..+)?|keyring|secrets?)($|/)".to_string(),
+                    r"(?i)(^|/)proc/(?:self|thread-self|[0-9]+|\*|[^/]+)/(?:environ|mem|cmdline|maps)($|/)".to_string(),
+                    r"(?i)^/proc/kcore$".to_string(),
                     r"(?i)\.(pem|key|p12|pfx|jks|kdbx)$".to_string(),
                 ],
             },

@@ -13,12 +13,20 @@ func TestManagedHostCredentialRefInvariantAndBatchGet(t *testing.T) {
 	svc := app.NewService(nil)
 	ws := contracts.WorkspaceID("ws_prod_01")
 
-	// Plaintext secrets must be rejected.
+	// Plaintext secrets, non-URI prefixes, embedded credentials, and whitespace must be rejected.
 	badRefs := []string{
 		"",
 		"password=supersecret",
 		"-----BEGIN OPENSSH PRIVATE KEY-----",
 		"raw-static-api-key",
+		"vault:secret/prod/ssh/web-01",
+		"kms:arn:aws:kms:us-east-1:123:key/abc",
+		"enc:envelope/db-01",
+		"vault://user:pass@vault.local/kv/db",
+		"vault://kv/prod/has space",
+		" vault://kv/prod/leading",
+		"kms://",
+		"spiffe://intermind.local",
 	}
 	for _, ref := range badRefs {
 		_, err := svc.UpsertHost(context.Background(), app.UpsertHostInput{
@@ -41,7 +49,7 @@ func TestManagedHostCredentialRefInvariantAndBatchGet(t *testing.T) {
 		Address:       "10.0.1.10",
 		OS:            "linux",
 		Arch:          "amd64",
-		CredentialRef: "vault:secret/prod/ssh/web-01",
+		CredentialRef: "vault://kv/prod/ssh/web-01",
 		Status:        domain.HostOnline,
 	})
 	if err != nil {
@@ -56,7 +64,7 @@ func TestManagedHostCredentialRefInvariantAndBatchGet(t *testing.T) {
 		URN:           "urn:host:prod/node/web-01",
 		Hostname:      "web-01",
 		Address:       "10.0.1.10",
-		CredentialRef: "kms:arn:aws:kms:us-east-1:123:key/abc",
+		CredentialRef: "kms://aws/us-east-1/key-abc",
 		Status:        domain.HostDegraded,
 	})
 	if err != nil {
@@ -71,7 +79,7 @@ func TestManagedHostCredentialRefInvariantAndBatchGet(t *testing.T) {
 		URN:           "urn:host:prod/node/db-01",
 		Hostname:      "db-01",
 		Address:       "10.0.2.20",
-		CredentialRef: "enc:envelope/db-01",
+		CredentialRef: "spiffe://intermind.local/host/db-01",
 		Status:        domain.HostOnline,
 	}); err != nil {
 		t.Fatalf("UpsertHost h2 failed: %v", err)

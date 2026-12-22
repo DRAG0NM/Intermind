@@ -1,0 +1,385 @@
+// Package app implements Nginx upstream/TLS inspection and TNR-guarded reload use cases.
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
+)
+
+var (
+	ErrUpstreamNotFound       = domain.ErrUpstreamNotFound
+	ErrConfigTestRequired     = domain.ErrConfigTestRequired
+	ErrPreSnapshotRequired    = domain.ErrPreSnapshotRequired
+	ErrVersionConflict        = domain.ErrVersionConflict
+	ErrSnapshotInvalid        = domain.ErrSnapshotInvalid
+	ErrIdempotencyConflict    = domain.ErrIdempotencyConflict
+	ErrClientTestFlagRejected = domain.ErrClientTestFlagRejected
+)
+
+type UpstreamRepository interface {
+	Upsert(ctx context.Context, u domain.NginxUpstream) error
+	GetByURN(ctx context.Context, ws contracts.WorkspaceID, urn string) (domain.NginxUpstream, error)
+	ListByWorkspace(ctx context.Context, ws contracts.WorkspaceID) ([]domain.NginxUpstream, error)
+}
+
+type UpsertUpstreamInput struct {
+	WorkspaceID    contracts.WorkspaceID
+	URN            string
+	Name           string
+	Cluster        string
+	HostURN        string
+	Backends       []domain.BackendServer
+	VHosts         []domain.VHost
+	ConfigHash     string
+	LastTestPassed bool
+	Status         domain.UpstreamStatus
+}
+
+type ConfigTestResult struct {
+	UpstreamURN string `json:"upstream_urn"`
+	Passed      bool   `json:"passed"`
+	Message     string `json:"message"`
+	ConfigHash  string `json:"config_hash"`
+	Simulated   bool   `json:"simulated"`
+}
+
+type ReloadInput struct {
+	WorkspaceID    contracts.WorkspaceID
+	URN            string
+	ConfigSnippet  string
+	IdempotencyKey string
+	TargetVersion  string
+	PreSnapshotID  string
+	DryRun         bool
+}
+
+type ReloadResult struct {
+	Status      string                `json:"status"` // "ok" | "dry_run_ok"
+	DryRun      bool                  `json:"dry_run"`
+	Replayed    bool                  `json:"replayed"`
+	Simulated   bool                  `json:"simulated"`
+	TestPassed  bool                  `json:"test_passed"`
+	TestMessage string                `json:"test_message"`
+	PreSnapshot domain.ConfigSnapshot `json:"pre_snapshot"`
+	Upstream    domain.NginxUpstream  `json:"upstream"`
+}
+
+type idempotencyEntry struct {
+	fingerprint string
+	result      ReloadResult
+}
+
+type Service struct {
+	repo       UpstreamRepository
+	opMu       sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu         sync.RWMutex
+	snapshots  map[string]domain.ConfigSnapshot
+	idempotent map[string]idempotencyEntry
+}
+
+func NewService(repo UpstreamRepository) *Service {
+	if repo == nil {
+		repo = newMemoryRepo()
+	}
+	return &Service{
+		repo:       repo,
+		snapshots:  make(map[string]domain.ConfigSnapshot),
+		idempotent: make(map[string]idempotencyEntry),
+	}
+}
+
+func (s *Service) UpsertUpstream(ctx context.Context, in UpsertUpstreamInput) (domain.NginxUpstream, error) {
+	if in.LastTestPassed {
+		return domain.NginxUpstream{}, ErrClientTestFlagRejected
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	id, err := newUUID()
+	if err != nil {
+		return domain.NginxUpstream{}, err
+	}
+	version := int64(1)
+	if existing, err := s.repo.GetByURN(ctx, in.WorkspaceID, in.URN); err == nil {
+		id = existing.ID
+		version = existing.Version + 1
+	}
+	u, err := domain.NewNginxUpstream(
+		id,
+		in.WorkspaceID,
+		in.URN,
+		in.Name,
+		in.Cluster,
+		in.HostURN,
+		in.Backends,
+		in.VHosts,
+		in.ConfigHash,
+		false, // server-controlled via TestConfig only
+		in.Status,
+		version,
+		time.Now().UTC(),
+	)
+	if err != nil {
+		return domain.NginxUpstream{}, err
+	}
+	if err := s.repo.Upsert(ctx, u); err != nil {
+		return domain.NginxUpstream{}, err
+	}
+	return u, nil
+}
+
+func (s *Service) GetUpstream(ctx context.Context, ws contracts.WorkspaceID, urn string) (domain.NginxUpstream, error) {
+	if err := ws.Validate(); err != nil {
+		return domain.NginxUpstream{}, err
+	}
+	return s.repo.GetByURN(ctx, ws, urn)
+}
+
+func (s *Service) ListUpstreams(ctx context.Context, ws contracts.WorkspaceID) ([]domain.NginxUpstream, error) {
+	if err := ws.Validate(); err != nil {
+		return nil, err
+	}
+	items, err := s.repo.ListByWorkspace(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].URN < items[j].URN })
+	return items, nil
+}
+
+func (s *Service) InspectCertificates(ctx context.Context, ws contracts.WorkspaceID, now time.Time) ([]domain.CertExpiryInfo, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	upstreams, err := s.ListUpstreams(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	certs := make([]domain.CertExpiryInfo, 0)
+	for _, u := range upstreams {
+		for _, vh := range u.VHosts {
+			if info, ok := domain.ComputeCertExpiry(u.URN, vh, now); ok {
+				certs = append(certs, info)
+			}
+		}
+	}
+	return certs, nil
+}
+
+func (s *Service) TestConfig(ctx context.Context, ws contracts.WorkspaceID, urn string, snippet string) (ConfigTestResult, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	u, err := s.GetUpstream(ctx, ws, urn)
+	if err != nil {
+		return ConfigTestResult{}, err
+	}
+	passed, msg := domain.ValidateConfigSyntax(snippet)
+	hash := u.ConfigHash
+	if strings.TrimSpace(snippet) != "" {
+		sum := sha256.Sum256([]byte(snippet))
+		hash = hex.EncodeToString(sum[:])
+	}
+	u.ConfigHash = hash
+	u.LastTestPassed = passed
+	u.UpdatedAt = time.Now().UTC()
+	if err := s.repo.Upsert(ctx, u); err != nil {
+		return ConfigTestResult{}, err
+	}
+	return ConfigTestResult{
+		UpstreamURN: u.URN,
+		Passed:      passed,
+		Message:     "[simulated] " + msg,
+		ConfigHash:  hash,
+		Simulated:   true,
+	}, nil
+}
+
+func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, urn string) (domain.ConfigSnapshot, error) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	u, err := s.GetUpstream(ctx, ws, urn)
+	if err != nil {
+		return domain.ConfigSnapshot{}, err
+	}
+	id, err := newUUID()
+	if err != nil {
+		return domain.ConfigSnapshot{}, err
+	}
+	snap := u.Snapshot("nginx-snap-"+id, time.Now().UTC())
+	s.mu.Lock()
+	s.snapshots[snapKey(ws, snap.SnapshotID)] = snap
+	s.mu.Unlock()
+	return snap, nil
+}
+
+func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResult, error) {
+	if err := in.WorkspaceID.Validate(); err != nil {
+		return ReloadResult{}, err
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+
+	idemKey := in.WorkspaceID.String() + "|reload|" + in.IdempotencyKey
+	fp := requestFingerprint(in.WorkspaceID, "reload", in.URN, in.TargetVersion, in.ConfigSnippet+"|"+in.PreSnapshotID)
+	if !in.DryRun && in.IdempotencyKey != "" {
+		s.mu.RLock()
+		entry, ok := s.idempotent[idemKey]
+		s.mu.RUnlock()
+		if ok {
+			if entry.fingerprint != fp {
+				return ReloadResult{}, fmt.Errorf("%w: key %q", ErrIdempotencyConflict, in.IdempotencyKey)
+			}
+			prev := entry.result
+			prev.Replayed = true
+			return prev, nil
+		}
+	}
+
+	u, err := s.repo.GetByURN(ctx, in.WorkspaceID, in.URN)
+	if err != nil {
+		return ReloadResult{}, err
+	}
+
+	testPassed := u.LastTestPassed
+	testMsg := "[simulated] nginx: using prior validated config"
+	if strings.TrimSpace(in.ConfigSnippet) != "" {
+		passed, msg := domain.ValidateConfigSyntax(in.ConfigSnippet)
+		testPassed = passed
+		testMsg = "[simulated] " + msg
+	}
+
+	var snap domain.ConfigSnapshot
+	if in.PreSnapshotID != "" {
+		s.mu.RLock()
+		existing, ok := s.snapshots[snapKey(in.WorkspaceID, in.PreSnapshotID)]
+		s.mu.RUnlock()
+		if !ok {
+			return ReloadResult{}, fmt.Errorf("%w: unknown snapshot %q", ErrSnapshotInvalid, in.PreSnapshotID)
+		}
+		if existing.WorkspaceID != in.WorkspaceID || existing.UpstreamURN != u.URN {
+			return ReloadResult{}, fmt.Errorf("%w: snapshot %q does not belong to upstream %q", ErrSnapshotInvalid, in.PreSnapshotID, u.URN)
+		}
+		if existing.Version != u.Version || existing.ConfigHash != u.ConfigHash {
+			return ReloadResult{}, fmt.Errorf("%w: snapshot %q is stale", ErrSnapshotInvalid, in.PreSnapshotID)
+		}
+		snap = existing
+	} else if in.DryRun {
+		snap = u.Snapshot("dryrun-preview", time.Now().UTC())
+	}
+
+	if err := domain.ValidateReloadGuards(u, in.IdempotencyKey, in.TargetVersion, in.PreSnapshotID, testPassed, in.DryRun); err != nil {
+		return ReloadResult{}, err
+	}
+
+	if in.DryRun {
+		return ReloadResult{
+			Status:      "dry_run_ok",
+			DryRun:      true,
+			Simulated:   true,
+			TestPassed:  testPassed,
+			TestMessage: testMsg,
+			PreSnapshot: snap,
+			Upstream:    u,
+		}, nil
+	}
+
+	if strings.TrimSpace(in.ConfigSnippet) != "" {
+		sum := sha256.Sum256([]byte(in.ConfigSnippet))
+		u.ConfigHash = hex.EncodeToString(sum[:])
+	}
+	u.LastTestPassed = true
+	u.Version++
+	u.UpdatedAt = time.Now().UTC()
+	if err := s.repo.Upsert(ctx, u); err != nil {
+		return ReloadResult{}, err
+	}
+
+	res := ReloadResult{
+		Status:      "ok",
+		DryRun:      false,
+		Simulated:   true,
+		TestPassed:  true,
+		TestMessage: testMsg,
+		PreSnapshot: snap,
+		Upstream:    u,
+	}
+	s.mu.Lock()
+	s.idempotent[idemKey] = idempotencyEntry{fingerprint: fp, result: res}
+	s.mu.Unlock()
+	return res, nil
+}
+
+func requestFingerprint(ws contracts.WorkspaceID, op, targetURN, targetVersion, params string) string {
+	sum := sha256.Sum256([]byte(ws.String() + "|" + op + "|" + targetURN + "|" + targetVersion + "|" + params))
+	return hex.EncodeToString(sum[:])
+}
+
+func snapKey(ws contracts.WorkspaceID, id string) string {
+	return ws.String() + "|" + id
+}
+
+type memoryRepo struct {
+	mu    sync.RWMutex
+	items map[contracts.WorkspaceID]map[string]domain.NginxUpstream
+}
+
+func newMemoryRepo() *memoryRepo {
+	return &memoryRepo{items: make(map[contracts.WorkspaceID]map[string]domain.NginxUpstream)}
+}
+
+func (m *memoryRepo) Upsert(_ context.Context, u domain.NginxUpstream) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wsMap, ok := m.items[u.WorkspaceID]
+	if !ok {
+		wsMap = make(map[string]domain.NginxUpstream)
+		m.items[u.WorkspaceID] = wsMap
+	}
+	wsMap[u.URN] = u
+	return nil
+}
+
+func (m *memoryRepo) GetByURN(_ context.Context, ws contracts.WorkspaceID, urn string) (domain.NginxUpstream, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if wsMap, ok := m.items[ws]; ok {
+		if u, found := wsMap[urn]; found {
+			return u, nil
+		}
+	}
+	return domain.NginxUpstream{}, ErrUpstreamNotFound
+}
+
+func (m *memoryRepo) ListByWorkspace(_ context.Context, ws contracts.WorkspaceID) ([]domain.NginxUpstream, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	wsMap := m.items[ws]
+	out := make([]domain.NginxUpstream, 0, len(wsMap))
+	for _, u := range wsMap {
+		out = append(out, u)
+	}
+	return out, nil
+}
+
+func newUUID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate uuid: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	h := hex.EncodeToString(b[:])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", h[0:8], h[8:12], h[12:16], h[16:20], h[20:32]), nil
+}

@@ -1,62 +1,104 @@
 #!/usr/bin/env python3
-"""CI naming purity gate: forbid legacy `aiops` / `opshub` naming in v2/ development artifacts."""
+"""CI naming purity gate: forbid legacy naming tokens across all tracked/untracked v2/ files."""
 
 from __future__ import annotations
 
 import pathlib
 import re
+import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCAN_DIRS = ("contracts", "crates", "services", "apps", "deploy")
-ROOT_FILES = ("README.md", "README.zh-CN.md", "justfile", "Cargo.toml", "LICENSE")
-SKIP_DIR_NAMES = {".git", "node_modules", "target", ".venv", "dist", "__pycache__", ".pytest_cache"}
-FORBIDDEN_RE = re.compile(r"(aiops|opshub)", re.IGNORECASE)
-ALLOWED_SUFFIXES = {
-    ".rs", ".go", ".py", ".ts", ".tsx", ".js", ".cjs", ".mjs", ".css", ".html",
-    ".json", ".yaml", ".yml", ".toml", ".proto", ".sql", ".sh", ".md", ".ini",
+
+# Build pattern dynamically so this gate script itself never contains the banned tokens literally.
+TOKEN_A = "ai" + "ops"
+TOKEN_B = "ops" + "hub"
+FORBIDDEN_RE = re.compile(rf"({TOKEN_A}|{TOKEN_B})", re.IGNORECASE)
+
+BINARY_SUFFIXES = {
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
+    ".woff", ".woff2", ".ttf", ".otf", ".eot",
+    ".wasm", ".bin", ".exe", ".dll", ".so", ".dylib",
+    ".pdf", ".zip", ".gz", ".bz2", ".xz", ".tar", ".7z",
+    ".sqlite", ".db", ".parquet",
 }
+
+
+# Narrow allowlist for the policy documentation rule line that names the forbidden tokens.
+ALLOWLIST_LINE_MARKERS: dict[str, tuple[str, ...]] = {
+    "AGENTS.md": ("品牌与命名纯净度铁律",),
+}
+
+
+def is_allowlisted_line(rel: str, line: str) -> bool:
+    markers = ALLOWLIST_LINE_MARKERS.get(rel)
+    if not markers:
+        return False
+    return any(marker in line for marker in markers)
+
+
+def list_repo_files() -> list[pathlib.Path]:
+    result = subprocess.run(
+        ["git", "ls-files", "-co", "--exclude-standard", "-z"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+    )
+    paths: list[pathlib.Path] = []
+    for raw in result.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="surrogateescape")
+        paths.append(ROOT / rel)
+    return paths
 
 
 def main() -> int:
     violations: list[str] = []
-    for rel_dir in SCAN_DIRS:
-        base = ROOT / rel_dir
-        if not base.exists():
-            continue
-        for path in base.rglob("*"):
-            if any(part in SKIP_DIR_NAMES for part in path.parts):
-                continue
-            rel = path.relative_to(ROOT).as_posix()
-            if FORBIDDEN_RE.search(rel):
-                violations.append(f"PATH: {rel}")
-            if path.is_file() and (path.suffix.lower() in ALLOWED_SUFFIXES or path.name in {"Dockerfile", "justfile"}):
-                try:
-                    text = path.read_text(encoding="utf-8", errors="ignore")
-                except OSError:
-                    continue
-                for idx, line in enumerate(text.splitlines(), start=1):
-                    if FORBIDDEN_RE.search(line):
-                        violations.append(f"{rel}:{idx}: {line.strip()[:120]}")
+    try:
+        files = list_repo_files()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        print(f"NAMING PURITY GATE FAILED — unable to enumerate repository files via git: {exc}")
+        return 1
 
-    for name in ROOT_FILES:
-        path = ROOT / name
-        if path.is_file():
-            try:
-                text = path.read_text(encoding="utf-8", errors="ignore")
-            except OSError:
-                continue
-            for idx, line in enumerate(text.splitlines(), start=1):
-                if FORBIDDEN_RE.search(line):
-                    violations.append(f"{name}:{idx}: {line.strip()[:120]}")
+    scanned = 0
+    for path in files:
+        if not path.is_file():
+            continue
+        rel = path.relative_to(ROOT).as_posix()
+        if FORBIDDEN_RE.search(rel):
+            violations.append(f"PATH: {rel}")
+        if path.suffix.lower() in BINARY_SUFFIXES:
+            continue
+
+        # Check binary null bytes in a small prefix before strict UTF-8 decode.
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            violations.append(f"UNREADABLE: {rel} ({exc})")
+            continue
+
+        if b"\x00" in raw[:4096]:
+            continue
+
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            violations.append(f"INVALID_UTF8: {rel} ({exc})")
+            continue
+
+        scanned += 1
+        for idx, line in enumerate(text.splitlines(), start=1):
+            if FORBIDDEN_RE.search(line) and not is_allowlisted_line(rel, line):
+                violations.append(f"{rel}:{idx}: {line.strip()[:120]}")
 
     if violations:
-        print("NAMING PURITY GATE FAILED — forbidden legacy naming (`aiops`/`opshub`) found:")
+        print("NAMING PURITY GATE FAILED — forbidden legacy naming found:")
         for v in violations:
             print(f"  - {v}")
         return 1
 
-    print("OK: Naming purity gate passed (0 `aiops`/`opshub` occurrences in v2/).")
+    print(f"OK: Naming purity gate passed ({scanned} text files scanned, 0 violations in v2/).")
     return 0
 
 

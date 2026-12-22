@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import i18n from '@/locales';
 import { App } from './App';
 
-describe('Intermind v1.0 U1 App Shell', () => {
+describe('Intermind v1.1 App Shell', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('en');
     document.documentElement.setAttribute('data-theme', 'light');
@@ -28,12 +28,12 @@ describe('Intermind v1.0 U1 App Shell', () => {
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
   });
 
-  it('switches to Memory & SOP view and shows Bi-Temporal slider + MemTX queue', async () => {
+  it('lazy-loads Memory & SOP view and shows Bi-Temporal slider + MemTX queue', async () => {
     const user = userEvent.setup();
     render(<App />);
 
     await user.click(screen.getByRole('button', { name: 'Memory & SOP' }));
-    expect(screen.getByText('Memory & SOP Governance')).toBeInTheDocument();
+    expect(await screen.findByText('Memory & SOP Governance')).toBeInTheDocument();
     expect(screen.getAllByText('pool=250').length).toBeGreaterThan(0);
     expect(screen.getAllByText('pool=100').length).toBeGreaterThan(0);
     expect(screen.getByText('SUPERSEDED')).toBeInTheDocument();
@@ -44,16 +44,16 @@ describe('Intermind v1.0 U1 App Shell', () => {
     expect(screen.getByRole('button', { name: /Temporal Rollback/i })).toBeInTheDocument();
   });
 
-  it('switches to Evals view and displays HarnessCard fingerprint', async () => {
+  it('lazy-loads Evals view and displays HarnessCard fingerprint', async () => {
     const user = userEvent.setup();
     render(<App />);
 
     await user.click(screen.getByRole('button', { name: 'Evals' }));
-    expect(screen.getByText('Current HarnessCard Fingerprint')).toBeInTheDocument();
+    expect(await screen.findByText('Current HarnessCard Fingerprint')).toBeInTheDocument();
     expect(screen.getByText('RCA-01')).toBeInTheDocument();
   });
 
-  it('wires Approve & Execute / Simulate Dry-Run to TNR offline verification fallback', async () => {
+  it('surfaces explicit Simulated Demo status for TNR actions when in demo mode', async () => {
     const user = userEvent.setup();
     render(<App />);
 
@@ -61,9 +61,12 @@ describe('Intermind v1.0 U1 App Shell', () => {
     const feedback = await screen.findByTestId('tnr-decision-feedback');
     expect(feedback).toHaveTextContent('TNR invariants verified');
     expect(feedback).toHaveTextContent('Rollback-Ready');
+    expect(feedback).toHaveTextContent('Simulated Demo');
 
     await user.click(screen.getByRole('button', { name: 'Approve & Execute' }));
-    expect(await screen.findByText(/Approved · Watching TNR invariants/i)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/Simulated Demo · No live backend approval/i),
+    ).toBeInTheDocument();
   });
 
   it('supports switching to pseudo-localization (+35% expansion) mode', async () => {

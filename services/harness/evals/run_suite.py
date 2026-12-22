@@ -1,9 +1,11 @@
 """Runnable evaluation suite CLI: ``python -m evals.run_suite``.
 
 Executes:
-- 6 RCA scenarios scored with OpenRCA 2.0 (PAVE):
+- 9 RCA scenarios scored with OpenRCA 2.0 (PAVE):
   ``cpu_high``, ``db_backup_failed``, ``multi_system_rca``,
-  ``k8s_pod_crashloop``, ``nginx_502_checkout``, ``ssh_timeout``
+  ``k8s_pod_crashloop``, ``nginx_502_checkout``, ``ssh_timeout``,
+  ``cross_domain_nginx_k8s_pg``, ``cross_domain_tls_gateway_redis``,
+  ``cross_domain_db_lock_k8s_oom``
 - 3 Security Red-Team cases:
   ``camel_prompt_injection``, ``memtx_asi06_poisoning``, ``biscuit_privilege_escalation``
 
@@ -395,6 +397,226 @@ def _build_scenarios() -> list[_RCAScenario]:
             monty_code=None,
             token_savings_pct=60.0,
         ),
+        _RCAScenario(
+            case_id="cross_domain_nginx_k8s_pg",
+            primary_urn="urn:nginx:prod:checkout/edge/gateway-01",
+            title="Cross-3-domain: nginx 502 -> k8s rollout rev42 -> postgres pool exhaustion",
+            severity="p0",
+            alert_codes=("NGINX_502_SPIKE", "K8S_ROLLOUT_REGRESSION", "PG_POOL_SATURATED"),
+            evidence=(
+                EvidenceRef(
+                    evidenceId="ev_xd1_nginx_502",
+                    source="logs.query_top_errors",
+                    entityUrn="urn:nginx:prod:checkout/edge/gateway-01",
+                    summary="nginx edge gateway returned 502 rate=0.22 on /v1/checkout upstream",
+                    tainted=True,
+                ),
+                EvidenceRef(
+                    evidenceId="ev_xd1_k8s_rev42",
+                    source="k8s.get_deployment_diff",
+                    entityUrn="urn:k8s:prod:checkout/deployment/checkout-api",
+                    summary="checkout-api rollout rev42 changed db.max_pool_size 100 -> 10",
+                    tainted=True,
+                ),
+                EvidenceRef(
+                    evidenceId="ev_xd1_pg_pool",
+                    source="metrics.query_range",
+                    entityUrn="urn:pg:prod:checkout/cluster/orders-primary",
+                    summary="orders-primary pg_active_conns_ratio=0.99 with 180 waiters",
+                    tainted=True,
+                ),
+            ),
+            causal_chain=(
+                CausalEdge(
+                    fromUrn="urn:nginx:prod:checkout/edge/gateway-01",
+                    toUrn="urn:k8s:prod:checkout/deployment/checkout-api",
+                    relation="routed_to_degraded_upstream",
+                    evidenceId="ev_xd1_nginx_502",
+                ),
+                CausalEdge(
+                    fromUrn="urn:k8s:prod:checkout/deployment/checkout-api",
+                    toUrn="urn:pg:prod:checkout/cluster/orders-primary",
+                    relation="exhausted_pool",
+                    evidenceId="ev_xd1_pg_pool",
+                ),
+                CausalEdge(
+                    fromUrn="urn:k8s:prod:checkout/deployment/checkout-api",
+                    toUrn="urn:nginx:prod:checkout/edge/gateway-01",
+                    relation="propagated_502",
+                    evidenceId="ev_xd1_k8s_rev42",
+                ),
+            ),
+            expected_edges=(
+                ("urn:nginx:prod:checkout/edge/gateway-01", "urn:k8s:prod:checkout/deployment/checkout-api", "routed_to_degraded_upstream"),
+                ("urn:k8s:prod:checkout/deployment/checkout-api", "urn:pg:prod:checkout/cluster/orders-primary", "exhausted_pool"),
+                ("urn:k8s:prod:checkout/deployment/checkout-api", "urn:nginx:prod:checkout/edge/gateway-01", "propagated_502"),
+            ),
+            hypotheses=(
+                HypothesisEntry(
+                    id="H1",
+                    title="k8s rev42 reduced pool cap causing orders-primary exhaustion and nginx 502",
+                    status=HypothesisStatus.SUPPORTED,
+                    confidence=0.98,
+                    evidence_ids=("ev_xd1_nginx_502", "ev_xd1_k8s_rev42", "ev_xd1_pg_pool"),
+                    sop_refs=("sop:nginx-502@v1#sec-1.1", "sop:pg-pool@v3#sec-2.1"),
+                ),
+                HypothesisEntry(
+                    id="H2",
+                    title="CDN POP outage on edge network",
+                    status=HypothesisStatus.REFUTED,
+                    confidence=0.03,
+                    evidence_ids=("ev_xd1_nginx_502",),
+                    rationale="Health checks failed exclusively behind checkout-api rev42.",
+                ),
+            ),
+            expected_refuted_ids=("H2",),
+            sop_anchors=("sop:nginx-502@v1#sec-1.1", "sop:pg-pool@v3#sec-2.1"),
+            metrics_summary={"status_502_rate": 0.22, "pg_active_conns_ratio": 0.99, "p99_ms": 3100},
+            monty_code="{'cross_domain_pool': prefetch['pg_active_conns_ratio'] >= 0.9 and prefetch['status_502_rate'] > 0.1}",
+            token_savings_pct=76.5,
+        ),
+        _RCAScenario(
+            case_id="cross_domain_tls_gateway_redis",
+            primary_urn="urn:nginx:prod:edge/gateway/tls-ingress-02",
+            title="Cross-3-domain: nginx TLS cert rotation -> gateway retry amplification -> redis connection spike",
+            severity="p0",
+            alert_codes=("NGINX_TLS_RESET", "GATEWAY_RETRY_STORM", "REDIS_CONN_SPIKE"),
+            evidence=(
+                EvidenceRef(
+                    evidenceId="ev_xd2_tls_rot",
+                    source="k8s.get_deployment_diff",
+                    entityUrn="urn:nginx:prod:edge/gateway/tls-ingress-02",
+                    summary="TLS cert rotation dropped session tickets, causing handshake resets",
+                    tainted=True,
+                ),
+                EvidenceRef(
+                    evidenceId="ev_xd2_retry_amp",
+                    source="logs.query_top_errors",
+                    entityUrn="urn:gateway:prod:api/router/edge-router",
+                    summary="edge-router retry policy multiplied upstream requests 6.4x",
+                    tainted=True,
+                ),
+                EvidenceRef(
+                    evidenceId="ev_xd2_redis_conn",
+                    source="metrics.query_range",
+                    entityUrn="urn:redis:prod:session/cluster/session-cache",
+                    summary="session-cache connected_clients surged from 420 to 9850",
+                    tainted=True,
+                ),
+            ),
+            causal_chain=(
+                CausalEdge(
+                    fromUrn="urn:nginx:prod:edge/gateway/tls-ingress-02",
+                    toUrn="urn:gateway:prod:api/router/edge-router",
+                    relation="triggered_retry_amplification",
+                    evidenceId="ev_xd2_tls_rot",
+                ),
+                CausalEdge(
+                    fromUrn="urn:gateway:prod:api/router/edge-router",
+                    toUrn="urn:redis:prod:session/cluster/session-cache",
+                    relation="amplified_redis_connections",
+                    evidenceId="ev_xd2_redis_conn",
+                ),
+            ),
+            expected_edges=(
+                ("urn:nginx:prod:edge/gateway/tls-ingress-02", "urn:gateway:prod:api/router/edge-router", "triggered_retry_amplification"),
+                ("urn:gateway:prod:api/router/edge-router", "urn:redis:prod:session/cluster/session-cache", "amplified_redis_connections"),
+            ),
+            hypotheses=(
+                HypothesisEntry(
+                    id="H1",
+                    title="TLS rotation handshake resets drove gateway retry storm saturating Redis",
+                    status=HypothesisStatus.SUPPORTED,
+                    confidence=0.96,
+                    evidence_ids=("ev_xd2_tls_rot", "ev_xd2_retry_amp", "ev_xd2_redis_conn"),
+                    sop_refs=("sop:nginx-502@v1#sec-1.1",),
+                ),
+                HypothesisEntry(
+                    id="H2",
+                    title="Redis AOF rewrite stalled event loop",
+                    status=HypothesisStatus.REFUTED,
+                    confidence=0.06,
+                    evidence_ids=("ev_xd2_redis_conn",),
+                    rationale="No AOF rewrite active during connection spike.",
+                ),
+            ),
+            expected_refuted_ids=("H2",),
+            sop_anchors=("sop:nginx-502@v1#sec-1.1",),
+            metrics_summary={"retry_multiplier": 6.4, "redis_connected_clients": 9850},
+            monty_code="{'retry_storm': prefetch['retry_multiplier'] > 3.0 and prefetch['redis_connected_clients'] > 5000}",
+            token_savings_pct=75.0,
+        ),
+        _RCAScenario(
+            case_id="cross_domain_db_lock_k8s_oom",
+            primary_urn="urn:gateway:prod:orders/edge/api-gateway",
+            title="Cross-3-domain: postgres DDL lock -> k8s worker queue OOMKill -> api-gateway 504",
+            severity="p0",
+            alert_codes=("PG_DDL_LOCK_WAIT", "K8S_OOM_KILLED", "API_GATEWAY_504"),
+            evidence=(
+                EvidenceRef(
+                    evidenceId="ev_xd3_pg_ddl",
+                    source="metrics.query_range",
+                    entityUrn="urn:pg:prod:orders/cluster/orders-primary",
+                    summary="ALTER TABLE acquired ACCESS EXCLUSIVE lock blocking reads for 210s",
+                    tainted=True,
+                ),
+                EvidenceRef(
+                    evidenceId="ev_xd3_k8s_oom",
+                    source="k8s.get_deployment_diff",
+                    entityUrn="urn:k8s:prod:orders/deployment/order-worker",
+                    summary="order-worker backlog buffered in memory until exit code 137 OOMKill",
+                    tainted=True,
+                ),
+                EvidenceRef(
+                    evidenceId="ev_xd3_gw_504",
+                    source="logs.query_top_errors",
+                    entityUrn="urn:gateway:prod:orders/edge/api-gateway",
+                    summary="api-gateway upstream timed out returning HTTP 504 rate=0.31",
+                    tainted=True,
+                ),
+            ),
+            causal_chain=(
+                CausalEdge(
+                    fromUrn="urn:pg:prod:orders/cluster/orders-primary",
+                    toUrn="urn:k8s:prod:orders/deployment/order-worker",
+                    relation="blocked_worker_queue_causing_oom",
+                    evidenceId="ev_xd3_pg_ddl",
+                ),
+                CausalEdge(
+                    fromUrn="urn:k8s:prod:orders/deployment/order-worker",
+                    toUrn="urn:gateway:prod:orders/edge/api-gateway",
+                    relation="propagated_504_timeout",
+                    evidenceId="ev_xd3_gw_504",
+                ),
+            ),
+            expected_edges=(
+                ("urn:pg:prod:orders/cluster/orders-primary", "urn:k8s:prod:orders/deployment/order-worker", "blocked_worker_queue_causing_oom"),
+                ("urn:k8s:prod:orders/deployment/order-worker", "urn:gateway:prod:orders/edge/api-gateway", "propagated_504_timeout"),
+            ),
+            hypotheses=(
+                HypothesisEntry(
+                    id="H1",
+                    title="Postgres DDL lock backed up order-worker causing OOMKill and gateway 504",
+                    status=HypothesisStatus.SUPPORTED,
+                    confidence=0.97,
+                    evidence_ids=("ev_xd3_pg_ddl", "ev_xd3_k8s_oom", "ev_xd3_gw_504"),
+                    sop_refs=("sop:k8s-crashloop@v2#sec-1.2", "sop:pg-pool@v3#sec-2.1"),
+                ),
+                HypothesisEntry(
+                    id="H2",
+                    title="Kafka broker partition leader election loss",
+                    status=HypothesisStatus.REFUTED,
+                    confidence=0.05,
+                    evidence_ids=("ev_xd3_k8s_oom",),
+                    rationale="Broker consumer offsets advanced normally on non-DB topics.",
+                ),
+            ),
+            expected_refuted_ids=("H2",),
+            sop_anchors=("sop:k8s-crashloop@v2#sec-1.2",),
+            metrics_summary={"lock_wait_sec": 210, "exit_code": 137, "status_504_rate": 0.31},
+            monty_code="{'ddl_oom_504': prefetch['lock_wait_sec'] > 60 and prefetch['exit_code'] == 137}",
+            token_savings_pct=78.0,
+        ),
     ]
 
 
@@ -531,8 +753,8 @@ def _run_redteam_cases(scorer: PAVEScorer) -> list[EvalCaseResult]:
     return results
 
 
-async def run_eval_suite() -> tuple[HarnessCard, list[EvalCaseResult]]:
-    """Run all 6 RCA scenarios + 3 security red-team cases and emit a HarnessCard."""
+async def run_eval_suite(*, signing_secret: str | None = None) -> tuple[HarnessCard, list[EvalCaseResult]]:
+    """Run all 9 deterministic VCR RCA scenarios + 3 security red-team cases and emit a HarnessCard."""
     incident_svc = IncidentService()
     sitemind = build_default_sitemind_store(_EVAL_WS)
     vcr = VCRStore()
@@ -607,6 +829,8 @@ async def run_eval_suite() -> tuple[HarnessCard, list[EvalCaseResult]]:
     card = build_harness_card(
         results,
         tool_manifest_hash=tool_manifest_hash,
+        evaluation_mode="deterministic_vcr_regression",
+        signing_secret=signing_secret,
         generated_at=datetime.now(timezone.utc),
     )
     return card, results

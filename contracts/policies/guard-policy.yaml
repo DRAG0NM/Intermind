@@ -7,6 +7,8 @@ shell:
   forbidden_kubectl_flags: ["--kubeconfig", "--token", "--as", "--as-group", "--client-key", "--server", "-s"]
   sensitive_path_patterns:
     - '(?i)(^|/)(shadow|passwd|sudoers|\.ssh|id_rsa|id_ed25519|kubeconfig|\.env(\..+)?|keyring|secrets?)($|/)'
+    - '(?i)(^|/)proc/(?:self|thread-self|[0-9]+|\*|[^/]+)/(?:environ|mem|cmdline|maps)($|/)'
+    - '(?i)^/proc/kcore$'
     - '(?i)\.(pem|key|p12|pfx|jks|kdbx)$'
 sql:
   allowed_statements_readonly: ["SELECT", "EXPLAIN", "SHOW"]

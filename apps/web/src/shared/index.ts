@@ -15,6 +15,7 @@ export {
   isForceDemoMode,
   postInvestigationTnr,
   postMemoryRollback,
+  postSleepConsolidation,
 } from './api';
 export type {
   ApiRequestOptions,
@@ -26,8 +27,11 @@ export type {
   MemoryRollbackRequest,
   MemoryRollbackResponse,
   MemoryTimelineResponse,
+  SleepConsolidationRequest,
+  SleepConsolidationResponse,
   TnrActionMode,
   TnrActionRequest,
   TnrActionResponse,
   TnrInvariantCheck,
+  WriteApiResult,
 } from './api';

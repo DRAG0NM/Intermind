@@ -1,0 +1,116 @@
+package intermind:plugin@1.1.0;
+
+/// Capability-free pure alert normalization interface for L1 micro-plugins.
+///
+/// NOTE: The current `intermind-plugin-host` crate executes pure core-Wasm i32 plugins
+/// via `wasmi` (deterministic interpreter, zero WASI, 512 KiB module cap, optional SHA-256).
+/// Component Model WIT bindings for these record/list/variant interfaces are experimental/planned.
+///
+/// Plugins implementing this interface receive raw telemetry alerts and return
+/// canonicalized alerts without filesystem, network, clock, or environment access.
+interface alert-normalizer {
+    enum alert-severity {
+        info,
+        warning,
+        critical,
+        emergency,
+    }
+
+    record key-value {
+        key: string,
+        value: string,
+    }
+
+    record raw-alert {
+        source: string,
+        summary: string,
+        raw-severity: string,
+        service-name: string,
+        labels: list<key-value>,
+        error-rate-bp: u32,
+        latency-ms: u32,
+        cpu-pct: u8,
+        is-prod: bool,
+    }
+
+    record normalized-alert {
+        severity: alert-severity,
+        severity-score: u8,
+        canonical-service: string,
+        dedup-key: string,
+        summary: string,
+        labels: list<key-value>,
+    }
+
+    variant normalization-error {
+        missing-field(string),
+        invalid-value(string),
+        unsupported-source(string),
+    }
+
+    /// Normalize a single raw alert into Intermind canonical format.
+    normalize: func(input: raw-alert) -> result<normalized-alert, normalization-error>;
+}
+
+/// Capability-free pure anomaly scoring interface for L1 micro-plugins.
+interface anomaly-scorer {
+    record metric-point {
+        metric-name: string,
+        value: f64,
+        baseline-mean: f64,
+        baseline-stddev: f64,
+        timestamp-ms: u64,
+    }
+
+    record anomaly-score {
+        score: f64,
+        is-anomalous: bool,
+        reason-code: string,
+    }
+
+    /// Score a single telemetry metric sample against its rolling baseline.
+    score-sample: func(sample: metric-point) -> anomaly-score;
+
+    /// Score a batch of metric samples deterministically.
+    score-batch: func(samples: list<metric-point>) -> list<anomaly-score>;
+}
+
+/// Capability-free pure secret/PII redaction interface for L1 micro-plugins.
+interface custom-redactor {
+    record redaction-hit {
+        rule-id: string,
+        offset-start: u32,
+        offset-end: u32,
+    }
+
+    record redaction-result {
+        redacted-text: string,
+        hits: list<redaction-hit>,
+        modified: bool,
+    }
+
+    /// Redact sensitive tokens from arbitrary log or event payload text.
+    redact: func(text: string) -> redaction-result;
+}
+
+/// Pure alert-normalization L1 micro-plugin (zero host imports / ambient authority).
+world l1-alert-plugin {
+    export alert-normalizer;
+}
+
+/// Pure anomaly-scoring L1 micro-plugin (zero host imports / ambient authority).
+world l1-anomaly-plugin {
+    export anomaly-scorer;
+}
+
+/// Pure custom-redaction L1 micro-plugin (zero host imports / ambient authority).
+world l1-redactor-plugin {
+    export custom-redactor;
+}
+
+/// Combined L1 micro-plugin surface exporting all pure processing interfaces.
+world l1-micro-plugin {
+    export alert-normalizer;
+    export anomaly-scorer;
+    export custom-redactor;
+}

@@ -1,14 +1,17 @@
-"""NATS JetStream CQRS event worker for Intermind v2.2 harness.
+"""NATS JetStream CQRS event worker for Intermind v2.2 harness (H-10 hardened).
 
 Consumes CloudEvents 1.0 JSON envelopes from:
 - ``intermind.v1.*.topology.entity_upserted`` -> ``TopologyEntityProjector``
 - ``intermind.v1.*.telemetry.alert_observed`` -> ``TelemetryAlertConsumer``
+
+Validates that the NATS subject workspace segment strictly matches ``event.workspaceid``.
 """
 
 from __future__ import annotations
 
 import logging
 from typing import Any
+from uuid import UUID
 
 from pydantic import ValidationError
 
@@ -17,6 +20,9 @@ from app.memory.public import TopologyEntityProjector
 from app.shared.cloudevents import (
     TELEMETRY_SUBJECT_PATTERN,
     TOPOLOGY_SUBJECT_PATTERN,
+    TelemetryAlertObservedEvent,
+    TopologyEntityUpsertedEvent,
+    parse_cloudevent,
 )
 
 logger = logging.getLogger(__name__)
@@ -26,6 +32,19 @@ TELEMETRY_SUBJECT = TELEMETRY_SUBJECT_PATTERN
 DEFAULT_STREAM_NAME = "INTERMIND_EVENTS"
 DEFAULT_DURABLE_TOPOLOGY = "harness-topology-projector"
 DEFAULT_DURABLE_TELEMETRY = "harness-telemetry-consumer"
+
+
+def _assert_subject_workspace_match(subject_workspace: str, event_workspace_id: str) -> None:
+    """Reject envelopes whose NATS subject workspace disagrees with event.workspaceid."""
+    try:
+        subj_ws = str(UUID(subject_workspace.strip()))
+        env_ws = str(UUID(event_workspace_id.strip()))
+    except ValueError as exc:
+        raise ValueError(f"Invalid workspace UUID in subject/event: {exc}") from exc
+    if subj_ws != env_ws:
+        raise ValueError(
+            f"Subject workspace '{subj_ws}' does not match event.workspaceid '{env_ws}'"
+        )
 
 
 class HarnessEventsWorker:
@@ -51,7 +70,7 @@ class HarnessEventsWorker:
         subject: str,
         payload: str | bytes,
     ) -> dict[str, Any]:
-        """Route a single NATS message payload by subject without requiring a live broker."""
+        """Route a single NATS message payload by subject with strict workspace binding."""
         parts = subject.split(".")
         if (
             len(parts) == 5
@@ -60,7 +79,9 @@ class HarnessEventsWorker:
             and parts[3] == "topology"
             and parts[4] == "entity_upserted"
         ):
-            facts = await self._projector.handle_raw_event(payload)
+            event = parse_cloudevent(payload, TopologyEntityUpsertedEvent)
+            _assert_subject_workspace_match(parts[2], event.workspaceid)
+            facts = await self._projector.handle_event(event)
             return {
                 "handler": "topology.entity_upserted",
                 "projectedCount": len(facts),
@@ -74,7 +95,9 @@ class HarnessEventsWorker:
             and parts[3] == "telemetry"
             and parts[4] == "alert_observed"
         ):
-            incident = await self._alert_consumer.handle_raw_event(payload)
+            event = parse_cloudevent(payload, TelemetryAlertObservedEvent)
+            _assert_subject_workspace_match(parts[2], event.workspaceid)
+            incident = await self._alert_consumer.handle_event(event)
             return {
                 "handler": "telemetry.alert_observed",
                 "incidentId": incident.incident_id,

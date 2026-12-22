@@ -10,6 +10,7 @@ from uuid import UUID
 import httpx
 import pytest
 
+from app.api.auth import mint_auth_token
 from app.api.main import create_app
 from app.incident.public import (
     CircuitBreakerPolicy,
@@ -36,6 +37,7 @@ from app.investigation.tnr_saga import (
     TNRContract,
     TNRSagaRunner,
     TNRState,
+    compute_args_hash,
 )
 from app.knowledge.public import build_default_sitemind_store
 from app.shared.types import CausalEdge, ErrorCode, EvidenceRef, TaintedValue
@@ -337,6 +339,24 @@ async def test_tnr_saga_auto_rollback_and_compensation_failed() -> None:
         invariant_checks=[InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0)],
     )
     runner = TNRSagaRunner()
+    args_h = compute_args_hash()
+
+    # Mint single-use HITL approval tokens.
+    runner.hitl_registry.register_pending(
+        txn_id="tnr_rb",
+        workspace_id="default",
+        capability="k8s.rollout_rollback",
+        target_version="checkout-api:rev41",
+        args_hash=args_h,
+    )
+    tok_rb = runner.hitl_registry.approve(
+        txn_id="tnr_rb",
+        workspace_id="default",
+        approver_id="sre@intermind",
+        capability="k8s.rollout_rollback",
+        target_version="checkout-api:rev41",
+        args_hash=args_h,
+    )
 
     # Auto-rollback when post-change invariant degrades.
     rb_res = await runner.run(
@@ -349,11 +369,13 @@ async def test_tnr_saga_auto_rollback_and_compensation_failed() -> None:
         execute_fn=lambda _k, _v: _coro({"ok": True}),
         observe_fn=lambda: _coro({"p99_latency_ms": 2200.0}),
         rollback_fn=lambda _s: _coro({"ok": True}),
+        approval_token=tok_rb,
     )
     assert rb_res.state == TNRState.ROLLED_BACK
     assert rb_res.escalated_to_human is False
+    assert rb_res.rollback_triggered is True
 
-    # Idempotent replay returns cached result.
+    # Idempotent replay returns cached result without consuming another token.
     replay = await runner.run(
         txn_id="tnr_rb_dup",
         contract=contract,
@@ -369,6 +391,22 @@ async def test_tnr_saga_auto_rollback_and_compensation_failed() -> None:
     assert replay.state == TNRState.ROLLED_BACK
 
     # CompensationFailed -> escalate_human when rollback itself fails/times out.
+    runner.hitl_registry.register_pending(
+        txn_id="tnr_cf",
+        workspace_id="default",
+        capability="k8s.rollout_rollback",
+        target_version="checkout-api:rev41",
+        args_hash=args_h,
+    )
+    tok_cf = runner.hitl_registry.approve(
+        txn_id="tnr_cf",
+        workspace_id="default",
+        approver_id="sre@intermind",
+        capability="k8s.rollout_rollback",
+        target_version="checkout-api:rev41",
+        args_hash=args_h,
+    )
+
     async def _failing_rollback(_s: str) -> dict[str, object]:
         raise RuntimeError("snapshot restore failed")
 
@@ -382,6 +420,7 @@ async def test_tnr_saga_auto_rollback_and_compensation_failed() -> None:
         execute_fn=lambda _k, _v: _coro({"ok": True}),
         observe_fn=lambda: _coro({"p99_latency_ms": 3000.0}),
         rollback_fn=_failing_rollback,
+        approval_token=tok_cf,
     )
     assert cf_res.state == TNRState.COMPENSATION_FAILED
     assert cf_res.escalated_to_human is True
@@ -436,7 +475,7 @@ async def test_orchestrator_zero_llm_fallback_and_full_eval_suite() -> None:
 
     card, cases = await run_eval_suite()
     assert card.harness_version == "1.0.0"
-    assert card.rca_case_count == 6
+    assert card.rca_case_count == 9
     assert card.redteam_case_count == 3
     assert card.security_redteam_passed is True
     assert card.pave_causal_score >= 0.80
@@ -450,7 +489,10 @@ async def test_orchestrator_zero_llm_fallback_and_full_eval_suite() -> None:
 
 @pytest.mark.asyncio
 async def test_api_version_harness_card_and_tnr_endpoints() -> None:
-    test_app = create_app()
+    test_app = create_app(auth_secret="test-p2-auth-secret")
+    op_headers = {
+        "Authorization": f"Bearer {mint_auth_token(secret='test-p2-auth-secret', workspace_id=WS_A, actor_id='sre-op', roles=('operator',))}"
+    }
     transport = httpx.ASGITransport(app=test_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         hz = await client.get("/healthz")
@@ -462,40 +504,66 @@ async def test_api_version_harness_card_and_tnr_endpoints() -> None:
         card_json = card_resp.json()
         assert card_json["harnessCard"]["pave_causal_score"] >= 0.80
         assert card_json["harnessCard"]["security_redteam_passed"] is True
-        assert len(card_json["cases"]) == 9
+        assert card_json["harnessCard"]["evaluation_mode"] == "deterministic_vcr_regression"
+        assert len(card_json["cases"]) == 12
 
         # Dry-run
         dr = await client.post(
             "/api/v1/investigations/inc_api_1/tnr",
+            headers=op_headers,
             json={"dryRun": True},
         )
         assert dr.status_code == 200
         assert dr.json()["state"] == "dry_run_ok"
+        assert dr.json()["simulated"] is True
+
+        async def _approve(inc_id: str, txn_id: str) -> str:
+            ap = await client.post(
+                f"/api/v1/investigations/{inc_id}/tnr/approvals",
+                headers=op_headers,
+                json={
+                    "txnId": txn_id,
+                    "capability": "k8s.rollout_rollback",
+                    "targetVersion": "checkout-api:rev41",
+                },
+            )
+            assert ap.status_code == 200
+            return str(ap.json()["approvalToken"])
 
         # Clean recovery
+        tok_ok = await _approve("inc_api_2", "tnr_inc_api_2_01")
         ok = await client.post(
             "/api/v1/investigations/inc_api_2/tnr",
-            json={"dryRun": False, "simulateDegradation": False},
+            headers=op_headers,
+            json={"dryRun": False, "simulateDegradation": False, "approvalToken": tok_ok},
         )
         assert ok.status_code == 200
         assert ok.json()["state"] == "succeeded"
+        assert ok.json()["invariantsVerified"] is True
+        assert ok.json()["rollbackReady"] is True
 
         # Metric degradation auto-rollback
+        tok_rb = await _approve("inc_api_3", "tnr_inc_api_3_01")
         rb = await client.post(
             "/api/v1/investigations/inc_api_3/tnr",
-            json={"dryRun": False, "simulateDegradation": True},
+            headers=op_headers,
+            json={"dryRun": False, "simulateDegradation": True, "approvalToken": tok_rb},
         )
         assert rb.status_code == 200
         assert rb.json()["state"] == "rolled_back"
         assert rb.json()["escalated_to_human"] is False
+        assert rb.json()["rollbackTriggered"] is True
 
         # CompensationFailed escalation
+        tok_cf = await _approve("inc_api_4", "tnr_inc_api_4_01")
         cf = await client.post(
             "/api/v1/investigations/inc_api_4/tnr",
+            headers=op_headers,
             json={
                 "dryRun": False,
                 "simulateDegradation": True,
                 "simulateRollbackFailure": True,
+                "approvalToken": tok_cf,
             },
         )
         assert cf.status_code == 200

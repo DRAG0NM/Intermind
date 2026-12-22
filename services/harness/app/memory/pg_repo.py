@@ -1,19 +1,24 @@
 """PostgreSQL & In-Memory bi-temporal repositories for ``harness.bi_temporal_facts``.
 
-Enforces all Intermind v2.2 storage invariants:
-- Non-destructive append-only facts: updates close ``valid_to = new.valid_from`` and
-  insert a brand-new active row; existing ``fact_value`` payloads are NEVER mutated.
-- Every PostgreSQL operation runs in an explicit transaction prefixed with
-  ``SET LOCAL app.current_workspace_id`` (PgBouncer Transaction Pooling safe).
-- Vector similarity searches additionally execute
-  ``SET LOCAL hnsw.iterative_scan = relaxed_order`` and
-  ``SET LOCAL hnsw.max_scan_tuples = 20000`` (pgvector 0.8+ RLS recall safety).
+v1.1 hardening invariants (H-06, M-06, H-16):
+- Out-of-order / stale writes where ``new.valid_from < existing_active.valid_from``
+  are strictly rejected so negative intervals (``valid_to < valid_from``) or silent
+  state regressions can never occur.
+- True append-only system-time versioning in ``InMemoryBiTemporalStore``:
+  updates and rollbacks NEVER mutate historical ``_VersionEntry`` records in place,
+  so ``query_as_of(..., as_of_system_time=T_before)`` returns the exact original
+  ``valid_to``, ``memtx_zone``, ``taint_level``, and ``invalidated_at`` values.
+- O(1) indexed ``InMemoryBiTemporalStore`` keyed by ``(workspace_id, entity_urn, fact_key)``
+  plus workspace revision counter for retriever graph-cache invalidation.
+- Atomic ``project_batch`` commits all facts of a single CloudEvent together.
 """
 
 from __future__ import annotations
 
 import json
 import math
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol, Sequence, runtime_checkable
 from uuid import UUID, uuid4
@@ -125,6 +130,15 @@ class BiTemporalStorePort(Protocol):
         entity_urn: str,
     ) -> list[BiTemporalFactDTO]: ...
 
+    async def list_workspace_facts(
+        self,
+        workspace_id: str,
+        *,
+        as_of_valid_time: datetime | None = None,
+        as_of_system_time: datetime | None = None,
+        verified_only: bool = True,
+    ) -> list[BiTemporalFactDTO]: ...
+
     async def search_similar(
         self,
         workspace_id: str,
@@ -216,6 +230,75 @@ class PgBiTemporalRepository:
             )
         return canonical_ws
 
+    async def _upsert_in_cursor(
+        self,
+        cur: Any,
+        canonical_ws: str,
+        *,
+        entity_urn: str,
+        fact_key: str,
+        fact_value: dict[str, Any],
+        summary_text: str,
+        valid_from_utc: datetime,
+        provenance_hash: str,
+        evidence_refs: Sequence[str],
+        vector_literal: str | None,
+        source_type: str,
+        author_actor: str,
+        memtx_zone: MemTXZone,
+        taint_level: TaintLevel,
+        confidence: float,
+        recorded_at_utc: datetime | None,
+    ) -> BiTemporalFactDTO:
+        # 1. Close prior active fact only if valid_from <= new.valid_from (never create negative intervals).
+        await cur.execute(
+            "UPDATE harness.bi_temporal_facts "
+            "SET valid_to = %s "
+            "WHERE workspace_id = %s "
+            "  AND entity_urn = %s "
+            "  AND fact_key = %s "
+            "  AND valid_to IS NULL "
+            "  AND invalidated_at IS NULL "
+            "  AND valid_from <= %s",
+            (valid_from_utc, canonical_ws, entity_urn, fact_key, valid_from_utc),
+        )
+
+        # 2. Insert new active fact version.
+        await cur.execute(
+            f"INSERT INTO harness.bi_temporal_facts ("
+            f"  workspace_id, entity_urn, fact_key, fact_value, summary_text, "
+            f"  embedding, valid_from, valid_to, recorded_at, "
+            f"  memtx_zone, taint_level, source_type, author_actor, "
+            f"  provenance_hash, evidence_refs, confidence"
+            f") VALUES ("
+            f"  %s, %s, %s, %s::jsonb, %s, "
+            f"  %s::vector, %s, NULL, COALESCE(%s, now()), "
+            f"  %s, %s, %s, %s, "
+            f"  %s, %s::jsonb, %s"
+            f") RETURNING {_FACT_COLUMNS}",
+            (
+                canonical_ws,
+                entity_urn,
+                fact_key,
+                json.dumps(fact_value),
+                summary_text,
+                vector_literal,
+                valid_from_utc,
+                recorded_at_utc,
+                memtx_zone.value,
+                taint_level.value,
+                source_type,
+                author_actor,
+                provenance_hash,
+                json.dumps(list(evidence_refs)),
+                confidence,
+            ),
+        )
+        row = await cur.fetchone()
+        if row is None:
+            raise RuntimeError("INSERT into harness.bi_temporal_facts returned no row")
+        return _row_to_fact_dto(row)
+
     async def project_topology_entity_upserted(
         self,
         workspace_id: str,
@@ -247,54 +330,64 @@ class PgBiTemporalRepository:
             async with conn.transaction():
                 async with conn.cursor() as cur:
                     canonical_ws = await self._set_local_workspace(cur, workspace_id)
-
-                    # 1. Close prior active fact without mutating fact_value.
-                    await cur.execute(
-                        "UPDATE harness.bi_temporal_facts "
-                        "SET valid_to = %s "
-                        "WHERE workspace_id = %s "
-                        "  AND entity_urn = %s "
-                        "  AND fact_key = %s "
-                        "  AND valid_to IS NULL "
-                        "  AND invalidated_at IS NULL",
-                        (valid_from_utc, canonical_ws, entity_urn, fact_key),
+                    return await self._upsert_in_cursor(
+                        cur,
+                        canonical_ws,
+                        entity_urn=entity_urn,
+                        fact_key=fact_key,
+                        fact_value=fact_value,
+                        summary_text=summary_text,
+                        valid_from_utc=valid_from_utc,
+                        provenance_hash=provenance_hash,
+                        evidence_refs=evidence_refs,
+                        vector_literal=vector_literal,
+                        source_type=source_type,
+                        author_actor=author_actor,
+                        memtx_zone=memtx_zone,
+                        taint_level=taint_level,
+                        confidence=confidence,
+                        recorded_at_utc=recorded_at_utc,
                     )
 
-                    # 2. Insert new active fact version.
-                    await cur.execute(
-                        f"INSERT INTO harness.bi_temporal_facts ("
-                        f"  workspace_id, entity_urn, fact_key, fact_value, summary_text, "
-                        f"  embedding, valid_from, valid_to, recorded_at, "
-                        f"  memtx_zone, taint_level, source_type, author_actor, "
-                        f"  provenance_hash, evidence_refs, confidence"
-                        f") VALUES ("
-                        f"  %s, %s, %s, %s::jsonb, %s, "
-                        f"  %s::vector, %s, NULL, COALESCE(%s, now()), "
-                        f"  %s, %s, %s, %s, "
-                        f"  %s, %s::jsonb, %s"
-                        f") RETURNING {_FACT_COLUMNS}",
-                        (
-                            canonical_ws,
-                            entity_urn,
-                            fact_key,
-                            json.dumps(fact_value),
-                            summary_text,
-                            vector_literal,
-                            valid_from_utc,
-                            recorded_at_utc,
-                            memtx_zone.value,
-                            taint_level.value,
-                            source_type,
-                            author_actor,
-                            provenance_hash,
-                            json.dumps(list(evidence_refs)),
-                            confidence,
-                        ),
-                    )
-                    row = await cur.fetchone()
-                    if row is None:
-                        raise RuntimeError("INSERT into harness.bi_temporal_facts returned no row")
-                    return _row_to_fact_dto(row)
+    async def project_batch(
+        self,
+        workspace_id: str,
+        facts: Sequence[BiTemporalFactDTO],
+        *,
+        recorded_at: datetime | None = None,
+    ) -> list[BiTemporalFactDTO]:
+        """Atomically persist all facts for one CloudEvent inside a single DB transaction."""
+        if not facts:
+            return []
+        recorded_at_utc = ensure_utc(recorded_at) if recorded_at is not None else None
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    canonical_ws = await self._set_local_workspace(cur, workspace_id)
+                    projected: list[BiTemporalFactDTO] = []
+                    for dto in facts:
+                        projected.append(
+                            await self._upsert_in_cursor(
+                                cur,
+                                canonical_ws,
+                                entity_urn=dto.entity_urn,
+                                fact_key=dto.fact_key,
+                                fact_value=dto.fact_value,
+                                summary_text=dto.summary_text,
+                                valid_from_utc=ensure_utc(dto.valid_from),
+                                provenance_hash=dto.provenance_hash,
+                                evidence_refs=dto.evidence_refs,
+                                vector_literal=None,
+                                source_type=dto.source_type,
+                                author_actor=dto.author_actor,
+                                memtx_zone=dto.memtx_zone,
+                                taint_level=dto.taint_level,
+                                confidence=dto.confidence,
+                                recorded_at_utc=recorded_at_utc or dto.recorded_at,
+                            )
+                        )
+                    return projected
 
     async def query_as_of(
         self,
@@ -393,6 +486,54 @@ class PgBiTemporalRepository:
                         f"  AND invalidated_at IS NULL "
                         f"ORDER BY fact_key ASC",
                         (canonical_ws, entity_urn),
+                    )
+                    rows = await cur.fetchall()
+                    return [_row_to_fact_dto(row) for row in rows]
+
+    async def list_workspace_facts(
+        self,
+        workspace_id: str,
+        *,
+        as_of_valid_time: datetime | None = None,
+        as_of_system_time: datetime | None = None,
+        verified_only: bool = True,
+    ) -> list[BiTemporalFactDTO]:
+        """Return bi-temporal facts scoped to a workspace for graph/tag retrieval."""
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    canonical_ws = await self._set_local_workspace(cur, workspace_id)
+                    clauses = ["workspace_id = %s"]
+                    params: list[Any] = [canonical_ws]
+
+                    if as_of_valid_time is not None:
+                        as_of_valid_utc = ensure_utc(as_of_valid_time)
+                        clauses.append("valid_from <= %s")
+                        clauses.append("(valid_to IS NULL OR valid_to > %s)")
+                        params.extend([as_of_valid_utc, as_of_valid_utc])
+                    else:
+                        clauses.append("valid_to IS NULL")
+
+                    if as_of_system_time is not None:
+                        as_of_sys_utc = ensure_utc(as_of_system_time)
+                        clauses.append("recorded_at <= %s")
+                        clauses.append("(invalidated_at IS NULL OR invalidated_at > %s)")
+                        params.extend([as_of_sys_utc, as_of_sys_utc])
+                    else:
+                        clauses.append("invalidated_at IS NULL")
+
+                    if verified_only:
+                        clauses.append("memtx_zone = 'verified'")
+                        clauses.append("taint_level != 'blocked'")
+
+                    where_sql = " AND ".join(clauses)
+                    await cur.execute(
+                        f"SELECT {_FACT_COLUMNS} "
+                        f"FROM harness.bi_temporal_facts "
+                        f"WHERE {where_sql} "
+                        f"ORDER BY entity_urn ASC, fact_key ASC, valid_from DESC",
+                        tuple(params),
                     )
                     rows = await cur.fetchall()
                     return [_row_to_fact_dto(row) for row in rows]
@@ -496,12 +637,51 @@ class PgBiTemporalRepository:
         return len(affected)
 
 
+@dataclass
+class _SystemVersion:
+    """Immutable append-only system-time snapshot of a single logical fact row."""
+
+    fact: BiTemporalFactDTO
+    sys_from: datetime
+    sys_to: datetime | None = None
+
+
 class InMemoryBiTemporalStore:
-    """Offline in-memory bi-temporal store with exact PostgreSQL semantics."""
+    """O(1)-indexed, append-only true bi-temporal store (H-06, M-06, H-16)."""
 
     def __init__(self) -> None:
-        self._facts: list[BiTemporalFactDTO] = []
+        # Logical fact_id -> chronological list of immutable system-time snapshots.
+        self._versions_by_id: dict[UUID, list[_SystemVersion]] = {}
+        # Active fact_id index: (workspace_id, entity_urn, fact_key) -> fact_id.
+        self._active_by_key: dict[tuple[UUID, str, str], UUID] = {}
+        # Secondary indexes for fast entity/workspace queries (no full-table copy on upsert).
+        self._fact_ids_by_entity: dict[tuple[UUID, str], list[UUID]] = defaultdict(list)
+        self._fact_ids_by_ws: dict[UUID, list[UUID]] = defaultdict(list)
+        self._active_ids_by_ws: dict[UUID, set[UUID]] = defaultdict(set)
         self._embeddings: dict[UUID, tuple[float, ...]] = {}
+        self._ws_revisions: dict[UUID, int] = defaultdict(int)
+
+    def revision(self, workspace_id: str | UUID) -> int:
+        """Return monotonic mutation counter for a workspace (used for retriever graph caching)."""
+        ws_uuid = UUID(_validate_workspace_id(str(workspace_id)))
+        return self._ws_revisions.get(ws_uuid, 0)
+
+    def _bump_revision(self, ws_uuid: UUID) -> None:
+        self._ws_revisions[ws_uuid] += 1
+
+    def _latest_fact(self, fact_id: UUID) -> BiTemporalFactDTO:
+        return self._versions_by_id[fact_id][-1].fact
+
+    def _fact_as_of_system_time(
+        self,
+        fact_id: UUID,
+        as_of_sys_utc: datetime,
+    ) -> BiTemporalFactDTO | None:
+        versions = self._versions_by_id[fact_id]
+        for ver in reversed(versions):
+            if ver.sys_from <= as_of_sys_utc and (ver.sys_to is None or ver.sys_to > as_of_sys_utc):
+                return ver.fact
+        return None
 
     async def project_topology_entity_upserted(
         self,
@@ -531,24 +711,28 @@ class InMemoryBiTemporalStore:
             else datetime.now(tz=timezone.utc)
         )
 
-        # 1. Close active prior fact(s) without mutating fact_value.
-        closed_facts: list[BiTemporalFactDTO] = []
-        for existing in self._facts:
-            if (
-                existing.workspace_id == ws_uuid
-                and existing.entity_urn == entity_urn
-                and existing.fact_key == fact_key
-                and existing.valid_to is None
-                and existing.invalidated_at is None
-            ):
-                closed_facts.append(
-                    existing.model_copy(update={"valid_to": valid_from_utc})
+        # O(1) lookup for active version on (workspace_id, entity_urn, fact_key).
+        composite_key = (ws_uuid, entity_urn, fact_key)
+        prior_id = self._active_by_key.get(composite_key)
+        if prior_id is not None:
+            prior_latest = self._latest_fact(prior_id)
+            if valid_from_utc < prior_latest.valid_from:
+                raise ValueError(
+                    f"Out-of-order stale write rejected for {entity_urn}/{fact_key}: "
+                    f"new valid_from {valid_from_utc.isoformat()} < active valid_from "
+                    f"{prior_latest.valid_from.isoformat()}"
                 )
-            else:
-                closed_facts.append(existing)
-        self._facts = closed_facts
 
-        # 2. Append brand-new active fact version.
+            # Append-only system-time close: preserve prior version untouched for historical AS OF queries.
+            prior_ver = self._versions_by_id[prior_id][-1]
+            prior_ver.sys_to = recorded_at_utc
+            closed_dto = prior_latest.model_copy(update={"valid_to": valid_from_utc})
+            self._versions_by_id[prior_id].append(
+                _SystemVersion(fact=closed_dto, sys_from=recorded_at_utc, sys_to=None)
+            )
+            self._active_ids_by_ws[ws_uuid].discard(prior_id)
+
+        # Append brand-new active fact version in O(1).
         fact_id = uuid4()
         new_fact = BiTemporalFactDTO(
             id=fact_id,
@@ -569,10 +753,70 @@ class InMemoryBiTemporalStore:
             evidence_refs=list(evidence_refs),
             confidence=confidence,
         )
-        self._facts.append(new_fact)
+        self._versions_by_id[fact_id] = [
+            _SystemVersion(fact=new_fact, sys_from=recorded_at_utc, sys_to=None)
+        ]
+        self._active_by_key[composite_key] = fact_id
+        self._fact_ids_by_entity[(ws_uuid, entity_urn)].append(fact_id)
+        self._fact_ids_by_ws[ws_uuid].append(fact_id)
+        self._active_ids_by_ws[ws_uuid].add(fact_id)
         if embedding is not None:
             self._embeddings[fact_id] = tuple(float(v) for v in embedding)
+        self._bump_revision(ws_uuid)
         return new_fact
+
+    async def project_batch(
+        self,
+        workspace_id: str,
+        facts: Sequence[BiTemporalFactDTO],
+        *,
+        recorded_at: datetime | None = None,
+    ) -> list[BiTemporalFactDTO]:
+        """Atomically validate and commit all facts of one event (all-or-nothing)."""
+        if not facts:
+            return []
+        canonical_ws = _validate_workspace_id(workspace_id)
+        ws_uuid = UUID(canonical_ws)
+
+        # Pre-validate all out-of-order constraints before mutating any state.
+        seen_latest_vf: dict[tuple[UUID, str, str], datetime] = {}
+        for dto in facts:
+            vf = ensure_utc(dto.valid_from)
+            key = (ws_uuid, dto.entity_urn, dto.fact_key)
+            prior_id = self._active_by_key.get(key)
+            if prior_id is not None:
+                prior_vf = self._latest_fact(prior_id).valid_from
+                if vf < prior_vf:
+                    raise ValueError(
+                        f"Out-of-order stale write rejected for {dto.entity_urn}/{dto.fact_key}: "
+                        f"new valid_from {vf.isoformat()} < active valid_from {prior_vf.isoformat()}"
+                    )
+            if key in seen_latest_vf and vf < seen_latest_vf[key]:
+                raise ValueError(
+                    f"Out-of-order stale write within batch for {dto.entity_urn}/{dto.fact_key}"
+                )
+            seen_latest_vf[key] = vf
+
+        committed: list[BiTemporalFactDTO] = []
+        for dto in facts:
+            stored = await self.project_topology_entity_upserted(
+                workspace_id=canonical_ws,
+                entity_urn=dto.entity_urn,
+                fact_key=dto.fact_key,
+                fact_value=dto.fact_value,
+                summary_text=dto.summary_text,
+                valid_from=dto.valid_from,
+                provenance_hash=dto.provenance_hash,
+                evidence_refs=dto.evidence_refs,
+                source_type=dto.source_type,
+                author_actor=dto.author_actor,
+                memtx_zone=dto.memtx_zone,
+                taint_level=dto.taint_level,
+                confidence=dto.confidence,
+                recorded_at=recorded_at or dto.recorded_at,
+            )
+            committed.append(stored)
+        return committed
 
     async def query_as_of(
         self,
@@ -589,9 +833,15 @@ class InMemoryBiTemporalStore:
             ensure_utc(as_of_system_time) if as_of_system_time is not None else None
         )
 
+        fact_ids = self._fact_ids_by_entity.get((ws_uuid, entity_urn), ())
         results: list[BiTemporalFactDTO] = []
-        for fact in self._facts:
-            if fact.workspace_id != ws_uuid or fact.entity_urn != entity_urn:
+        for fid in fact_ids:
+            fact = (
+                self._fact_as_of_system_time(fid, as_of_sys_utc)
+                if as_of_sys_utc is not None
+                else self._latest_fact(fid)
+            )
+            if fact is None:
                 continue
             if fact_key is not None and fact.fact_key != fact_key:
                 continue
@@ -600,14 +850,8 @@ class InMemoryBiTemporalStore:
                 and (fact.valid_to is None or fact.valid_to > as_of_valid_utc)
             ):
                 continue
-            if as_of_sys_utc is not None:
-                if fact.recorded_at is None or fact.recorded_at > as_of_sys_utc:
-                    continue
-                if fact.invalidated_at is not None and fact.invalidated_at <= as_of_sys_utc:
-                    continue
-            else:
-                if fact.invalidated_at is not None:
-                    continue
+            if as_of_sys_utc is None and fact.invalidated_at is not None:
+                continue
             results.append(fact)
 
         results.sort(
@@ -627,13 +871,13 @@ class InMemoryBiTemporalStore:
         include_invalidated: bool = True,
     ) -> list[BiTemporalFactDTO]:
         ws_uuid = UUID(_validate_workspace_id(workspace_id))
-        rows = [
-            f
-            for f in self._facts
-            if f.workspace_id == ws_uuid
-            and f.entity_urn == entity_urn
-            and (include_invalidated or f.invalidated_at is None)
-        ]
+        fact_ids = self._fact_ids_by_entity.get((ws_uuid, entity_urn), ())
+        rows: list[BiTemporalFactDTO] = []
+        for fid in fact_ids:
+            fact = self._latest_fact(fid)
+            if not include_invalidated and fact.invalidated_at is not None:
+                continue
+            rows.append(fact)
         rows.sort(
             key=lambda f: (
                 f.valid_from,
@@ -648,16 +892,76 @@ class InMemoryBiTemporalStore:
         entity_urn: str,
     ) -> list[BiTemporalFactDTO]:
         ws_uuid = UUID(_validate_workspace_id(workspace_id))
-        rows = [
-            f
-            for f in self._facts
-            if f.workspace_id == ws_uuid
-            and f.entity_urn == entity_urn
-            and f.valid_to is None
-            and f.invalidated_at is None
-        ]
+        fact_ids = self._fact_ids_by_entity.get((ws_uuid, entity_urn), ())
+        rows: list[BiTemporalFactDTO] = []
+        for fid in fact_ids:
+            fact = self._latest_fact(fid)
+            if fact.valid_to is None and fact.invalidated_at is None:
+                rows.append(fact)
         rows.sort(key=lambda f: f.fact_key)
         return rows
+
+    async def list_workspace_facts(
+        self,
+        workspace_id: str,
+        *,
+        as_of_valid_time: datetime | None = None,
+        as_of_system_time: datetime | None = None,
+        verified_only: bool = True,
+    ) -> list[BiTemporalFactDTO]:
+        ws_uuid = UUID(_validate_workspace_id(workspace_id))
+        as_of_valid_utc = (
+            ensure_utc(as_of_valid_time) if as_of_valid_time is not None else None
+        )
+        as_of_sys_utc = (
+            ensure_utc(as_of_system_time) if as_of_system_time is not None else None
+        )
+
+        # Fast path: current active facts use O(active) set directly.
+        if as_of_valid_utc is None and as_of_sys_utc is None:
+            candidate_ids = list(self._active_ids_by_ws.get(ws_uuid, ()))
+        else:
+            candidate_ids = self._fact_ids_by_ws.get(ws_uuid, [])
+
+        rows: list[BiTemporalFactDTO] = []
+        for fid in candidate_ids:
+            fact = (
+                self._fact_as_of_system_time(fid, as_of_sys_utc)
+                if as_of_sys_utc is not None
+                else self._latest_fact(fid)
+            )
+            if fact is None:
+                continue
+            if as_of_valid_utc is not None:
+                if not (
+                    fact.valid_from <= as_of_valid_utc
+                    and (fact.valid_to is None or fact.valid_to > as_of_valid_utc)
+                ):
+                    continue
+            else:
+                if fact.valid_to is not None:
+                    continue
+            if as_of_sys_utc is None and fact.invalidated_at is not None:
+                continue
+            if verified_only and (
+                fact.memtx_zone != MemTXZone.VERIFIED
+                or fact.taint_level == TaintLevel.BLOCKED
+            ):
+                continue
+            rows.append(fact)
+
+        rows.sort(
+            key=lambda f: (
+                f.entity_urn,
+                f.fact_key,
+                -f.valid_from.timestamp(),
+            )
+        )
+        return rows
+
+    def get_fact_embedding(self, fact_id: UUID) -> tuple[float, ...] | None:
+        """Return stored embedding vector for an in-memory fact ID, if present."""
+        return self._embeddings.get(fact_id)
 
     async def search_similar(
         self,
@@ -669,16 +973,15 @@ class InMemoryBiTemporalStore:
             raise ValueError("limit must be between 1 and 100")
         ws_uuid = UUID(_validate_workspace_id(workspace_id))
         scored: list[tuple[float, BiTemporalFactDTO]] = []
-        for fact in self._facts:
+        for fid in self._active_ids_by_ws.get(ws_uuid, ()):
+            fact = self._latest_fact(fid)
             if (
-                fact.workspace_id != ws_uuid
-                or fact.invalidated_at is not None
+                fact.invalidated_at is not None
                 or fact.valid_to is not None
                 or fact.memtx_zone != MemTXZone.VERIFIED
-                or fact.id is None
             ):
                 continue
-            emb = self._embeddings.get(fact.id)
+            emb = self._embeddings.get(fid)
             if emb is None:
                 continue
             scored.append((_cosine_distance(query_embedding, emb), fact))
@@ -701,43 +1004,51 @@ class InMemoryBiTemporalStore:
         provenance_hashes: Sequence[str],
         *,
         dry_run: bool = False,
+        rollback_at: datetime | None = None,
     ) -> list[UUID]:
+        """Append-only invalidation rollback preserving historical system-time versions (H-06)."""
         ws_uuid = UUID(_validate_workspace_id(workspace_id))
         hashes = set(h.strip() for h in provenance_hashes if h.strip())
         if not hashes:
             raise ValueError("provenance_hashes must contain at least one hash")
         cutoff = ensure_utc(since_recorded_at)
-        now = datetime.now(tz=timezone.utc)
+        now = ensure_utc(rollback_at) if rollback_at is not None else datetime.now(tz=timezone.utc)
 
         affected_ids: list[UUID] = []
-        updated: list[BiTemporalFactDTO] = []
-        for fact in self._facts:
-            fact_recorded = ensure_utc(fact.recorded_at) if fact.recorded_at else None
+        for fid in list(self._fact_ids_by_ws.get(ws_uuid, ())):
+            latest = self._latest_fact(fid)
+            fact_recorded = ensure_utc(latest.recorded_at) if latest.recorded_at else None
             matches = (
-                fact.workspace_id == ws_uuid
-                and fact.invalidated_at is None
+                latest.invalidated_at is None
                 and fact_recorded is not None
                 and fact_recorded >= cutoff
-                and fact.provenance_hash in hashes
+                and latest.provenance_hash in hashes
             )
-            if matches:
-                if fact.id is not None:
-                    affected_ids.append(fact.id)
-                if not dry_run:
-                    updated.append(
-                        fact.model_copy(
-                            update={
-                                "invalidated_at": now,
-                                "memtx_zone": MemTXZone.QUARANTINED,
-                                "taint_level": TaintLevel.BLOCKED,
-                            }
-                        )
-                    )
-                    continue
-            updated.append(fact)
+            if not matches:
+                continue
+            affected_ids.append(fid)
+            if not dry_run:
+                # Preserve original historical record untouched by closing its system-time window
+                # and appending a brand-new invalidation version.
+                prev_ver = self._versions_by_id[fid][-1]
+                prev_ver.sys_to = now
+                invalidated_dto = latest.model_copy(
+                    update={
+                        "invalidated_at": now,
+                        "memtx_zone": MemTXZone.QUARANTINED,
+                        "taint_level": TaintLevel.BLOCKED,
+                    }
+                )
+                self._versions_by_id[fid].append(
+                    _SystemVersion(fact=invalidated_dto, sys_from=now, sys_to=None)
+                )
+                self._active_ids_by_ws[ws_uuid].discard(fid)
+                key = (ws_uuid, latest.entity_urn, latest.fact_key)
+                if self._active_by_key.get(key) == fid:
+                    del self._active_by_key[key]
 
-        if not dry_run:
-            self._facts = updated
+        if not dry_run and affected_ids:
+            self._bump_revision(ws_uuid)
         return affected_ids
 
     async def execute_rollback(self, plan: RollbackPlan) -> int:

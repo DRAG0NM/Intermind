@@ -168,6 +168,31 @@ func ComputeKHopNeighbors(nodes []TopologyNode, edges []TopologyEdge, rootURN st
 		}
 	}
 
+	return ComputeKHopNeighborsIndexed(
+		rootURN,
+		maxHops,
+		func(urn string) (TopologyNode, bool) {
+			n, ok := nodeByURN[urn]
+			return n, ok
+		},
+		func(urn string) []TopologyEdge {
+			return adj[urn]
+		},
+	)
+}
+
+// ComputeKHopNeighborsIndexed computes an undirected k-hop BFS neighborhood using
+// caller-provided index lookups so queries only touch the reachable subgraph.
+func ComputeKHopNeighborsIndexed(
+	rootURN string,
+	maxHops int,
+	getNode func(urn string) (TopologyNode, bool),
+	getIncidentEdges func(urn string) []TopologyEdge,
+) BlastRadiusResult {
+	if maxHops <= 0 {
+		maxHops = 1
+	}
+
 	visitedNodes := map[string]int{rootURN: 0}
 	visitedEdges := make(map[string]TopologyEdge)
 	queue := []string{rootURN}
@@ -179,7 +204,7 @@ func ComputeKHopNeighbors(nodes []TopologyNode, edges []TopologyEdge, rootURN st
 		if depth >= maxHops {
 			continue
 		}
-		for _, e := range adj[cur] {
+		for _, e := range getIncidentEdges(cur) {
 			visitedEdges[e.ID] = e
 			next := e.TargetURN
 			if next == cur {
@@ -194,7 +219,7 @@ func ComputeKHopNeighbors(nodes []TopologyNode, edges []TopologyEdge, rootURN st
 
 	outNodes := make([]TopologyNode, 0, len(visitedNodes))
 	for urn := range visitedNodes {
-		if n, ok := nodeByURN[urn]; ok {
+		if n, ok := getNode(urn); ok {
 			outNodes = append(outNodes, n)
 		}
 	}

@@ -23,7 +23,7 @@ export interface LayoutWorkerResult {
 
 /**
  * Pure O(V + E) layered DAG layout algorithm (safe in both Web Worker and main thread).
- * Handles disconnected components and breaks cycles gracefully by clamping layer depth.
+ * Uses a Set for O(1) BFS queue membership tracking and clamps layer depth on cycles.
  */
 export function computeLayeredDagLayout(
   nodes: LayoutNodeInput[],
@@ -55,10 +55,12 @@ export function computeLayeredDagLayout(
 
   const layerById = new Map<string, number>();
   const queue: string[] = [];
+  const queued = new Set<string>();
 
   for (const n of nodes) {
     if ((inDegree.get(n.id) ?? 0) === 0) {
       queue.push(n.id);
+      queued.add(n.id);
       layerById.set(n.id, 0);
     }
   }
@@ -66,6 +68,7 @@ export function computeLayeredDagLayout(
   // Fallback for pure cycles: seed first node at layer 0.
   if (queue.length === 0) {
     queue.push(nodes[0].id);
+    queued.add(nodes[0].id);
     layerById.set(nodes[0].id, 0);
   }
 
@@ -84,8 +87,9 @@ export function computeLayeredDagLayout(
       }
       const nextDeg = (inDegree.get(next) ?? 1) - 1;
       inDegree.set(next, nextDeg);
-      if (nextDeg <= 0 && !queue.includes(next)) {
+      if (nextDeg <= 0 && !queued.has(next)) {
         queue.push(next);
+        queued.add(next);
       }
     }
   }
@@ -142,10 +146,18 @@ interface WorkerResponse {
 }
 
 let reqSeq = 0;
+let activeWorker: Worker | null = null;
+
+export function terminateActiveLayoutWorker(): void {
+  if (activeWorker) {
+    activeWorker.terminate();
+    activeWorker = null;
+  }
+}
 
 /**
  * Computes layered DAG node positions off the main thread via Web Worker when available,
- * gracefully falling back to synchronous execution in jsdom/Vitest or constrained runtimes.
+ * terminating any prior superseded worker on cleanup and gracefully falling back in jsdom.
  */
 export async function computeLayoutAsync(
   nodes: LayoutNodeInput[],
@@ -163,12 +175,15 @@ export async function computeLayoutAsync(
     };
   }
 
+  terminateActiveLayoutWorker();
+
   return new Promise<LayoutWorkerResult>((resolve) => {
     let worker: Worker | null = null;
     try {
       worker = new Worker(new URL('./layoutDag.worker.ts', import.meta.url), {
         type: 'module',
       });
+      activeWorker = worker;
     } catch {
       resolve({
         positions: computeLayeredDagLayout(nodes, edges, options),
@@ -179,8 +194,13 @@ export async function computeLayoutAsync(
 
     const requestId = ++reqSeq;
     const cleanup = () => {
-      worker?.terminate();
-      worker = null;
+      if (worker) {
+        worker.terminate();
+        if (activeWorker === worker) {
+          activeWorker = null;
+        }
+        worker = null;
+      }
     };
 
     const timer = setTimeout(() => {

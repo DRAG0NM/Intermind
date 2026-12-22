@@ -237,11 +237,13 @@ class IncidentService:
         workspace_id: UUID | str | None = None,
         status: str | None = None,
     ) -> list[IncidentDTO]:
-        """List correlated incidents ordered newest-first."""
-        ws_filter = str(UUID(str(workspace_id).strip())) if workspace_id else None
+        """List correlated incidents strictly scoped to an explicit workspace_id."""
+        if workspace_id is None or not str(workspace_id).strip():
+            raise ValueError("IM_AUTH_WORKSPACE_REQUIRED: workspace_id is required")
+        ws_filter = str(UUID(str(workspace_id).strip()))
         results: list[IncidentDTO] = []
         for incident in self._incidents_by_id.values():
-            if ws_filter is not None and str(incident.workspace_id) != ws_filter:
+            if str(incident.workspace_id) != ws_filter:
                 continue
             if status is not None and incident.status != status:
                 continue

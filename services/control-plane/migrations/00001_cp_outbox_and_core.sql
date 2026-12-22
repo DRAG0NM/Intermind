@@ -39,6 +39,19 @@ CREATE POLICY outbox_events_ws_isolation ON cp.outbox_events
     USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
     WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
 
+ALTER TABLE cp.outbox_events_default ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cp.outbox_events_default FORCE ROW LEVEL SECURITY;
+CREATE POLICY outbox_events_default_ws_isolation ON cp.outbox_events_default
+    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
+    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+
+DO $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cp_role') THEN
+        REVOKE ALL ON cp.outbox_events_default FROM cp_role;
+    END IF;
+END $$;
+
 -- +goose Down
 DROP TABLE IF EXISTS cp.outbox_events;
 DROP TABLE IF EXISTS cp.workspaces;

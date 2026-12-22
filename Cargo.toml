@@ -3,4 +3,5 @@ resolver = "2"
 members = [
     "crates/intermind-guard",
     "crates/intermind-agent",
+    "crates/intermind-plugin-host",
 ]

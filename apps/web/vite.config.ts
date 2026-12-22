@@ -14,4 +14,36 @@ export default defineConfig({
     port: 5173,
     strictPort: false,
   },
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined;
+          if (id.includes('@xyflow/react') || id.includes('@xyflow/system')) {
+            return 'xyflow';
+          }
+          if (id.includes('@tanstack/')) {
+            return 'tanstack';
+          }
+          if (
+            id.includes('/react/') ||
+            id.includes('/react-dom/') ||
+            id.includes('/scheduler/') ||
+            id.includes('\\react\\') ||
+            id.includes('\\react-dom\\') ||
+            id.includes('\\scheduler\\')
+          ) {
+            return 'react-vendor';
+          }
+          if (id.includes('i18next') || id.includes('react-i18next')) {
+            return 'i18n';
+          }
+          if (id.includes('lucide-react')) {
+            return 'icons';
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });

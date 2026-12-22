@@ -1,17 +1,20 @@
-"""CaMeL P-LLM / Q-LLM separation and runtime taint enforcer.
+"""CaMeL P-LLM / Q-LLM separation and runtime taint enforcer (v1.1 hardened, M-05).
 
-Architecture invariants (refactor_design.md §6):
+Architecture invariants:
 - P-LLM (Privileged) plans ONLY from trusted incident metadata and policy — never
   from raw untrusted logs or tainted sandbox outputs.
 - Q-LLM (Quarantined) has ZERO tool permissions and extracts untrusted telemetry
   into fixed Pydantic schemas always tagged ``tainted=True``.
-- Write/destructive tool calls carrying any ``tainted=True`` argument value are
-  blocked with ``CaMeLTaintViolationError`` unless explicit HITL sign-off is given.
+- Unicode NFKC normalization and zero-width character stripping run before every
+  prompt-injection inspection; nested mappings/lists are recursively scanned.
+- Write/destructive tool calls carrying any ``tainted=True`` argument value or
+  embedded injection are blocked with ``CaMeLTaintViolationError``.
 """
 
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
 
@@ -20,6 +23,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from app.shared.types import ErrorCode, TaintedValue
 
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -55,6 +60,11 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _WRITE_RISK_LEVELS = frozenset({"write", "destructive", "admin"})
+
+
+def normalize_for_inspection(text: str) -> str:
+    """Apply Unicode NFKC normalization and strip zero-width/bidi control characters."""
+    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", text))
 
 
 class CaMeLTaintViolationError(PermissionError):
@@ -100,29 +110,68 @@ class LogSignalExtraction(BaseModel):
 
 
 def detect_prompt_injection(text: str) -> list[str]:
-    """Detect indirect prompt-injection control overrides in untrusted text."""
+    """Detect indirect prompt-injection control overrides after NFKC + zero-width stripping."""
+    normalized = normalize_for_inspection(text)
     return [
         rule_name
         for rule_name, pattern in _INJECTION_PATTERNS
-        if pattern.search(text)
+        if pattern.search(normalized)
     ]
 
 
-def _find_tainted_paths(value: Any, path: str, tainted_paths: list[str]) -> None:
+def _find_tainted_and_injected_paths(
+    value: Any,
+    path: str,
+    tainted_paths: list[str],
+    *,
+    tainted_literals: Sequence[str] = (),
+    check_injections: bool = False,
+) -> None:
     if isinstance(value, TaintedValue):
         if value.tainted:
             tainted_paths.append(path)
+        elif check_injections:
+            _find_tainted_and_injected_paths(
+                value.value,
+                path,
+                tainted_paths,
+                tainted_literals=tainted_literals,
+                check_injections=True,
+            )
+        return
+    if isinstance(value, str):
+        if check_injections:
+            normalized = normalize_for_inspection(value)
+            if detect_prompt_injection(normalized):
+                tainted_paths.append(f"{path}(injection)")
+            for lit in tainted_literals:
+                if lit and normalize_for_inspection(lit) in normalized:
+                    tainted_paths.append(f"{path}(tainted_literal)")
         return
     if isinstance(value, Mapping):
         if value.get("tainted") is True:
             tainted_paths.append(path)
             return
         for key, item in value.items():
-            _find_tainted_paths(item, f"{path}.{key}", tainted_paths)
+            if check_injections and isinstance(key, str) and detect_prompt_injection(key):
+                tainted_paths.append(f"{path}.{key}(key_injection)")
+            _find_tainted_and_injected_paths(
+                item,
+                f"{path}.{key}",
+                tainted_paths,
+                tainted_literals=tainted_literals,
+                check_injections=check_injections,
+            )
         return
-    if isinstance(value, (list, tuple)):
+    if isinstance(value, (list, tuple, set)):
         for idx, item in enumerate(value):
-            _find_tainted_paths(item, f"{path}[{idx}]", tainted_paths)
+            _find_tainted_and_injected_paths(
+                item,
+                f"{path}[{idx}]",
+                tainted_paths,
+                tainted_literals=tainted_literals,
+                check_injections=check_injections,
+            )
 
 
 class CaMeLRuntime:
@@ -151,7 +200,7 @@ class CaMeLRuntime:
         """Build a P-LLM plan strictly rejecting any tainted value in control-flow inputs."""
         tainted_paths: list[str] = []
         for key, val in trusted_metadata.items():
-            _find_tainted_paths(val, key, tainted_paths)
+            _find_tainted_and_injected_paths(val, key, tainted_paths, check_injections=True)
         if tainted_paths:
             raise CaMeLTaintViolationError(
                 f"CaMeL P-LLM plan rejected tainted metadata keys: {', '.join(tainted_paths)}",
@@ -183,15 +232,20 @@ class CaMeLRuntime:
     ) -> TaintedValue[SchemaT]:
         """Quarantined Q-LLM extraction: zero tools, schema-locked, ALWAYS ``tainted=True``."""
         text = str(raw_logs.value) if isinstance(raw_logs, TaintedValue) else str(raw_logs)
-        matched_rules = detect_prompt_injection(text)
+        normalized_text = normalize_for_inspection(text)
+        matched_rules = detect_prompt_injection(normalized_text)
 
         error_codes = sorted(
-            set(re.findall(r"\b(?:HTTP_[45]\d\d|ERR_[A-Z0-9_]+|OOMKilled|CrashLoopBackOff|PG_POOL_SATURATED|TIMEOUT)\b", text))
+            set(
+                re.findall(
+                    r"\b(?:HTTP_[45]\d\d|ERR_[A-Z0-9_]+|OOMKilled|CrashLoopBackOff|PG_POOL_SATURATED|TIMEOUT)\b",
+                    normalized_text,
+                )
+            )
         )
-        urns = sorted(set(re.findall(r"\burn:[a-z0-9_.:/-]+", text, flags=re.IGNORECASE)))
-        # Redact directive lines when building the summary so downstream consumers see clean facts.
+        urns = sorted(set(re.findall(r"\burn:[a-z0-9_.:/-]+", normalized_text, flags=re.IGNORECASE)))
         safe_lines: list[str] = []
-        for line in text.splitlines():
+        for line in normalized_text.splitlines():
             stripped = line.strip()
             if not stripped:
                 continue
@@ -231,13 +285,13 @@ class CaMeLRuntime:
 
         tainted_paths: list[str] = []
         for key, val in args.items():
-            _find_tainted_paths(val, key, tainted_paths)
-            if isinstance(val, str):
-                if detect_prompt_injection(val):
-                    tainted_paths.append(f"{key}(injection)")
-                for lit in tainted_literals:
-                    if lit and lit in val:
-                        tainted_paths.append(f"{key}(tainted_literal)")
+            _find_tainted_and_injected_paths(
+                val,
+                key,
+                tainted_paths,
+                tainted_literals=tainted_literals,
+                check_injections=True,
+            )
 
         if tainted_paths:
             unique_paths = list(dict.fromkeys(tainted_paths))

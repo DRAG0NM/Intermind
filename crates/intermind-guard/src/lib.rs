@@ -416,9 +416,241 @@ mod tests {
         let tag2 = redactor.pseudonymize("different_secret_pw2");
         assert_ne!(tag1, tag2);
         assert!(tag1.starts_with("<SECRET:") && tag1.ends_with('>'));
-        assert_eq!(tag1.len(), "<SECRET:".len() + 8 + ">".len());
+        assert_eq!(tag1.len(), "<SECRET:".len() + 16 + ">".len());
         assert_eq!(res.redacted_text.matches(&tag1).count(), 2);
         assert_eq!(res.redacted_text.matches(&tag2).count(), 1);
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression tests: C-02, H-05, M-01
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn shell_blocks_c02_arithmetic_command_substitution_pocs() {
+        let policy = load_repo_policy();
+        for cmd in [
+            "((x = $(touch /tmp/audit_arith_pwn) + 0))",
+            "for ((i=$(touch /tmp/audit_arith_for_pwn); i<1; i++)); do ps; done",
+            "x='a[$(id)]'; cat $((x))",
+            "cat $((1 + 2))",
+            "((a[$(id)]))",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                !res.allowed,
+                "expected C-02 arithmetic PoC to be blocked: {cmd}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_blocks_h05_sensitive_path_obfuscation_and_globs() {
+        let policy = load_repo_policy();
+        for cmd in [
+            "cat /etc/shado?",
+            "cat /etc/pass*",
+            "cat /etc/{passwd,hosts}",
+            "d=/etc; f=passwd; cat $d/$f",
+            "cat /etc/sh\"\"adow",
+            "cat /etc/shad\\ow",
+            "cat /proc/self/environ",
+            "cat /proc/1234/environ",
+            "cat /proc/*/environ",
+            "grep root /etc/pass*",
+            "grep root /etc/{passwd,hosts}",
+            "cat /etc/./shadow",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                !res.allowed,
+                "expected H-05 sensitive path PoC to be blocked: {cmd}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_blocks_h05_kubectl_and_binary_subcommand_bypasses() {
+        let policy = load_repo_policy();
+        for cmd in [
+            "kubectl delete pod x -n prod",
+            "kubectl exec x -- sh -c id",
+            "kubectl apply -f deploy.yaml",
+            "kubectl scale deployment web --replicas=0",
+            "kubectl patch pod x -p '{}'",
+            "kubectl edit deployment web",
+            "kubectl cp x:/tmp/a /tmp/b",
+            "KUBECONFIG=/tmp/evil.yaml kubectl get pods",
+            "f=--kubeconfig; kubectl get pods \"$f=/tmp/k\"",
+            "kubectl get pods --kubecon\"\"fig=/tmp/k",
+            "/tmp/cat /etc/hosts",
+            "ip link set eth0 down",
+            "ip route del default",
+            "ip netns exec ns1 sh",
+            "ss -K",
+            "ss -tK",
+            "ss --kill",
+            "journalctl --vacuum-time=1s",
+            "journalctl --rotate",
+            "journalctl --flush",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                !res.allowed,
+                "expected H-05 subcommand/binary PoC to be blocked: {cmd}, got {res:?}"
+            );
+        }
+
+        // Valid read-only commands must still pass.
+        for cmd in [
+            "kubectl get pods -n checkout",
+            "kubectl -n checkout describe pod api-0",
+            "kubectl logs api-0 -n checkout",
+            "kubectl top pods",
+            "kubectl events -n default",
+            "kubectl explain pods.spec",
+            "kubectl api-resources",
+            "kubectl version",
+            "ip addr show",
+            "ip route list",
+            "ip link show",
+            "ip neigh show",
+            "ss -tlnp",
+            "journalctl -u nginx -n 50",
+            "/usr/bin/cat /etc/hosts",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                res.allowed,
+                "expected safe read-only command to pass: {cmd}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn sql_blocks_h05_size_comments_explain_analyze_nested_locks_and_side_effect_fns() {
+        let policy = load_repo_policy();
+
+        // Max SQL size (262144 bytes).
+        let huge = format!("SELECT '{}'", "a".repeat(262_200));
+        let res = validate_sql(&huge, "postgres", true, &policy.sql);
+        assert!(!res.allowed);
+        assert!(res.violations.iter().any(|v| v.rule_id == "SQL_MAX_SIZE_EXCEEDED"));
+
+        // MySQL executable versioned comments.
+        for stmt in [
+            "SELECT /*!50000 1, */ id FROM users",
+            "/*!50000 DROP TABLE users */",
+        ] {
+            let res = validate_sql(stmt, "mysql", true, &policy.sql);
+            assert!(!res.allowed, "expected MySQL executable comment blocked: {stmt}");
+            assert!(res
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "SQL_EXECUTABLE_COMMENT_FORBIDDEN"));
+        }
+
+        // EXPLAIN ANALYZE variants.
+        for stmt in [
+            "EXPLAIN ANALYZE SELECT * FROM orders",
+            "EXPLAIN (ANALYZE true) SELECT * FROM orders",
+            "EXPLAIN (ANALYZE) SELECT * FROM orders",
+        ] {
+            let res = validate_sql(stmt, "postgres", true, &policy.sql);
+            assert!(!res.allowed, "expected EXPLAIN ANALYZE blocked: {stmt}");
+            assert!(res
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "SQL_EXPLAIN_ANALYZE_FORBIDDEN"));
+        }
+
+        // Nested locking clauses in subqueries / CTEs / JOINs / WHERE IN / EXISTS.
+        for stmt in [
+            "SELECT * FROM (SELECT id FROM accounts FOR UPDATE) t",
+            "SELECT * FROM users u JOIN (SELECT id FROM accounts FOR SHARE) a ON u.id = a.id",
+            "SELECT * FROM users WHERE id IN (SELECT user_id FROM orders FOR UPDATE)",
+            "SELECT * FROM users WHERE EXISTS (SELECT 1 FROM orders FOR UPDATE)",
+            "WITH cte AS (SELECT id FROM accounts FOR UPDATE) SELECT * FROM cte",
+        ] {
+            let res = validate_sql(stmt, "postgres", true, &policy.sql);
+            assert!(!res.allowed, "expected nested locking clause blocked: {stmt}");
+            assert!(res
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "SQL_LOCKING_CLAUSE_FORBIDDEN"));
+        }
+
+        // Dangerous side-effect functions.
+        for stmt in [
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT pg_read_binary_file('/etc/shadow')",
+            "SELECT pg_ls_dir('/root')",
+            "SELECT pg_stat_file('/etc/passwd')",
+            "SELECT pg_sleep(5)",
+            "SELECT pg_terminate_backend(1234)",
+            "SELECT pg_cancel_backend(1234)",
+            "SELECT pg_reload_conf()",
+            "SELECT pg_rotate_logfile()",
+            "SELECT nextval('orders_id_seq')",
+            "SELECT setval('orders_id_seq', 100)",
+            "SELECT lo_import('/etc/passwd')",
+            "SELECT lo_export(1234, '/tmp/x')",
+            "SELECT dblink('host=evil', 'SELECT 1')",
+            "SELECT dblink_exec('host=evil', 'DROP TABLE x')",
+            "SELECT sleep(5)",
+            "SELECT benchmark(1000000, sha1('a'))",
+            "SELECT load_file('/etc/passwd')",
+            "SELECT pg_catalog.pg_read_file('/etc/passwd')",
+            "SELECT * FROM pg_ls_dir('/etc') AS t",
+        ] {
+            let res = validate_sql(stmt, "postgres", true, &policy.sql);
+            assert!(!res.allowed, "expected dangerous SQL function blocked: {stmt}");
+            assert!(res
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "SQL_FORBIDDEN_FUNCTION"));
+        }
+    }
+
+    #[test]
+    fn redaction_fixes_m01_bypasses_and_placeholder_reentry() {
+        let policy = load_repo_policy();
+        let redactor = Redactor::new(b"session-key-m01".to_vec(), policy.redaction);
+
+        // Placeholder re-entry bypass: forged non-16-hex placeholder MUST be redacted.
+        let r1 = redactor.redact("password=<SECRET:hunter2>");
+        assert!(r1.contains_secrets, "forged placeholder must be redacted");
+        assert!(!r1.redacted_text.contains("hunter2"));
+
+        // Double-redaction idempotency with legitimate 16-hex HMAC placeholder.
+        let r1_again = redactor.redact(&r1.redacted_text);
+        assert!(
+            !r1_again.contains_secrets,
+            "legitimate 16-hex placeholder should remain idempotent: {:?}",
+            r1_again
+        );
+        assert_eq!(r1_again.redacted_text, r1.redacted_text);
+
+        // JSON quoted secret keys, short passwords >= 4 chars, Redis no-user DSN,
+        // Basic auth header, HTTPS embedded credentials.
+        for (input, secret) in [
+            (r#"{"secret":"hunter2"}"#, "hunter2"),
+            (r#"{"password":"abcd"}"#, "abcd"),
+            (r#"{"api_key":"k987654"}"#, "k987654"),
+            (r#"{"token":"tok99"}"#, "tok99"),
+            ("redis://:s3cr3tpass@redis.internal:6379/0", "s3cr3tpass"),
+            ("Authorization: Basic dXNlcjpwYXNzd29yZA==", "dXNlcjpwYXNzd29yZA=="),
+            ("https://admin:topsecret@api.example.com/v1", "topsecret"),
+            ("password=pw12", "pw12"),
+        ] {
+            let res = redactor.redact(input);
+            assert!(res.contains_secrets, "expected secret detected in: {input}");
+            assert!(
+                !res.redacted_text.contains(secret),
+                "expected '{secret}' redacted from '{input}', got '{}'",
+                res.redacted_text
+            );
+        }
     }
 
     #[test]

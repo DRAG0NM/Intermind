@@ -7,6 +7,8 @@ import {
   type ToolTraceStep,
 } from './types';
 
+const EVENT_COUNT_THROTTLE_MS = 80;
+
 export interface AgUiClientCallbacks {
   onState: (state: InvestigationState) => void;
   onToolTrace?: (steps: ToolTraceStep[]) => void;
@@ -56,6 +58,8 @@ export class IntermindAgUiClient {
   private readonly callbacks: AgUiClientCallbacks;
   private lastEventId: string | undefined;
   private eventCount = 0;
+  private lastEmittedEventCount = -1;
+  private eventCountTimer: ReturnType<typeof setTimeout> | null = null;
   private toolSteps: ToolTraceStep[] = [];
   private toolStartTimes = new Map<string, number>();
 
@@ -76,7 +80,7 @@ export class IntermindAgUiClient {
   processEnvelope(envelope: AgUiEnvelope): void {
     this.lastEventId = String(envelope.seq);
     this.eventCount += 1;
-    this.callbacks.onEventCount?.(this.eventCount);
+    this.scheduleEventCountEmit();
 
     const event = envelope.event;
     if (event.type === EventType.STATE_SNAPSHOT) {
@@ -118,12 +122,14 @@ export class IntermindAgUiClient {
 
     if (event.type === EventType.CUSTOM && event.name === 'intermind.tnr_interrupt') {
       this.batcher.flush();
+      this.flushEventCountEmit();
       this.callbacks.onInterrupt?.(event.value as TnrInterruptPayload);
       return;
     }
 
     if (event.type === EventType.RUN_FINISHED) {
       this.batcher.flush();
+      this.flushEventCountEmit();
       this.callbacks.onComplete?.();
     }
   }
@@ -173,6 +179,7 @@ export class IntermindAgUiClient {
         }
       }
       this.batcher.flush();
+      this.flushEventCountEmit();
       this.callbacks.onComplete?.();
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
@@ -182,7 +189,9 @@ export class IntermindAgUiClient {
   }
 
   reset(initialState: InvestigationState): void {
+    this.clearEventCountTimer();
     this.eventCount = 0;
+    this.lastEmittedEventCount = 0;
     this.lastEventId = undefined;
     this.toolSteps = [];
     this.toolStartTimes.clear();
@@ -192,6 +201,31 @@ export class IntermindAgUiClient {
   }
 
   dispose(): void {
+    this.clearEventCountTimer();
     this.batcher.dispose();
+  }
+
+  private scheduleEventCountEmit(): void {
+    if (!this.callbacks.onEventCount) return;
+    if (this.eventCountTimer !== null) return;
+    this.eventCountTimer = setTimeout(() => {
+      this.eventCountTimer = null;
+      this.flushEventCountEmit();
+    }, EVENT_COUNT_THROTTLE_MS);
+  }
+
+  private flushEventCountEmit(): void {
+    this.clearEventCountTimer();
+    if (!this.callbacks.onEventCount) return;
+    if (this.lastEmittedEventCount === this.eventCount) return;
+    this.lastEmittedEventCount = this.eventCount;
+    this.callbacks.onEventCount(this.eventCount);
+  }
+
+  private clearEventCountTimer(): void {
+    if (this.eventCountTimer !== null) {
+      clearTimeout(this.eventCountTimer);
+      this.eventCountTimer = null;
+    }
   }
 }

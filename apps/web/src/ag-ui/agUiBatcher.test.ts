@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
-import { applyJsonPatch } from './jsonPatch';
-import { StateDeltaBatcher, type RafScheduler } from './batcher';
+import { applyJsonPatch, MAX_PATCH_OPS } from './jsonPatch';
+import { MAX_PENDING_DELTAS, StateDeltaBatcher, type RafScheduler } from './batcher';
 import { parseSseChunk } from './client';
-import type { InvestigationState } from './types';
+import type { InvestigationState, JsonPatchOp } from './types';
 
 function createManualScheduler() {
   let nextId = 1;
@@ -41,7 +41,7 @@ describe('AG-UI RFC 6902 STATE_DELTA & rAF batcher', () => {
     verdict: null,
   };
 
-  it('applies RFC 6902 add, replace, array append (/-), and remove immutably', () => {
+  it('applies RFC 6902 add, replace, array append (/-), and remove with copy-on-write', () => {
     const next = applyJsonPatch(baseState, [
       { op: 'replace', path: '/hypotheses/0/status', value: 'supported' },
       { op: 'replace', path: '/hypotheses/0/confidence', value: 0.94 },
@@ -85,11 +85,105 @@ describe('AG-UI RFC 6902 STATE_DELTA & rAF batcher', () => {
     expect(next.causalChain).toHaveLength(1);
     expect(next.verdict?.rootCauseUrn).toBe('urn:a');
 
+    // Copy-on-write preserves untouched branch references
+    const patchedOnlyVerdict = applyJsonPatch(next, [
+      { op: 'replace', path: '/verdict/confidence', value: 0.99 },
+    ]);
+    expect(patchedOnlyVerdict.hypotheses).toBe(next.hypotheses);
+    expect(patchedOnlyVerdict.causalChain).toBe(next.causalChain);
+    expect(patchedOnlyVerdict.verdict).not.toBe(next.verdict);
+    expect(patchedOnlyVerdict.verdict?.confidence).toBe(0.99);
+
     const removed = applyJsonPatch(next, [{ op: 'remove', path: '/hypotheses/1' }]);
     expect(removed.hypotheses).toHaveLength(1);
   });
 
-  it('coalesces multiple STATE_DELTA events into a single rAF commit', () => {
+  it('rejects prototype-pollution pointers without mutating Object.prototype', () => {
+    const protoBefore = { ...Object.prototype };
+
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'add', path: '/__proto__/polluted', value: true }]),
+    ).toThrow(/Forbidden JSON Pointer segment "__proto__"/);
+
+    expect(() =>
+      applyJsonPatch(baseState, [
+        { op: 'add', path: '/hypotheses/0/__proto__/isAdmin', value: true },
+      ]),
+    ).toThrow(/Forbidden JSON Pointer segment "__proto__"/);
+
+    expect(() =>
+      applyJsonPatch(baseState, [
+        { op: 'add', path: '/constructor/prototype/evil', value: 'yes' },
+      ]),
+    ).toThrow(/Forbidden JSON Pointer segment "constructor"/);
+
+    expect(() =>
+      applyJsonPatch(baseState, [
+        { op: 'replace', path: '/hypotheses/0/prototype/x', value: 1 },
+      ]),
+    ).toThrow(/Forbidden JSON Pointer segment "prototype"/);
+
+    expect(() =>
+      applyJsonPatch(baseState, [
+        {
+          op: 'add',
+          path: '/verdict',
+          value: JSON.parse('{"__proto__":{"polluted":true}}'),
+        },
+      ]),
+    ).toThrow(/Forbidden object key "__proto__"/);
+
+    expect(('polluted' in ({} as Record<string, unknown>))).toBe(false);
+    expect(('isAdmin' in ({} as Record<string, unknown>))).toBe(false);
+    expect(('evil' in ({} as Record<string, unknown>))).toBe(false);
+    expect({ ...Object.prototype }).toEqual(protoBefore);
+  });
+
+  it('enforces strict RFC 6902 semantics and max operation count', () => {
+    // Unknown op
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'merge' as JsonPatchOp['op'], path: '/verdict', value: null }]),
+    ).toThrow(/Unsupported JSON Patch operation/);
+
+    // Replace missing target
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'replace', path: '/nonexistent', value: 123 }]),
+    ).toThrow(/does not exist/);
+
+    // Remove missing target
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'remove', path: '/nonexistent' }]),
+    ).toThrow(/does not exist/);
+
+    // Missing parent
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'add', path: '/missing/child', value: 1 }]),
+    ).toThrow(/does not exist/);
+
+    // Out-of-bounds array index
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'replace', path: '/hypotheses/9/confidence', value: 1 }]),
+    ).toThrow(/out of bounds/);
+
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'remove', path: '/hypotheses/5' }]),
+    ).toThrow(/out of bounds/);
+
+    // Invalid array index token
+    expect(() =>
+      applyJsonPatch(baseState, [{ op: 'replace', path: '/hypotheses/01/confidence', value: 0.5 }]),
+    ).toThrow(/Invalid array index/);
+
+    // Too many ops
+    const tooManyOps: JsonPatchOp[] = Array.from({ length: MAX_PATCH_OPS + 1 }, () => ({
+      op: 'replace',
+      path: '/hypotheses/0/confidence',
+      value: 0.5,
+    }));
+    expect(() => applyJsonPatch(baseState, tooManyOps)).toThrow(/exceeds maximum/);
+  });
+
+  it('coalesces multiple STATE_DELTA events into a single rAF commit and caps pending queue', () => {
     const manual = createManualScheduler();
     const onCommit = vi.fn();
 
@@ -119,6 +213,14 @@ describe('AG-UI RFC 6902 STATE_DELTA & rAF batcher', () => {
     expect(committedState.hypotheses[0].status).toBe('supported');
     expect(committedState.hypotheses[0].confidence).toBe(0.94);
     expect(batcher.getPendingCount()).toBe(0);
+
+    // Queue cap flushes before growing unbounded
+    for (let i = 0; i < MAX_PENDING_DELTAS + 5; i += 1) {
+      batcher.enqueue([{ op: 'replace', path: '/hypotheses/0/confidence', value: 0.5 }]);
+    }
+    expect(batcher.getPendingCount()).toBeLessThanOrEqual(MAX_PENDING_DELTAS);
+    expect(onCommit.mock.calls.length).toBeGreaterThanOrEqual(2);
+    batcher.dispose();
   });
 
   it('parses SSE frames including id for Last-Event-ID resume', () => {

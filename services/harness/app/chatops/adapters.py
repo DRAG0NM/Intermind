@@ -1,17 +1,22 @@
-"""Native interactive card builders and HMAC verification for ChatOps providers."""
+"""Native interactive card builders and hardened HMAC verification for ChatOps providers."""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
 import json
+import math
+import re
 import time
+from collections import OrderedDict
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlencode
 
 from app.chatops.models import ChatOpsAction, ChatOpsCardDTO, ChatOpsProvider
 
 DEFAULT_MAX_SKEW_SECONDS = 300
+DEFAULT_NONCE_CACHE_MAX_SIZE = 10_000
+_STRICT_UINT_RE = re.compile(r"^[0-9]{1,18}$")
 
 _ACTION_SPECS: dict[ChatOpsAction, tuple[str, str, str | None, int]] = {
     # action -> (label, feishu_type, slack_style, wecom_style)
@@ -30,12 +35,82 @@ _FEISHU_HEADER_TEMPLATES: dict[str, str] = {
 }
 
 
-def compute_callback_hmac(secret: str, timestamp: str, body_bytes: bytes) -> str:
-    """Compute hex-encoded HMAC-SHA256 signature over ``<timestamp>.<body>``."""
-    signed_payload = f"{timestamp}.".encode("utf-8") + body_bytes
+class ReplayNonceCache:
+    """Bounded TTL cache preventing ChatOps callback replay attacks per (provider, nonce)."""
+
+    def __init__(
+        self,
+        *,
+        ttl_seconds: int = DEFAULT_MAX_SKEW_SECONDS * 2,
+        max_size: int = DEFAULT_NONCE_CACHE_MAX_SIZE,
+    ) -> None:
+        if ttl_seconds <= 0:
+            raise ValueError("ttl_seconds must be positive")
+        if max_size <= 0:
+            raise ValueError("max_size must be positive")
+        self._ttl_seconds = ttl_seconds
+        self._max_size = max_size
+        self._entries: OrderedDict[tuple[str, str], float] = OrderedDict()
+
+    def _evict_expired(self, now: float) -> None:
+        expired_keys = [key for key, exp in self._entries.items() if exp <= now]
+        for key in expired_keys:
+            self._entries.pop(key, None)
+
+    def check_and_record(
+        self,
+        provider: str,
+        nonce: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Return True and record the nonce if unseen; False if empty or already replayed."""
+        clean_provider = provider.strip().lower()
+        clean_nonce = nonce.strip()
+        if not clean_nonce:
+            return False
+        current = time.time() if now is None else now
+        if not math.isfinite(current):
+            return False
+        self._evict_expired(current)
+        cache_key = (clean_provider, clean_nonce)
+        if cache_key in self._entries:
+            return False
+        while len(self._entries) >= self._max_size:
+            self._entries.popitem(last=False)
+        self._entries[cache_key] = current + self._ttl_seconds
+        return True
+
+
+def _parse_strict_unix_timestamp(raw_timestamp: str) -> int | None:
+    """Strictly parse a base-10 integer Unix timestamp (rejecting nan/inf/floats/scientific)."""
+    candidate = raw_timestamp.strip()
+    if not _STRICT_UINT_RE.fullmatch(candidate):
+        return None
+    try:
+        return int(candidate, 10)
+    except ValueError:
+        return None
+
+
+def compute_callback_hmac(
+    secret: str,
+    timestamp: str,
+    body_bytes: bytes,
+    *,
+    provider: str = "",
+    route: str = "",
+    nonce: str = "",
+) -> str:
+    """Compute hex HMAC-SHA256 bound to provider, route, timestamp, nonce, and sha256(body)."""
+    body_sha256 = hashlib.sha256(body_bytes).hexdigest()
+    canonical = (
+        f"{provider.strip().lower()}|{route.strip()}|{timestamp.strip()}|"
+        f"{nonce.strip()}|{body_sha256}"
+    ).encode("utf-8")
     return hmac.new(
         secret.encode("utf-8"),
-        signed_payload,
+        canonical,
         hashlib.sha256,
     ).hexdigest()
 
@@ -46,34 +121,30 @@ def verify_callback_hmac(
     body_bytes: bytes,
     signature: str,
     *,
+    provider: str = "",
+    route: str = "",
+    nonce: str = "",
+    nonce_cache: ReplayNonceCache | None = None,
+    require_nonce: bool = False,
     max_skew_seconds: int = DEFAULT_MAX_SKEW_SECONDS,
     now: float | None = None,
 ) -> bool:
-    """Verify constant-time HMAC-SHA256 callback signature within the replay window.
-
-    Args:
-        secret: Shared webhook signing secret.
-        timestamp: Unix epoch seconds string from ``X-Intermind-Timestamp``.
-        body_bytes: Raw request payload bytes.
-        signature: Hex digest (optionally prefixed with ``sha256=``) from
-            ``X-Intermind-Signature``.
-        max_skew_seconds: Maximum allowed absolute clock skew / replay age in seconds.
-        now: Optional epoch seconds override for deterministic tests.
-
-    Returns:
-        ``True`` only if the timestamp is within ``max_skew_seconds`` and the
-        HMAC digest matches in constant time.
-    """
+    """Verify constant-time HMAC-SHA256 callback signature with strict replay protection."""
     if not secret or not timestamp or not signature:
         return False
 
-    try:
-        ts_value = float(timestamp.strip())
-    except ValueError:
+    ts_value = _parse_strict_unix_timestamp(timestamp)
+    if ts_value is None:
+        return False
+
+    clean_nonce = nonce.strip()
+    if require_nonce and not clean_nonce:
         return False
 
     current_ts = time.time() if now is None else now
-    if abs(current_ts - ts_value) > max_skew_seconds:
+    if not math.isfinite(current_ts):
+        return False
+    if abs(int(current_ts) - ts_value) > max_skew_seconds:
         return False
 
     candidate = signature.strip()
@@ -82,8 +153,22 @@ def verify_callback_hmac(
     if not candidate:
         return False
 
-    expected = compute_callback_hmac(secret, timestamp.strip(), body_bytes)
-    return hmac.compare_digest(expected, candidate.lower())
+    expected = compute_callback_hmac(
+        secret,
+        timestamp.strip(),
+        body_bytes,
+        provider=provider,
+        route=route,
+        nonce=clean_nonce,
+    )
+    if not hmac.compare_digest(expected, candidate.lower()):
+        return False
+
+    if nonce_cache is not None and clean_nonce:
+        if not nonce_cache.check_and_record(provider, clean_nonce, now=current_ts):
+            return False
+
+    return True
 
 
 def _format_card_header(card: ChatOpsCardDTO) -> str:

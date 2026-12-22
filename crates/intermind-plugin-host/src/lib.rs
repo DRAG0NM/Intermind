@@ -1,0 +1,249 @@
+//! Intermind v1.1 capability-isolated L1 WASM micro-plugin host.
+
+pub mod builtin_plugins;
+pub mod sandbox;
+
+pub use builtin_plugins::{
+    ALERT_SEVERITY_SCORER_WAT, INFINITE_LOOP_ADVERSARY_WAT, MEMORY_BOMB_ADVERSARY_WAT,
+    WASI_IMPORT_ADVERSARY_WAT,
+};
+pub use sandbox::{
+    sha256_hex, CompiledPlugin, PluginError, PluginExecutionResult, PluginHost, SandboxLimits,
+    DEFAULT_FUEL_BUDGET, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS,
+    DEFAULT_MAX_WASM_STACK_BYTES, MAX_MODULE_BYTES,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn alert_severity_scorer_produces_deterministic_scores() {
+        let host = PluginHost::default_sandbox().expect("host init");
+        let plugin = host
+            .compile_wat("alert_severity_scorer", ALERT_SEVERITY_SCORER_WAT)
+            .expect("compile scorer");
+
+        // Calm non-prod request -> score 0, tier 0 (info).
+        let calm = host
+            .call_i32_4(&plugin, "score_alert", 0, 20, 15, 0)
+            .expect("score calm");
+        assert_eq!(calm.output, 0);
+        assert!(calm.fuel_consumed > 0);
+        let calm_tier = host
+            .call_i32(&plugin, "classify_tier", calm.output)
+            .expect("tier calm");
+        assert_eq!(calm_tier.output, 0);
+
+        // Moderate prod spike: 1.5% errors (+25), 350ms (+15), 75% CPU (+10), prod (+15) = 65 -> warning (1).
+        let warn = host
+            .call_i32_4(&plugin, "score_alert", 150, 350, 75, 1)
+            .expect("score warn");
+        assert_eq!(warn.output, 65);
+        let warn_tier = host
+            .call_i32(&plugin, "classify_tier", warn.output)
+            .expect("tier warn");
+        assert_eq!(warn_tier.output, 1);
+
+        // Severe prod incident: 8% errors (+45), 1500ms (+30), 95% CPU (+20), prod (+15) = 110 -> clamped to 100 -> emergency (3).
+        let critical = host
+            .call_i32_4(&plugin, "score_alert", 800, 1500, 95, 1)
+            .expect("score critical");
+        assert_eq!(critical.output, 100);
+        let critical_tier = host
+            .call_i32(&plugin, "classify_tier", critical.output)
+            .expect("tier critical");
+        assert_eq!(critical_tier.output, 3);
+
+        // Determinism check: repeated invocation yields identical score and fuel usage.
+        let repeat = host
+            .call_i32_4(&plugin, "score_alert", 800, 1500, 95, 1)
+            .expect("score repeat");
+        assert_eq!(repeat.output, critical.output);
+        assert_eq!(repeat.fuel_consumed, critical.fuel_consumed);
+    }
+
+    #[test]
+    fn infinite_loop_adversary_aborts_on_fuel_exhaustion() {
+        let limits = SandboxLimits {
+            fuel_budget: 20_000,
+            ..SandboxLimits::default()
+        };
+        let host = PluginHost::new(limits).expect("host init");
+        let plugin = host
+            .compile_wat("infinite_loop_adversary", INFINITE_LOOP_ADVERSARY_WAT)
+            .expect("compile loop");
+
+        let err = host
+            .call_i32(&plugin, "spin", 7)
+            .expect_err("infinite loop must exhaust fuel");
+        assert!(
+            matches!(err, PluginError::FuelExhausted { fuel_budget: 20_000 }),
+            "expected FuelExhausted, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn memory_limit_blocks_excess_linear_memory_growth() {
+        let host = PluginHost::default_sandbox().expect("host init");
+        let plugin = host
+            .compile_wat("memory_bomb_adversary", MEMORY_BOMB_ADVERSARY_WAT)
+            .expect("compile memory bomb");
+
+        // Requesting 16 additional pages (1 MiB) stays within 4 MiB limit (succeeds, returns previous size = 1).
+        let ok = host
+            .call_i32(&plugin, "allocate_pages", 16)
+            .expect("small grow should succeed");
+        assert_eq!(ok.output, 1);
+
+        // Requesting 128 additional pages (8 MiB + 64 KiB) exceeds 4 MiB cap (memory.grow returns -1).
+        let denied = host
+            .call_i32(&plugin, "allocate_pages", 128)
+            .expect("memory.grow denial returns -1 cleanly");
+        assert_eq!(denied.output, -1);
+    }
+
+    #[test]
+    fn wasi_import_is_rejected_at_load_time() {
+        let host = PluginHost::default_sandbox().expect("host init");
+        let err = match host.compile_wat("wasi_adversary", WASI_IMPORT_ADVERSARY_WAT) {
+            Ok(_) => panic!("WASI import must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                PluginError::DisallowedImport {
+                    ref module,
+                    ref name,
+                    ..
+                } if module == "wasi_snapshot_preview1" && name == "fd_write"
+            ),
+            "expected DisallowedImport, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn per_call_store_isolation_prevents_state_leakage() {
+        let host = PluginHost::default_sandbox().expect("host init");
+        let plugin = host
+            .compile_wat("alert_severity_scorer", ALERT_SEVERITY_SCORER_WAT)
+            .expect("compile scorer");
+
+        // Every call gets a fresh Store, so the internal global counter always starts at 0.
+        let first = host
+            .call_typed::<(), i32>(&plugin, "bump_counter", ())
+            .expect("first call");
+        let second = host
+            .call_typed::<(), i32>(&plugin, "bump_counter", ())
+            .expect("second call");
+        assert_eq!(first.output, 1);
+        assert_eq!(second.output, 1);
+    }
+
+    #[test]
+    fn rejects_oversized_module() {
+        let host = PluginHost::default_sandbox().expect("host init");
+        let oversized = vec![0u8; MAX_MODULE_BYTES + 1];
+        let err = match host.compile_bytes("oversized", &oversized) {
+            Ok(_) => panic!("oversized module must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(
+                err,
+                PluginError::ModuleTooLarge {
+                    size_bytes,
+                    max_bytes,
+                    ..
+                } if size_bytes == MAX_MODULE_BYTES + 1 && max_bytes == MAX_MODULE_BYTES
+            ),
+            "expected ModuleTooLarge, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn verifies_sha256_artifact_digest() {
+        let host = PluginHost::default_sandbox().expect("host init");
+        let expected = sha256_hex(ALERT_SEVERITY_SCORER_WAT.as_bytes());
+        let ok = host
+            .compile_bytes_with_digest(
+                "alert_severity_scorer",
+                ALERT_SEVERITY_SCORER_WAT.as_bytes(),
+                Some(&expected),
+            )
+            .expect("matching digest must succeed");
+        assert_eq!(ok.sha256_hex(), expected);
+
+        let wrong = "0".repeat(64);
+        let err = match host.compile_bytes_with_digest(
+            "alert_severity_scorer",
+            ALERT_SEVERITY_SCORER_WAT.as_bytes(),
+            Some(&wrong),
+        ) {
+            Ok(_) => panic!("mismatched digest must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, PluginError::DigestMismatch { .. }),
+            "expected DigestMismatch, got {err:?}"
+        );
+
+        let bad_fmt = match host.compile_bytes_with_digest(
+            "alert_severity_scorer",
+            ALERT_SEVERITY_SCORER_WAT.as_bytes(),
+            Some("not-a-sha256"),
+        ) {
+            Ok(_) => panic!("invalid digest format must be rejected"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(bad_fmt, PluginError::InvalidDigest(_)),
+            "expected InvalidDigest, got {bad_fmt:?}"
+        );
+    }
+
+    #[test]
+    fn cold_start_compile_and_instantiate_latency_under_5ms_median() {
+        use std::time::Instant;
+
+        let host = PluginHost::default_sandbox().expect("host init");
+
+        // Warm once for allocator stability, then measure full end-to-end compile + instantiate + call.
+        let warm = host
+            .compile_wat("alert_severity_scorer", ALERT_SEVERITY_SCORER_WAT)
+            .expect("warmup compile");
+        let _ = host
+            .call_i32_4(&warm, "score_alert", 100, 200, 50, 1)
+            .expect("warmup call");
+
+        let iterations = 30usize;
+        let mut samples = Vec::with_capacity(iterations);
+        for i in 0..iterations {
+            let start = Instant::now();
+            let plugin = host
+                .compile_wat("alert_severity_scorer", ALERT_SEVERITY_SCORER_WAT)
+                .expect("compile");
+            let res = host
+                .call_i32_4(&plugin, "score_alert", (i * 15) as i32, 250, 60, 1)
+                .expect("benchmark call");
+            assert!(res.fuel_consumed > 0);
+            samples.push(start.elapsed());
+        }
+        samples.sort();
+
+        let median = samples[iterations / 2];
+        let p95 = samples[(iterations * 95) / 100];
+        let max = samples[iterations - 1];
+        eprintln!(
+            "wasmi end-to-end cold-start (compile+instantiate+call, n={iterations}): median={median:?}, p95={p95:?}, max={max:?}"
+        );
+
+        assert!(
+            median < Duration::from_millis(5),
+            "expected median end-to-end cold-start < 5ms, got {median:?}"
+        );
+    }
+}

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use aho_corasick::AhoCorasick;
 use hmac::{Hmac, Mac};
@@ -9,6 +10,10 @@ use crate::policy::RedactionPolicy;
 use crate::{RedactionEntry, RedactionResult};
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Number of lowercase hex characters emitted inside `<SECRET:<hex>>` placeholders.
+/// 16 hex chars = 64-bit truncated HMAC-SHA256 tag.
+pub const PLACEHOLDER_HEX_LEN: usize = 16;
 
 /// Fast prefix markers checked via Aho-Corasick before regex/entropy classification.
 const SECRET_PREFIX_MARKERS: &[&str] = &[
@@ -30,7 +35,70 @@ const SECRET_PREFIX_MARKERS: &[&str] = &[
     "-----BEGIN ",
     "Bearer ",
     "bearer ",
+    "Basic ",
+    "basic ",
+    "https://",
+    "http://",
+    "rediss://",
+    "redis://",
 ];
+
+fn shared_marker_ac() -> &'static AhoCorasick {
+    static AC: OnceLock<AhoCorasick> = OnceLock::new();
+    AC.get_or_init(|| {
+        AhoCorasick::new(SECRET_PREFIX_MARKERS).expect("static secret prefix markers are valid")
+    })
+}
+
+fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
+    static REGEXES: OnceLock<Vec<(Regex, usize)>> = OnceLock::new();
+    REGEXES.get_or_init(|| {
+        // Tuple is (regex, capture_group_index_to_redact).
+        vec![
+            (
+                Regex::new(
+                    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                )
+                .expect("valid PEM regex"),
+                0,
+            ),
+            (
+                Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").expect("valid AWS key regex"),
+                0,
+            ),
+            (
+                Regex::new(
+                    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|sk-[A-Za-z0-9\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{30,})\b",
+                )
+                .expect("valid API token regex"),
+                0,
+            ),
+            (
+                Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9\-._~+/]+=*)").expect("valid Bearer regex"),
+                1,
+            ),
+            (
+                Regex::new(r"(?i)\bAuthorization\s*:\s*Basic\s+([A-Za-z0-9+/=]{4,})")
+                    .expect("valid Basic Auth regex"),
+                1,
+            ),
+            (
+                Regex::new(
+                    r"(?i)(?:postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?|https?)://[^:\s/@]*:([^@\s/]+)@",
+                )
+                .expect("valid DSN/URL credential regex"),
+                1,
+            ),
+            (
+                Regex::new(
+                    r#"(?i)["']?(?:password|passwd|secret|secret[_-]?key|client[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token)["']?\s*[:=]\s*["']?([^\s"',;}]{4,})["']?"#,
+                )
+                .expect("valid KV/JSON secret regex"),
+                1,
+            ),
+        ]
+    })
+}
 
 #[derive(Debug, Clone)]
 struct MatchSpan {
@@ -43,9 +111,9 @@ struct MatchSpan {
 pub struct Redactor {
     policy: RedactionPolicy,
     session_key: Vec<u8>,
-    marker_ac: AhoCorasick,
+    marker_ac: &'static AhoCorasick,
     known_secrets_ac: Option<AhoCorasick>,
-    pattern_regexes: Vec<(Regex, usize)>,
+    pattern_regexes: &'static [(Regex, usize)],
 }
 
 impl Redactor {
@@ -58,9 +126,6 @@ impl Redactor {
         policy: RedactionPolicy,
         known_secrets: &[&str],
     ) -> Self {
-        let marker_ac = AhoCorasick::new(SECRET_PREFIX_MARKERS)
-            .expect("static secret prefix markers are valid");
-
         let non_empty_secrets: Vec<&str> = known_secrets
             .iter()
             .copied()
@@ -72,44 +137,12 @@ impl Redactor {
             AhoCorasick::new(non_empty_secrets).ok()
         };
 
-        // Tuple is (regex, capture_group_index_to_redact).
-        let pattern_regexes = vec![
-            (
-                Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
-                    .expect("valid PEM regex"),
-                0,
-            ),
-            (
-                Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").expect("valid AWS key regex"),
-                0,
-            ),
-            (
-                Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|sk-[A-Za-z0-9\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{30,})\b")
-                    .expect("valid API token regex"),
-                0,
-            ),
-            (
-                Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9\-._~+/]+=*)").expect("valid Bearer regex"),
-                1,
-            ),
-            (
-                Regex::new(r"(?i)(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?)://[^:\s/]+:([^@\s/]+)@")
-                    .expect("valid DSN regex"),
-                1,
-            ),
-            (
-                Regex::new(r#"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[:=]\s*["']?([^\s"',;]{6,})["']?"#)
-                    .expect("valid KV secret regex"),
-                1,
-            ),
-        ];
-
         Self {
             policy,
             session_key,
-            marker_ac,
+            marker_ac: shared_marker_ac(),
             known_secrets_ac,
-            pattern_regexes,
+            pattern_regexes: shared_pattern_regexes(),
         }
     }
 
@@ -135,13 +168,15 @@ impl Redactor {
             }
         }
 
-        // 2. Policy pattern scan (gated by Aho-Corasick marker check + full regex pass).
+        // 2. Policy pattern scan using cached compiled regexes.
         let _has_prefix_marker = self.marker_ac.is_match(text);
-        for (regex, group_idx) in &self.pattern_regexes {
+        for (regex, group_idx) in self.pattern_regexes {
             for caps in regex.captures_iter(text) {
                 if let Some(m) = caps.get(*group_idx) {
                     let matched = m.as_str();
-                    if self.is_already_placeholder(matched) {
+                    // Only skip tokens that exactly match our HMAC placeholder format
+                    // `<SECRET:[0-9a-f]{16}>`; forged values like `<SECRET:hunter2>` are redacted.
+                    if self.is_valid_placeholder(matched) {
                         continue;
                     }
                     spans.push(MatchSpan {
@@ -201,15 +236,15 @@ impl Redactor {
 
         let mut token_start: Option<usize> = None;
         for (idx, ch) in text.char_indices() {
-            let is_token_char = ch.is_ascii_alphanumeric()
-                || matches!(ch, '+' | '/' | '=' | '_' | '-' | '.');
+            let is_token_char =
+                ch.is_ascii_alphanumeric() || matches!(ch, '+' | '/' | '=' | '_' | '-' | '.');
             if is_token_char {
                 if token_start.is_none() {
                     token_start = Some(idx);
                 }
             } else if let Some(start) = token_start.take() {
                 let token = &text[start..idx];
-                if self.is_high_entropy_secret(token, min_len, threshold) {
+                if self.is_high_entropy_secret(token, text, start, idx, min_len, threshold) {
                     spans.push(MatchSpan {
                         start,
                         end: idx,
@@ -220,7 +255,7 @@ impl Redactor {
         }
         if let Some(start) = token_start {
             let token = &text[start..];
-            if self.is_high_entropy_secret(token, min_len, threshold) {
+            if self.is_high_entropy_secret(token, text, start, text.len(), min_len, threshold) {
                 spans.push(MatchSpan {
                     start,
                     end: text.len(),
@@ -230,8 +265,23 @@ impl Redactor {
         }
     }
 
-    fn is_high_entropy_secret(&self, token: &str, min_len: usize, threshold: f64) -> bool {
-        if token.len() < min_len || self.is_already_placeholder(token) {
+    fn is_high_entropy_secret(
+        &self,
+        token: &str,
+        full_text: &str,
+        start: usize,
+        end: usize,
+        min_len: usize,
+        threshold: f64,
+    ) -> bool {
+        if token.len() < min_len {
+            return false;
+        }
+        // Skip only if the surrounding slice is an exact valid `<SECRET:[0-9a-f]{16}>` placeholder.
+        if self.is_wrapped_in_valid_placeholder(full_text, start, end) {
+            return false;
+        }
+        if self.is_valid_placeholder(token) {
             return false;
         }
         // Require mixed character classes so plain English identifiers aren't falsely flagged.
@@ -245,18 +295,36 @@ impl Redactor {
         shannon_entropy(token) >= threshold
     }
 
-    fn is_already_placeholder(&self, s: &str) -> bool {
-        s.starts_with(&self.policy.hmac_token_prefix)
-            && s.ends_with(&self.policy.hmac_token_suffix)
+    fn is_valid_placeholder(&self, s: &str) -> bool {
+        let Some(rest) = s.strip_prefix(&self.policy.hmac_token_prefix) else {
+            return false;
+        };
+        let Some(hex_part) = rest.strip_suffix(&self.policy.hmac_token_suffix) else {
+            return false;
+        };
+        hex_part.len() == PLACEHOLDER_HEX_LEN
+            && hex_part
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     }
 
-    /// Compute deterministic session-scoped HMAC-SHA256 tag: `<SECRET:8hex>`.
+    fn is_wrapped_in_valid_placeholder(&self, full_text: &str, start: usize, end: usize) -> bool {
+        let p = &self.policy.hmac_token_prefix;
+        let s = &self.policy.hmac_token_suffix;
+        if start < p.len() || end + s.len() > full_text.len() {
+            return false;
+        }
+        let candidate = &full_text[start - p.len()..end + s.len()];
+        self.is_valid_placeholder(candidate)
+    }
+
+    /// Compute deterministic session-scoped HMAC-SHA256 tag: `<SECRET:16hex>`.
     pub fn pseudonymize(&self, secret: &str) -> String {
         let mut mac =
             HmacSha256::new_from_slice(&self.session_key).expect("HMAC accepts any key length");
         mac.update(secret.as_bytes());
         let digest = mac.finalize().into_bytes();
-        let short_hex = hex::encode(&digest[..4]);
+        let short_hex = hex::encode(&digest[..8]);
         format!(
             "{}{}{}",
             self.policy.hmac_token_prefix, short_hex, self.policy.hmac_token_suffix

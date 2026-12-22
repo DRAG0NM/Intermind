@@ -5,8 +5,25 @@ export type ApiSource = 'live' | 'demo';
 export interface ApiResult<T> {
   data: T;
   source: ApiSource;
+  simulated?: boolean;
   error?: string;
 }
+
+export type WriteApiResult<T> =
+  | {
+      ok: true;
+      data: T;
+      source: ApiSource;
+      simulated: boolean;
+      error?: undefined;
+    }
+  | {
+      ok: false;
+      data: null;
+      source: ApiSource;
+      simulated: false;
+      error: string;
+    };
 
 export interface ApiRequestOptions {
   harnessUrl?: string;
@@ -61,6 +78,7 @@ export interface MemoryRollbackResponse {
   dryRun: boolean;
   affectedCount: number;
   affectedFactIds: string[];
+  simulated?: boolean;
 }
 
 export interface HarnessCardDto {
@@ -73,6 +91,35 @@ export interface HarnessCardDto {
   securityPassRate: number;
   avgTokenCost: string;
   p95Latency: string;
+  cardSha256?: string;
+}
+
+interface BackendHarnessCardInner {
+  model_id?: string;
+  prompt_ver?: string;
+  guard_policy_ver?: string;
+  memory_policy_ver?: string;
+  pave_causal_score?: number;
+  citation_accuracy?: number;
+  security_redteam_passed?: boolean;
+  avg_token_savings_pct?: number;
+  p95_latency_ms?: number;
+  card_sha256?: string;
+}
+
+interface BackendHarnessCardEnvelope {
+  harnessCard?: BackendHarnessCardInner;
+  cases?: unknown[];
+  // Fallback compatibility if server returns camelCase directly
+  modelId?: string;
+  promptVer?: string;
+  guardPolicyVer?: string;
+  memoryPolicyVer?: string;
+  paveCausalScore?: number;
+  citationAccuracy?: number;
+  securityPassRate?: number;
+  avgTokenCost?: string;
+  p95Latency?: string;
 }
 
 export type TnrActionMode = 'approve' | 'dry_run' | 'reject';
@@ -95,14 +142,34 @@ export interface TnrInvariantCheck {
 }
 
 export interface TnrActionResponse {
-  status: 'approved' | 'dry_run' | 'rejected';
+  status: 'approved' | 'dry_run' | 'rejected' | 'simulated' | 'failed';
   mode: TnrActionMode;
   invariantsVerified: boolean;
   rollbackReady: boolean;
   snapshotId: string;
+  simulated: boolean;
   simulatedErrorRate?: string;
   invariants: TnrInvariantCheck[];
   message: string;
+}
+
+interface BackendTnrInvariantDto {
+  metric?: string;
+  op?: string;
+  threshold?: number;
+  observed?: number | null;
+  passed?: boolean;
+}
+
+interface BackendTnrResultDto {
+  txn_id?: string;
+  state?: string;
+  dry_run?: boolean;
+  pre_snapshot_id?: string | null;
+  snapshot_id?: string | null;
+  invariant_results?: BackendTnrInvariantDto[];
+  error_message?: string | null;
+  error_code?: string | null;
 }
 
 export interface CapabilityManifestDto {
@@ -111,10 +178,49 @@ export interface CapabilityManifestDto {
   version?: string;
   risk_level: string;
   requires_hitl: boolean;
+  tier?: 'core' | 'l1_wasm' | 'l2_oci';
+  cold_start_ms?: string;
+  fuel_cap?: string;
+  memory_cap_mb?: number;
+  sandbox?: string;
+  biscuit_scope?: string;
   tnr?: {
     observation_window_sec?: number;
     rollback_action?: string;
   };
+}
+
+export interface SleepConsolidationRequest {
+  workspaceId?: string;
+  minRecurrence?: number;
+  dryRun?: boolean;
+}
+
+export interface SleepConsolidationResponse {
+  status: 'completed' | 'simulated' | 'queued';
+  runId: string;
+  factsScanned: number;
+  factsConsolidated: number;
+  sopsPromoted: number;
+  contradictionsResolved: number;
+  durationMs: number;
+  executedAt: string;
+  simulated: boolean;
+  message: string;
+}
+
+interface BackendSleepReportDto {
+  run_id?: string;
+  started_at?: string;
+  completed_at?: string;
+  episodes_processed?: number;
+  facts_promoted?: number;
+  facts_redacted?: number;
+  facts_quarantined?: number;
+  facts_blocked?: number;
+  skills_promoted?: number;
+  negative_lessons_recorded?: number;
+  dry_run?: boolean;
 }
 
 interface BackendIncidentDto {
@@ -212,15 +318,48 @@ async function requestWithFallback<T>(
   options: ApiRequestOptions = {},
 ): Promise<ApiResult<T>> {
   if (isForceDemoMode(options.demoMode)) {
-    return { data: fallback(), source: 'demo' };
+    return { data: fallback(), source: 'demo', simulated: true };
   }
   try {
     const data = await runLive();
-    return { data, source: 'live' };
+    return { data, source: 'live', simulated: false };
   } catch (err) {
     return {
       data: fallback(),
       source: 'demo',
+      simulated: true,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+async function postWriteStrict<T>(
+  runLive: () => Promise<T>,
+  buildDemoSimulation: () => T,
+  options: ApiRequestOptions = {},
+): Promise<WriteApiResult<T>> {
+  if (isForceDemoMode(options.demoMode)) {
+    return {
+      ok: true,
+      data: buildDemoSimulation(),
+      source: 'demo',
+      simulated: true,
+    };
+  }
+  try {
+    const data = await runLive();
+    return {
+      ok: true,
+      data,
+      source: 'live',
+      simulated: false,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      data: null,
+      source: 'demo',
+      simulated: false,
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -273,9 +412,10 @@ export function fetchIncidents(
         { method: 'GET' },
         options,
       );
-      if (!Array.isArray(payload.incidents) || payload.incidents.length === 0) {
-        return fallback;
+      if (!Array.isArray(payload.incidents)) {
+        throw new Error('Malformed incidents response from Harness API');
       }
+      // Never backfill an empty live array with static mock data.
       return payload.incidents.map(mapIncident);
     },
     () => fallback,
@@ -320,18 +460,20 @@ export function postMemoryRollback(
   payload: MemoryRollbackRequest,
   fallbackFactIds: string[] = ['fact-7102', 'fact-7103', 'fact-7109'],
   options: ApiRequestOptions = {},
-): Promise<ApiResult<MemoryRollbackResponse>> {
+): Promise<WriteApiResult<MemoryRollbackResponse>> {
   const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/memory/rollback`;
-  return requestWithFallback(
-    () =>
-      fetchJsonWithTimeout<MemoryRollbackResponse>(
+  return postWriteStrict<MemoryRollbackResponse>(
+    async () => {
+      const res = await fetchJsonWithTimeout<MemoryRollbackResponse>(
         url,
         {
           method: 'POST',
           body: JSON.stringify(payload),
         },
         options,
-      ),
+      );
+      return { ...res, simulated: false };
+    },
     () => ({
       workspaceId: payload.workspaceId ?? '01944000-0000-7000-8000-000000000001',
       sinceRecordedAt: payload.sinceRecordedAt,
@@ -339,9 +481,50 @@ export function postMemoryRollback(
       dryRun: payload.dryRun,
       affectedCount: fallbackFactIds.length,
       affectedFactIds: fallbackFactIds,
+      simulated: true,
     }),
     options,
   );
+}
+
+function mapHarnessCard(payload: BackendHarnessCardEnvelope): HarnessCardDto {
+  if (payload.harnessCard && typeof payload.harnessCard === 'object') {
+    const inner = payload.harnessCard;
+    if (typeof inner.model_id !== 'string' || typeof inner.pave_causal_score !== 'number') {
+      throw new Error('Malformed harnessCard payload from Harness API');
+    }
+    const latencyMs = typeof inner.p95_latency_ms === 'number' ? inner.p95_latency_ms : 0;
+    const tokenSavings =
+      typeof inner.avg_token_savings_pct === 'number' ? inner.avg_token_savings_pct : 0;
+    return {
+      modelId: inner.model_id,
+      promptVer: inner.prompt_ver ?? 'unknown',
+      guardPolicyVer: inner.guard_policy_ver ?? 'unknown',
+      memoryPolicyVer: inner.memory_policy_ver ?? 'unknown',
+      paveCausalScore: inner.pave_causal_score,
+      citationAccuracy: inner.citation_accuracy ?? 0,
+      securityPassRate: inner.security_redteam_passed ? 1 : 0,
+      avgTokenCost: `-${tokenSavings.toFixed(1)}% tok`,
+      p95Latency: `${Math.round(latencyMs)} ms`,
+      cardSha256: inner.card_sha256,
+    };
+  }
+
+  if (typeof payload.modelId === 'string' && typeof payload.paveCausalScore === 'number') {
+    return {
+      modelId: payload.modelId,
+      promptVer: payload.promptVer ?? 'unknown',
+      guardPolicyVer: payload.guardPolicyVer ?? 'unknown',
+      memoryPolicyVer: payload.memoryPolicyVer ?? 'unknown',
+      paveCausalScore: payload.paveCausalScore,
+      citationAccuracy: payload.citationAccuracy ?? 0,
+      securityPassRate: payload.securityPassRate ?? 0,
+      avgTokenCost: payload.avgTokenCost ?? 'n/a',
+      p95Latency: payload.p95Latency ?? 'n/a',
+    };
+  }
+
+  throw new Error('Unexpected harness-card response shape');
 }
 
 export function fetchHarnessCard(
@@ -350,7 +533,14 @@ export function fetchHarnessCard(
 ): Promise<ApiResult<HarnessCardDto>> {
   const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/evals/harness-card`;
   return requestWithFallback(
-    () => fetchJsonWithTimeout<HarnessCardDto>(url, { method: 'GET' }, options),
+    async () => {
+      const payload = await fetchJsonWithTimeout<BackendHarnessCardEnvelope>(
+        url,
+        { method: 'GET' },
+        options,
+      );
+      return mapHarnessCard(payload);
+    },
     () => fallback,
     options,
   );
@@ -362,11 +552,12 @@ export function buildOfflineTnrResponse(payload: TnrActionRequest): TnrActionRes
     return {
       status: 'rejected',
       mode: 'reject',
-      invariantsVerified: true,
+      invariantsVerified: false,
       rollbackReady: true,
       snapshotId,
+      simulated: true,
       invariants: [],
-      message: 'Rejected · Strict read-only guard preserved',
+      message: 'Simulated Demo · Rejected · Strict read-only guard preserved',
     };
   }
   if (payload.mode === 'dry_run') {
@@ -376,28 +567,84 @@ export function buildOfflineTnrResponse(payload: TnrActionRequest): TnrActionRes
       invariantsVerified: true,
       rollbackReady: true,
       snapshotId,
+      simulated: true,
       simulatedErrorRate: '0.2%',
       invariants: [
         { name: 'http_5xx_rate', target: '< 1.0%', actual: '0.2%', passed: true },
         { name: 'pg_active_conns_ratio', target: '< 80%', actual: '39%', passed: true },
         { name: 'rollback_snapshot', target: 'verified', actual: snapshotId, passed: true },
       ],
-      message: 'Dry-run passed · Projected 5xx 0.2% · Rollback-ready',
+      message: 'Simulated Demo · Dry-run preview only · No cluster mutation performed',
     };
   }
   return {
-    status: 'approved',
+    status: 'simulated',
     mode: 'approve',
     invariantsVerified: true,
     rollbackReady: true,
     snapshotId,
+    simulated: true,
     simulatedErrorRate: '0.2%',
     invariants: [
       { name: 'http_5xx_rate', target: '< 1.0%', actual: '0.3%', passed: true },
       { name: 'pg_active_conns_ratio', target: '< 80%', actual: '41%', passed: true },
       { name: 'rollback_snapshot', target: 'pinned', actual: snapshotId, passed: true },
     ],
-    message: 'Approved · TNR invariants verified · Rollback-ready',
+    message: 'Simulated Demo · No live backend approval or mutation occurred',
+  };
+}
+
+function mapBackendTnrResult(
+  raw: BackendTnrResultDto,
+  payload: TnrActionRequest,
+): TnrActionResponse {
+  const invariants: TnrInvariantCheck[] = Array.isArray(raw.invariant_results)
+    ? raw.invariant_results.map((item) => ({
+        name: item.metric ?? 'unknown_metric',
+        target: `${item.op ?? ''} ${item.threshold ?? ''}`.trim(),
+        actual: item.observed === null || item.observed === undefined ? 'n/a' : String(item.observed),
+        passed: Boolean(item.passed),
+      }))
+    : [];
+
+  const invariantsVerified =
+    invariants.length > 0 && invariants.every((item) => item.passed);
+  const snapshotId = raw.pre_snapshot_id ?? raw.snapshot_id ?? payload.snapshotId ?? 'snap_auto';
+  const state = raw.state ?? '';
+
+  if (state === 'succeeded') {
+    return {
+      status: 'approved',
+      mode: payload.mode,
+      invariantsVerified,
+      rollbackReady: Boolean(raw.pre_snapshot_id ?? raw.snapshot_id),
+      snapshotId,
+      simulated: false,
+      invariants,
+      message: `Live API · TNR ${raw.txn_id ?? ''} succeeded`,
+    };
+  }
+  if (state === 'dry_run_ok') {
+    return {
+      status: 'dry_run',
+      mode: 'dry_run',
+      invariantsVerified,
+      rollbackReady: Boolean(raw.pre_snapshot_id ?? raw.snapshot_id ?? payload.snapshotId),
+      snapshotId,
+      simulated: false,
+      invariants,
+      message: `Live API · Dry-run verified (${raw.txn_id ?? 'dry-run'})`,
+    };
+  }
+  return {
+    status: 'failed',
+    mode: payload.mode,
+    invariantsVerified: false,
+    rollbackReady: state === 'rolled_back',
+    snapshotId,
+    simulated: false,
+    invariants,
+    message: raw.error_message ?? `Live API · TNR finished in state "${state || 'unknown'}"`,
   };
 }
 
@@ -405,20 +652,48 @@ export function postInvestigationTnr(
   investigationId: string,
   payload: TnrActionRequest,
   options: ApiRequestOptions = {},
-): Promise<ApiResult<TnrActionResponse>> {
+): Promise<WriteApiResult<TnrActionResponse>> {
+  if (payload.mode === 'reject') {
+    const simulated = isForceDemoMode(options.demoMode);
+    return Promise.resolve({
+      ok: true,
+      source: simulated ? 'demo' : 'live',
+      simulated,
+      data: {
+        status: 'rejected',
+        mode: 'reject',
+        invariantsVerified: false,
+        rollbackReady: true,
+        snapshotId: payload.snapshotId ?? 'snap_auto',
+        simulated,
+        invariants: [],
+        message: 'Rejected locally · No TNR mutation sent to backend',
+      },
+    });
+  }
+
   const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/investigations/${encodeURIComponent(
     investigationId,
   )}/tnr`;
-  return requestWithFallback(
-    () =>
-      fetchJsonWithTimeout<TnrActionResponse>(
+  const fastapiBody = {
+    dryRun: payload.mode === 'dry_run',
+    capability: payload.action,
+    targetVersion: payload.target,
+    ...(payload.idempotencyKey ? { idempotencyKey: payload.idempotencyKey } : {}),
+  };
+
+  return postWriteStrict<TnrActionResponse>(
+    async () => {
+      const raw = await fetchJsonWithTimeout<BackendTnrResultDto>(
         url,
         {
           method: 'POST',
-          body: JSON.stringify(payload),
+          body: JSON.stringify(fastapiBody),
         },
         options,
-      ),
+      );
+      return mapBackendTnrResult(raw, payload);
+    },
     () => buildOfflineTnrResponse(payload),
     options,
   );
@@ -436,12 +711,75 @@ export function fetchCapabilities(
         { method: 'GET' },
         options,
       );
-      if (!Array.isArray(payload.capabilities) || payload.capabilities.length === 0) {
-        return fallback;
+      if (!Array.isArray(payload.capabilities)) {
+        throw new Error('Malformed capabilities response from Control Plane');
       }
+      // Never backfill an empty live array with static mock data.
       return payload.capabilities;
     },
     () => fallback,
+    options,
+  );
+}
+
+function mapSleepReport(raw: BackendSleepReportDto): SleepConsolidationResponse {
+  const episodesProcessed = Number(raw.episodes_processed ?? 0);
+  const factsPromoted = Number(raw.facts_promoted ?? 0);
+  const skillsPromoted = Number(raw.skills_promoted ?? 0);
+  const contradictionsResolved = Number(
+    (raw.facts_quarantined ?? 0) + (raw.facts_blocked ?? 0) + (raw.negative_lessons_recorded ?? 0),
+  );
+  const startedMs = raw.started_at ? Date.parse(raw.started_at) : NaN;
+  const completedMs = raw.completed_at ? Date.parse(raw.completed_at) : NaN;
+  const durationMs =
+    Number.isFinite(startedMs) && Number.isFinite(completedMs)
+      ? Math.max(0, Math.round(completedMs - startedMs))
+      : 0;
+
+  return {
+    status: 'completed',
+    runId: raw.run_id ?? 'sleep_live',
+    factsScanned: episodesProcessed,
+    factsConsolidated: factsPromoted,
+    sopsPromoted: skillsPromoted,
+    contradictionsResolved,
+    durationMs,
+    executedAt: raw.completed_at ?? new Date().toISOString(),
+    simulated: false,
+    message: `Live API · Processed ${episodesProcessed} episodes, promoted ${factsPromoted} facts and ${skillsPromoted} skill candidates.`,
+  };
+}
+
+export function postSleepConsolidation(
+  options: ApiRequestOptions = {},
+  requestBody: SleepConsolidationRequest = {},
+): Promise<WriteApiResult<SleepConsolidationResponse>> {
+  const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/memory/sleep/run`;
+  return postWriteStrict<SleepConsolidationResponse>(
+    async () => {
+      const raw = await fetchJsonWithTimeout<BackendSleepReportDto>(
+        url,
+        {
+          method: 'POST',
+          body: JSON.stringify(requestBody),
+        },
+        options,
+      );
+      return mapSleepReport(raw);
+    },
+    () => ({
+      status: 'simulated',
+      runId: 'sleep_demo_sim_0442z',
+      factsScanned: 148,
+      factsConsolidated: 19,
+      sopsPromoted: 3,
+      contradictionsResolved: 2,
+      durationMs: 412,
+      executedAt: '2026-12-22T04:42:18Z',
+      simulated: true,
+      message:
+        'Simulated Demo · Previewed 19 consolidated facts, 2 resolved contradictions, 3 SOP drafts (no backend write).',
+    }),
     options,
   );
 }

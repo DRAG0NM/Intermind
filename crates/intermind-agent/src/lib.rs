@@ -1,12 +1,19 @@
 //! Intermind v2.2 edge telemetry agent library.
 
 pub mod compression;
+pub mod ebpf_probe;
 pub mod probe;
 pub mod protocol;
 pub mod tunnel;
 pub mod wal;
 
 pub use compression::{CompressionError, DictCodec, DictStats, DEFAULT_DICT_SIZE_BYTES};
+pub use ebpf_probe::{
+    AyaRingEvent, AyaRingEventDecoder, DependencyEdge, EbpfProbeBackend, ProbeError,
+    ProcNetTcpFallbackProbe, TopologyDiscoveredEvent, TopologyDiscoveryEmitter,
+    CLOUD_EVENT_SPEC_VERSION, DEFAULT_PROC_NET_TCP_PATH, RING_EVENT_SIZE,
+    TOPOLOGY_DISCOVERED_EVENT_TYPE,
+};
 pub use probe::{AdaptiveSampler, HostMetrics, SamplerThresholds, SamplingMode};
 pub use protocol::{
     BurstProcessSample, ControlCommand, ControlHeartbeat, ControlHello, FrameAck, FrameKind,

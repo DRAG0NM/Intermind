@@ -32,7 +32,7 @@
   <text x="300" y="186" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">AsyncMonty (&lt;2 ms); all</text>
   <text x="300" y="204" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">Q-LLM returns tainted=true</text>
   <rect x="300" y="216" width="186" height="28" rx="5" fill="#EFF6FF" stroke="#BFDBFE" />
-  <text x="393" y="234" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">-66.8% Token Overhead</text>
+  <text x="393" y="234" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">Warm Pool ~1.4 ms</text>
 
   <line x1="502" y1="178" x2="534" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#s-arr-dark)" />
 
@@ -44,7 +44,7 @@
   <text x="554" y="186" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">Ed25519 Datalog token</text>
   <text x="554" y="204" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">Monotonic attenuation</text>
   <rect x="554" y="216" width="186" height="28" rx="5" fill="#FFFFFF" stroke="#CBD5E1" />
-  <text x="647" y="234" text-anchor="middle" fill="#334155" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">&lt; 0.05 ms Offline Verify</text>
+  <text x="647" y="234" text-anchor="middle" fill="#334155" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">~145 µs Offline Verify</text>
 
   <line x1="756" y1="178" x2="788" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#s-arr-dark)" />
 

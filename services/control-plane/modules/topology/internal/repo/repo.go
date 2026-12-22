@@ -124,3 +124,80 @@ func (r *Repository) ListGraph(ctx context.Context, ws contracts.WorkspaceID) ([
 	}
 	return nodes, edges, nil
 }
+
+// GetNeighbors executes indexed k-hop frontier expansion in PostgreSQL instead of
+// loading the full workspace graph on every query.
+func (r *Repository) GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error) {
+	if hops <= 0 {
+		hops = 1
+	}
+	visitedNodes := map[string]struct{}{rootURN: {}}
+	visitedEdges := make(map[string]domain.TopologyEdge)
+	frontier := []string{rootURN}
+	nodeByURN := make(map[string]domain.TopologyNode)
+
+	err := withWorkspaceTx(ctx, r.db, ws, func(tx *gorm.DB) error {
+		for depth := 0; depth < hops && len(frontier) > 0; depth++ {
+			var edgeModels []TopologyEdgeModel
+			if err := tx.Where("source_urn IN ? OR target_urn IN ?", frontier, frontier).Find(&edgeModels).Error; err != nil {
+				return err
+			}
+			nextFrontier := make([]string, 0)
+			for _, m := range edgeModels {
+				e, err := m.ToDomain()
+				if err != nil {
+					return err
+				}
+				visitedEdges[e.ID] = e
+				if _, seen := visitedNodes[e.SourceURN]; !seen {
+					visitedNodes[e.SourceURN] = struct{}{}
+					nextFrontier = append(nextFrontier, e.SourceURN)
+				}
+				if _, seen := visitedNodes[e.TargetURN]; !seen {
+					visitedNodes[e.TargetURN] = struct{}{}
+					nextFrontier = append(nextFrontier, e.TargetURN)
+				}
+			}
+			frontier = nextFrontier
+		}
+
+		urns := make([]string, 0, len(visitedNodes))
+		for u := range visitedNodes {
+			urns = append(urns, u)
+		}
+		var nodeModels []TopologyNodeModel
+		if err := tx.Where("urn IN ?", urns).Find(&nodeModels).Error; err != nil {
+			return err
+		}
+		for _, m := range nodeModels {
+			n, err := m.ToDomain()
+			if err != nil {
+				return err
+			}
+			nodeByURN[n.URN] = n
+		}
+		return nil
+	})
+	if err != nil {
+		return domain.BlastRadiusResult{}, err
+	}
+
+	outAdj := make(map[string][]domain.TopologyEdge)
+	for _, e := range visitedEdges {
+		outAdj[e.SourceURN] = append(outAdj[e.SourceURN], e)
+		if e.TargetURN != e.SourceURN {
+			outAdj[e.TargetURN] = append(outAdj[e.TargetURN], e)
+		}
+	}
+	return domain.ComputeKHopNeighborsIndexed(
+		rootURN,
+		hops,
+		func(urn string) (domain.TopologyNode, bool) {
+			n, ok := nodeByURN[urn]
+			return n, ok
+		},
+		func(urn string) []domain.TopologyEdge {
+			return outAdj[urn]
+		},
+	), nil
+}

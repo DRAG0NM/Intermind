@@ -55,7 +55,7 @@
 
   <rect x="336" y="256" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" />
   <text x="350" y="277" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">CaMeL + Monty 沙箱编排</text>
-  <text x="350" y="296" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">P-LLM / Q-LLM 污点隔离 · &lt;2ms 沙箱</text>
+  <text x="350" y="296" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">P-LLM / Q-LLM 污点隔离 · ~1.4ms 预热池</text>
   <text x="350" y="314" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">Top-3 假设证伪 · STRATUS TNR 事务</text>
   <text x="350" y="331" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/investigation</text>
 
@@ -107,7 +107,7 @@
   <rect x="54" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
   <text x="68" y="553" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5" font-weight="600">intermind-guard</text>
   <text x="68" y="572" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">Shell + SQL 双 AST 校验（brush / sqlparser）</text>
-  <text x="68" y="590" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">HMAC 脱敏 · Biscuit 离线验签（&lt;0.05ms）</text>
+  <text x="68" y="590" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">HMAC 脱敏 · Biscuit 离线验签（~0.15ms）</text>
   <text x="68" y="614" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">PyO3 · gRPC (UDS/TCP) · WASM</text>
 
   <rect x="336" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />

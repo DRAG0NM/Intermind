@@ -1,10 +1,15 @@
-//! Crash-safe local append-only Write-Ahead Log (WAL) with CRC32 verification,
-//! bounded disk budget / ring rotation, and truncated-tail recovery.
+//! Crash-safe segmented append-only Write-Ahead Log (WAL) with CRC32 verification,
+//! O(1) segment-based budget rotation, clamped ACK cursor, and truncated-tail recovery.
+//!
+//! File layout inside `config.dir`:
+//! - `seg-0000000001.wal`, `seg-0000000002.wal`, ... (immutable sealed segments + active segment)
+//! - `ack.cursor` (compact atomic cursor file storing the highest acknowledged sequence number)
 //!
 //! Record binary format:
 //! `[MAGIC: 4B = b"IMWL"][SEQ: 8B u64 BE][LEN: 4B u32 BE][PAYLOAD: LEN bytes][CRC32: 4B u32 BE]`
 //! CRC32 covers `SEQ || LEN || PAYLOAD`.
 
+use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -13,11 +18,12 @@ use thiserror::Error;
 use tracing::warn;
 
 pub const WAL_MAGIC: [u8; 4] = *b"IMWL";
+pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 32 * 1024; // 32 KiB
 const HEADER_LEN: usize = 4 + 8 + 4; // magic + seq + payload_len
 const TRAILER_LEN: usize = 4; // crc32
 const MAX_RECORD_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
-const WAL_FILE_NAME: &str = "wal.log";
-const WAL_TMP_FILE_NAME: &str = "wal.log.tmp";
+const SEG_PREFIX: &str = "seg-";
+const SEG_SUFFIX: &str = ".wal";
 const ACK_FILE_NAME: &str = "ack.cursor";
 const ACK_TMP_FILE_NAME: &str = "ack.cursor.tmp";
 
@@ -40,9 +46,11 @@ pub struct WalRecord {
 #[derive(Debug, Clone)]
 pub struct WalConfig {
     pub dir: PathBuf,
-    /// Hard disk budget in bytes for `wal.log`. Oldest records are dropped via
-    /// compaction / ring rotation when exceeded.
+    /// Hard disk budget in bytes across all WAL segment files. Oldest sealed segments
+    /// are unlinked in O(1) when exceeded.
     pub max_bytes: u64,
+    /// Maximum size of a single segment file before sealing and rolling to the next segment.
+    pub max_segment_bytes: u64,
     /// Call `sync_data()` after each append for durability.
     pub sync_on_append: bool,
 }
@@ -52,17 +60,32 @@ impl WalConfig {
         Self {
             dir: dir.into(),
             max_bytes: 64 * 1024 * 1024, // 64 MiB default edge budget
+            max_segment_bytes: DEFAULT_MAX_SEGMENT_BYTES,
             sync_on_append: true,
         }
     }
 }
 
+#[derive(Debug, Clone)]
+struct SegmentMeta {
+    id: u64,
+    path: PathBuf,
+    #[allow(dead_code)]
+    min_seq: u64,
+    max_seq: u64,
+    record_count: u64,
+    size_bytes: u64,
+}
+
 pub struct DiskWal {
     config: WalConfig,
-    wal_path: PathBuf,
     ack_path: PathBuf,
-    file: File,
+    sealed: VecDeque<SegmentMeta>,
+    active: SegmentMeta,
+    active_file: File,
+    next_segment_id: u64,
     bytes_on_disk: u64,
+    last_appended_seq: u64,
     next_seq: u64,
     acked_seq: u64,
     dropped_records: u64,
@@ -70,48 +93,114 @@ pub struct DiskWal {
 }
 
 impl DiskWal {
-    /// Open or create a crash-safe WAL in `config.dir`.
+    /// Open or create a crash-safe segmented WAL in `config.dir`.
     /// Truncated or corrupted tail bytes are detected via CRC32 and truncated safely.
     pub fn open(config: WalConfig) -> Result<Self, WalError> {
         fs::create_dir_all(&config.dir)?;
-        let wal_path = config.dir.join(WAL_FILE_NAME);
         let ack_path = config.dir.join(ACK_FILE_NAME);
-
         let acked_seq = read_ack_cursor(&ack_path)?;
 
-        let mut file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&wal_path)?;
+        let mut seg_files = list_segment_files(&config.dir)?;
+        seg_files.sort_by_key(|(id, _)| *id);
 
-        let (valid_records, valid_end, corrupt_tail_bytes) = scan_records(&mut file)?;
-        if corrupt_tail_bytes > 0 {
-            warn!(
-                wal = %wal_path.display(),
-                corrupt_tail_bytes,
-                truncated_to = valid_end,
-                "WAL recovered by truncating corrupted/truncated tail"
-            );
-            file.set_len(valid_end)?;
-            file.sync_all()?;
+        let mut sealed = VecDeque::new();
+        let mut bytes_on_disk = 0u64;
+        let mut max_seen_seq = 0u64;
+        let mut recovered_corrupt_tail_bytes = 0u64;
+        let mut max_seg_id = 0u64;
+
+        for (seg_id, path) in seg_files {
+            max_seg_id = max_seg_id.max(seg_id);
+            let mut file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&path)?;
+
+            let (records, valid_end, corrupt_tail) = scan_records(&mut file)?;
+            if corrupt_tail > 0 {
+                warn!(
+                    segment = %path.display(),
+                    corrupt_tail_bytes = corrupt_tail,
+                    truncated_to = valid_end,
+                    "WAL segment recovered by truncating corrupted/truncated tail"
+                );
+                file.set_len(valid_end)?;
+                file.sync_all()?;
+                recovered_corrupt_tail_bytes += corrupt_tail;
+            }
+
+            if records.is_empty() {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+
+            let min_seq = records.first().map(|r| r.seq).unwrap_or(0);
+            let max_seq = records.last().map(|r| r.seq).unwrap_or(0);
+            max_seen_seq = max_seen_seq.max(max_seq);
+
+            // Drop already fully-acked segments discovered on startup.
+            if max_seq <= acked_seq {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+
+            let meta = SegmentMeta {
+                id: seg_id,
+                path,
+                min_seq,
+                max_seq,
+                record_count: records.len() as u64,
+                size_bytes: valid_end,
+            };
+            bytes_on_disk += valid_end;
+            sealed.push_back(meta);
         }
-        file.seek(SeekFrom::End(0))?;
 
-        let max_seen_seq = valid_records.iter().map(|r| r.seq).max().unwrap_or(0);
-        let next_seq = max_seen_seq.max(acked_seq) + 1;
+        let (active, active_file, next_segment_id) = if let Some(last) = sealed.pop_back() {
+            let mut f = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&last.path)?;
+            f.seek(SeekFrom::End(0))?;
+            let next_id = max_seg_id.max(last.id) + 1;
+            (last, f, next_id)
+        } else {
+            let id = max_seg_id + 1;
+            let path = segment_path(&config.dir, id);
+            let f = open_new_segment_file(&path)?;
+            let meta = SegmentMeta {
+                id,
+                path,
+                min_seq: 0,
+                max_seq: 0,
+                record_count: 0,
+                size_bytes: 0,
+            };
+            (meta, f, id + 1)
+        };
+
+        let last_appended_seq = max_seen_seq.max(acked_seq);
+        let next_seq = last_appended_seq + 1;
+
+        sync_dir(&config.dir);
 
         Ok(Self {
             config,
-            wal_path,
             ack_path,
-            file,
-            bytes_on_disk: valid_end,
+            sealed,
+            active,
+            active_file,
+            next_segment_id,
+            bytes_on_disk,
+            last_appended_seq,
             next_seq,
             acked_seq,
             dropped_records: 0,
-            recovered_corrupt_tail_bytes: corrupt_tail_bytes,
+            recovered_corrupt_tail_bytes,
         })
     }
 
@@ -125,45 +214,124 @@ impl DiskWal {
         }
 
         let record_bytes = (HEADER_LEN + payload.len() + TRAILER_LEN) as u64;
+        if self.config.max_bytes > 0 && record_bytes > self.config.max_bytes {
+            return Err(WalError::RecordTooLarge(
+                record_bytes as usize,
+                self.config.max_bytes as usize,
+            ));
+        }
+
+        let seg_limit = self.effective_max_segment_bytes(record_bytes);
+        if self.active.size_bytes > 0 && self.active.size_bytes + record_bytes > seg_limit {
+            self.roll_active_segment()?;
+        }
+
         if self.config.max_bytes > 0 && self.bytes_on_disk + record_bytes > self.config.max_bytes {
             self.enforce_budget(record_bytes)?;
         }
 
         let seq = self.next_seq;
         self.next_seq += 1;
+        self.last_appended_seq = seq;
 
         let encoded = encode_record(seq, payload);
-        self.file.seek(SeekFrom::End(0))?;
-        self.file.write_all(&encoded)?;
+        self.active_file.write_all(&encoded)?;
         if self.config.sync_on_append {
-            self.file.sync_data()?;
+            self.active_file.sync_data()?;
         }
+
+        if self.active.record_count == 0 {
+            self.active.min_seq = seq;
+        }
+        self.active.max_seq = seq;
+        self.active.record_count += 1;
+        self.active.size_bytes += encoded.len() as u64;
         self.bytes_on_disk += encoded.len() as u64;
         Ok(seq)
     }
 
     /// Replay all valid unacknowledged records (`seq > acked_seq`) in ascending order.
     pub fn replay_unacked(&mut self) -> Result<Vec<WalRecord>, WalError> {
-        let mut reader = File::open(&self.wal_path)?;
-        let (records, _, _) = scan_records(&mut reader)?;
-        Ok(records
-            .into_iter()
-            .filter(|r| r.seq > self.acked_seq)
-            .collect())
+        let mut out = Vec::new();
+        for seg in &self.sealed {
+            let mut reader = File::open(&seg.path)?;
+            let (records, _, _) = scan_records(&mut reader)?;
+            for r in records {
+                if r.seq > self.acked_seq {
+                    out.push(r);
+                }
+            }
+        }
+
+        if self.active.size_bytes > 0 {
+            let mut reader = File::open(&self.active.path)?;
+            let (records, _, _) = scan_records(&mut reader)?;
+            for r in records {
+                if r.seq > self.acked_seq {
+                    out.push(r);
+                }
+            }
+        }
+
+        Ok(out)
     }
 
-    /// Persist acknowledgement through `seq` and compact acknowledged records from disk.
-    /// Returns the number of records removed during compaction.
+    /// Persist acknowledgement through `seq` (clamped to `<= last_appended_seq`)
+    /// and unlink only fully-acknowledged segments in O(1) per segment.
+    /// Returns the number of records removed via segment deletion.
     pub fn ack_through(&mut self, seq: u64) -> Result<usize, WalError> {
-        if seq > self.acked_seq {
-            self.acked_seq = seq;
+        let clamped = seq.min(self.last_appended_seq);
+        if clamped > self.acked_seq {
+            self.acked_seq = clamped;
             write_ack_cursor(&self.config.dir, &self.ack_path, self.acked_seq)?;
         }
-        self.compact_internal(self.acked_seq, false)
+
+        let mut removed_records = 0u64;
+        let mut removed_any_file = false;
+
+        while let Some(front) = self.sealed.front() {
+            if front.max_seq <= self.acked_seq {
+                let seg = self.sealed.pop_front().unwrap();
+                if seg.path.exists() {
+                    fs::remove_file(&seg.path)?;
+                    removed_any_file = true;
+                }
+                self.bytes_on_disk = self.bytes_on_disk.saturating_sub(seg.size_bytes);
+                removed_records += seg.record_count;
+            } else {
+                break;
+            }
+        }
+
+        if self.active.record_count > 0 && self.active.max_seq <= self.acked_seq {
+            let old_size = self.active.size_bytes;
+            let old_count = self.active.record_count;
+            self.active_file.set_len(0)?;
+            self.active_file.seek(SeekFrom::Start(0))?;
+            if self.config.sync_on_append {
+                self.active_file.sync_data()?;
+            }
+            self.bytes_on_disk = self.bytes_on_disk.saturating_sub(old_size);
+            self.active.min_seq = 0;
+            self.active.max_seq = 0;
+            self.active.record_count = 0;
+            self.active.size_bytes = 0;
+            removed_records += old_count;
+        }
+
+        if removed_any_file {
+            sync_dir(&self.config.dir);
+        }
+
+        Ok(removed_records as usize)
     }
 
     pub fn acked_seq(&self) -> u64 {
         self.acked_seq
+    }
+
+    pub fn last_appended_seq(&self) -> u64 {
+        self.last_appended_seq
     }
 
     pub fn next_seq(&self) -> u64 {
@@ -172,6 +340,10 @@ impl DiskWal {
 
     pub fn bytes_on_disk(&self) -> u64 {
         self.bytes_on_disk
+    }
+
+    pub fn segment_count(&self) -> usize {
+        self.sealed.len() + if self.active.size_bytes > 0 { 1 } else { 0 }
     }
 
     pub fn dropped_records(&self) -> u64 {
@@ -183,105 +355,106 @@ impl DiskWal {
     }
 
     pub fn wal_file_path(&self) -> &Path {
-        &self.wal_path
+        &self.active.path
     }
 
-    fn enforce_budget(&mut self, incoming_bytes: u64) -> Result<(), WalError> {
-        // First reclaim already-acked records without losing anything unacked.
-        self.compact_internal(self.acked_seq, false)?;
-        if self.bytes_on_disk + incoming_bytes <= self.config.max_bytes {
-            return Ok(());
+    fn effective_max_segment_bytes(&self, incoming_record_bytes: u64) -> u64 {
+        let base = self.config.max_segment_bytes.max(1);
+        if self.config.max_bytes == 0 {
+            return base.max(incoming_record_bytes);
+        }
+        base.min((self.config.max_bytes / 4).max(incoming_record_bytes))
+    }
+
+    fn roll_active_segment(&mut self) -> Result<(), WalError> {
+        if self.config.sync_on_append {
+            self.active_file.sync_data()?;
         }
 
-        // Still over budget: ring-rotate by dropping oldest unacked records until incoming fits.
-        let mut reader = File::open(&self.wal_path)?;
-        let (records, _, _) = scan_records(&mut reader)?;
-        let mut keep_start = 0usize;
-        let mut projected: u64 = records
-            .iter()
-            .map(|r| (HEADER_LEN + r.payload.len() + TRAILER_LEN) as u64)
-            .sum();
+        let new_id = self.next_segment_id;
+        self.next_segment_id += 1;
+        let new_path = segment_path(&self.config.dir, new_id);
+        let new_file = open_new_segment_file(&new_path)?;
+        let new_meta = SegmentMeta {
+            id: new_id,
+            path: new_path,
+            min_seq: 0,
+            max_seq: 0,
+            record_count: 0,
+            size_bytes: 0,
+        };
 
-        while keep_start < records.len() && projected + incoming_bytes > self.config.max_bytes {
-            let sz = (HEADER_LEN + records[keep_start].payload.len() + TRAILER_LEN) as u64;
-            projected = projected.saturating_sub(sz);
-            keep_start += 1;
-        }
-
-        if keep_start > 0 {
-            let drop_through_seq = records[keep_start - 1].seq;
-            let dropped = self.compact_internal(drop_through_seq, true)?;
-            warn!(
-                dropped,
-                drop_through_seq,
-                max_bytes = self.config.max_bytes,
-                "WAL ring rotation evicted oldest records to honor disk budget"
-            );
-            if drop_through_seq > self.acked_seq {
-                self.acked_seq = drop_through_seq;
-                write_ack_cursor(&self.config.dir, &self.ack_path, self.acked_seq)?;
-            }
+        let old_meta = std::mem::replace(&mut self.active, new_meta);
+        let _old_file = std::mem::replace(&mut self.active_file, new_file);
+        if old_meta.record_count > 0 {
+            self.sealed.push_back(old_meta);
         }
         Ok(())
     }
 
-    fn compact_internal(
-        &mut self,
-        drop_through_seq: u64,
-        count_as_dropped: bool,
-    ) -> Result<usize, WalError> {
-        let mut reader = File::open(&self.wal_path)?;
-        let (records, _, _) = scan_records(&mut reader)?;
-        let total = records.len();
-        let kept: Vec<WalRecord> = records
-            .into_iter()
-            .filter(|r| r.seq > drop_through_seq)
-            .collect();
-        let removed = total - kept.len();
-        if count_as_dropped {
-            self.dropped_records += removed as u64;
-        }
-
-        let tmp_path = self.config.dir.join(WAL_TMP_FILE_NAME);
-        let mut new_bytes = 0u64;
+    fn enforce_budget(&mut self, incoming_bytes: u64) -> Result<(), WalError> {
+        let mut removed_any = false;
+        while self.config.max_bytes > 0 && self.bytes_on_disk + incoming_bytes > self.config.max_bytes
         {
-            let mut tmp = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&tmp_path)?;
-            for rec in &kept {
-                let encoded = encode_record(rec.seq, &rec.payload);
-                tmp.write_all(&encoded)?;
-                new_bytes += encoded.len() as u64;
+            if let Some(oldest) = self.sealed.pop_front() {
+                if oldest.path.exists() {
+                    fs::remove_file(&oldest.path)?;
+                    removed_any = true;
+                }
+                self.bytes_on_disk = self.bytes_on_disk.saturating_sub(oldest.size_bytes);
+                if oldest.max_seq > self.acked_seq {
+                    self.dropped_records += oldest.record_count;
+                }
+                continue;
             }
-            tmp.sync_all()?;
+
+            // No sealed segments left; if active holds records, roll and evict it cleanly.
+            if self.active.record_count > 0 {
+                self.roll_active_segment()?;
+                continue;
+            }
+            break;
         }
 
-        // Replace WAL atomically on Unix; remove-then-rename fallback handles Windows file semantics.
-        #[cfg(windows)]
-        {
-            let _ = std::mem::replace(
-                &mut self.file,
-                OpenOptions::new().read(true).open(&tmp_path)?,
-            );
-            if self.wal_path.exists() {
-                fs::remove_file(&self.wal_path)?;
-            }
+        if removed_any && self.config.sync_on_append {
+            sync_dir(&self.config.dir);
         }
-        fs::rename(&tmp_path, &self.wal_path)?;
-
-        let mut reopened = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&self.wal_path)?;
-        reopened.seek(SeekFrom::End(0))?;
-        self.file = reopened;
-        self.bytes_on_disk = new_bytes;
-        Ok(removed)
+        Ok(())
     }
+}
+
+fn segment_path(dir: &Path, id: u64) -> PathBuf {
+    dir.join(format!("{SEG_PREFIX}{id:010}{SEG_SUFFIX}"))
+}
+
+fn parse_segment_id(file_name: &str) -> Option<u64> {
+    let rest = file_name.strip_prefix(SEG_PREFIX)?;
+    let num = rest.strip_suffix(SEG_SUFFIX)?;
+    num.parse::<u64>().ok()
+}
+
+fn list_segment_files(dir: &Path) -> Result<Vec<(u64, PathBuf)>, WalError> {
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(s) = name.to_str() {
+            if let Some(id) = parse_segment_id(s) {
+                out.push((id, entry.path()));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn open_new_segment_file(path: &Path) -> Result<File, WalError> {
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(WalError::Io)
 }
 
 fn encode_record(seq: u64, payload: &[u8]) -> Vec<u8> {
@@ -380,18 +553,31 @@ fn write_ack_cursor(dir: &Path, ack_path: &Path, seq: u64) -> Result<(), WalErro
         fs::remove_file(ack_path)?;
     }
     fs::rename(&tmp_path, ack_path)?;
+    sync_dir(dir);
     Ok(())
 }
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) {
+    if let Ok(d) = File::open(dir) {
+        let _ = d.sync_all();
+    }
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{Duration, Instant};
     use tempfile::tempdir;
 
     #[test]
-    fn wal_persists_replays_and_compacts_across_restarts() {
+    fn wal_persists_replays_and_reclaims_sealed_segments_across_restarts() {
         let dir = tempdir().unwrap();
-        let cfg = WalConfig::new(dir.path());
+        let mut cfg = WalConfig::new(dir.path());
+        cfg.max_segment_bytes = 60; // ~2 small records per segment
 
         let (s1, s2, s3) = {
             let mut wal = DiskWal::open(cfg.clone()).unwrap();
@@ -409,7 +595,7 @@ mod tests {
         assert_eq!(replayed[0].payload, b"frame-one");
         assert_eq!(replayed[2].payload, b"frame-three");
 
-        // Ack through seq 2 and verify compaction drops records 1..=2.
+        // Ack through seq 2 and verify sealed segment containing 1..=2 is deleted.
         let size_before = wal.bytes_on_disk();
         let removed = wal.ack_through(s2).unwrap();
         assert_eq!(removed, 2);
@@ -425,6 +611,34 @@ mod tests {
 
         let s4 = wal_after.append(b"frame-four").unwrap();
         assert_eq!(s4, 4);
+    }
+
+    #[test]
+    fn wal_ack_through_clamps_to_last_appended_seq() {
+        let dir = tempdir().unwrap();
+        let cfg = WalConfig::new(dir.path());
+        let mut wal = DiskWal::open(cfg.clone()).unwrap();
+
+        wal.append(b"rec-1").unwrap();
+        wal.append(b"rec-2").unwrap();
+        wal.append(b"rec-3").unwrap();
+        assert_eq!(wal.last_appended_seq(), 3);
+        assert_eq!(wal.next_seq(), 4);
+
+        // Attempting to ack a future seq beyond last_appended_seq must clamp to 3.
+        let removed = wal.ack_through(9999).unwrap();
+        assert_eq!(removed, 3);
+        assert_eq!(wal.acked_seq(), 3);
+        assert_eq!(wal.next_seq(), 4);
+
+        let s4 = wal.append(b"rec-4").unwrap();
+        assert_eq!(s4, 4);
+
+        // Verify persisted ack cursor also stayed clamped across restart.
+        drop(wal);
+        let reopened = DiskWal::open(cfg).unwrap();
+        assert_eq!(reopened.acked_seq(), 3);
+        assert_eq!(reopened.next_seq(), 5);
     }
 
     #[test]
@@ -467,7 +681,7 @@ mod tests {
     fn wal_ring_rotation_enforces_disk_budget() {
         let dir = tempdir().unwrap();
         let mut cfg = WalConfig::new(dir.path());
-        cfg.max_bytes = 220; // fits ~3-4 small records
+        cfg.max_bytes = 220; // fits ~3-4 small records across segments
         cfg.sync_on_append = false;
 
         let mut wal = DiskWal::open(cfg.clone()).unwrap();
@@ -485,6 +699,46 @@ mod tests {
 
         let replayed = wal.replay_unacked().unwrap();
         assert!(!replayed.is_empty());
-        assert_eq!(replayed.last().unwrap().payload, b"telemetry-payload-0009-data");
+        assert_eq!(
+            replayed.last().unwrap().payload,
+            b"telemetry-payload-0009-data"
+        );
+    }
+
+    #[test]
+    fn wal_3000_appends_under_256kib_budget_is_fast() {
+        let dir = tempdir().unwrap();
+        let mut cfg = WalConfig::new(dir.path());
+        cfg.max_bytes = 256 * 1024;
+        cfg.max_segment_bytes = 32 * 1024;
+        cfg.sync_on_append = false;
+
+        let payload = vec![b'x'; 300];
+        let mut wal = DiskWal::open(cfg.clone()).unwrap();
+
+        let start = Instant::now();
+        for _ in 0..3_000 {
+            wal.append(&payload).unwrap();
+        }
+        let elapsed = start.elapsed();
+
+        eprintln!(
+            "WAL 3000x300B appends under 256 KiB budget: elapsed={elapsed:?}, bytes_on_disk={}, dropped_records={}, segments={}",
+            wal.bytes_on_disk(),
+            wal.dropped_records(),
+            wal.segment_count()
+        );
+
+        assert!(
+            wal.bytes_on_disk() <= cfg.max_bytes,
+            "WAL bytes {} exceeded budget {}",
+            wal.bytes_on_disk(),
+            cfg.max_bytes
+        );
+        assert!(wal.dropped_records() > 0);
+        assert!(
+            elapsed < Duration::from_millis(2_000),
+            "expected 3000 appends under 256 KiB budget in < 2000ms, got {elapsed:?}"
+        );
     }
 }

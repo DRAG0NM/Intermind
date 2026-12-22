@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+DEFAULT_MAX_REQUEST_BODY_BYTES = 1_048_576  # 1 MiB
+
 
 @dataclass(frozen=True, slots=True)
 class HarnessSettings:
@@ -17,11 +19,15 @@ class HarnessSettings:
     offline_vcr_demo: bool
     llm_budget_usd: float
     hnsw_max_scan_tuples: int = 20000
-    chatops_webhook_secret: str = "intermind-dev-chatops-secret"
+    chatops_webhook_secret: str = ""
+    auth_secret: str = ""
+    hitl_approval_secret: str = ""
+    eval_signing_secret: str = ""
+    max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
 
 
 def load_settings() -> HarnessSettings:
-    """Load harness settings from environment variables with safe local defaults."""
+    """Load harness settings from environment variables with fail-closed secret defaults."""
     return HarnessSettings(
         database_url=os.getenv(
             "INTERMIND_HARNESS_DATABASE_URL",
@@ -37,8 +43,12 @@ def load_settings() -> HarnessSettings:
         in {"1", "true", "yes"},
         llm_budget_usd=float(os.getenv("INTERMIND_LLM_BUDGET_USD", "2.0")),
         hnsw_max_scan_tuples=int(os.getenv("INTERMIND_HNSW_MAX_SCAN_TUPLES", "20000")),
-        chatops_webhook_secret=os.getenv(
-            "INTERMIND_CHATOPS_WEBHOOK_SECRET",
-            "intermind-dev-chatops-secret",
+        # Fail-closed: empty by default; webhook verification rejects requests when unset.
+        chatops_webhook_secret=os.getenv("INTERMIND_CHATOPS_WEBHOOK_SECRET", "").strip(),
+        auth_secret=os.getenv("INTERMIND_AUTH_SECRET", "").strip(),
+        hitl_approval_secret=os.getenv("INTERMIND_HITL_APPROVAL_SECRET", "").strip(),
+        eval_signing_secret=os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip(),
+        max_request_body_bytes=int(
+            os.getenv("INTERMIND_MAX_REQUEST_BODY_BYTES", str(DEFAULT_MAX_REQUEST_BODY_BYTES))
         ),
     )

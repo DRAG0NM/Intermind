@@ -2,19 +2,18 @@ package kernel
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
+	"time"
 
-	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
+	"github.com/gin-gonic/gin"
 )
 
 const (
-	HeaderWorkspaceID = "X-Workspace-ID"
-	HeaderActorID     = "X-Actor-ID"
-	HeaderActorRoles  = "X-Actor-Roles"
-	HeaderBiscuit     = "X-Biscuit-Token"
-	HeaderTraceID     = "X-Trace-ID"
+	HeaderAuthorization = "Authorization"
+	HeaderTraceID       = "X-Trace-ID"
 
 	ginActorContextKey = "intermind.actor_context"
 )
@@ -42,45 +41,59 @@ func ActorFromGin(c *gin.Context) (contracts.ActorContext, bool) {
 	return actor, ok
 }
 
-// WorkspaceActorMiddleware is a pure HTTP transport adapter that extracts
-// tenant workspace and actor metadata into the request context.
-func WorkspaceActorMiddleware(requireWorkspace bool) gin.HandlerFunc {
+// WorkspaceActorMiddleware authenticates requests exclusively via an HMAC-SHA256
+// signed Authorization: Bearer <token> header. Raw identity headers
+// (X-Workspace-ID, X-Actor-ID, X-Actor-Roles, X-Biscuit-Token) are never trusted.
+func WorkspaceActorMiddleware(secret []byte, requireWorkspace bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		ws := contracts.WorkspaceID(strings.TrimSpace(c.GetHeader(HeaderWorkspaceID)))
-		if ws != "" {
-			if err := ws.Validate(); err != nil {
-				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
-					"error_code": "INVALID_WORKSPACE_ID",
-					"message":    err.Error(),
-				})
-				return
+		token, err := extractBearerToken(c.GetHeader(HeaderAuthorization))
+		if err != nil {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error_code": "UNAUTHORIZED",
+				"message":    err.Error(),
+			})
+			return
+		}
+		claims, err := VerifySignedToken(secret, token, time.Now().UTC())
+		if err != nil {
+			code := "INVALID_TOKEN"
+			if errors.Is(err, ErrExpiredAuthToken) {
+				code = "TOKEN_EXPIRED"
 			}
-		} else if requireWorkspace {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error_code": code,
+				"message":    err.Error(),
+			})
+			return
+		}
+		if requireWorkspace && claims.WorkspaceID == "" {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
 				"error_code": "WORKSPACE_ID_REQUIRED",
-				"message":    "missing X-Workspace-ID header",
+				"message":    "bearer token missing workspace_id",
 			})
 			return
 		}
 
-		var roles []string
-		if rawRoles := strings.TrimSpace(c.GetHeader(HeaderActorRoles)); rawRoles != "" {
-			for _, role := range strings.Split(rawRoles, ",") {
-				if trimmed := strings.TrimSpace(role); trimmed != "" {
-					roles = append(roles, trimmed)
-				}
-			}
-		}
-
 		actor := contracts.ActorContext{
-			ActorID:     strings.TrimSpace(c.GetHeader(HeaderActorID)),
-			WorkspaceID: ws,
-			Roles:       roles,
+			ActorID:     claims.ActorID,
+			WorkspaceID: claims.WorkspaceID,
+			Roles:       claims.Roles,
 			TraceID:     strings.TrimSpace(c.GetHeader(HeaderTraceID)),
-			BiscuitB64:  strings.TrimSpace(c.GetHeader(HeaderBiscuit)),
 		}
 		c.Set(ginActorContextKey, actor)
 		c.Request = c.Request.WithContext(WithActor(c.Request.Context(), actor))
 		c.Next()
 	}
+}
+
+func extractBearerToken(header string) (string, error) {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return "", ErrMissingAuthToken
+	}
+	parts := strings.SplitN(header, " ", 2)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") || strings.TrimSpace(parts[1]) == "" {
+		return "", ErrInvalidAuthToken
+	}
+	return strings.TrimSpace(parts[1]), nil
 }

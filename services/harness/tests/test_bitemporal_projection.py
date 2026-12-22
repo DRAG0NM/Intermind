@@ -15,6 +15,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
+from app.api.auth import mint_auth_token
 from app.api.events_worker import HarnessEventsWorker
 from app.api.main import create_app
 from app.incident.public import IncidentService, TelemetryAlertConsumer
@@ -506,8 +507,8 @@ async def test_cloudevent_alert_storm_singleflight_correlation() -> None:
 
     incident_ids = {r["incidentId"] for r in results}
     assert len(incident_ids) == 1
-    assert len(incidents.list_incidents()) == 1
-    inc = incidents.list_incidents()[0]
+    assert len(incidents.list_incidents(workspace_id=WS_A)) == 1
+    inc = incidents.list_incidents(workspace_id=WS_A)[0]
     assert inc.severity == "p1"
     assert inc.primary_urn == CHECKOUT_URN
 
@@ -553,13 +554,21 @@ async def test_rest_timeline_rollback_and_incidents_endpoints() -> None:
         _alert_cloudevent(event_id="ce_inc_01", alert_id="al_1", starts_at=T_0441)
     )
 
-    test_app = create_app(memory_store=store, incident_service=incidents)
+    test_app = create_app(
+        memory_store=store,
+        incident_service=incidents,
+        auth_secret="test-bitemporal-auth-secret",
+    )
+    op_headers = {
+        "Authorization": f"Bearer {mint_auth_token(secret='test-bitemporal-auth-secret', workspace_id=WS_A, actor_id='sre-tester', roles=('operator',))}"
+    }
     transport = httpx.ASGITransport(app=test_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         # 1. GET timeline with as_of=02:00Z -> returns 250
         r_early = await client.get(
             f"/api/v1/memory/entities/{CHECKOUT_URN}/timeline",
             params={"workspace_id": WS_A, "as_of": T_0200.isoformat()},
+            headers=op_headers,
         )
         assert r_early.status_code == 200
         early_body = r_early.json()
@@ -571,6 +580,7 @@ async def test_rest_timeline_rollback_and_incidents_endpoints() -> None:
         r_late = await client.get(
             f"/api/v1/memory/entities/{CHECKOUT_URN}/timeline",
             params={"workspace_id": WS_A, "as_of": T_0500.isoformat()},
+            headers=op_headers,
         )
         assert r_late.status_code == 200
         assert r_late.json()["activeFacts"][0]["fact_value"]["value"] == 100
@@ -578,6 +588,7 @@ async def test_rest_timeline_rollback_and_incidents_endpoints() -> None:
         # 3. POST rollback dry_run=true -> reports affected ID without invalidating
         r_dry = await client.post(
             "/api/v1/memory/rollback",
+            headers=op_headers,
             json={
                 "workspaceId": WS_A,
                 "sinceRecordedAt": T_0441.isoformat(),
@@ -595,12 +606,14 @@ async def test_rest_timeline_rollback_and_incidents_endpoints() -> None:
         r_still_active = await client.get(
             f"/api/v1/memory/entities/{CHECKOUT_URN}/timeline",
             params={"workspace_id": WS_A},
+            headers=op_headers,
         )
         assert len(r_still_active.json()["activeFacts"]) == 1
 
         # 4. POST rollback dry_run=false -> invalidates the poisoned fact
         r_exec = await client.post(
             "/api/v1/memory/rollback",
+            headers=op_headers,
             json={
                 "workspaceId": WS_A,
                 "sinceRecordedAt": T_0441.isoformat(),
@@ -617,6 +630,7 @@ async def test_rest_timeline_rollback_and_incidents_endpoints() -> None:
         r_after = await client.get(
             f"/api/v1/memory/entities/{CHECKOUT_URN}/timeline",
             params={"workspace_id": WS_A},
+            headers=op_headers,
         )
         after_body = r_after.json()
         assert after_body["activeFacts"] == []
@@ -626,7 +640,11 @@ async def test_rest_timeline_rollback_and_incidents_endpoints() -> None:
         assert invalidated_row["taint_level"] == "blocked"
 
         # 5. GET /api/v1/incidents
-        r_inc = await client.get("/api/v1/incidents", params={"workspace_id": WS_A})
+        r_inc = await client.get(
+            "/api/v1/incidents",
+            params={"workspace_id": WS_A},
+            headers=op_headers,
+        )
         assert r_inc.status_code == 200
         inc_body = r_inc.json()
         assert inc_body["total"] == 1

@@ -1,7 +1,17 @@
-"""CQRS one-way projector from ``cp.topology`` CloudEvents into ``harness.bi_temporal_facts``."""
+"""CQRS one-way projector from ``cp.topology`` CloudEvents into ``harness.bi_temporal_facts``.
+
+v1.1 hardening (H-10, M-06):
+- Validates subject workspace segment matches ``event.workspaceid`` when present.
+- Derives ``taint_level`` and ``memtx_zone`` from trusted source allowlist (never
+  blindly marking arbitrary event sources CLEAN/VERIFIED).
+- Deduplicates events idempotently by ``(workspace_id, event.id)``.
+- Validates ALL candidate facts through ``MemTXGate`` before committing atomically
+  in a single batch via ``store.project_batch(...)`` when supported.
+"""
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from typing import Any
 from uuid import UUID
 
@@ -16,18 +26,30 @@ from app.shared.cloudevents import (
 from app.shared.db import _validate_workspace_id
 from app.shared.types import MemTXZone, TaintLevel
 
+DEFAULT_TRUSTED_TOPOLOGY_SOURCES: frozenset[str] = frozenset(
+    {"urn:intermind:control-plane:topology"}
+)
+DEFAULT_DEDUP_CACHE_SIZE = 10_000
+
 
 class TopologyEntityProjector:
-    """Projects validated ``topology.entity.upserted.v1`` events into L3 memory."""
+    """Projects validated ``topology.entity.upserted.v1`` events atomically into L3 memory."""
 
     def __init__(
         self,
         store: BiTemporalStorePort,
         *,
         memtx_gate: MemTXGate | None = None,
+        trusted_sources: frozenset[str] | None = None,
+        max_dedup_cache: int = DEFAULT_DEDUP_CACHE_SIZE,
     ) -> None:
         self._store = store
         self._memtx_gate = memtx_gate or MemTXGate()
+        self._trusted_sources = (
+            trusted_sources if trusted_sources is not None else DEFAULT_TRUSTED_TOPOLOGY_SOURCES
+        )
+        self._max_dedup_cache = max_dedup_cache
+        self._processed_events: OrderedDict[tuple[str, str], list[BiTemporalFactDTO]] = OrderedDict()
 
     async def handle_raw_event(
         self,
@@ -41,14 +63,36 @@ class TopologyEntityProjector:
         self,
         event: TopologyEntityUpsertedEvent,
     ) -> list[BiTemporalFactDTO]:
-        """Project a validated TopologyEntityUpsertedEvent into bi-temporal facts."""
+        """Project a validated TopologyEntityUpsertedEvent atomically with event-id dedup."""
         canonical_ws = _validate_workspace_id(event.workspaceid)
         ws_uuid = UUID(canonical_ws)
-        data = event.data
 
+        # Bind subject workspace segment to event.workspaceid when subject is supplied (H-10).
+        if event.subject:
+            parts = event.subject.split(".")
+            if len(parts) == 5 and parts[0] == "intermind" and parts[1] == "v1":
+                subj_ws = _validate_workspace_id(parts[2])
+                if subj_ws != canonical_ws:
+                    raise ValueError(
+                        f"Subject workspace '{subj_ws}' does not match event.workspaceid '{canonical_ws}'"
+                    )
+
+        # Idempotent event-id deduplication (M-06).
+        dedup_key = (canonical_ws, event.id)
+        cached = self._processed_events.get(dedup_key)
+        if cached is not None:
+            return list(cached)
+
+        data = event.data
         evidence_refs = [event.id, f"cloudevent:{event.source}:{event.type}"]
         if event.subject:
             evidence_refs.append(event.subject)
+
+        # Derive taint from provenance source allowlist (never blindly trusting caller DTOs).
+        is_trusted_source = event.source.strip() in self._trusted_sources
+        derived_zone = MemTXZone.VERIFIED if is_trusted_source else MemTXZone.QUARANTINED
+        derived_taint = TaintLevel.CLEAN if is_trusted_source else TaintLevel.TAINTED
+        derived_confidence = 1.0 if is_trusted_source else 0.5
 
         candidates: list[tuple[str, dict[str, Any], str]] = []
         if data.properties:
@@ -84,9 +128,9 @@ class TopologyEntityProjector:
             )
             candidates.append(("entity.relations", rel_value, rel_summary))
 
-        # Validate all candidate facts through MemTXGate BEFORE persisting any,
+        # Validate ALL candidate facts through MemTXGate BEFORE persisting any,
         # so a single poisoned property blocks the entire CloudEvent atomically.
-        approved: list[tuple[BiTemporalFactDTO, MemTXZone, TaintLevel]] = []
+        approved_dtos: list[BiTemporalFactDTO] = []
         for fact_key, fact_value, summary_text in candidates:
             provenance_hash = compute_provenance_hash(event, fact_key, fact_value)
             candidate_dto = BiTemporalFactDTO(
@@ -97,39 +141,58 @@ class TopologyEntityProjector:
                 summary_text=summary_text,
                 valid_from=data.observed_at,
                 recorded_at=event.time,
-                memtx_zone=MemTXZone.VERIFIED,
-                taint_level=TaintLevel.CLEAN,
+                memtx_zone=derived_zone,
+                taint_level=derived_taint,
                 source_type="cp_topology_event",
                 author_actor=event.source,
                 provenance_hash=provenance_hash,
                 evidence_refs=evidence_refs,
-                confidence=1.0,
+                confidence=derived_confidence,
             )
             verdict = self._memtx_gate.evaluate(candidate_dto)
             if verdict.decision == MemTXDecision.BLOCK:
                 raise ValueError(f"{verdict.error_code}: {verdict.reason}")
 
             effective = verdict.sanitized_fact or candidate_dto
-            approved.append((effective, verdict.target_zone, verdict.taint_level))
+            approved_dtos.append(
+                effective.model_copy(
+                    update={
+                        "memtx_zone": verdict.target_zone,
+                        "taint_level": verdict.taint_level,
+                    }
+                )
+            )
 
-        projected: list[BiTemporalFactDTO] = []
-        for effective, target_zone, taint_level in approved:
-            stored = await self._store.project_topology_entity_upserted(
-                workspace_id=canonical_ws,
-                entity_urn=effective.entity_urn,
-                fact_key=effective.fact_key,
-                fact_value=effective.fact_value,
-                summary_text=effective.summary_text,
-                valid_from=effective.valid_from,
-                provenance_hash=effective.provenance_hash,
-                evidence_refs=effective.evidence_refs,
-                source_type=effective.source_type,
-                author_actor=effective.author_actor,
-                memtx_zone=target_zone,
-                taint_level=taint_level,
-                confidence=effective.confidence,
+        # Atomic batch commit when store supports project_batch (PostgreSQL + InMemory).
+        batch_fn = getattr(self._store, "project_batch", None)
+        if callable(batch_fn):
+            projected = await batch_fn(
+                canonical_ws,
+                approved_dtos,
                 recorded_at=event.time,
             )
-            projected.append(stored)
+        else:
+            projected = []
+            for dto in approved_dtos:
+                stored = await self._store.project_topology_entity_upserted(
+                    workspace_id=canonical_ws,
+                    entity_urn=dto.entity_urn,
+                    fact_key=dto.fact_key,
+                    fact_value=dto.fact_value,
+                    summary_text=dto.summary_text,
+                    valid_from=dto.valid_from,
+                    provenance_hash=dto.provenance_hash,
+                    evidence_refs=dto.evidence_refs,
+                    source_type=dto.source_type,
+                    author_actor=dto.author_actor,
+                    memtx_zone=dto.memtx_zone,
+                    taint_level=dto.taint_level,
+                    confidence=dto.confidence,
+                    recorded_at=event.time,
+                )
+                projected.append(stored)
 
+        while len(self._processed_events) >= self._max_dedup_cache:
+            self._processed_events.popitem(last=False)
+        self._processed_events[dedup_key] = list(projected)
         return projected

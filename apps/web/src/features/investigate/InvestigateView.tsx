@@ -21,6 +21,7 @@ export interface InvestigateViewProps {
   toolTrace: ToolTraceStep[];
   eventCount: number;
   interrupt: TnrInterruptPayload;
+  dataMode?: ApiSource;
   onDataSourceChange?: (source: ApiSource) => void;
 }
 
@@ -63,6 +64,7 @@ export function InvestigateView({
   toolTrace,
   eventCount,
   interrupt,
+  dataMode = 'demo',
   onDataSourceChange,
 }: InvestigateViewProps) {
   const { t } = useTranslation();
@@ -231,6 +233,7 @@ export function InvestigateView({
           toolTrace={toolTrace}
           eventCount={eventCount}
           interrupt={interrupt}
+          dataMode={dataMode}
           onSelectEvidence={handleSelectEvidence}
           onDataSourceChange={onDataSourceChange}
         />

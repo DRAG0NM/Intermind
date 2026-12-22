@@ -1,16 +1,26 @@
-"""FastAPI entrypoint exposing health checks, AG-UI SSE streams, and CQRS query APIs.
+"""FastAPI entrypoint exposing health checks, AG-UI SSE streams, and CQRS query APIs (v1.1 hardened).
 
-Protocol alignment:
-- Uses real ``ag_ui.core`` events and ``ag_ui.encoder.EventEncoder`` (camelCase JSON).
-- Emits SSE ``id: <seq>`` frames and honors ``Last-Event-ID`` for seamless resume.
-- Emits Offline VCR demo fixtures matching ``v2/contracts/ag-ui/intermind_events.schema.json``.
-- Exposes bi-temporal memory timeline, OWASP ASI06 temporal rollback, and incident queries.
+Security & performance invariants:
+- HMAC-SHA256 bearer-token authentication on all API routes except ``/healthz`` (H-01).
+- Workspace and actor identity derived strictly from the verified principal (H-01).
+- 1 MiB ASGI request body limit middleware and Pydantic ``max_length`` bounds (H-18).
+- ChatOps webhook fails closed when secret is empty and binds HMAC to
+  ``provider + route + timestamp + nonce + sha256(body)`` with replay nonce cache (H-02).
+- TNR write executions enforce single-use server-side HITL approval tokens (H-03) and
+  return HTTP 409 on idempotency fingerprint conflicts (H-04).
+- ``/api/v1/evals/harness-card`` and ``/api/v1/evals/retriever-ab`` are lazily cached
+  in memory with ``ETag`` / ``If-None-Match`` support (H-15).
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
+import json
+import secrets
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
+from typing import Any
 from uuid import UUID
 
 from ag_ui.core import (
@@ -25,33 +35,49 @@ from ag_ui.core import (
     ToolCallStartEvent,
 )
 from ag_ui.encoder import EventEncoder
-from fastapi import FastAPI, HTTPException, Query, Request
-from fastapi.responses import StreamingResponse
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.api.auth import (
+    OPERATOR_ROLES,
+    READER_ROLES,
+    BodySizeLimitMiddleware,
+    authenticate_request,
+    enforce_workspace_match,
+)
 from app.chatops.public import (
     ChatOpsAdapterRegistry,
     ChatOpsCallbackDTO,
     ChatOpsCardDTO,
     ChatOpsProvider,
+    ReplayNonceCache,
     verify_callback_hmac,
 )
 from app.incident.public import IncidentService, PrefetchSnapshotDTO
 from app.investigation.citation_verifier import CitationVerifier
 from app.investigation.tnr_saga import (
+    HITLApprovalRegistry,
+    HITLApprovalRequiredError,
+    IdempotencyConflictError,
     InvariantCheck,
     TNRContract,
     TNRSagaResult,
     TNRSagaRunner,
     TNRState,
+    compute_args_hash,
 )
 from app.memory.public import (
     BiTemporalFactDTO,
     BiTemporalStorePort,
     InMemoryBiTemporalStore,
+    SleepConsolidationWorker,
+    SleepEpisodeInput,
+    build_demo_sleep_episodes,
 )
 from app.shared.config import load_settings
 from app.shared.types import CausalEdge, ErrorCode, EvidenceRef
+from evals.retriever_ab import run_retriever_ab_benchmark
 from evals.run_suite import run_eval_suite
 
 _DEMO_WORKSPACE_ID = UUID("01944000-0000-7000-8000-000000000001")
@@ -60,29 +86,90 @@ _DEMO_WORKSPACE_ID = UUID("01944000-0000-7000-8000-000000000001")
 class TemporalRollbackRequest(BaseModel):
     """Request body for POST /api/v1/memory/rollback (OWASP ASI06)."""
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    workspace_id: str | None = Field(default=None, alias="workspaceId")
+    workspace_id: str | None = Field(default=None, alias="workspaceId", max_length=64)
     since_recorded_at: datetime = Field(alias="sinceRecordedAt")
-    provenance_hashes: list[str] = Field(alias="provenanceHashes", min_length=1)
+    provenance_hashes: list[str] = Field(
+        alias="provenanceHashes",
+        min_length=1,
+        max_length=256,
+    )
     dry_run: bool = Field(default=True, alias="dryRun")
+
+
+class TNRApprovalRequest(BaseModel):
+    """Request body for POST /api/v1/investigations/{incident_id}/tnr/approvals."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    txn_id: str = Field(alias="txnId", min_length=1, max_length=128)
+    capability: str = Field(default="k8s.rollout_rollback", min_length=1, max_length=128)
+    target_version: str = Field(default="checkout-api:rev41", alias="targetVersion", min_length=1, max_length=256)
+    args: dict[str, Any] = Field(default_factory=dict)
+    ttl_seconds: int = Field(default=300, alias="ttlSeconds", ge=10, le=3600)
 
 
 class TNRExecuteRequest(BaseModel):
     """Request body for POST /api/v1/investigations/{incident_id}/tnr."""
 
-    model_config = ConfigDict(populate_by_name=True)
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
     dry_run: bool = Field(default=True, alias="dryRun")
-    capability: str = Field(default="k8s.rollout_rollback")
-    target_version: str = Field(default="checkout-api:rev41", alias="targetVersion")
-    idempotency_key: str | None = Field(default=None, alias="idempotencyKey")
+    txn_id: str | None = Field(default=None, alias="txnId", max_length=128)
+    capability: str = Field(default="k8s.rollout_rollback", min_length=1, max_length=128)
+    target_version: str = Field(
+        default="checkout-api:rev41",
+        alias="targetVersion",
+        min_length=1,
+        max_length=256,
+    )
+    idempotency_key: str | None = Field(default=None, alias="idempotencyKey", max_length=128)
+    approval_token: str | None = Field(default=None, alias="approvalToken", max_length=2048)
+    args: dict[str, Any] = Field(default_factory=dict)
+    allow_reconcile_retry: bool = Field(default=False, alias="allowReconcileRetry")
     simulate_degradation: bool = Field(default=False, alias="simulateDegradation")
     simulate_rollback_failure: bool = Field(default=False, alias="simulateRollbackFailure")
 
 
+class SleepConsolidationRequest(BaseModel):
+    """Request body for POST /api/v1/memory/sleep/run."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    workspace_id: str | None = Field(default=None, alias="workspaceId", max_length=64)
+    min_recurrence: int = Field(default=1, alias="minRecurrence", ge=1, le=100)
+    dry_run: bool = Field(default=False, alias="dryRun")
+    episodes: list[SleepEpisodeInput] | None = Field(default=None, max_length=64)
+
+
 def _serialize_fact(fact: BiTemporalFactDTO) -> dict[str, object]:
     return fact.model_dump(mode="json")
+
+
+def _serialize_tnr_result(result: TNRSagaResult) -> dict[str, object]:
+    """Emit canonical camelCase TNR fields plus snake_case compatibility fields."""
+    raw = result.model_dump(mode="json")
+    invariants_json = [inv.model_dump(mode="json") for inv in result.invariant_results]
+    invariants_verified = bool(result.invariant_results) and all(
+        inv.passed for inv in result.invariant_results
+    )
+    rollback_ready = bool(result.snapshot_id) or result.state == TNRState.DRY_RUN_OK
+    return {
+        **raw,
+        "dryRun": result.dry_run_only,
+        "capability": result.capability,
+        "targetVersion": result.target_version,
+        "txnId": result.txn_id,
+        "workspaceId": result.workspace_id,
+        "state": result.state.value,
+        "invariantsVerified": invariants_verified,
+        "rollbackReady": rollback_ready,
+        "rollbackTriggered": result.rollback_triggered,
+        "invariants": invariants_json,
+        "approvedBy": result.approved_by,
+        "simulated": result.simulated,
+    }
 
 
 def _parse_last_event_id(raw_value: str | None) -> int:
@@ -93,6 +180,10 @@ def _parse_last_event_id(raw_value: str | None) -> int:
         return parsed if parsed >= 0 else 0
     except ValueError:
         return 0
+
+
+def _compute_etag(payload_bytes: bytes) -> str:
+    return f'"{hashlib.sha256(payload_bytes).hexdigest()[:24]}"'
 
 
 def _build_offline_vcr_events(
@@ -214,6 +305,7 @@ def _build_offline_vcr_events(
                     "idempotency_key": f"idem_{incident.fingerprint[:16]}",
                     "snapshot_id": prefetch.snapshot_id,
                     "observation_window_sec": 180,
+                    "simulated": True,
                 },
             ),
         ),
@@ -246,6 +338,7 @@ async def _run_default_tnr_saga(
     *,
     tnr_runner: TNRSagaRunner,
     incident_id: str,
+    workspace_id: str,
     capability: str,
     target_version: str,
     idempotency_key: str | None,
@@ -253,11 +346,16 @@ async def _run_default_tnr_saga(
     simulate_degradation: bool,
     simulate_rollback_failure: bool,
     txn_id: str | None = None,
+    approval_token: str | None = None,
+    args: dict[str, Any] | None = None,
+    allow_reconcile_retry: bool = False,
+    simulated: bool = True,
 ) -> TNRSagaResult:
     idem_key = (
         idempotency_key
         or f"idem_{incident_id}_{target_version}_{int(simulate_degradation)}_{int(simulate_rollback_failure)}"
     )
+    effective_txn_id = txn_id or f"tnr_{incident_id}_01"
     contract = TNRContract(
         capability=capability,
         risk_level="write",
@@ -292,7 +390,8 @@ async def _run_default_tnr_saga(
         return {"ok": True, "restored_snapshot": snapshot_id}
 
     return await tnr_runner.run(
-        txn_id=txn_id or f"tnr_{incident_id}_01",
+        txn_id=effective_txn_id,
+        workspace_id=workspace_id,
         contract=contract,
         idempotency_key=idem_key,
         target_version=target_version,
@@ -302,6 +401,10 @@ async def _run_default_tnr_saga(
         observe_fn=_observe,
         rollback_fn=_rollback,
         dry_run_only=dry_run,
+        args_hash=compute_args_hash(args),
+        approval_token=approval_token,
+        allow_reconcile_retry=allow_reconcile_retry,
+        simulated=simulated,
     )
 
 
@@ -312,26 +415,63 @@ def create_app(
     tnr_runner: TNRSagaRunner | None = None,
     chatops_registry: ChatOpsAdapterRegistry | None = None,
     chatops_secret: str | None = None,
+    auth_secret: str | None = None,
+    hitl_secret: str | None = None,
+    eval_signing_secret: str | None = None,
+    offline_vcr_demo: bool | None = None,
+    max_request_body_bytes: int | None = None,
 ) -> FastAPI:
-    """Create and configure the Intermind v1 Harness FastAPI application."""
+    """Create and configure the hardened Intermind v1 Harness FastAPI application."""
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
-    saga_runner: TNRSagaRunner = tnr_runner or TNRSagaRunner()
+    effective_hitl_secret = (
+        hitl_secret if hitl_secret is not None else (settings.hitl_approval_secret or secrets.token_hex(32))
+    )
+    saga_runner: TNRSagaRunner = tnr_runner or TNRSagaRunner(
+        hitl_registry=HITLApprovalRegistry(secret=effective_hitl_secret)
+    )
     registry: ChatOpsAdapterRegistry = chatops_registry or ChatOpsAdapterRegistry()
     webhook_secret: str = (
         chatops_secret if chatops_secret is not None else settings.chatops_webhook_secret
+    )
+    effective_auth_secret: str = (
+        auth_secret if auth_secret is not None else (settings.auth_secret or secrets.token_hex(32))
+    )
+    effective_eval_secret: str = (
+        eval_signing_secret
+        if eval_signing_secret is not None
+        else (settings.eval_signing_secret or secrets.token_hex(32))
+    )
+    effective_demo = (
+        offline_vcr_demo if offline_vcr_demo is not None else settings.offline_vcr_demo
+    )
+    body_limit = (
+        max_request_body_bytes
+        if max_request_body_bytes is not None
+        else settings.max_request_body_bytes
     )
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
         version="1.0.0",
     )
+    fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
+
     fastapi_app.state.memory_store = store
     fastapi_app.state.incident_service = incidents
     fastapi_app.state.tnr_runner = saga_runner
     fastapi_app.state.chatops_registry = registry
     fastapi_app.state.chatops_secret = webhook_secret
+    fastapi_app.state.chatops_nonce_cache = ReplayNonceCache()
+    fastapi_app.state.auth_secret = effective_auth_secret
+    fastapi_app.state.eval_signing_secret = effective_eval_secret
+    fastapi_app.state.offline_vcr_demo = effective_demo
+    fastapi_app.state.default_workspace_id = settings.default_workspace_id
+    # Lazy in-memory caches for expensive eval endpoints (H-15).
+    fastapi_app.state.eval_cache_lock = asyncio.Lock()
+    fastapi_app.state.harness_card_cache = None
+    fastapi_app.state.retriever_ab_cache = None
 
     @fastapi_app.get("/healthz")
     async def healthz() -> dict[str, object]:
@@ -339,18 +479,24 @@ def create_app(
             "status": "ok",
             "service": "intermind-harness",
             "version": "1.0.0",
-            "offlineVcrDemo": settings.offline_vcr_demo,
+            "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
         }
 
     @fastapi_app.get("/api/v1/memory/entities/{entity_urn:path}/timeline")
     async def get_entity_timeline(
+        request: Request,
         entity_urn: str,
         workspace_id: str | None = Query(default=None),
         as_of: datetime | None = Query(default=None),
         system_time: datetime | None = Query(default=None),
         include_invalidated: bool = Query(default=True),
     ) -> dict[str, object]:
-        ws = workspace_id or settings.default_workspace_id
+        principal = authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        ws = enforce_workspace_match(principal, workspace_id)
         try:
             timeline = await fastapi_app.state.memory_store.get_timeline(
                 workspace_id=ws,
@@ -385,8 +531,16 @@ def create_app(
         }
 
     @fastapi_app.post("/api/v1/memory/rollback")
-    async def temporal_rollback(body: TemporalRollbackRequest) -> dict[str, object]:
-        ws = body.workspace_id or settings.default_workspace_id
+    async def temporal_rollback(
+        request: Request,
+        body: TemporalRollbackRequest,
+    ) -> dict[str, object]:
+        principal = authenticate_request(
+            request,
+            allowed_roles=OPERATOR_ROLES,
+            allow_demo_readonly=False,
+        )
+        ws = enforce_workspace_match(principal, body.workspace_id)
         try:
             affected_ids = await fastapi_app.state.memory_store.execute_temporal_rollback(
                 workspace_id=ws,
@@ -402,6 +556,7 @@ def create_app(
 
         return {
             "workspaceId": ws,
+            "actorId": principal.actor_id,
             "sinceRecordedAt": body.since_recorded_at.isoformat(),
             "provenanceHashes": body.provenance_hashes,
             "dryRun": body.dry_run,
@@ -411,12 +566,19 @@ def create_app(
 
     @fastapi_app.get("/api/v1/incidents")
     async def list_incidents(
+        request: Request,
         workspace_id: str | None = Query(default=None),
         status: str | None = Query(default=None),
     ) -> dict[str, object]:
+        principal = authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        ws = enforce_workspace_match(principal, workspace_id)
         try:
             rows = fastapi_app.state.incident_service.list_incidents(
-                workspace_id=workspace_id,
+                workspace_id=ws,
                 status=status,
             )
         except ValueError as exc:
@@ -426,40 +588,208 @@ def create_app(
             ) from exc
 
         return {
+            "workspaceId": ws,
             "incidents": [inc.model_dump(mode="json") for inc in rows],
             "total": len(rows),
         }
 
     @fastapi_app.get("/api/v1/evals/harness-card")
-    async def get_harness_card() -> dict[str, object]:
-        card, cases = await run_eval_suite()
+    async def get_harness_card(request: Request) -> Response:
+        authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        cached = fastapi_app.state.harness_card_cache
+        if cached is None:
+            async with fastapi_app.state.eval_cache_lock:
+                cached = fastapi_app.state.harness_card_cache
+                if cached is None:
+                    card, cases = await run_eval_suite(
+                        signing_secret=fastapi_app.state.eval_signing_secret
+                    )
+                    payload = {
+                        "harnessCard": card.model_dump(mode="json"),
+                        "cases": [c.model_dump(mode="json") for c in cases],
+                    }
+                    raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                    etag = _compute_etag(raw_bytes)
+                    cached = (etag, raw_bytes)
+                    fastapi_app.state.harness_card_cache = cached
+
+        etag, raw_bytes = cached
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=300"})
+        return Response(
+            content=raw_bytes,
+            media_type="application/json",
+            headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+        )
+
+    @fastapi_app.get("/api/v1/evals/retriever-ab")
+    async def get_retriever_ab(request: Request) -> Response:
+        authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        cached = fastapi_app.state.retriever_ab_cache
+        if cached is None:
+            async with fastapi_app.state.eval_cache_lock:
+                cached = fastapi_app.state.retriever_ab_cache
+                if cached is None:
+                    report = await run_retriever_ab_benchmark()
+                    raw_bytes = json.dumps(
+                        report.model_dump(mode="json"),
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    etag = _compute_etag(raw_bytes)
+                    cached = (etag, raw_bytes)
+                    fastapi_app.state.retriever_ab_cache = cached
+
+        etag, raw_bytes = cached
+        if request.headers.get("if-none-match") == etag:
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=300"})
+        return Response(
+            content=raw_bytes,
+            media_type="application/json",
+            headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+        )
+
+    @fastapi_app.post("/api/v1/memory/sleep/run")
+    async def run_sleep_consolidation(
+        request: Request,
+        body: SleepConsolidationRequest | None = None,
+    ) -> dict[str, object]:
+        principal = authenticate_request(
+            request,
+            allowed_roles=OPERATOR_ROLES,
+            allow_demo_readonly=False,
+        )
+        req = body or SleepConsolidationRequest()
+        ws = enforce_workspace_match(principal, req.workspace_id)
+        ws_uuid = UUID(ws)
+
+        is_caller_supplied = req.episodes is not None
+        episodes = (
+            req.episodes
+            if is_caller_supplied
+            else build_demo_sleep_episodes(ws_uuid)
+        )
+        worker = SleepConsolidationWorker(store=fastapi_app.state.memory_store)
+        try:
+            report = await worker.consolidate(
+                workspace_id=ws,
+                episodes=episodes,
+                min_recurrence=req.min_recurrence,
+                dry_run=req.dry_run,
+                # Untrusted HTTP-supplied episodes NEVER bypass MemTX taint or promote skills.
+                untrusted_input=is_caller_supplied,
+                actor_id=principal.actor_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": ErrorCode.COMMON_INVALID_ARGUMENT.value, "message": str(exc)},
+            ) from exc
+        data = report.model_dump(mode="json")
+        data["simulated"] = not is_caller_supplied
+        return data
+
+    @fastapi_app.post("/api/v1/investigations/{incident_id}/tnr/approvals")
+    async def approve_tnr_execution(
+        request: Request,
+        incident_id: str,
+        body: TNRApprovalRequest,
+    ) -> dict[str, object]:
+        principal = authenticate_request(
+            request,
+            allowed_roles=OPERATOR_ROLES,
+            allow_demo_readonly=False,
+        )
+        args_hash = compute_args_hash(body.args)
+        registry: HITLApprovalRegistry = fastapi_app.state.tnr_runner.hitl_registry
+        registry.register_pending(
+            txn_id=body.txn_id,
+            workspace_id=principal.workspace_id,
+            capability=body.capability,
+            target_version=body.target_version,
+            args_hash=args_hash,
+            ttl_seconds=body.ttl_seconds,
+        )
+        token = registry.approve(
+            txn_id=body.txn_id,
+            workspace_id=principal.workspace_id,
+            approver_id=principal.actor_id,
+            capability=body.capability,
+            target_version=body.target_version,
+            args_hash=args_hash,
+            ttl_seconds=body.ttl_seconds,
+        )
         return {
-            "harnessCard": card.model_dump(mode="json"),
-            "cases": [c.model_dump(mode="json") for c in cases],
+            "incidentId": incident_id,
+            "txnId": body.txn_id,
+            "workspaceId": principal.workspace_id,
+            "capability": body.capability,
+            "targetVersion": body.target_version,
+            "argsHash": args_hash,
+            "approvedBy": principal.actor_id,
+            "approvalToken": token,
+            "simulated": True,
         }
 
     @fastapi_app.post("/api/v1/investigations/{incident_id}/tnr")
     async def execute_tnr_remediation(
+        request: Request,
         incident_id: str,
         body: TNRExecuteRequest,
     ) -> dict[str, object]:
-        result = await _run_default_tnr_saga(
-            tnr_runner=fastapi_app.state.tnr_runner,
-            incident_id=incident_id,
-            capability=body.capability,
-            target_version=body.target_version,
-            idempotency_key=body.idempotency_key,
-            dry_run=body.dry_run,
-            simulate_degradation=body.simulate_degradation,
-            simulate_rollback_failure=body.simulate_rollback_failure,
+        principal = authenticate_request(
+            request,
+            allowed_roles=OPERATOR_ROLES,
+            allow_demo_readonly=False,
         )
-        return result.model_dump(mode="json")
+        try:
+            result = await _run_default_tnr_saga(
+                tnr_runner=fastapi_app.state.tnr_runner,
+                incident_id=incident_id,
+                workspace_id=principal.workspace_id,
+                capability=body.capability,
+                target_version=body.target_version,
+                idempotency_key=body.idempotency_key,
+                dry_run=body.dry_run,
+                simulate_degradation=body.simulate_degradation,
+                simulate_rollback_failure=body.simulate_rollback_failure,
+                txn_id=body.txn_id,
+                approval_token=body.approval_token,
+                args=body.args,
+                allow_reconcile_retry=body.allow_reconcile_retry,
+                simulated=True,
+            )
+        except HITLApprovalRequiredError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={"code": ErrorCode.TNR_CONTRACT_VIOLATION.value, "message": str(exc)},
+            ) from exc
+        except IdempotencyConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": ErrorCode.TNR_CONTRACT_VIOLATION.value, "message": str(exc)},
+            ) from exc
+        return _serialize_tnr_result(result)
 
     @fastapi_app.post("/api/v1/chatops/{provider}/cards/preview")
     async def preview_chatops_card(
+        request: Request,
         provider: str,
         body: ChatOpsCardDTO,
     ) -> dict[str, object]:
+        authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
         resolved_provider = _parse_chatops_provider(provider)
         rendered = fastapi_app.state.chatops_registry.build_card(resolved_provider, body)
         return {
@@ -474,21 +804,38 @@ def create_app(
         request: Request,
     ) -> dict[str, object]:
         resolved_provider = _parse_chatops_provider(provider)
+        secret = fastapi_app.state.chatops_secret
+        if not secret:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "webhook_secret_unconfigured",
+                    "message": "INTERMIND_CHATOPS_WEBHOOK_SECRET is not configured; failing closed.",
+                },
+            )
+
         body_bytes = await request.body()
         timestamp = request.headers.get("X-Intermind-Timestamp", "")
         signature = request.headers.get("X-Intermind-Signature", "")
+        nonce = request.headers.get("X-Intermind-Nonce", "")
+        route = f"/api/v1/chatops/{resolved_provider.value}/callback"
 
         if not verify_callback_hmac(
-            fastapi_app.state.chatops_secret,
+            secret,
             timestamp,
             body_bytes,
             signature,
+            provider=resolved_provider.value,
+            route=route,
+            nonce=nonce,
+            nonce_cache=fastapi_app.state.chatops_nonce_cache,
+            require_nonce=True,
         ):
             raise HTTPException(
                 status_code=401,
                 detail={
                     "error": "invalid_signature",
-                    "message": "Invalid or expired ChatOps callback HMAC signature",
+                    "message": "Invalid, expired, or replayed ChatOps callback HMAC signature",
                 },
             )
 
@@ -505,6 +852,11 @@ def create_app(
 
         action_value = callback.action.value
         incident = fastapi_app.state.incident_service.get_incident(callback.incident_id)
+        workspace_id = (
+            str(incident.workspace_id)
+            if incident is not None
+            else fastapi_app.state.default_workspace_id
+        )
         incident_status = incident.status if incident is not None else "open"
         incident_title = (
             incident.title if incident is not None else f"Incident {callback.incident_id}"
@@ -512,6 +864,7 @@ def create_app(
         incident_severity = incident.severity if incident is not None else "p1"
         target_version = callback.target_version or "checkout-api:rev41"
         tnr_result_payload: dict[str, object] | None = None
+        verified_actor = callback.actor
         confirmation_note: str
 
         if action_value == "ack":
@@ -524,20 +877,35 @@ def create_app(
                     incident_status = updated.status
             elif incident is None:
                 incident_status = "investigating"
-            confirmation_note = f"Acknowledged by {callback.actor}."
+            confirmation_note = f"Acknowledged by {verified_actor}."
         elif action_value == "approve_tnr":
-            tnr_result = await _run_default_tnr_saga(
-                tnr_runner=fastapi_app.state.tnr_runner,
-                incident_id=callback.incident_id,
-                capability=callback.capability,
-                target_version=target_version,
-                idempotency_key=callback.idempotency_key,
-                dry_run=callback.dry_run,
-                simulate_degradation=callback.simulate_degradation,
-                simulate_rollback_failure=callback.simulate_rollback_failure,
-                txn_id=callback.txn_id,
-            )
-            tnr_result_payload = tnr_result.model_dump(mode="json")
+            try:
+                tnr_result = await _run_default_tnr_saga(
+                    tnr_runner=fastapi_app.state.tnr_runner,
+                    incident_id=callback.incident_id,
+                    workspace_id=workspace_id,
+                    capability=callback.capability,
+                    target_version=target_version,
+                    idempotency_key=callback.idempotency_key,
+                    dry_run=callback.dry_run,
+                    simulate_degradation=callback.simulate_degradation,
+                    simulate_rollback_failure=callback.simulate_rollback_failure,
+                    txn_id=callback.txn_id,
+                    approval_token=callback.approval_token,
+                    simulated=True,
+                )
+            except HITLApprovalRequiredError as exc:
+                raise HTTPException(
+                    status_code=403,
+                    detail={"code": ErrorCode.TNR_CONTRACT_VIOLATION.value, "message": str(exc)},
+                ) from exc
+            except IdempotencyConflictError as exc:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"code": ErrorCode.TNR_CONTRACT_VIOLATION.value, "message": str(exc)},
+                ) from exc
+            verified_actor = tnr_result.approved_by or verified_actor
+            tnr_result_payload = _serialize_tnr_result(tnr_result)
             if tnr_result.state == TNRState.SUCCEEDED:
                 if incident is not None:
                     updated = fastapi_app.state.incident_service.update_status(
@@ -549,14 +917,14 @@ def create_app(
                 else:
                     incident_status = "mitigated"
             confirmation_note = (
-                f"TNR approved by {callback.actor}: txn={tnr_result.txn_id} "
+                f"TNR approved by {verified_actor}: txn={tnr_result.txn_id} "
                 f"state={tnr_result.state.value}."
             )
         elif action_value == "reject_tnr":
             suffix = f" Reason: {callback.comment}" if callback.comment else ""
-            confirmation_note = f"TNR proposal rejected by {callback.actor}.{suffix}"
+            confirmation_note = f"TNR proposal rejected by {verified_actor}.{suffix}"
         else:
-            confirmation_note = f"Memory verification requested by {callback.actor}."
+            confirmation_note = f"Memory verification requested by {verified_actor}."
 
         confirmation_card = ChatOpsCardDTO(
             incidentId=callback.incident_id,
@@ -582,11 +950,12 @@ def create_app(
             "provider": resolved_provider.value,
             "incidentId": callback.incident_id,
             "action": action_value,
-            "actor": callback.actor,
+            "actor": verified_actor,
             "status": incident_status,
             "confirmation": confirmation_note,
             "tnrResult": tnr_result_payload,
             "card": rendered_card,
+            "simulated": True,
         }
 
     @fastapi_app.post("/api/v1/investigations/{incident_id}/stream")
@@ -595,6 +964,21 @@ def create_app(
         body: RunAgentInput,
         request: Request,
     ) -> StreamingResponse:
+        authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        if not fastapi_app.state.offline_vcr_demo:
+            return JSONResponse(
+                status_code=501,
+                content={
+                    "detail": {
+                        "error": "live_stream_not_configured",
+                        "message": "Live LLM investigation stream requires an external model provider.",
+                    }
+                },
+            )
         encoder = EventEncoder(accept=request.headers.get("accept"))
         last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
         events = _build_offline_vcr_events(incident_id, body)

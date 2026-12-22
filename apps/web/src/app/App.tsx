@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
 import {
   INC_2041_INITIAL_STATE,
   INC_2041_INITIAL_TOOL_TRACE,
@@ -9,19 +9,36 @@ import {
   type TnrInterruptPayload,
   type ToolTraceStep,
 } from '@/ag-ui';
-import { AssetsView } from '@/features/assets';
-import { AuditView } from '@/features/audit';
-import { CapabilitiesView } from '@/features/capabilities';
-import { ConsolesView } from '@/features/consoles';
-import { EvalsView } from '@/features/evals';
-import { InboxView } from '@/features/inbox';
 import { ACTIVE_INCIDENTS, InvestigateView } from '@/features/investigate';
-import { MemoryView } from '@/features/memory';
-import { WorkflowsView } from '@/features/workflows';
 import { fetchIncidents, type ApiSource, type IncidentSummary, type NavRouteId } from '@/shared';
 import { AppShell } from './AppShell';
 import { CommandPalette } from './CommandPalette';
 import { ThemeProvider } from './ThemeProvider';
+
+const InboxView = lazy(() =>
+  import('@/features/inbox').then((m) => ({ default: m.InboxView })),
+);
+const WorkflowsView = lazy(() =>
+  import('@/features/workflows').then((m) => ({ default: m.WorkflowsView })),
+);
+const MemoryView = lazy(() =>
+  import('@/features/memory').then((m) => ({ default: m.MemoryView })),
+);
+const EvalsView = lazy(() =>
+  import('@/features/evals').then((m) => ({ default: m.EvalsView })),
+);
+const AssetsView = lazy(() =>
+  import('@/features/assets').then((m) => ({ default: m.AssetsView })),
+);
+const CapabilitiesView = lazy(() =>
+  import('@/features/capabilities').then((m) => ({ default: m.CapabilitiesView })),
+);
+const ConsolesView = lazy(() =>
+  import('@/features/consoles').then((m) => ({ default: m.ConsolesView })),
+);
+const AuditView = lazy(() =>
+  import('@/features/audit').then((m) => ({ default: m.AuditView })),
+);
 
 const DEFAULT_INTERRUPT: TnrInterruptPayload = {
   txn_id: 'tnr_01_inc2041',
@@ -31,6 +48,59 @@ const DEFAULT_INTERRUPT: TnrInterruptPayload = {
   snapshot_id: 'snap_deploy_rev42_0439z',
   observation_window_sec: 180,
 };
+
+interface ErrorBoundaryState {
+  hasError: boolean;
+  errorMessage: string;
+}
+
+class WorkspaceErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
+  state: ErrorBoundaryState = { hasError: false, errorMessage: '' };
+
+  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
+    return { hasError: true, errorMessage: error?.message || 'Unexpected workspace error' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[Intermind Workspace ErrorBoundary]', error, info.componentStack);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div
+          role="alert"
+          data-testid="workspace-error-boundary"
+          className="flex flex-col items-center justify-center h-full p-6 text-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-primary)]"
+        >
+          <h2 className="text-base font-semibold m-0">Workspace view failed to render</h2>
+          <p className="text-xs text-[var(--text-secondary)] max-w-md m-0 font-mono">
+            {this.state.errorMessage}
+          </p>
+          <button
+            type="button"
+            onClick={() => this.setState({ hasError: false, errorMessage: '' })}
+            className="h-8 px-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-elevated)] cursor-pointer"
+          >
+            Retry view
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
+function ViewLoadingFallback() {
+  return (
+    <div
+      data-testid="route-loading-fallback"
+      className="flex items-center justify-center h-full p-6 text-xs font-mono text-[var(--text-secondary)] bg-[var(--bg-canvas)]"
+    >
+      Loading module…
+    </div>
+  );
+}
 
 function IntermindWorkspace() {
   const [activeRoute, setActiveRoute] = useState<NavRouteId>('investigate');
@@ -87,9 +157,7 @@ function IntermindWorkspace() {
   }, []);
 
   const handleDataSource = useCallback((source: ApiSource) => {
-    if (source === 'live') {
-      setDataMode('live');
-    }
+    setDataMode(source);
   }, []);
 
   const handleReplay = useCallback(() => {
@@ -115,11 +183,12 @@ function IntermindWorkspace() {
             toolTrace={toolTrace}
             eventCount={eventCount}
             interrupt={interrupt}
+            dataMode={dataMode}
             onDataSourceChange={handleDataSource}
           />
         );
       case 'memory':
-        return <MemoryView onDataSourceChange={handleDataSource} />;
+        return <MemoryView dataMode={dataMode} onDataSourceChange={handleDataSource} />;
       case 'evals':
         return <EvalsView onDataSourceChange={handleDataSource} />;
       case 'inbox':
@@ -133,7 +202,7 @@ function IntermindWorkspace() {
       case 'consoles':
         return <ConsolesView />;
       case 'audit':
-        return <AuditView />;
+        return <AuditView dataMode={dataMode} />;
     }
   };
 
@@ -148,7 +217,9 @@ function IntermindWorkspace() {
         onOpenSearch={() => setSearchOpen(true)}
         dataMode={dataMode}
       >
-        {renderContent()}
+        <WorkspaceErrorBoundary>
+          <Suspense fallback={<ViewLoadingFallback />}>{renderContent()}</Suspense>
+        </WorkspaceErrorBoundary>
       </AppShell>
 
       <CommandPalette

@@ -4,8 +4,10 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
@@ -32,7 +34,11 @@ func (s HostStatus) Valid() bool {
 	}
 }
 
-var allowedCredentialRefPrefixes = []string{"enc:", "kms:", "vault:", "spiffe:"}
+var allowedCredentialRefSchemes = map[string]struct{}{
+	"vault":  {},
+	"kms":    {},
+	"spiffe": {},
+}
 
 var forbiddenPlaintextHints = []string{
 	"-----BEGIN ",
@@ -45,25 +51,41 @@ var forbiddenPlaintextHints = []string{
 	"ssh-ed25519 ",
 }
 
-// ValidateCredentialRef guarantees domain entities only carry encrypted envelope
-// references and never raw plaintext secrets.
+// ValidateCredentialRef guarantees domain entities only carry strict URI secret
+// handles (vault://..., kms://..., spiffe://...) with no embedded user:pass@ or whitespace.
 func ValidateCredentialRef(ref string) error {
-	trimmed := strings.TrimSpace(ref)
-	if trimmed == "" {
+	if ref == "" {
 		return errors.New("credential_ref is required")
 	}
-	lower := strings.ToLower(trimmed)
+	for _, r := range ref {
+		if unicode.IsSpace(r) {
+			return errors.New("credential_ref must not contain whitespace")
+		}
+	}
+	lower := strings.ToLower(ref)
 	for _, hint := range forbiddenPlaintextHints {
 		if strings.Contains(lower, strings.ToLower(hint)) {
 			return fmt.Errorf("credential_ref must not contain plaintext secret material (%q)", hint)
 		}
 	}
-	for _, prefix := range allowedCredentialRefPrefixes {
-		if strings.HasPrefix(lower, prefix) && len(trimmed) > len(prefix) {
-			return nil
-		}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return fmt.Errorf("credential_ref %q is not a valid URI handle: %w", ref, err)
 	}
-	return fmt.Errorf("credential_ref %q must use an encrypted reference scheme (enc:, kms:, vault:, or spiffe:)", ref)
+	scheme := strings.ToLower(u.Scheme)
+	if _, ok := allowedCredentialRefSchemes[scheme]; !ok {
+		return fmt.Errorf("credential_ref %q must use a strict URI handle scheme (vault://, kms://, or spiffe://)", ref)
+	}
+	if !strings.HasPrefix(lower, scheme+"://") {
+		return fmt.Errorf("credential_ref %q must use '://' authority syntax", ref)
+	}
+	if u.User != nil {
+		return errors.New("credential_ref must not contain embedded userinfo credentials")
+	}
+	if u.Host == "" || strings.Trim(u.Path, "/") == "" {
+		return fmt.Errorf("credential_ref %q must include both host and non-empty path", ref)
+	}
+	return nil
 }
 
 // ManagedHost is the aggregate root representing a host asset scoped by (workspace_id, urn).

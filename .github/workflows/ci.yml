@@ -1,0 +1,183 @@
+name: Intermind v1.1 CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  naming-and-contracts:
+    name: Naming Purity & Buf Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Run naming purity gate
+        run: python3 scripts/check_naming.py
+
+      - name: Set up Buf CLI
+        uses: bufbuild/buf-action@v1
+        with:
+          setup_only: true
+
+      - name: Lint protobuf contracts
+        working-directory: contracts
+        run: buf lint
+
+  compose-validate:
+    name: Docker Compose Validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate demo compose profile
+        run: docker compose -f deploy/compose/docker-compose.yml --profile demo config --quiet
+
+      - name: Validate dev compose profile
+        run: docker compose -f deploy/compose/docker-compose.yml --profile dev config --quiet
+
+  rust-workspace:
+    name: Rust Workspace (1.85)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85 toolchain
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+  go-control-plane:
+    name: Go Control Plane (1.24)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/control-plane
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: services/control-plane/go.sum
+
+      - name: Run Go unit tests
+        run: go test -race ./...
+
+      - name: Install go-arch-lint v1.13.0
+        run: go install github.com/fe3dback/go-arch-lint@v1.13.0
+
+      - name: Check Go architecture boundaries
+        run: go-arch-lint check
+
+  python-harness-and-evals:
+    name: Python Harness & Evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: services/harness
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv with Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+          enable-cache: true
+          cache-dependency-glob: services/harness/uv.lock
+
+      - name: Install dependencies
+        run: uv sync --frozen --dev
+
+      - name: Check Python module boundaries (tach)
+        run: uv run tach check
+
+      - name: Run harness test suite
+        run: uv run pytest -v
+
+      - name: Run evaluation suite
+        run: uv run python -m evals.run_suite
+
+  chaos-lab:
+    name: Chaos Lab
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install pinned Chaos Lab test dependencies
+        run: python3 -m pip install pytest==8.3.5 pyyaml==6.0.2 jsonschema==4.23.0
+
+      - name: Run Chaos Lab tests
+        run: pytest -v deploy/chaos-lab
+
+  web-console:
+    name: Web Console (Node 22 + pnpm 11)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up pnpm 11
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+          cache-dependency-path: apps/web/pnpm-lock.yaml
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Run unit tests
+        run: pnpm test
+
+      - name: Check frontend architecture boundaries
+        run: pnpm lint:arch
+
+      - name: Build production bundle
+        run: pnpm build

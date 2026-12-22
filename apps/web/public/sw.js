@@ -1,11 +1,20 @@
-/* Intermind v1 minimal service worker: network-first navigation + static shell cache */
-const CACHE_NAME = 'intermind-shell-v1';
+/* Intermind v1.1 service worker: network-first navigation + bounded versioned shell cache */
+const CACHE_NAME = 'intermind-shell-v1.1';
+const MAX_CACHE_ENTRIES = 50;
 const SHELL_ASSETS = [
   '/',
   '/index.html',
   '/manifest.webmanifest',
   '/intermind-icon.svg',
 ];
+
+async function trimCache(cacheName, maxEntries) {
+  const cache = await caches.open(cacheName);
+  const keys = await cache.keys();
+  if (keys.length <= maxEntries) return;
+  const excess = keys.length - maxEntries;
+  await Promise.all(keys.slice(0, excess).map((req) => cache.delete(req)));
+}
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
@@ -31,6 +40,7 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
+  if (url.pathname === '/sw.js') return;
   if ((request.headers.get('accept') || '').includes('text/event-stream')) return;
 
   if (request.mode === 'navigate') {
@@ -39,7 +49,10 @@ self.addEventListener('fetch', (event) => {
         .then((response) => {
           if (response.ok) {
             const copy = response.clone();
-            void caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy));
+            void caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put('/index.html', copy))
+              .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES));
           }
           return response;
         })
@@ -61,7 +74,10 @@ self.addEventListener('fetch', (event) => {
       return fetch(request).then((response) => {
         if (response.ok) {
           const copy = response.clone();
-          void caches.open(CACHE_NAME).then((cache) => cache.put(request, copy));
+          void caches
+            .open(CACHE_NAME)
+            .then((cache) => cache.put(request, copy))
+            .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES));
         }
         return response;
       });

@@ -24,12 +24,13 @@ import {
 type MemoryTab = 'timeline' | 'quarantine' | 'sop';
 
 export interface MemoryViewProps {
+  dataMode?: ApiSource;
   onDataSourceChange?: (source: ApiSource) => void;
 }
 
 const DEFAULT_ENTITY_URN = 'urn:k8s:prod:checkout/deployment/checkout-api';
 
-export function MemoryView({ onDataSourceChange }: MemoryViewProps = {}) {
+export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryViewProps = {}) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<MemoryTab>('timeline');
   const [timelinePoints, setTimelinePoints] = useState<BiTemporalPoint[]>(BI_TEMPORAL_POINTS);
@@ -38,6 +39,8 @@ export function MemoryView({ onDataSourceChange }: MemoryViewProps = {}) {
   const [showRollback, setShowRollback] = useState(false);
   const [rollbackT0, setRollbackT0] = useState('2026-12-22T04:41:50Z');
   const [rollbackDone, setRollbackDone] = useState(false);
+  const [rollbackSimulated, setRollbackSimulated] = useState(false);
+  const [rollbackError, setRollbackError] = useState<string | null>(null);
   const [rollbackAffectedCount, setRollbackAffectedCount] = useState(
     ASI06_ROLLBACK_CANDIDATES.length,
   );
@@ -91,6 +94,7 @@ export function MemoryView({ onDataSourceChange }: MemoryViewProps = {}) {
 
   const handleConfirmRollback = async () => {
     setRollbackSubmitting(true);
+    setRollbackError(null);
     try {
       const result = await postMemoryRollback(
         {
@@ -99,8 +103,15 @@ export function MemoryView({ onDataSourceChange }: MemoryViewProps = {}) {
           dryRun: false,
         },
         ASI06_ROLLBACK_CANDIDATES.map((c) => c.id),
+        { demoMode: dataMode === 'demo' },
       );
+      if (!result.ok) {
+        setRollbackError(result.error);
+        onDataSourceChange?.(result.source);
+        return;
+      }
       setRollbackAffectedCount(result.data.affectedCount);
+      setRollbackSimulated(result.simulated);
       setRollbackDone(true);
       onDataSourceChange?.(result.source);
     } finally {
@@ -405,9 +416,24 @@ export function MemoryView({ onDataSourceChange }: MemoryViewProps = {}) {
                 ))}
               </div>
 
+              {rollbackError && (
+                <div
+                  role="alert"
+                  data-testid="memory-rollback-error"
+                  className="text-xs font-medium text-[var(--status-critical)]"
+                >
+                  {t('memory.rollbackError', { error: rollbackError })}
+                </div>
+              )}
+
               {rollbackDone && (
-                <div className="text-xs font-medium text-[var(--status-healthy)]">
-                  {t('memory.rollbackDone', { count: rollbackAffectedCount })}
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-[var(--status-healthy)]">
+                  <span>{t('memory.rollbackDone', { count: rollbackAffectedCount })}</span>
+                  {rollbackSimulated && (
+                    <Badge tone="warning" mono>
+                      {t('investigate.hitlOfflineSim')}
+                    </Badge>
+                  )}
                 </div>
               )}
 
