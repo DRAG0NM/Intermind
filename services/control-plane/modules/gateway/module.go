@@ -8,12 +8,12 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway/internal/adapter"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway/internal/app"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway/internal/domain"
-	gwhttp "github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway/internal/http"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway/internal/repo"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/adapter"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/app"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/domain"
+	gwhttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/http"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/repo"
 	"gorm.io/gorm"
 )
 

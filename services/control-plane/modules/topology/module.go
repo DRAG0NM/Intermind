@@ -3,10 +3,10 @@ package topology
 
 import (
 	"github.com/gin-gonic/gin"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/topology/internal/app"
-	topohttp "github.com/intermind-ai/intermind/v2/services/control-plane/modules/topology/internal/http"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/topology/internal/repo"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology/internal/app"
+	topohttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/topology/internal/http"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology/internal/repo"
 	"gorm.io/gorm"
 )
 

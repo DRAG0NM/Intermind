@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/health/internal/domain"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 // DefaultWorkspaceID is used for process-level liveness checks not scoped to a tenant.

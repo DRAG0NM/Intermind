@@ -7,7 +7,7 @@ import (
 	"regexp"
 	"time"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 var slugPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,62}$`)

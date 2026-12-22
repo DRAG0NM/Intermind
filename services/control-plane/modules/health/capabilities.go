@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"time"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/health/internal/app"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health/internal/app"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 // SystemPingCapability is the canonical MCP capability name for liveness probes.

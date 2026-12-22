@@ -5,9 +5,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/health/internal/app"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/health/internal/domain"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health/internal/app"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 type fakeProbeRepo struct {

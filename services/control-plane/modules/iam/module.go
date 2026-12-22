@@ -3,10 +3,10 @@ package iam
 
 import (
 	"github.com/gin-gonic/gin"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/iam/internal/app"
-	iamhttp "github.com/intermind-ai/intermind/v2/services/control-plane/modules/iam/internal/http"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/iam/internal/repo"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/iam/internal/app"
+	iamhttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/iam/internal/http"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/iam/internal/repo"
 	"gorm.io/gorm"
 )
 

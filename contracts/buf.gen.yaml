@@ -3,7 +3,7 @@ managed:
   enabled: true
   override:
     - file_option: go_package_prefix
-      value: github.com/intermind-ai/intermind/v2/services/control-plane/pkg/proto
+      value: github.com/DRAG0NM/Intermind/services/control-plane/pkg/proto
 plugins:
   - remote: buf.build/protocolbuffers/go
     out: ../services/control-plane/pkg/proto

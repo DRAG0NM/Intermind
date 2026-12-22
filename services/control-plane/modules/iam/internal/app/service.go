@@ -10,8 +10,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/iam/internal/domain"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/iam/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 // WorkspaceRepository defines persistence ports for workspaces and RBAC bindings.

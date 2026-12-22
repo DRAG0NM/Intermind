@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/telemetry/internal/domain"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/telemetry/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )

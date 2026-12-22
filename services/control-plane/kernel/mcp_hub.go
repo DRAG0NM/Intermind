@@ -7,7 +7,7 @@ import (
 	"sort"
 	"sync"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 // ErrCapabilityNotFound is returned when invoking an unregistered capability.

@@ -127,8 +127,8 @@ All screenshots below are captured directly from the live **Intermind v1.0** web
 No LLM API keys, PostgreSQL, or NATS setup required. The demo profile replays `INC-2041` over SSE with full access to the causal canvas, bi-temporal slider, MemTX quarantine, dry-run approval gate, and `HarnessCard` diff:
 
 ```bash
-git clone https://github.com/<your-org>/intermind.git
-cd intermind
+git clone https://github.com/DRAG0NM/Intermind.git
+cd Intermind
 docker compose -f deploy/compose/docker-compose.yml --profile demo up --build
 ```
 
@@ -354,8 +354,10 @@ Intermind stands on the work of the systems, security, and agent research commun
 ```bibtex
 @software{intermind_v1_2026,
   title   = {Intermind: Verifiable Causal Investigation and Zero-Trust Infrastructure Operations},
+  author  = {DRAG0NM},
   version = {1.0.0},
   year    = {2026},
+  url     = {https://github.com/DRAG0NM/Intermind},
   license = {MIT}
 }
 ```

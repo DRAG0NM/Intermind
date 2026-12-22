@@ -12,15 +12,15 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/asset"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/compliance"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/health"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/iam"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/pki"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/telemetry"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/topology"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/iam"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/pki"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/telemetry"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology"
 )
 
 type sliceModule interface {

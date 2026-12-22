@@ -3,7 +3,7 @@ package kernel_test
 import (
 	"testing"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 )
 
 func TestParseGuardAddr(t *testing.T) {

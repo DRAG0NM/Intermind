@@ -127,8 +127,8 @@
 不需要配置任何大模型 API Key，也不用先装 PostgreSQL 或 NATS。`demo` 配置内置 `INC-2041` 的离线 VCR 录制轨迹，启动后即可体验 SSE 流式研判、双时态滑块、MemTX 清毒、沙箱预演和 `HarnessCard` 对比：
 
 ```bash
-git clone https://github.com/<your-org>/intermind.git
-cd intermind
+git clone https://github.com/DRAG0NM/Intermind.git
+cd Intermind
 docker compose -f deploy/compose/docker-compose.yml --profile demo up --build
 ```
 
@@ -354,8 +354,10 @@ Intermind 的实现受益于近年系统安全、根因分析与认知记忆领�
 ```bibtex
 @software{intermind_v1_2026,
   title   = {Intermind: Verifiable Causal Investigation and Zero-Trust Infrastructure Operations},
+  author  = {DRAG0NM},
   version = {1.0.0},
   year    = {2026},
+  url     = {https://github.com/DRAG0NM/Intermind},
   license = {MIT}
 }
 ```

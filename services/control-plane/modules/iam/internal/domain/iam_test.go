@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/iam/internal/domain"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/iam/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 func TestEvaluateActorPolicy(t *testing.T) {

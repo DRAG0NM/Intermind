@@ -4,9 +4,9 @@ import (
 	"context"
 	"testing"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/asset/internal/app"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/asset/internal/domain"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset/internal/app"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 func TestManagedHostCredentialRefInvariantAndBatchGet(t *testing.T) {

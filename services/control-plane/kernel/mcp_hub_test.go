@@ -5,8 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/kernel"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 type stubAuthorizer struct {

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 // ErrNodeNotFound is returned when a requested topology node does not exist in the workspace.

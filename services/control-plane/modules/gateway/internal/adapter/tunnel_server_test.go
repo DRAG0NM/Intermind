@@ -16,8 +16,8 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway/internal/adapter"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/gateway/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/adapter"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/domain"
 	"github.com/quic-go/quic-go"
 )
 

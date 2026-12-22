@@ -4,8 +4,8 @@ package repo
 import (
 	"time"
 
-	"github.com/intermind-ai/intermind/v2/services/control-plane/modules/health/internal/domain"
-	"github.com/intermind-ai/intermind/v2/services/control-plane/pkg/contracts"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 // WorkspaceModel is the GORM persistence object for cp.workspaces.
