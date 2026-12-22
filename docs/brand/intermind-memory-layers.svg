@@ -1,68 +1,74 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 390" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 380" fill="none">
   <defs>
-    <marker id="mem-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0 1L10 5L0 9Z" fill="#60A5FA" />
+    <marker id="m-arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#475569" />
+    </marker>
+    <marker id="m-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#2563EB" />
     </marker>
   </defs>
-  <rect width="1280" height="390" rx="18" fill="#09090B" stroke="#27272A" stroke-width="2" />
-  <text x="36" y="44" fill="#F4F4F5" font-family="Inter, -apple-system, sans-serif" font-size="18" font-weight="700">4+1 Bi-Temporal Cognitive Memory &amp; OWASP ASI06 Defense</text>
-  <text x="36" y="65" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="12.5">Never overwrite operational truth — track Valid Time × System Time and purge poisoned lineage in one click.</text>
 
-  <!-- L0 to L4 horizontal progression -->
+  <rect width="1280" height="380" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+  <text x="36" y="42" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="16" font-weight="700">Figure 3 · 4+1 Bi-Temporal Cognitive Memory &amp; OWASP ASI06 Write-Path Governance</text>
+  <text x="36" y="62" fill="#64748B" font-family="Inter, sans-serif" font-size="12">Append-only Valid Time × System Time state prevents post-rollout context drift and enables provenance-scoped rollback.</text>
+  <line x1="36" y1="76" x2="1244" y2="76" stroke="#E2E8F0" stroke-width="1" />
+
+  <!-- L0 -> L4 Layers -->
   <g font-family="Inter, sans-serif">
-    <rect x="36" y="96" width="212" height="154" rx="12" fill="#111113" stroke="#27272A" stroke-width="1.5" />
-    <text x="52" y="122" fill="#A1A1AA" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L0 · SENSORY</text>
-    <text x="52" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Zero-LLM Filter</text>
-    <text x="52" y="170" fill="#A1A1AA" font-size="11.5">Drain3 template dedup</text>
-    <text x="52" y="188" fill="#A1A1AA" font-size="11.5">Burst spike aggregation</text>
-    <text x="52" y="206" fill="#A1A1AA" font-size="11.5">PyO3 HMAC redaction</text>
-    <text x="52" y="232" fill="#71717A" font-family="ui-monospace, monospace" font-size="10.5">Ring Buffer / NATS</text>
+    <rect x="36" y="96" width="212" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="52" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L0 · SENSORY</text>
+    <text x="52" y="144" fill="#0F172A" font-size="13.5" font-weight="700">Zero-LLM Filter</text>
+    <text x="52" y="168" fill="#475569" font-size="11.5">Drain3 template dedup</text>
+    <text x="52" y="186" fill="#475569" font-size="11.5">Burst spike aggregation</text>
+    <text x="52" y="204" fill="#475569" font-size="11.5">PyO3 HMAC redaction</text>
+    <text x="52" y="230" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Ring Buffer / NATS</text>
 
-    <line x1="248" y1="173" x2="278" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+    <line x1="248" y1="171" x2="278" y2="171" stroke="#475569" stroke-width="1.5" marker-end="url(#m-arr-dark)" />
 
-    <rect x="282" y="96" width="212" height="154" rx="12" fill="#111113" stroke="#27272A" stroke-width="1.5" />
-    <text x="298" y="122" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L1 · WORKING</text>
-    <text x="298" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Monty + Paging</text>
-    <text x="298" y="170" fill="#A1A1AA" font-size="11.5">In-sandbox aggregation</text>
-    <text x="298" y="188" fill="#A1A1AA" font-size="11.5">artifact:// virtual paging</text>
-    <text x="298" y="206" fill="#A1A1AA" font-size="11.5">Hypothesis-Evidence ledger</text>
-    <text x="298" y="232" fill="#71717A" font-family="ui-monospace, monospace" font-size="10.5">Volatile Session Zone</text>
+    <rect x="282" y="96" width="212" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="298" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L1 · WORKING</text>
+    <text x="298" y="144" fill="#0F172A" font-size="13.5" font-weight="700">Monty + Paging</text>
+    <text x="298" y="168" fill="#475569" font-size="11.5">In-sandbox aggregation</text>
+    <text x="298" y="186" fill="#475569" font-size="11.5">artifact:// virtual paging</text>
+    <text x="298" y="204" fill="#475569" font-size="11.5">Hypothesis-Evidence ledger</text>
+    <text x="298" y="230" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Volatile Session Zone</text>
 
-    <line x1="494" y1="173" x2="524" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+    <line x1="494" y1="171" x2="524" y2="171" stroke="#475569" stroke-width="1.5" marker-end="url(#m-arr-dark)" />
 
-    <rect x="528" y="96" width="212" height="154" rx="12" fill="#111113" stroke="#27272A" stroke-width="1.5" />
-    <text x="544" y="122" fill="#FCD34D" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L2 · EPISODIC</text>
-    <text x="544" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Incident Archive</text>
-    <text x="544" y="170" fill="#A1A1AA" font-size="11.5">Monthly PG partitions</text>
-    <text x="544" y="188" fill="#A1A1AA" font-size="11.5">causal_chain[] + VCR</text>
-    <text x="544" y="206" fill="#A1A1AA" font-size="11.5">LegalHold protected</text>
-    <text x="544" y="232" fill="#71717A" font-family="ui-monospace, monospace" font-size="10.5">Immutable Timeline</text>
+    <rect x="528" y="96" width="212" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="544" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L2 · EPISODIC</text>
+    <text x="544" y="144" fill="#0F172A" font-size="13.5" font-weight="700">Incident Archive</text>
+    <text x="544" y="168" fill="#475569" font-size="11.5">Monthly PG partitions</text>
+    <text x="544" y="186" fill="#475569" font-size="11.5">causal_chain[] + VCR</text>
+    <text x="544" y="204" fill="#475569" font-size="11.5">LegalHold protected</text>
+    <text x="544" y="230" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Immutable Timeline</text>
 
-    <line x1="740" y1="173" x2="770" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+    <line x1="740" y1="171" x2="770" y2="171" stroke="#2563EB" stroke-width="1.6" marker-end="url(#m-arr-blue)" />
 
-    <rect x="774" y="96" width="228" height="154" rx="12" fill="#111113" stroke="#3B82F6" stroke-width="1.8" />
-    <text x="790" y="122" fill="#60A5FA" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L3 · BI-TEMPORAL</text>
-    <text x="790" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Semantic Graph</text>
-    <text x="790" y="170" fill="#E4E4E7" font-size="11.5">valid_from / valid_to</text>
-    <text x="790" y="188" fill="#E4E4E7" font-size="11.5">recorded_at / invalidated_at</text>
-    <text x="790" y="206" fill="#A1A1AA" font-size="11.5">pgvector iterative_scan + RLS</text>
-    <text x="790" y="232" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="10.5">Append-Only · Time-Travel</text>
+    <!-- Highlighted Core Innovation: L3 Bi-Temporal -->
+    <rect x="774" y="96" width="228" height="150" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6" />
+    <text x="790" y="120" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L3 · BI-TEMPORAL GRAPH</text>
+    <text x="790" y="144" fill="#0F172A" font-size="13.5" font-weight="700">Dual-Timeline Truth</text>
+    <text x="790" y="168" fill="#1E293B" font-size="11.5">valid_from / valid_to</text>
+    <text x="790" y="186" fill="#1E293B" font-size="11.5">recorded_at / invalidated_at</text>
+    <text x="790" y="204" fill="#334155" font-size="11.5">pgvector iterative_scan + RLS</text>
+    <text x="790" y="230" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Append-Only · AS-OF Queries</text>
 
-    <line x1="1002" y1="173" x2="1032" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+    <line x1="1002" y1="171" x2="1032" y2="171" stroke="#475569" stroke-width="1.5" marker-end="url(#m-arr-dark)" />
 
-    <rect x="1036" y="96" width="208" height="154" rx="12" fill="#111113" stroke="#10B981" stroke-opacity="0.7" stroke-width="1.5" />
-    <text x="1052" y="122" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L4 · PROCEDURAL</text>
-    <text x="1052" y="146" fill="#F4F4F5" font-size="14" font-weight="700">SiteMind &amp; Skills</text>
-    <text x="1052" y="170" fill="#A1A1AA" font-size="11.5">Versioned SOP anchors</text>
-    <text x="1052" y="188" fill="#A1A1AA" font-size="11.5">Verified Monty Code Skills</text>
-    <text x="1052" y="206" fill="#A1A1AA" font-size="11.5">Negative Lessons registry</text>
-    <text x="1052" y="232" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="10.5">Dual Provenance Citations</text>
+    <rect x="1036" y="96" width="208" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="1052" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L4 · PROCEDURAL</text>
+    <text x="1052" y="144" fill="#0F172A" font-size="13.5" font-weight="700">SiteMind &amp; Skills</text>
+    <text x="1052" y="168" fill="#475569" font-size="11.5">Versioned SOP anchors</text>
+    <text x="1052" y="186" fill="#475569" font-size="11.5">Verified Monty Code Skills</text>
+    <text x="1052" y="204" fill="#475569" font-size="11.5">Negative Lessons registry</text>
+    <text x="1052" y="230" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Dual-Provenance Citations</text>
   </g>
 
   <!-- Bottom Governance Bar: MemTX + OWASP ASI06 -->
-  <rect x="36" y="278" width="1208" height="82" rx="12" fill="#18181B" stroke="#F59E0B" stroke-opacity="0.6" stroke-width="1.5" />
-  <rect x="54" y="294" width="224" height="24" rx="6" fill="#78350F" fill-opacity="0.6" stroke="#F59E0B" stroke-opacity="0.7" />
-  <text x="166" y="310" text-anchor="middle" fill="#FCD34D" font-family="ui-monospace, monospace" font-size="11" font-weight="600">MemTX WRITE GATE · OWASP ASI06</text>
-  <text x="296" y="310" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">Three-Zone Isolation (Volatile → Quarantined → Verified) + 4-State Decision (allow / redact / quarantine / block)</text>
-  <text x="54" y="342" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="12">Every committed fact carries SHA-256 provenance_hash &amp; recorded_at — enabling one-click Temporal Rollback to invalidate poisoned lineage without touching healthy history.</text>
+  <rect x="36" y="272" width="1208" height="82" rx="8" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.3" />
+  <rect x="54" y="288" width="232" height="24" rx="5" fill="#0F172A" />
+  <text x="170" y="304" text-anchor="middle" fill="#FFFFFF" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">MemTX WRITE GATE · OWASP ASI06</text>
+  <text x="302" y="304" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">Three-Zone Isolation (Volatile → Quarantined → Verified) · 4-State Gate (allow / redact / quarantine / block)</text>
+  <text x="54" y="336" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">Every persisted node carries SHA-256 provenance_hash and recorded_at — enabling one-click Temporal Rollback to invalidate poisoned lineage without altering healthy history.</text>
 </svg>

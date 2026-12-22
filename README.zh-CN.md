@@ -8,7 +8,7 @@
 
 <br />
 
-**面向基础设施工程师、SRE 与智能体系统研究者的可验证、零信任自主运维与因果研判平台（四语言严格 DDD 架构）。**
+**面向基础设施工程师、SRE 与智能体系统研究者的可验证、零信任自主运维与因果研判平台。**
 
 [![Release](https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square)](./justfile)
 [![Languages](https://img.shields.io/badge/Core-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TypeScript-09090B?style=flat-square)](#系统架构)
@@ -69,7 +69,7 @@ Intermind v1 的每一项核心承诺均由编译器、数据库引擎、密码�
 Intermind 将**客观基础设施与执行域**和**认知研判与记忆域**彻底解耦，按生态位分配给四门语言，跨边界仅通过版本化契约（`Protobuf / buf`、`CloudEvents 1.0`、`MCP`、`AG-UI`）通信。
 
 <div align="center">
-  <img src="./docs/brand/intermind-architecture.svg" alt="Intermind v1 四语言 DDD 系统架构全景图" width="100%" />
+  <img src="./docs/brand/intermind-architecture.svg" alt="Intermind v1 系统架构与隔离边界全景图" width="100%" />
 </div>
 
 ### 四语言职责与不可越界红线
@@ -77,7 +77,7 @@ Intermind 将**客观基础设施与执行域**和**认知研判与记忆域**�
 | 运行时 | 核心子系统 | 选型依据与架构红线 |
 | :--- | :--- | :--- |
 | **Rust** (`crates/`) | `intermind-guard` · `intermind-agent` | 零 GC 安全与性能关键路径。`intermind-guard` 单核三产物：**PyO3**（Python 进程内零网络直调）、**gRPC（Linux UDS / Windows TCP）**、**WASM**。`intermind-agent` 实现 **QUIC (`quinn`)** 优先 / **TCP-Yamux** 降级 mTLS 隧道、64KB `zstd` 预训练字典压缩（小帧实测 `≥ 2×`）、CRC32 磁盘 WAL 与 15s → 1–2s 自适应升频采样。 |
-| **Go** (`services/control-plane`) | `iam` · `pki (SPIFFE)` · `asset` · `gateway` · `topology` · `telemetry` · `compliance` | 云原生与基础设施协议一等生态（`quic-go`、`yamux`、`nats.go`、`pgx/v5`、`sonic`）。通过编译器 `internal/` + `go-arch-lint` 强卡垂直切片边界，`internal/domain/` 100% 零 ORM/HTTP 依赖。 |
+| **Go** (`services/control-plane`) | `iam` · `pki (SPIFFE)` · `asset` · `gateway` · `topology` · `telemetry` · `compliance` | 云原生与基础设施协议一等生态（`quic-go`、`yamux`、`nats.go`、`pgx/v5`、`sonic`）。通过编译器 `internal/` 与 `go-arch-lint` 强制模块边界，核心领域包 100% 零 ORM/HTTP 依赖。 |
 | **Python** (`services/harness`) | `incident` · `investigation` · `memory` · `knowledge` · `chatops` · `evals` | 智能体编排与评测一等生态（`FastAPI`、`pydantic-monty`、`ag-ui-protocol`、`alembic`、`psycopg`）。通过 Rust 驱动的 **`tach`**（`tach.toml`）强制跨子域仅走 `public.py` 外观接口。 |
 | **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA 控制台 | 高密度观测与排障工作台（`@xyflow/react` + Web Worker 异步 DAG 布局、`@tanstack/react-virtual`、`rAF` 16ms `STATE_DELTA` 合帧、6 语种原生支持、`dependency-cruiser` 边界隔离）。 |
 
@@ -186,12 +186,12 @@ Intermind 用 **7 条自动化 CI 硬门禁** 替代“口头架构规范”：
 
 | 门禁 | 校验器 | 强制约束 |
 | :--- | :--- | :--- |
-| **1. 命名纯净度** | `scripts/check_naming.py` | 全仓代码、配置、契约与文档零历史遗留命名泄露 |
+| **1. 命名纯净度** | `scripts/check_naming.py` | 全仓代码、配置、契约与文档统一命名规范与纯净度校验 |
 | **2. 跨语言契约** | `buf lint && buf breaking` | Protobuf、CloudEvents 1.0、MCP/TNR、AG-UI 与 `guard-policy.yaml` 单一真理源 |
-| **3. Go 垂直切片** | `go-arch-lint`（`.go-arch-lint.yml`） | 禁止 `modules/*/internal/domain/` 导入 `gorm` / `gin` / `pgx`；`repo/` 显式 `PO ↔ Domain` 映射 |
+| **3. Go 模块边界** | `go-arch-lint`（`.go-arch-lint.yml`） | 禁止 `modules/*/internal/domain/` 导入 `gorm` / `gin` / `pgx`；`repo/` 显式 `PO ↔ Domain` 映射 |
 | **4. Python 模块边界** | `tach`（`services/harness/tach.toml`） | 跨子域导入强制只走 `app.<domain>.public`，严禁循环依赖 |
 | **5. Rust 安全核心** | `cargo test --workspace` | 26 项单测覆盖双 AST 绕过、HMAC 确定性、Biscuit 单调衰减、QUIC/Yamux 与 WAL CRC32 |
-| **6. 前端边界与 6 语种** | `dependency-cruiser` + `vitest` | 85 模块 0 跨 Feature 违规；简/繁/英/日/法/俄 6 语种 100% Key 与占位符对称 |
+| **6. 前端边界与 6 语种** | `dependency-cruiser` + `vitest` | 86 模块 0 跨模块违规；简/繁/英/日/法/俄 6 语种 100% Key 与占位符对称 |
 | **7. 数据库物理隔离** | PG 17 角色 + `FORCE RLS` | `cp_role` 禁访 `harness.*`、`harness_role` 禁访 `cp.*`；事务级 `SET LOCAL` + `hnsw.iterative_scan` |
 
 ---
@@ -278,8 +278,8 @@ intermind/
 └── scripts/check_naming.py     # 自动化命名纯净度 CI 门禁
 ```
 
-- **`v1.0.0`（当前版本）：** Rust `intermind-guard` 与 `intermind-agent`、8 个 Go `cp.*` 垂直切片、Python `harness.*`（`CaMeL`、`Monty`、`4+1` 双时态记忆、`MemTX`、`STRATUS TNR`、`OpenRCA 2.0 PAVE`、4 平台双向 ChatOps）、6 语种 React + PWA 控制台、5 场景 Chaos Lab 及零 Key `just demo`。
-- **`v1.1`（下一阶段）：** 扩展域切片（`kubernetes`、`database`、`nginx & ssl`、`console`）、双层外部插件运行时（**L1 WASM Component Model / WIT + L2 OCI/mTLS MCP Server**）、可插拔 L3 检索器（`HippoRAG` / `A-MEM` / `pgvectorscale` DiskANN）及 Rust `aya` eBPF 零侵入依赖探针。
+- **`v1.0.0`（当前版本）：** Rust `intermind-guard` 与 `intermind-agent`、7 个核心 Go `cp.*` 控制面模块、Python `harness.*`（`CaMeL`、`Monty`、`4+1` 双时态记忆、`MemTX`、`STRATUS TNR`、`OpenRCA 2.0 PAVE`、4 平台双向 ChatOps）、6 语种 React + PWA 控制台、5 场景 Chaos Lab 及零 Key `just demo`。
+- **`v1.1`（下一阶段）：** 扩展基础设施模块（`kubernetes`、`database`、`nginx & ssl`、`console`）、双层外部插件运行时（**L1 WASM Component Model / WIT + L2 OCI/mTLS MCP Server**）、可插拔 L3 检索器（`HippoRAG` / `A-MEM` / `pgvectorscale` DiskANN）及 Rust `aya` eBPF 零侵入依赖探针。
 
 ---
 

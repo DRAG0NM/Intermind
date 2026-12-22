@@ -1,156 +1,145 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" fill="none">
   <defs>
-    <linearGradient id="bg-grad" x1="0" y1="0" x2="1280" y2="680" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#09090B" />
-      <stop offset="100%" stop-color="#0F1117" />
-    </linearGradient>
-    <pattern id="dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1" fill="#27272A" />
-    </pattern>
-    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0 1L10 5L0 9Z" fill="#60A5FA" />
+    <marker id="p-arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#475569" />
     </marker>
-    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0 1L10 5L0 9Z" fill="#34D399" />
-    </marker>
-    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M0 1L10 5L0 9Z" fill="#FBBF24" />
+    <marker id="p-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#2563EB" />
     </marker>
   </defs>
 
-  <!-- Canvas -->
-  <rect width="1280" height="680" rx="20" fill="url(#bg-grad)" />
-  <rect width="1280" height="680" rx="20" fill="url(#dot-grid)" opacity="0.55" />
-  <rect x="1" y="1" width="1278" height="678" rx="19" stroke="#27272A" stroke-width="2" />
+  <!-- Crisp Academic Paper Canvas -->
+  <rect width="1280" height="680" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
 
-  <!-- Top Header Bar with Official Brand Mark -->
-  <g transform="translate(36, 26)">
-    <rect width="36" height="36" rx="9" fill="#18181B" stroke="#3F3F46" stroke-width="1.5" />
-    <path d="M10 11V25" stroke="#FAFAFA" stroke-width="2.6" stroke-linecap="round" />
-    <path d="M15.5 25V12L21.5 18.8L27.5 12V25" stroke="#FAFAFA" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-    <path d="M10 18H21.5" stroke="#60A5FA" stroke-width="2" stroke-linecap="round" />
-    <circle cx="10" cy="11" r="2" fill="#3B82F6" />
-    <circle cx="21.5" cy="18.2" r="2" fill="#60A5FA" />
-    <circle cx="27.5" cy="25" r="2" fill="#10B981" />
-    <text x="48" y="16" fill="#F4F4F5" font-family="Inter, -apple-system, sans-serif" font-size="18" font-weight="700">Intermind v1 · Four-Language DDD System Architecture</text>
-    <text x="48" y="34" fill="#A1A1AA" font-family="Inter, -apple-system, sans-serif" font-size="12">Physical Schema Ownership (cp.* vs harness.*) · Zero-Trust Boundaries · Deterministic Verification</text>
+  <!-- Figure Header with Official Guarded Topology Mark -->
+  <g transform="translate(36, 24)">
+    <g transform="scale(0.54)">
+      <path d="M22 7H42L57 22V42L42 57H22L7 42V22L22 7Z" stroke="#0F172A" stroke-width="4.5" stroke-linejoin="round" />
+      <path d="M22 39L32 23L43 37" stroke="#0F172A" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M22 39H43" stroke="#94A3B8" stroke-width="2.4" stroke-dasharray="3 3" />
+      <circle cx="22" cy="39" r="4.6" fill="#0F172A" />
+      <circle cx="43" cy="37" r="4.6" fill="#0F172A" />
+      <circle cx="32" cy="22" r="5.8" fill="#2563EB" />
+    </g>
+    <text x="48" y="15" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="16" font-weight="700">Figure 1 · Intermind System Architecture &amp; Isolation Boundaries</text>
+    <text x="48" y="33" fill="#64748B" font-family="Inter, -apple-system, sans-serif" font-size="12">Strict separation between objective infrastructure execution (cp.*) and cognitive investigation state (harness.*)</text>
   </g>
-  <rect x="1080" y="30" width="164" height="28" rx="14" fill="#18181B" stroke="#3F3F46" />
-  <text x="1162" y="48" text-anchor="middle" fill="#34D399" font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">v1.0.0 · Verified</text>
+  <line x1="36" y1="72" x2="1244" y2="72" stroke="#E2E8F0" stroke-width="1" />
 
-  <!-- LAYER 1: Presentation & Touchpoints (TS) -->
-  <rect x="36" y="84" width="1208" height="92" rx="14" fill="#111113" stroke="#27272A" stroke-width="1.5" />
-  <rect x="52" y="96" width="166" height="22" rx="6" fill="#1E3A8A" fill-opacity="0.45" stroke="#3B82F6" stroke-opacity="0.6" />
-  <text x="135" y="111" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="11" font-weight="600">TYPESCRIPT · apps/web</text>
-  <text x="234" y="111" fill="#E4E4E7" font-family="Inter, sans-serif" font-size="13" font-weight="600">Presentation &amp; Operator Touchpoints</text>
+  <!-- TIER 1: Operator & External Touchpoints -->
+  <rect x="36" y="88" width="1208" height="84" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="110" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" font-weight="600">PRESENTATION &amp; OPERATOR TOUCHPOINTS</text>
+  <rect x="54" y="122" width="764" height="36" rx="6" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="70" y="144" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="500">Web Investigation Console &amp; PWA (React / TypeScript) · Causal Topology · Bi-Temporal Timeline · 6 Locales · AG-UI SSE</text>
+  <rect x="834" y="122" width="392" height="36" rx="6" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="850" y="144" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="500">Bidirectional ChatOps (Feishu · WeCom · DingTalk · Slack)</text>
 
-  <rect x="52" y="126" width="760" height="38" rx="8" fill="#18181B" stroke="#27272A" />
-  <text x="68" y="149" fill="#E4E4E7" font-family="Inter, sans-serif" font-size="12.5" font-weight="500">React 19 + PWA · U1 Collapsible Rail · Light/Carbon Dark · 6 Locales · React Flow Web Worker · AG-UI SSE (rAF 16ms)</text>
-  <rect x="828" y="126" width="400" height="38" rx="8" fill="#18181B" stroke="#27272A" />
-  <text x="844" y="149" fill="#E4E4E7" font-family="Inter, sans-serif" font-size="12.5" font-weight="500">Bidirectional ChatOps · Feishu / WeCom / DingTalk / Slack (HMAC)</text>
+  <!-- Vertical Connectors Tier 1 -> Tier 2 -->
+  <line x1="330" y1="172" x2="330" y2="210" stroke="#2563EB" stroke-width="1.6" marker-end="url(#p-arr-blue)" />
+  <text x="342" y="196" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">AG-UI over SSE (Last-Event-ID · rAF 16ms)</text>
+  <line x1="940" y1="172" x2="940" y2="210" stroke="#475569" stroke-width="1.4" marker-end="url(#p-arr-dark)" />
+  <text x="952" y="196" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">REST / WebSocket (Control &amp; Audit)</text>
 
-  <!-- Arrows Layer 1 -> Layer 2 -->
-  <line x1="340" y1="176" x2="340" y2="212" stroke="#60A5FA" stroke-width="2" marker-end="url(#arr-blue)" />
-  <text x="352" y="199" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="11">AG-UI over SSE (Last-Event-ID)</text>
-  <line x1="920" y1="176" x2="920" y2="212" stroke="#34D399" stroke-width="2" marker-end="url(#arr-green)" />
-  <text x="932" y="199" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="11">REST / WS (Control &amp; Audit)</text>
+  <!-- TIER 2 LEFT: Cognitive Investigation Runtime (Python) -->
+  <rect x="36" y="214" width="584" height="238" rx="10" fill="#F8FAFC" stroke="#2563EB" stroke-opacity="0.55" stroke-width="1.4" />
+  <text x="54" y="238" fill="#0F172A" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Cognitive Runtime &amp; Memory Engine</text>
+  <text x="308" y="238" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">(Python · services/harness)</text>
+  <rect x="474" y="222" width="130" height="22" rx="4" fill="#EFF6FF" stroke="#BFDBFE" />
+  <text x="539" y="237" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">Schema: harness.*</text>
 
-  <!-- LAYER 2 LEFT: Cognitive Harness (Python) -->
-  <rect x="36" y="216" width="590" height="236" rx="14" fill="#111113" stroke="#3B82F6" stroke-opacity="0.55" stroke-width="1.5" />
-  <rect x="52" y="228" width="232" height="22" rx="6" fill="#1E3A8A" fill-opacity="0.5" stroke="#3B82F6" stroke-opacity="0.7" />
-  <text x="168" y="243" text-anchor="middle" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="11" font-weight="600">PYTHON · services/harness · tach</text>
-  <rect x="478" y="228" width="132" height="22" rx="6" fill="#18181B" stroke="#3F3F46" />
-  <text x="544" y="243" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, monospace" font-size="10.5">PG: harness.* ONLY</text>
+  <rect x="54" y="256" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="68" y="277" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">Incident Correlation &amp; Prefetch</text>
+  <text x="68" y="296" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">3-layer fingerprinting · Singleflight</text>
+  <text x="68" y="314" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">T=0ms PASTE prefetch · Zero-LLM fallback</text>
+  <text x="68" y="331" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/incident</text>
 
-  <rect x="52" y="262" width="272" height="80" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="66" y="283" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">Incident &amp; Prefetch Engine</text>
-  <text x="66" y="302" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">3-Layer Fingerprint · Singleflight</text>
-  <text x="66" y="320" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">PASTE T=0ms Prefetch · Zero-LLM Fallback</text>
+  <rect x="336" y="256" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" />
+  <text x="350" y="277" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">CaMeL + Monty Orchestrator</text>
+  <text x="350" y="296" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">P-LLM / Q-LLM taint · 0.8ms sandbox</text>
+  <text x="350" y="314" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">Hypothesis Board · STRATUS TNR Saga</text>
+  <text x="350" y="331" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/investigation</text>
 
-  <rect x="338" y="262" width="272" height="80" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="352" y="283" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">CaMeL + Monty Orchestrator</text>
-  <text x="352" y="302" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">P-LLM / Q-LLM Taint · 0.8ms Sandbox</text>
-  <text x="352" y="320" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">Hypothesis Board · STRATUS TNR Saga</text>
+  <rect x="54" y="352" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="68" y="373" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">4+1 Bi-Temporal Memory</text>
+  <text x="68" y="392" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">Valid Time × System Time (L3 graph)</text>
+  <text x="68" y="410" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">MemTX 4-state gate · ASI06 rollback</text>
+  <text x="68" y="427" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/memory</text>
 
-  <rect x="52" y="354" width="272" height="82" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="66" y="375" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">4+1 Bi-Temporal Memory</text>
-  <text x="66" y="394" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">Valid Time × System Time (CQRS L3)</text>
-  <text x="66" y="412" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">MemTX 4-State Gate · ASI06 Rollback</text>
+  <rect x="336" y="352" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="350" y="373" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">Knowledge &amp; Evaluation Suite</text>
+  <text x="350" y="392" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">SiteMind versioned SOP &amp; Monty skills</text>
+  <text x="350" y="410" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">VCR · OpenRCA 2.0 PAVE · HarnessCard</text>
+  <text x="350" y="427" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/knowledge · evals/</text>
 
-  <rect x="338" y="354" width="272" height="82" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="352" y="375" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">SiteMind Knowledge &amp; Evals</text>
-  <text x="352" y="394" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">Dual-Provenance SOP &amp; Monty Skills</text>
-  <text x="352" y="412" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">VCR · OpenRCA 2.0 PAVE · HarnessCard</text>
+  <!-- Cross-boundary MCP arrow -->
+  <line x1="620" y1="298" x2="656" y2="298" stroke="#2563EB" stroke-width="1.8" marker-end="url(#p-arr-blue)" />
+  <text x="638" y="286" text-anchor="middle" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">MCP</text>
+  <text x="638" y="314" text-anchor="middle" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">Biscuit</text>
 
-  <!-- LAYER 2 RIGHT: Control Plane (Go) -->
-  <rect x="654" y="216" width="590" height="236" rx="14" fill="#111113" stroke="#10B981" stroke-opacity="0.55" stroke-width="1.5" />
-  <rect x="670" y="228" width="262" height="22" rx="6" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.7" />
-  <text x="801" y="243" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">GO · services/control-plane · arch-lint</text>
-  <rect x="1114" y="228" width="114" height="22" rx="6" fill="#18181B" stroke="#3F3F46" />
-  <text x="1171" y="243" text-anchor="middle" fill="#34D399" font-family="ui-monospace, monospace" font-size="10.5">PG: cp.* ONLY</text>
+  <!-- TIER 2 RIGHT: Infrastructure Control Plane (Go) -->
+  <rect x="660" y="214" width="584" height="238" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" />
+  <text x="678" y="238" fill="#0F172A" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Infrastructure Control Plane</text>
+  <text x="876" y="238" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">(Go · services/control-plane)</text>
+  <rect x="1124" y="222" width="102" height="22" rx="4" fill="#F1F5F9" stroke="#CBD5E1" />
+  <text x="1175" y="237" text-anchor="middle" fill="#334155" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">Schema: cp.*</text>
 
-  <rect x="670" y="262" width="558" height="44" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="686" y="289" fill="#E4E4E7" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">Thin Technical Kernel: Explicit Composition Root · EventBus · Partitioned Outbox · MCP Hub</text>
+  <rect x="678" y="256" width="548" height="44" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="694" y="282" fill="#0F172A" font-family="Inter, sans-serif" font-size="12" font-weight="600">Microkernel: Explicit Composition Root · EventBus · Partitioned Outbox · MCP Hub</text>
 
-  <rect x="670" y="318" width="558" height="118" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="686" y="340" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">Vertical Autonomous Slices (Compiler-Enforced internal/ + Zero-Framework domain/)</text>
-  <!-- Slice Pills -->
-  <g font-family="ui-monospace, monospace" font-size="11.5" font-weight="600">
-    <rect x="686" y="354" width="84" height="30" rx="6" fill="#09090B" stroke="#27272A" /><text x="728" y="373" text-anchor="middle" fill="#E4E4E7">iam</text>
-    <rect x="780" y="354" width="128" height="30" rx="6" fill="#09090B" stroke="#27272A" /><text x="844" y="373" text-anchor="middle" fill="#E4E4E7">pki (SPIFFE)</text>
-    <rect x="918" y="354" width="90" height="30" rx="6" fill="#09090B" stroke="#27272A" /><text x="963" y="373" text-anchor="middle" fill="#E4E4E7">asset</text>
-    <rect x="1018" y="354" width="194" height="30" rx="6" fill="#09090B" stroke="#27272A" /><text x="1115" y="373" text-anchor="middle" fill="#6EE7B7">gateway (QUIC/Yamux)</text>
+  <rect x="678" y="312" width="548" height="124" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="694" y="334" fill="#0F172A" font-family="Inter, sans-serif" font-size="12" font-weight="600">Isolated Domain Modules (compiler internal/ + framework-free domain/)</text>
+  <g font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" font-weight="600">
+    <rect x="694" y="348" width="84" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="736" y="368" text-anchor="middle" fill="#0F172A">iam</text>
+    <rect x="788" y="348" width="128" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="852" y="368" text-anchor="middle" fill="#0F172A">pki (SPIFFE)</text>
+    <rect x="926" y="348" width="86" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="969" y="368" text-anchor="middle" fill="#0F172A">asset</text>
+    <rect x="1022" y="348" width="188" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="1116" y="368" text-anchor="middle" fill="#0F172A">gateway (QUIC/Yamux)</text>
 
-    <rect x="686" y="394" width="160" height="30" rx="6" fill="#09090B" stroke="#27272A" /><text x="766" y="413" text-anchor="middle" fill="#93C5FD">topology (SoT)</text>
-    <rect x="856" y="394" width="132" height="30" rx="6" fill="#09090B" stroke="#27272A" /><text x="922" y="413" text-anchor="middle" fill="#E4E4E7">telemetry</text>
-    <rect x="998" y="394" width="214" height="30" rx="6" fill="#09090B" stroke="#27272A" /><text x="1105" y="413" text-anchor="middle" fill="#FBBF24">compliance (LegalHold)</text>
+    <rect x="694" y="390" width="154" height="32" rx="5" fill="#EFF6FF" stroke="#BFDBFE" /><text x="771" y="410" text-anchor="middle" fill="#1D4ED8">topology (SoT)</text>
+    <rect x="858" y="390" width="136" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="926" y="410" text-anchor="middle" fill="#0F172A">telemetry</text>
+    <rect x="1004" y="390" width="206" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="1107" y="410" text-anchor="middle" fill="#0F172A">compliance (LegalHold)</text>
   </g>
 
-  <!-- Cross-Service MCP Arrow -->
-  <line x1="626" y1="296" x2="654" y2="296" stroke="#FBBF24" stroke-width="2.2" marker-end="url(#arr-amber)" />
-  <text x="640" y="284" text-anchor="middle" fill="#FBBF24" font-family="ui-monospace, monospace" font-size="10">MCP</text>
+  <!-- TIER 3 LEFT: Rust Critical Path -->
+  <rect x="36" y="492" width="584" height="154" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="516" fill="#0F172A" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Security &amp; Edge Critical Path</text>
+  <text x="258" y="516" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">(Rust · crates/)</text>
 
-  <!-- LAYER 3: Rust Critical Path & Shared Data Plane -->
-  <rect x="36" y="492" width="590" height="154" rx="14" fill="#111113" stroke="#F59E0B" stroke-opacity="0.55" stroke-width="1.5" />
-  <rect x="52" y="504" width="196" height="22" rx="6" fill="#78350F" fill-opacity="0.55" stroke="#F59E0B" stroke-opacity="0.7" />
-  <text x="150" y="519" text-anchor="middle" fill="#FCD34D" font-family="ui-monospace, monospace" font-size="11" font-weight="600">RUST · crates/ (v1.0.0)</text>
+  <rect x="54" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="68" y="553" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">intermind-guard</text>
+  <text x="68" y="572" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">Shell + SQL dual AST (brush / sqlparser)</text>
+  <text x="68" y="590" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">HMAC redaction · Biscuit (&lt;0.05 ms)</text>
+  <text x="68" y="614" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">PyO3 · gRPC (UDS/TCP) · WASM</text>
 
-  <rect x="52" y="538" width="272" height="92" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="66" y="559" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">intermind-guard</text>
-  <text x="66" y="578" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">brush-parser + sqlparser Dual AST</text>
-  <text x="66" y="596" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">HMAC Redaction · Biscuit (&lt;0.05ms)</text>
-  <text x="66" y="614" fill="#FCD34D" font-family="ui-monospace, monospace" font-size="10.5">PyO3 · gRPC (UDS/TCP) · WASM</text>
+  <rect x="336" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="350" y="553" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">intermind-agent</text>
+  <text x="350" y="572" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">QUIC (quinn) / TCP-Yamux mTLS</text>
+  <text x="350" y="590" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">64KB zstd dict (≥2×) · CRC32 WAL</text>
+  <text x="350" y="614" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">15s baseline → 1–2s burst probe</text>
 
-  <rect x="338" y="538" width="272" height="92" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="352" y="559" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">intermind-agent</text>
-  <text x="352" y="578" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">QUIC (quinn) + Yamux mTLS Tunnel</text>
-  <text x="352" y="596" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">64KB zstd Dict (≥2x) · CRC32 WAL</text>
-  <text x="352" y="614" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="10.5">15s Baseline → 1-2s Burst Probe</text>
+  <!-- TIER 3 RIGHT: Storage & Event Backbone -->
+  <rect x="660" y="492" width="584" height="154" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="678" y="516" fill="#0F172A" font-family="Inter, sans-serif" font-size="13.5" font-weight="700">Storage &amp; Event Backbone</text>
+  <text x="862" y="516" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">(Physical Role Isolation)</text>
 
-  <!-- Data & Event Plane -->
-  <rect x="654" y="492" width="590" height="154" rx="14" fill="#111113" stroke="#3F3F46" stroke-width="1.5" />
-  <rect x="670" y="504" width="268" height="22" rx="6" fill="#18181B" stroke="#3F3F46" />
-  <text x="804" y="519" text-anchor="middle" fill="#E4E4E7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">DATA &amp; EVENT BACKBONE · ISOLATED</text>
+  <rect x="678" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="692" y="553" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">PostgreSQL 17 + PgBouncer</text>
+  <text x="692" y="572" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">pgvector 1.0 (hnsw.iterative_scan)</text>
+  <text x="692" y="590" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">FORCE RLS · Transaction Pooling</text>
+  <text x="692" y="614" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">cp_role ⊥ harness_role</text>
 
-  <rect x="670" y="538" width="272" height="92" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="684" y="559" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">PostgreSQL 17 + PgBouncer</text>
-  <text x="684" y="578" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">pgvector 1.0 (hnsw.iterative_scan)</text>
-  <text x="684" y="596" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">FORCE RLS · Transaction Pooling</text>
-  <text x="684" y="614" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="10.5">cp_role ≠ harness_role (DB Enforced)</text>
+  <rect x="958" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="972" y="553" fill="#0F172A" font-family="Inter, sans-serif" font-size="12.5" font-weight="600">NATS JetStream + Chaos Lab</text>
+  <text x="972" y="572" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">CloudEvents 1.0 (intermind.v1.*)</text>
+  <text x="972" y="590" fill="#475569" font-family="Inter, sans-serif" font-size="11.5">One-way CQRS projection → L3</text>
+  <text x="972" y="614" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">5 Fault Scenarios · Offline VCR</text>
 
-  <rect x="956" y="538" width="272" height="92" rx="10" fill="#18181B" stroke="#27272A" />
-  <text x="970" y="559" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">NATS JetStream + Chaos Lab</text>
-  <text x="970" y="578" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">CloudEvents 1.0 (intermind.v1.*)</text>
-  <text x="970" y="596" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="11.5">One-Way CQRS Projection → L3</text>
-  <text x="970" y="614" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="10.5">5 Deterministic Scenarios + VCR</text>
+  <!-- Vertical Connectors Tier 2 <-> Tier 3 -->
+  <line x1="188" y1="452" x2="188" y2="488" stroke="#475569" stroke-width="1.5" marker-end="url(#p-arr-dark)" />
+  <text x="200" y="475" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">PyO3 In-Process</text>
 
-  <!-- Vertical connectors Layer 2 <-> Layer 3 -->
-  <line x1="188" y1="452" x2="188" y2="488" stroke="#FBBF24" stroke-width="2" marker-end="url(#arr-amber)" />
-  <text x="200" y="475" fill="#FCD34D" font-family="ui-monospace, monospace" font-size="10.5">PyO3 In-Process</text>
+  <line x1="812" y1="452" x2="812" y2="488" stroke="#2563EB" stroke-width="1.5" marker-end="url(#p-arr-blue)" />
+  <text x="824" y="475" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">SET LOCAL RLS</text>
 
-  <line x1="800" y1="452" x2="800" y2="488" stroke="#60A5FA" stroke-width="2" marker-end="url(#arr-blue)" />
-  <text x="812" y="475" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="10.5">SET LOCAL RLS</text>
-
-  <line x1="1090" y1="452" x2="1090" y2="488" stroke="#34D399" stroke-width="2" marker-end="url(#arr-green)" />
-  <text x="1102" y="475" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="10.5">CloudEvents</text>
+  <line x1="1092" y1="452" x2="1092" y2="488" stroke="#475569" stroke-width="1.5" marker-end="url(#p-arr-dark)" />
+  <text x="1104" y="475" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">CloudEvents</text>
 </svg>

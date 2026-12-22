@@ -8,7 +8,7 @@
 
 <br />
 
-**A verifiable, zero-trust infrastructure operations and causal investigation platform built on strict four-language DDD boundaries.**
+**A verifiable, zero-trust infrastructure operations and causal investigation platform for SREs, infrastructure engineers, and agent systems researchers.**
 
 [![Release](https://img.shields.io/badge/Release-v1.0.0-2563EB?style=flat-square)](./justfile)
 [![Languages](https://img.shields.io/badge/Core-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TypeScript-09090B?style=flat-square)](#system-architecture)
@@ -69,7 +69,7 @@ Every core guarantee in Intermind v1 is enforced deterministically by a compiler
 Intermind separates **objective infrastructure state & execution** from **cognitive investigation & memory** across four purpose-matched languages, connected exclusively through versioned contracts (`Protobuf / buf`, `CloudEvents 1.0`, `MCP`, `AG-UI`).
 
 <div align="center">
-  <img src="./docs/brand/intermind-architecture.svg" alt="Intermind v1 Four-Language DDD System Architecture" width="100%" />
+  <img src="./docs/brand/intermind-architecture.svg" alt="Intermind v1 System Architecture &amp; Isolation Boundaries" width="100%" />
 </div>
 
 ### Language Responsibility Matrix
@@ -77,7 +77,7 @@ Intermind separates **objective infrastructure state & execution** from **cognit
 | Runtime | Subsystems | Rationale & Non-Negotiable Boundary |
 | :--- | :--- | :--- |
 | **Rust** (`crates/`) | `intermind-guard` · `intermind-agent` | Memory-safe, zero-GC critical path. `intermind-guard` compiles one core into **PyO3** (in-process Python), **gRPC (Linux UDS / Windows TCP)**, and **WASM**. `intermind-agent` implements **QUIC (`quinn`)** primary / **TCP-Yamux** fallback mTLS tunnels, 64KB `zstd` dictionary compression (`≥ 2×` on 250–600B frames), CRC32 disk WAL, and adaptive 15s → 1–2s burst probing. |
-| **Go** (`services/control-plane`) | `iam` · `pki (SPIFFE)` · `asset` · `gateway` · `topology` · `telemetry` · `compliance` | Native cloud-infrastructure protocol ecosystem (`quic-go`, `yamux`, `nats.go`, `pgx/v5`, `sonic`). Enforces vertical DDD slices via compiler `internal/` isolation + `go-arch-lint`; `internal/domain/` is 100% free of ORM/HTTP dependencies. |
+| **Go** (`services/control-plane`) | `iam` · `pki (SPIFFE)` · `asset` · `gateway` · `topology` · `telemetry` · `compliance` | Native cloud-infrastructure protocol ecosystem (`quic-go`, `yamux`, `nats.go`, `pgx/v5`, `sonic`). Compiler-enforced `internal/` module boundaries verified by `go-arch-lint`; core domain packages carry zero ORM or HTTP dependencies. |
 | **Python** (`services/harness`) | `incident` · `investigation` · `memory` · `knowledge` · `chatops` · `evals` | First-class agent orchestration & evaluation ecosystem (`FastAPI`, `pydantic-monty`, `ag-ui-protocol`, `alembic`, `psycopg`). Module boundaries enforced by Rust-backed **`tach`** (`tach.toml`), exposing only `public.py` facades. |
 | **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA Console | High-density observability workspace (`@xyflow/react` + Web Worker DAG layout, `@tanstack/react-virtual`, `rAF` 16ms `STATE_DELTA` coalescing, 6 native locales, `dependency-cruiser` isolation). |
 
@@ -186,12 +186,12 @@ Intermind replaces aspirational architecture guidelines with **7 automated CI ga
 
 | Gate | Enforcer | Rule Enforced |
 | :--- | :--- | :--- |
-| **1. Naming Purity** | `scripts/check_naming.py` | Zero legacy naming leakage across all code, contracts, configs, and docs |
+| **1. Naming Purity** | `scripts/check_naming.py` | Enforces unified Intermind naming across all source code, contracts, configs, and documentation |
 | **2. Contract Integrity** | `buf lint && buf breaking` | Single source of truth for Protobuf, CloudEvents 1.0, MCP/TNR, AG-UI, and `guard-policy.yaml` |
-| **3. Go Vertical Slices** | `go-arch-lint` (`.go-arch-lint.yml`) | Zero `gorm` / `gin` / `pgx` imports in `modules/*/internal/domain/`; explicit `PO ↔ Domain` mapping |
+| **3. Go Module Isolation** | `go-arch-lint` (`.go-arch-lint.yml`) | Zero `gorm` / `gin` / `pgx` imports in `modules/*/internal/domain/`; explicit `PO ↔ Domain` mapping |
 | **4. Python Modularity** | `tach` (`services/harness/tach.toml`) | Cross-subdomain imports strictly restricted to `app.<domain>.public`; zero circular dependencies |
 | **5. Rust Security Core** | `cargo test --workspace` | 26 tests covering dual AST bypasses, HMAC determinism, Biscuit attenuation, QUIC/Yamux, WAL CRC32 |
-| **6. Frontend Boundaries & i18n** | `dependency-cruiser` + `vitest` | 0 cross-feature violations across 85 modules; 100% key & `{{placeholder}}` symmetry across 6 locales |
+| **6. Frontend Boundaries & i18n** | `dependency-cruiser` + `vitest` | 0 cross-module violations across 86 modules; 100% key & `{{placeholder}}` symmetry across 6 locales |
 | **7. Physical DB Isolation** | PG 17 Roles + `FORCE RLS` | `cp_role` denied on `harness.*`; `harness_role` denied on `cp.*`; transaction-scoped `SET LOCAL` + `hnsw.iterative_scan` |
 
 ---
@@ -278,8 +278,8 @@ intermind/
 └── scripts/check_naming.py     # Automated naming purity CI gate
 ```
 
-- **`v1.0.0` (Current):** Core Rust `intermind-guard` & `intermind-agent`, 8 Go `cp.*` slices, Python `harness.*` (`CaMeL`, `Monty`, `4+1` Bi-Temporal Memory, `MemTX`, `STRATUS TNR`, `OpenRCA 2.0 PAVE`, 4-provider ChatOps), 6-locale React + PWA console, 5-scenario Chaos Lab, and zero-key `just demo`.
-- **`v1.1` (Next):** Expanded domain slices (`kubernetes`, `database`, `nginx & ssl`, `console`), dual-tier plugin runtime (**L1 WASM Component Model / WIT + L2 OCI/mTLS MCP Servers**), pluggable L3 retrievers (`HippoRAG` / `A-MEM` / `pgvectorscale` DiskANN), and Rust `aya` eBPF zero-code dependency probes.
+- **`v1.0.0` (Current):** Core Rust `intermind-guard` & `intermind-agent`, 7 core Go `cp.*` control-plane modules, Python `harness.*` (`CaMeL`, `Monty`, `4+1` Bi-Temporal Memory, `MemTX`, `STRATUS TNR`, `OpenRCA 2.0 PAVE`, 4-provider ChatOps), 6-locale React + PWA console, 5-scenario Chaos Lab, and zero-key `just demo`.
+- **`v1.1` (Next):** Expanded infrastructure modules (`kubernetes`, `database`, `nginx & ssl`, `console`), dual-tier plugin runtime (**L1 WASM Component Model / WIT + L2 OCI/mTLS MCP Servers**), pluggable L3 retrievers (`HippoRAG` / `A-MEM` / `pgvectorscale` DiskANN), and Rust `aya` eBPF zero-code dependency probes.
 
 ---
 
