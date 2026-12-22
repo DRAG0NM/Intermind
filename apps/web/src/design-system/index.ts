@@ -4,5 +4,7 @@ export { Button } from './Button';
 export type { ButtonProps, ButtonSize, ButtonVariant } from './Button';
 export { Card } from './Card';
 export type { CardProps } from './Card';
+export { IntermindLogo } from './IntermindLogo';
+export type { IntermindLogoProps } from './IntermindLogo';
 export { Sparkline } from './Sparkline';
 export type { SparklineProps } from './Sparkline';

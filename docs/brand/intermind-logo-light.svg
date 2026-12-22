@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 88" fill="none">
+  <defs>
+    <linearGradient id="im-bg-l" x1="12" y1="12" x2="76" y2="76" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#18181B" />
+      <stop offset="100%" stop-color="#09090B" />
+    </linearGradient>
+    <linearGradient id="im-beam-l" x1="26" y1="44" x2="62" y2="44" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2563EB" />
+      <stop offset="55%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+  </defs>
+  <!-- Brand Mark -->
+  <rect x="12" y="12" width="64" height="64" rx="16" fill="url(#im-bg-l)" stroke="#27272A" stroke-width="2" />
+  <path d="M29 30V58" stroke="#F4F4F5" stroke-width="4.6" stroke-linecap="round" />
+  <path d="M39 58V32L49.5 44.5L60 32V58" stroke="#F4F4F5" stroke-width="4.2" stroke-linecap="round" stroke-linejoin="round" />
+  <path d="M29 44H49.5" stroke="url(#im-beam-l)" stroke-width="3.2" stroke-linecap="round" />
+  <circle cx="29" cy="30" r="3.4" fill="#3B82F6" />
+  <circle cx="49.5" cy="44" r="3.6" fill="#60A5FA" />
+  <circle cx="60" cy="58" r="3.4" fill="#10B981" />
+  <!-- Wordmark (Light background) -->
+  <text x="94" y="54" fill="#0F172A" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="40" font-weight="700" letter-spacing="-1.2">Intermind</text>
+  <!-- v1.0 Pill -->
+  <rect x="304" y="29" width="54" height="24" rx="12" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.2" />
+  <text x="331" y="45" text-anchor="middle" fill="#1D4ED8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="600">v1.0</text>
+  <text x="95" y="72" fill="#475569" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5" font-weight="500" letter-spacing="0.4">CAUSAL · ZERO-TRUST · AUTONOMOUS OPERATIONS</text>
+</svg>

@@ -34,8 +34,8 @@ describe('Intermind v1.0 U1 App Shell', () => {
 
     await user.click(screen.getByRole('button', { name: 'Memory & SOP' }));
     expect(screen.getByText('Memory & SOP Governance')).toBeInTheDocument();
-    expect(screen.getByText('pool=250')).toBeInTheDocument();
-    expect(screen.getByText('pool=100')).toBeInTheDocument();
+    expect(screen.getAllByText('pool=250').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('pool=100').length).toBeGreaterThan(0);
     expect(screen.getByText('SUPERSEDED')).toBeInTheDocument();
     expect(screen.getByText('ACTIVE TRUTH')).toBeInTheDocument();
 

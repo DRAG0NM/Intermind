@@ -1,0 +1,68 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 390" fill="none">
+  <defs>
+    <marker id="mem-arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#60A5FA" />
+    </marker>
+  </defs>
+  <rect width="1280" height="390" rx="18" fill="#09090B" stroke="#27272A" stroke-width="2" />
+  <text x="36" y="44" fill="#F4F4F5" font-family="Inter, -apple-system, sans-serif" font-size="18" font-weight="700">4+1 Bi-Temporal Cognitive Memory &amp; OWASP ASI06 Defense</text>
+  <text x="36" y="65" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="12.5">Never overwrite operational truth — track Valid Time × System Time and purge poisoned lineage in one click.</text>
+
+  <!-- L0 to L4 horizontal progression -->
+  <g font-family="Inter, sans-serif">
+    <rect x="36" y="96" width="212" height="154" rx="12" fill="#111113" stroke="#27272A" stroke-width="1.5" />
+    <text x="52" y="122" fill="#A1A1AA" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L0 · SENSORY</text>
+    <text x="52" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Zero-LLM Filter</text>
+    <text x="52" y="170" fill="#A1A1AA" font-size="11.5">Drain3 template dedup</text>
+    <text x="52" y="188" fill="#A1A1AA" font-size="11.5">Burst spike aggregation</text>
+    <text x="52" y="206" fill="#A1A1AA" font-size="11.5">PyO3 HMAC redaction</text>
+    <text x="52" y="232" fill="#71717A" font-family="ui-monospace, monospace" font-size="10.5">Ring Buffer / NATS</text>
+
+    <line x1="248" y1="173" x2="278" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+
+    <rect x="282" y="96" width="212" height="154" rx="12" fill="#111113" stroke="#27272A" stroke-width="1.5" />
+    <text x="298" y="122" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L1 · WORKING</text>
+    <text x="298" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Monty + Paging</text>
+    <text x="298" y="170" fill="#A1A1AA" font-size="11.5">In-sandbox aggregation</text>
+    <text x="298" y="188" fill="#A1A1AA" font-size="11.5">artifact:// virtual paging</text>
+    <text x="298" y="206" fill="#A1A1AA" font-size="11.5">Hypothesis-Evidence ledger</text>
+    <text x="298" y="232" fill="#71717A" font-family="ui-monospace, monospace" font-size="10.5">Volatile Session Zone</text>
+
+    <line x1="494" y1="173" x2="524" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+
+    <rect x="528" y="96" width="212" height="154" rx="12" fill="#111113" stroke="#27272A" stroke-width="1.5" />
+    <text x="544" y="122" fill="#FCD34D" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L2 · EPISODIC</text>
+    <text x="544" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Incident Archive</text>
+    <text x="544" y="170" fill="#A1A1AA" font-size="11.5">Monthly PG partitions</text>
+    <text x="544" y="188" fill="#A1A1AA" font-size="11.5">causal_chain[] + VCR</text>
+    <text x="544" y="206" fill="#A1A1AA" font-size="11.5">LegalHold protected</text>
+    <text x="544" y="232" fill="#71717A" font-family="ui-monospace, monospace" font-size="10.5">Immutable Timeline</text>
+
+    <line x1="740" y1="173" x2="770" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+
+    <rect x="774" y="96" width="228" height="154" rx="12" fill="#111113" stroke="#3B82F6" stroke-width="1.8" />
+    <text x="790" y="122" fill="#60A5FA" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L3 · BI-TEMPORAL</text>
+    <text x="790" y="146" fill="#F4F4F5" font-size="14" font-weight="700">Semantic Graph</text>
+    <text x="790" y="170" fill="#E4E4E7" font-size="11.5">valid_from / valid_to</text>
+    <text x="790" y="188" fill="#E4E4E7" font-size="11.5">recorded_at / invalidated_at</text>
+    <text x="790" y="206" fill="#A1A1AA" font-size="11.5">pgvector iterative_scan + RLS</text>
+    <text x="790" y="232" fill="#93C5FD" font-family="ui-monospace, monospace" font-size="10.5">Append-Only · Time-Travel</text>
+
+    <line x1="1002" y1="173" x2="1032" y2="173" stroke="#60A5FA" stroke-width="2" marker-end="url(#mem-arr)" />
+
+    <rect x="1036" y="96" width="208" height="154" rx="12" fill="#111113" stroke="#10B981" stroke-opacity="0.7" stroke-width="1.5" />
+    <text x="1052" y="122" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="11" font-weight="600">L4 · PROCEDURAL</text>
+    <text x="1052" y="146" fill="#F4F4F5" font-size="14" font-weight="700">SiteMind &amp; Skills</text>
+    <text x="1052" y="170" fill="#A1A1AA" font-size="11.5">Versioned SOP anchors</text>
+    <text x="1052" y="188" fill="#A1A1AA" font-size="11.5">Verified Monty Code Skills</text>
+    <text x="1052" y="206" fill="#A1A1AA" font-size="11.5">Negative Lessons registry</text>
+    <text x="1052" y="232" fill="#6EE7B7" font-family="ui-monospace, monospace" font-size="10.5">Dual Provenance Citations</text>
+  </g>
+
+  <!-- Bottom Governance Bar: MemTX + OWASP ASI06 -->
+  <rect x="36" y="278" width="1208" height="82" rx="12" fill="#18181B" stroke="#F59E0B" stroke-opacity="0.6" stroke-width="1.5" />
+  <rect x="54" y="294" width="224" height="24" rx="6" fill="#78350F" fill-opacity="0.6" stroke="#F59E0B" stroke-opacity="0.7" />
+  <text x="166" y="310" text-anchor="middle" fill="#FCD34D" font-family="ui-monospace, monospace" font-size="11" font-weight="600">MemTX WRITE GATE · OWASP ASI06</text>
+  <text x="296" y="310" fill="#F4F4F5" font-family="Inter, sans-serif" font-size="13" font-weight="600">Three-Zone Isolation (Volatile → Quarantined → Verified) + 4-State Decision (allow / redact / quarantine / block)</text>
+  <text x="54" y="342" fill="#A1A1AA" font-family="Inter, sans-serif" font-size="12">Every committed fact carries SHA-256 provenance_hash &amp; recorded_at — enabling one-click Temporal Rollback to invalidate poisoned lineage without touching healthy history.</text>
+</svg>

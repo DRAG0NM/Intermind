@@ -9,7 +9,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { Badge, Button } from '@/design-system';
+import { Badge, Button, IntermindLogo } from '@/design-system';
 import type { ApiSource, NavRouteId, SupportedLocale } from '@/shared';
 import { AI_NAV_ITEMS, ALL_NAV_ITEMS, INFRA_NAV_ITEMS } from './navConfig';
 import { useTheme } from './ThemeProvider';
@@ -67,13 +67,11 @@ export function AppShell({
       >
         {/* Logo slot (aligned to 48px topbar) */}
         <div className="h-[48px] flex items-center justify-between px-3 border-b border-[var(--border-subtle)] shrink-0">
-          <div className="flex items-center gap-2 min-w-0">
-            <div className="w-7 h-7 rounded-lg bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] flex items-center justify-center font-mono text-xs font-bold shrink-0">
-              IM
-            </div>
+          <div className="flex items-center gap-2.5 min-w-0">
+            <IntermindLogo size={28} />
             {railExpanded && (
               <div className="min-w-0 leading-none">
-                <div className="text-xs font-semibold truncate">{t('app.brand')}</div>
+                <div className="text-xs font-bold tracking-tight truncate">{t('app.brand')}</div>
                 <div className="font-mono text-[10px] text-[var(--text-secondary)]">
                   {t('app.version')}
                 </div>

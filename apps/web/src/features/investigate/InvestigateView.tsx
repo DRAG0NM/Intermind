@@ -151,12 +151,12 @@ export function InvestigateView({
                 <div className="text-[11px] text-[var(--text-secondary)] truncate">
                   {t(kpi.key)}
                 </div>
-                <div className="flex items-baseline gap-1.5 mt-0.5">
-                  <span className="text-base font-semibold tracking-tight text-[var(--text-primary)] tabular-nums">
+                <div className="flex items-baseline gap-1.5 mt-0.5 whitespace-nowrap">
+                  <span className="text-base font-semibold tracking-tight text-[var(--text-primary)] tabular-nums whitespace-nowrap">
                     {kpi.value}
                   </span>
                   <span
-                    className="font-mono text-[10px] font-medium tabular-nums"
+                    className="font-mono text-[10px] font-medium tabular-nums truncate"
                     style={{ color: kpi.color }}
                   >
                     {kpi.delta}

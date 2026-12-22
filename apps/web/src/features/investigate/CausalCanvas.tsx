@@ -3,6 +3,7 @@ import {
   Background,
   Controls,
   MarkerType,
+  Position,
   ReactFlow,
   type Edge,
   type Node,
@@ -23,28 +24,28 @@ export interface CausalCanvasProps {
 
 const NODE_POSITIONS: Record<string, { x: number; y: number; label: string; sub: string; status: 'critical' | 'warning' | 'healthy' }> = {
   'urn:gateway:prod:edge/service/api-gateway': {
-    x: 40,
+    x: 20,
     y: 90,
     label: 'api-gateway',
     sub: '5xx: 18.4%',
     status: 'critical',
   },
   'urn:k8s:prod:checkout/deployment/checkout-api': {
-    x: 270,
+    x: 295,
     y: 90,
     label: 'checkout-api',
     sub: 'rev42 · pool=100',
     status: 'critical',
   },
   'urn:pg:prod:orders/db/orders-primary': {
-    x: 520,
-    y: 32,
+    x: 585,
+    y: 28,
     label: 'orders-primary',
     sub: 'conns 100/100',
     status: 'critical',
   },
   'urn:redis:prod:session/cluster/redis-session': {
-    x: 520,
+    x: 585,
     y: 148,
     label: 'redis-session',
     sub: 'hit 99.4% · ok',
@@ -125,6 +126,8 @@ export function CausalCanvas({
       return {
         id: urn,
         position,
+        sourcePosition: Position.Right,
+        targetPosition: Position.Left,
         data: {
           label: (
             <div className="text-left leading-tight">

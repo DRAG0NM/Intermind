@@ -279,6 +279,79 @@ export function MemoryView({ onDataSourceChange }: MemoryViewProps = {}) {
               </div>
             </Card>
           </div>
+
+          {/* L3 Semantic Lineage & MemTX Security Posture Strip */}
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+            <Card className="lg:col-span-7 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  L3 Semantic Lineage Graph · CQRS Projection
+                </span>
+                <Badge tone="neutral" mono>
+                  cp.topology → harness.bi_temporal_facts
+                </Badge>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 font-mono text-[11px]">
+                <span className="px-2.5 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]">
+                  checkout-api (rev42)
+                </span>
+                <span className="text-[var(--text-secondary)]">→</span>
+                <span className="px-2.5 py-1.5 rounded-md border border-[var(--status-critical)]/50 bg-[var(--status-critical-soft)] text-[var(--status-critical)]">
+                  orders-primary (100/100)
+                </span>
+                <span className="text-[var(--text-secondary)]">→</span>
+                <span className="px-2.5 py-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-primary)]">
+                  L2: INC-2041 Episode
+                </span>
+                <span className="text-[var(--text-secondary)]">→</span>
+                <span className="px-2.5 py-1.5 rounded-md border border-[var(--status-healthy)]/50 bg-[var(--status-healthy-soft)] text-[var(--status-healthy)]">
+                  L4: pg_pool_diff.py
+                </span>
+              </div>
+              <div className="text-[11px] text-[var(--text-secondary)] leading-relaxed">
+                Non-destructive append-only storage: historical query{' '}
+                <code className="font-mono text-[var(--text-primary)]">AS OF 02:00Z</code> resolves{' '}
+                <code className="font-mono text-[var(--text-primary)]">pool=250</code> while live topology resolves{' '}
+                <code className="font-mono text-[var(--text-primary)]">pool=100</code>, eliminating post-rollout context drift.
+              </div>
+            </Card>
+
+            <Card className="lg:col-span-5 p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  MemTX Write Gate · OWASP ASI06
+                </span>
+                <Badge tone="healthy" mono>
+                  0 Poisoned Committed
+                </Badge>
+              </div>
+              <div className="grid grid-cols-3 gap-2 font-mono">
+                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2">
+                  <div className="text-[10px] text-[var(--text-secondary)]">VERIFIED</div>
+                  <div className="text-base font-bold text-[var(--status-healthy)] mt-0.5">18</div>
+                </div>
+                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2">
+                  <div className="text-[10px] text-[var(--text-secondary)]">QUARANTINED</div>
+                  <div className="text-base font-bold text-[var(--status-warning)] mt-0.5">
+                    {queue.filter((c) => c.status === 'quarantined').length}
+                  </div>
+                </div>
+                <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-2">
+                  <div className="text-[10px] text-[var(--text-secondary)]">BLOCKED</div>
+                  <div className="text-base font-bold text-[var(--status-critical)] mt-0.5">
+                    {queue.filter((c) => c.status === 'blocked').length}
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveTab('quarantine')}
+                className="text-[11px] font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+              >
+                Inspect Quarantine Queue &amp; ASI06 Rollback →
+              </button>
+            </Card>
+          </div>
         </div>
       )}
 
