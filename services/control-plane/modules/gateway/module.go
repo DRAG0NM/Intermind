@@ -5,6 +5,9 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
+	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -64,6 +67,89 @@ func (m *Module) ListenYamux(addr string, serverCert tls.Certificate) (*adapter.
 			CertExpiresAt: certExpiresAt,
 		})
 	})
+}
+
+// TunnelListener represents a running mTLS reverse tunnel listener managed by the gateway module.
+type TunnelListener interface {
+	Addr() net.Addr
+	Close() error
+}
+
+type managedTunnelListener struct {
+	inner   TunnelListener
+	stopped atomic.Bool
+}
+
+func (l *managedTunnelListener) Addr() net.Addr { return l.inner.Addr() }
+func (l *managedTunnelListener) Close() error {
+	l.stopped.Store(true)
+	return l.inner.Close()
+}
+
+// StartQUIC binds the QUIC mTLS listener and accepts verified peer connections in the
+// background until ctx is canceled or Close is called.
+func (m *Module) StartQUIC(ctx context.Context, addr string, serverCert tls.Certificate, onError func(error)) (TunnelListener, error) {
+	srv, err := m.ListenQUIC(addr, serverCert)
+	if err != nil {
+		return nil, err
+	}
+	managed := &managedTunnelListener{inner: srv}
+	go func() {
+		<-ctx.Done()
+		_ = managed.Close()
+	}()
+	go func() {
+		for {
+			conn, _, err := srv.AcceptOne(ctx)
+			if err != nil {
+				if managed.stopped.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if onError != nil {
+					onError(err)
+				}
+				continue
+			}
+			go func() {
+				<-ctx.Done()
+				_ = conn.CloseWithError(0, "server shutdown")
+			}()
+		}
+	}()
+	return managed, nil
+}
+
+// StartYamux binds the TCP/TLS 1.3 Yamux fallback listener and accepts verified peer
+// connections in the background until ctx is canceled or Close is called.
+func (m *Module) StartYamux(ctx context.Context, addr string, serverCert tls.Certificate, onError func(error)) (TunnelListener, error) {
+	srv, err := m.ListenYamux(addr, serverCert)
+	if err != nil {
+		return nil, err
+	}
+	managed := &managedTunnelListener{inner: srv}
+	go func() {
+		<-ctx.Done()
+		_ = managed.Close()
+	}()
+	go func() {
+		for {
+			sess, _, err := srv.AcceptOne()
+			if err != nil {
+				if managed.stopped.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+					return
+				}
+				if onError != nil {
+					onError(err)
+				}
+				continue
+			}
+			go func() {
+				<-ctx.Done()
+				_ = sess.Close()
+			}()
+		}
+	}()
+	return managed, nil
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

@@ -1,4 +1,5 @@
 import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 import {
   INC_2041_INITIAL_STATE,
   INC_2041_INITIAL_TOOL_TRACE,
@@ -10,7 +11,15 @@ import {
   type ToolTraceStep,
 } from '@/ag-ui';
 import { ACTIVE_INCIDENTS, InvestigateView } from '@/features/investigate';
-import { fetchIncidents, type ApiSource, type IncidentSummary, type NavRouteId } from '@/shared';
+import {
+  fetchIncidents,
+  getHarnessStreamUrl,
+  isForceDemoMode,
+  isHarnessUrlConfigured,
+  type ApiSource,
+  type IncidentSummary,
+  type NavRouteId,
+} from '@/shared';
 import { AppShell } from './AppShell';
 import { CommandPalette } from './CommandPalette';
 import { ThemeProvider } from './ThemeProvider';
@@ -103,6 +112,7 @@ function ViewLoadingFallback() {
 }
 
 function IntermindWorkspace() {
+  const { i18n } = useTranslation();
   const [activeRoute, setActiveRoute] = useState<NavRouteId>('investigate');
   const [selectedIncidentId, setSelectedIncidentId] = useState('INC-2041');
   const [searchOpen, setSearchOpen] = useState(false);
@@ -119,19 +129,48 @@ function IntermindWorkspace() {
 
   const clientRef = useRef<IntermindAgUiClient | null>(null);
   const stopReplayRef = useRef<(() => void) | null>(null);
+  const streamAbortRef = useRef<AbortController | null>(null);
+  const lastEventIdByIncidentRef = useRef<Map<string, string>>(new Map());
+  const activeIncidentIdRef = useRef(selectedIncidentId);
+  const dataModeRef = useRef<ApiSource>(dataMode);
+  const localeRef = useRef(i18n.language);
+
+  activeIncidentIdRef.current = selectedIncidentId;
+  dataModeRef.current = dataMode;
+  localeRef.current = i18n.language;
 
   useEffect(() => {
     const client = new IntermindAgUiClient(INC_2041_INITIAL_STATE, {
       onState: setInvestigationState,
       onToolTrace: setToolTrace,
       onInterrupt: setInterrupt,
-      onEventCount: setEventCount,
-      onComplete: () => setIsReplaying(false),
+      onEventCount: (count) => {
+        setEventCount(count);
+        const lastId = client.getLastEventId();
+        if (lastId) {
+          lastEventIdByIncidentRef.current.set(activeIncidentIdRef.current, lastId);
+        }
+      },
+      onComplete: () => {
+        const lastId = client.getLastEventId();
+        if (lastId) {
+          lastEventIdByIncidentRef.current.set(activeIncidentIdRef.current, lastId);
+        }
+        setIsReplaying(false);
+      },
+      onError: () => {
+        setIsReplaying(false);
+      },
     });
     clientRef.current = client;
     return () => {
       stopReplayRef.current?.();
+      stopReplayRef.current = null;
+      streamAbortRef.current?.abort();
+      streamAbortRef.current = null;
+      client.close();
       client.dispose();
+      clientRef.current = null;
     };
   }, []);
 
@@ -156,20 +195,125 @@ function IntermindWorkspace() {
     return () => controller.abort();
   }, []);
 
+  const stopActiveStream = useCallback(() => {
+    stopReplayRef.current?.();
+    stopReplayRef.current = null;
+    streamAbortRef.current?.abort();
+    streamAbortRef.current = null;
+    clientRef.current?.close();
+  }, []);
+
+  const replayDemo = useCallback(
+    (incidentId?: string) => {
+      const client = clientRef.current;
+      if (!client) return;
+      stopActiveStream();
+      setActiveRoute('investigate');
+      setSelectedIncidentId(incidentId || 'INC-2041');
+      setIsReplaying(true);
+      client.reset({ hypotheses: [], causalChain: [], verdict: null });
+      stopReplayRef.current = playVcrReplay((env) => client.processEnvelope(env), 240);
+    },
+    [stopActiveStream],
+  );
+
+  const connectLiveStream = useCallback(
+    async (incidentId: string, options: { resume?: boolean; fallbackToDemo?: boolean } = {}) => {
+      const client = clientRef.current;
+      if (!client) return;
+
+      stopActiveStream();
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+
+      const resumeId = options.resume
+        ? lastEventIdByIncidentRef.current.get(incidentId)
+        : undefined;
+
+      if (!resumeId) {
+        lastEventIdByIncidentRef.current.delete(incidentId);
+        client.reset({ hypotheses: [], causalChain: [], verdict: null });
+      }
+
+      setIsReplaying(true);
+      const ok = await client.connectSse({
+        url: getHarnessStreamUrl(incidentId),
+        body: {
+          threadId: `thr_${incidentId.toLowerCase()}`,
+          runId: `run_${incidentId.toLowerCase()}_${Date.now()}`,
+          messages: [
+            {
+              id: `msg_${incidentId.toLowerCase()}`,
+              role: 'user',
+              content: `Investigate incident ${incidentId}`,
+            },
+          ],
+        },
+        lastEventId: resumeId,
+        signal: controller.signal,
+        locale: localeRef.current,
+      });
+
+      if (controller.signal.aborted || streamAbortRef.current !== controller) {
+        return;
+      }
+      streamAbortRef.current = null;
+
+      if (ok) {
+        const lastId = client.getLastEventId();
+        if (lastId) {
+          lastEventIdByIncidentRef.current.set(incidentId, lastId);
+        }
+        setDataMode('live');
+        setIsReplaying(false);
+        return;
+      }
+
+      if (options.fallbackToDemo !== false) {
+        replayDemo(incidentId);
+      } else {
+        setIsReplaying(false);
+      }
+    },
+    [replayDemo, stopActiveStream],
+  );
+
+  const shouldUseLiveStream = useCallback(
+    () => !isForceDemoMode() && (dataModeRef.current === 'live' || isHarnessUrlConfigured()),
+    [],
+  );
+
   const handleDataSource = useCallback((source: ApiSource) => {
     setDataMode(source);
   }, []);
 
+  const handleSelectIncident = useCallback(
+    (incidentId: string) => {
+      const isSameIncident = incidentId === activeIncidentIdRef.current;
+      stopActiveStream();
+      setSelectedIncidentId(incidentId);
+      activeIncidentIdRef.current = incidentId;
+      setIsReplaying(false);
+
+      if (shouldUseLiveStream()) {
+        void connectLiveStream(incidentId, {
+          resume: isSameIncident && lastEventIdByIncidentRef.current.has(incidentId),
+          fallbackToDemo: true,
+        });
+      }
+    },
+    [connectLiveStream, shouldUseLiveStream, stopActiveStream],
+  );
+
   const handleReplay = useCallback(() => {
-    const client = clientRef.current;
-    if (!client) return;
-    stopReplayRef.current?.();
     setActiveRoute('investigate');
-    setSelectedIncidentId('INC-2041');
-    setIsReplaying(true);
-    client.reset({ hypotheses: [], causalChain: [], verdict: null });
-    stopReplayRef.current = playVcrReplay((env) => client.processEnvelope(env), 240);
-  }, []);
+    const targetIncidentId = activeIncidentIdRef.current || 'INC-2041';
+    if (shouldUseLiveStream()) {
+      void connectLiveStream(targetIncidentId, { resume: false, fallbackToDemo: true });
+      return;
+    }
+    replayDemo(targetIncidentId);
+  }, [connectLiveStream, replayDemo, shouldUseLiveStream]);
 
   const renderContent = () => {
     switch (activeRoute) {
@@ -178,7 +322,7 @@ function IntermindWorkspace() {
           <InvestigateView
             incidents={incidents}
             selectedIncidentId={selectedIncidentId}
-            onSelectIncident={setSelectedIncidentId}
+            onSelectIncident={handleSelectIncident}
             state={investigationState}
             toolTrace={toolTrace}
             eventCount={eventCount}
@@ -227,7 +371,7 @@ function IntermindWorkspace() {
         onClose={() => setSearchOpen(false)}
         incidents={incidents}
         onNavigate={setActiveRoute}
-        onSelectIncident={setSelectedIncidentId}
+        onSelectIncident={handleSelectIncident}
       />
     </>
   );

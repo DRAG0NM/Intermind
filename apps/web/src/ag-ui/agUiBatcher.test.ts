@@ -1,8 +1,8 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyJsonPatch, MAX_PATCH_OPS } from './jsonPatch';
 import { MAX_PENDING_DELTAS, StateDeltaBatcher, type RafScheduler } from './batcher';
-import { parseSseChunk } from './client';
-import type { InvestigationState, JsonPatchOp } from './types';
+import { IntermindAgUiClient, parseSseChunk } from './client';
+import { EventType, type InvestigationState, type JsonPatchOp } from './types';
 
 function createManualScheduler() {
   let nextId = 1;
@@ -230,5 +230,240 @@ describe('AG-UI RFC 6902 STATE_DELTA & rAF batcher', () => {
     expect(frames).toHaveLength(2);
     expect(frames[0].id).toBe('4');
     expect(frames[1].id).toBe('5');
+  });
+
+  describe('IntermindAgUiClient.connectSse', () => {
+    afterEach(() => {
+      vi.unstubAllGlobals();
+    });
+
+    it('consumes live RUN_STARTED + STATE_DELTA + RUN_FINISHED frames via mocked EventSource and passes lastEventId on reconnect', async () => {
+      const createdUrls: string[] = [];
+      let closedCount = 0;
+
+      class MockEventSource {
+        static instances: MockEventSource[] = [];
+        readonly url: string;
+        private listeners = new Map<string, Array<(ev: Event) => void>>();
+        onmessage: ((ev: MessageEvent) => void) | null = null;
+        onerror: ((ev: Event) => void) | null = null;
+
+        constructor(url: string) {
+          this.url = url;
+          createdUrls.push(url);
+          MockEventSource.instances.push(this);
+        }
+
+        addEventListener(type: string, listener: EventListener) {
+          const list = this.listeners.get(type) ?? [];
+          list.push(listener as (ev: Event) => void);
+          this.listeners.set(type, list);
+        }
+
+        emitMessage(data: unknown, lastEventId?: string) {
+          const ev = {
+            data: JSON.stringify(data),
+            lastEventId: lastEventId ?? '',
+          } as MessageEvent;
+          const handlers = this.listeners.get('message') ?? [];
+          if (handlers.length > 0) {
+            for (const fn of handlers) fn(ev as unknown as Event);
+          } else {
+            this.onmessage?.(ev);
+          }
+        }
+
+        close() {
+          closedCount += 1;
+        }
+      }
+
+      vi.stubGlobal('EventSource', MockEventSource as unknown as typeof EventSource);
+
+      const states: InvestigationState[] = [];
+      const onComplete = vi.fn();
+      const onError = vi.fn();
+
+      const client = new IntermindAgUiClient(
+        { hypotheses: [], causalChain: [], verdict: null },
+        {
+          onState: (next) => states.push(next),
+          onComplete,
+          onError,
+        },
+      );
+
+      const connectPromise = client.connectSse({
+        url: 'http://harness.test/api/v1/investigations/INC-2041/stream',
+        body: { threadId: 'thr_1', runId: 'run_1', messages: [] },
+        lastEventId: '2',
+        transport: 'eventsource',
+      });
+
+      const es = MockEventSource.instances[0];
+      expect(es).toBeDefined();
+      expect(createdUrls[0]).toContain('lastEventId=2');
+
+      es.emitMessage({ type: EventType.RUN_STARTED, threadId: 'thr_1', runId: 'run_1' }, '3');
+      es.emitMessage(
+        {
+          type: EventType.STATE_DELTA,
+          delta: [
+            {
+              op: 'add',
+              path: '/hypotheses/-',
+              value: {
+                id: 'H1',
+                title: 'Live SSE hypothesis',
+                status: 'supported',
+                confidence: 0.96,
+              },
+            },
+            {
+              op: 'replace',
+              path: '/verdict',
+              value: {
+                summary: 'Live SSE verdict delivered',
+                rootCauseUrn: 'urn:k8s:prod:checkout/deployment/checkout-api',
+                confidence: 0.96,
+                degradedMode: false,
+                paveScore: 0.93,
+              },
+            },
+          ],
+        },
+        '4',
+      );
+      es.emitMessage({ type: EventType.RUN_FINISHED, threadId: 'thr_1', runId: 'run_1' }, '5');
+
+      const ok = await connectPromise;
+      expect(ok).toBe(true);
+      expect(onError).not.toHaveBeenCalled();
+      expect(onComplete).toHaveBeenCalledTimes(1);
+      expect(closedCount).toBe(1);
+      expect(client.getLastEventId()).toBe('5');
+
+      const latest = states[states.length - 1];
+      expect(latest.hypotheses).toHaveLength(1);
+      expect(latest.hypotheses[0].title).toBe('Live SSE hypothesis');
+      expect(latest.verdict?.summary).toBe('Live SSE verdict delivered');
+
+      client.close();
+      client.dispose();
+    });
+
+    it('rejects prototype-pollution STATE_DELTA frames received over EventSource without mutating Object.prototype', async () => {
+      class MaliciousEventSource {
+        static latest: MaliciousEventSource | null = null;
+        private listeners = new Map<string, Array<(ev: Event) => void>>();
+
+        constructor() {
+          MaliciousEventSource.latest = this;
+        }
+
+        addEventListener(type: string, listener: EventListener) {
+          const list = this.listeners.get(type) ?? [];
+          list.push(listener as (ev: Event) => void);
+          this.listeners.set(type, list);
+        }
+
+        emit(data: unknown, lastEventId?: string) {
+          const ev = { data: JSON.stringify(data), lastEventId: lastEventId ?? '' } as unknown as Event;
+          for (const fn of this.listeners.get('message') ?? []) fn(ev);
+        }
+
+        close() {}
+      }
+
+      vi.stubGlobal('EventSource', MaliciousEventSource as unknown as typeof EventSource);
+
+      const onError = vi.fn();
+      const client = new IntermindAgUiClient(baseState, {
+        onState: vi.fn(),
+        onError,
+      });
+
+      const promise = client.connectSse({
+        url: 'http://harness.test/api/v1/investigations/INC-2041/stream',
+        body: { threadId: 'thr_sec', runId: 'run_sec', messages: [] },
+        transport: 'eventsource',
+      });
+
+      const es = MaliciousEventSource.latest!;
+      es.emit(
+        {
+          type: EventType.STATE_DELTA,
+          delta: [{ op: 'add', path: '/__proto__/polluted', value: true }],
+        },
+        '1',
+      );
+      es.emit({ type: EventType.RUN_FINISHED, threadId: 'thr_sec', runId: 'run_sec' }, '2');
+
+      const ok = await promise;
+      expect(ok).toBe(false);
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onError.mock.calls[0][0].message).toMatch(/Forbidden JSON Pointer segment "__proto__"/);
+      expect(('polluted' in ({} as Record<string, unknown>))).toBe(false);
+
+      client.dispose();
+    });
+
+    it('consumes CRLF-delimited POST SSE stream with Last-Event-ID header and flushes trailing frame', async () => {
+      const encoder = new TextEncoder();
+      const payload = [
+        `id: 1\r\ndata: ${JSON.stringify({ type: EventType.RUN_STARTED, threadId: 't1', runId: 'r1' })}\r\n\r\n`,
+        `id: 2\r\ndata: ${JSON.stringify({
+          type: EventType.STATE_DELTA,
+          delta: [{ op: 'replace', path: '/hypotheses/0/confidence', value: 0.99 }],
+        })}\r\n\r\n`,
+        `id: 3\ndata: ${JSON.stringify({ type: EventType.RUN_FINISHED, threadId: 't1', runId: 'r1' })}`,
+      ];
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const chunk of payload) {
+            controller.enqueue(encoder.encode(chunk));
+          }
+          controller.close();
+        },
+      });
+
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+      const committed: InvestigationState[] = [];
+      const onComplete = vi.fn();
+      const client = new IntermindAgUiClient(baseState, {
+        onState: (s) => committed.push(s),
+        onComplete,
+      });
+
+      const ok = await client.connectSse({
+        url: 'http://harness.test/api/v1/investigations/INC-2041/stream',
+        body: { threadId: 't1', runId: 'r1', messages: [] },
+        lastEventId: '0',
+      });
+
+      expect(ok).toBe(true);
+      expect(onComplete).toHaveBeenCalledTimes(1);
+      expect(client.getLastEventId()).toBe('3');
+      expect(committed[committed.length - 1].hypotheses[0].confidence).toBe(0.99);
+      expect(fetchMock).toHaveBeenCalledWith(
+        'http://harness.test/api/v1/investigations/INC-2041/stream',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            Accept: 'text/event-stream',
+            'Last-Event-ID': '0',
+          }),
+        }),
+      );
+
+      client.dispose();
+    });
   });
 });

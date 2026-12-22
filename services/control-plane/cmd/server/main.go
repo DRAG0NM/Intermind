@@ -4,11 +4,14 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -29,11 +32,134 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-const maxRequestBodyBytes int64 = 1 << 20 // 1 MiB
+const (
+	maxRequestBodyBytes int64 = 1 << 20 // 1 MiB
+	systemWorkspaceID         = "00000000-0000-0000-0000-000000000000"
+	gatewayServerTTL          = 24 * time.Hour
+
+	envOutboxPollInterval   = "OUTBOX_POLL_INTERVAL"
+	envGatewayListenAddr    = "GATEWAY_LISTEN_ADDR"
+	envGatewayProtocol      = "GATEWAY_PROTOCOL"
+	envGatewayYamuxAddr     = "GATEWAY_YAMUX_LISTEN_ADDR"
+)
 
 type sliceModule interface {
 	RegisterRoutes(gin.IRoutes)
 	RegisterCapabilities() error
+}
+
+func parseOutboxPollInterval(raw string) (time.Duration, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return kernel.DefaultOutboxPollInterval, nil
+	}
+	d, err := time.ParseDuration(trimmed)
+	if err != nil {
+		return 0, fmt.Errorf("parse %s %q: %w", envOutboxPollInterval, trimmed, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s must be positive, got %s", envOutboxPollInterval, d)
+	}
+	return d, nil
+}
+
+func gatewaySANIPs(listenAddr string) []net.IP {
+	ips := []net.IP{net.ParseIP("127.0.0.1")}
+	host, _, err := net.SplitHostPort(listenAddr)
+	if err != nil || host == "" {
+		return ips
+	}
+	parsed := net.ParseIP(host)
+	if parsed != nil && !parsed.IsUnspecified() && !parsed.Equal(ips[0]) {
+		ips = append(ips, parsed)
+	}
+	return ips
+}
+
+func buildGuardClientFromEnv(getenv func(string) string) (kernel.GuardClient, error) {
+	raw := strings.TrimSpace(getenv(kernel.GuardAddrEnvVar))
+	if raw == "" {
+		return nil, nil
+	}
+	addr, err := kernel.ParseGuardAddr(raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", kernel.GuardAddrEnvVar, err)
+	}
+	return kernel.NewRemoteGuardClient(addr), nil
+}
+
+func startGatewayListeners(
+	ctx context.Context,
+	pkiMod *pki.Module,
+	gwMod *gateway.Module,
+	getenv func(string) string,
+) ([]gateway.TunnelListener, error) {
+	primaryAddr := strings.TrimSpace(getenv(envGatewayListenAddr))
+	yamuxAddr := strings.TrimSpace(getenv(envGatewayYamuxAddr))
+	if primaryAddr == "" && yamuxAddr == "" {
+		return nil, nil
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(getenv(envGatewayProtocol)))
+	if proto == "" {
+		proto = "quic"
+	}
+
+	sanAddr := primaryAddr
+	if sanAddr == "" {
+		sanAddr = yamuxAddr
+	}
+	serverCert, _, err := pkiMod.IssueSVID(
+		systemWorkspaceID,
+		"gateway-server",
+		gatewayServerTTL,
+		[]string{"localhost", "gateway"},
+		gatewaySANIPs(sanAddr),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("mint gateway server SVID: %w", err)
+	}
+
+	onErr := func(err error) {
+		log.Printf("gateway listener error: %v", err)
+	}
+
+	var listeners []gateway.TunnelListener
+	closeAll := func() {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+	}
+
+	if primaryAddr != "" {
+		var ln gateway.TunnelListener
+		switch proto {
+		case "quic":
+			ln, err = gwMod.StartQUIC(ctx, primaryAddr, serverCert, onErr)
+		case "yamux":
+			ln, err = gwMod.StartYamux(ctx, primaryAddr, serverCert, onErr)
+		default:
+			return nil, fmt.Errorf("unsupported %s %q (expected quic or yamux)", envGatewayProtocol, proto)
+		}
+		if err != nil {
+			closeAll()
+			return nil, fmt.Errorf("start %s gateway listener on %s: %w", proto, primaryAddr, err)
+		}
+		listeners = append(listeners, ln)
+		log.Printf("gateway %s mTLS listener started on %s", proto, ln.Addr())
+	}
+
+	if yamuxAddr != "" && !(primaryAddr != "" && proto == "yamux" && yamuxAddr == primaryAddr) {
+		ln, err := gwMod.StartYamux(ctx, yamuxAddr, serverCert, onErr)
+		if err != nil {
+			closeAll()
+			return nil, fmt.Errorf("start yamux gateway listener on %s: %w", yamuxAddr, err)
+		}
+		listeners = append(listeners, ln)
+		log.Printf("gateway yamux mTLS listener started on %s", ln.Addr())
+	}
+
+	return listeners, nil
 }
 
 func main() {
@@ -45,12 +171,33 @@ func main() {
 		log.Printf("WARNING: %s unset; generated ephemeral 32-byte signing key (%s=true)", kernel.AuthSecretEnvVar, kernel.DevEphemeralSecretEnvVar)
 	}
 
-	if rawGuardAddr := os.Getenv(kernel.GuardAddrEnvVar); rawGuardAddr != "" {
-		addr, err := kernel.ParseGuardAddr(rawGuardAddr)
+	guardClient, err := buildGuardClientFromEnv(os.Getenv)
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+	if guardClient != nil {
+		log.Printf("intermind-guard client configured: %s", os.Getenv(kernel.GuardAddrEnvVar))
+	}
+
+	pollInterval, err := parseOutboxPollInterval(os.Getenv(envOutboxPollInterval))
+	if err != nil {
+		log.Fatalf("%v", err)
+	}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+
+	var dbPinger func(context.Context) error
+	if dsn := strings.TrimSpace(os.Getenv(kernel.DatabaseURLEnvVar)); dsn != "" {
+		pgPool, err := kernel.OpenPGPool(bgCtx, dsn)
 		if err != nil {
-			log.Fatalf("invalid %s: %v", kernel.GuardAddrEnvVar, err)
+			log.Fatalf("connect postgresql (%s): %v", kernel.DatabaseURLEnvVar, err)
 		}
-		log.Printf("intermind-guard endpoint configured: %s://%s", addr.Network, addr.Address)
+		defer pgPool.Close()
+		dbPinger = pgPool.Ping
+		log.Printf("postgresql pool connected via %s", kernel.DatabaseURLEnvVar)
+	} else {
+		log.Printf("%s unset; running with in-memory repositories", kernel.DatabaseURLEnvVar)
 	}
 
 	host := os.Getenv("CONTROL_PLANE_HOST")
@@ -80,31 +227,45 @@ func main() {
 		log.Printf("NATS_URL unset; using in-memory event publisher")
 	}
 
+	outboxStore := kernel.NewInMemoryOutboxStore()
+	outboxRelay := kernel.NewOutboxRelay(outboxStore, publisher, 100, 500*time.Millisecond, 30*time.Second)
+
 	trustDomain := os.Getenv("INTERMIND_TRUST_DOMAIN")
 	registry := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
 
+	healthMod := health.New(nil, registry)
+	if dbPinger != nil {
+		healthMod.WithDBPinger(dbPinger)
+	}
 	pkiMod, err := pki.New(trustDomain, registry)
 	if err != nil {
 		log.Fatalf("init pki module: %v", err)
 	}
+	gwMod := gateway.New(nil, registry, pkiMod.RootPool(), pkiMod.TrustDomain())
 	compMod, err := compliance.New(nil, registry)
 	if err != nil {
 		log.Fatalf("init compliance module: %v", err)
 	}
+	dbMod := database.New(nil, registry)
+	consoleMod := console.New(nil, registry)
+	if guardClient != nil {
+		dbMod.WithGuard(guardClient)
+		consoleMod.WithGuard(guardClient)
+	}
 
 	modules := []sliceModule{
-		health.New(nil, registry),
+		healthMod,
 		iam.New(nil, registry),
 		pkiMod,
 		asset.New(nil, registry),
-		gateway.New(nil, registry, pkiMod.RootPool(), pkiMod.TrustDomain()),
+		gwMod,
 		topology.New(nil, publisher, registry),
 		telemetry.New(nil, publisher, registry),
 		compMod,
 		kubernetes.New(nil, registry),
-		database.New(nil, registry),
+		dbMod,
 		nginx.New(nil, registry),
-		console.New(nil, registry),
+		consoleMod,
 		plugin.New(nil, registry),
 	}
 
@@ -119,6 +280,25 @@ func main() {
 			log.Fatalf("register capabilities: %v", err)
 		}
 		mod.RegisterRoutes(router)
+	}
+
+	var bgWG sync.WaitGroup
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		log.Printf("outbox relay started (interval=%s)", pollInterval)
+		if err := outboxRelay.Run(bgCtx, pollInterval, func(err error) {
+			log.Printf("outbox relay dispatch error: %v", err)
+		}); err != nil {
+			log.Printf("outbox relay exited with error: %v", err)
+		}
+	}()
+
+	gwListeners, err := startGatewayListeners(bgCtx, pkiMod, gwMod, os.Getenv)
+	if err != nil {
+		bgCancel()
+		bgWG.Wait()
+		log.Fatalf("start gateway listeners: %v", err)
 	}
 
 	srv := &http.Server{
@@ -145,6 +325,14 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(ctx); err != nil {
-		log.Printf("graceful shutdown error: %v", err)
+		log.Printf("graceful http shutdown error: %v", err)
 	}
+
+	bgCancel()
+	for _, ln := range gwListeners {
+		if err := ln.Close(); err != nil {
+			log.Printf("gateway listener close error: %v", err)
+		}
+	}
+	bgWG.Wait()
 }

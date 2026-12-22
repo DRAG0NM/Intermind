@@ -5,6 +5,7 @@ export type { IntermindErrorCode } from './errorCodes';
 export type { NavRouteId, ThemeMode, SupportedLocale, IncidentSummary } from './types';
 export {
   buildOfflineTnrResponse,
+  checkHarnessHealth,
   fetchCapabilities,
   fetchEntityTimeline,
   fetchHarnessCard,
@@ -13,6 +14,7 @@ export {
   getHarnessBaseUrl,
   getHarnessStreamUrl,
   isForceDemoMode,
+  isHarnessUrlConfigured,
   postInvestigationTnr,
   postMemoryRollback,
   postSleepConsolidation,

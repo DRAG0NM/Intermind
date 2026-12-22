@@ -115,9 +115,13 @@ export class StateDeltaBatcher<T> {
     return this.state;
   }
 
-  dispose(): void {
+  cancel(): void {
     this.cancelScheduled();
     this.pendingOps = [];
+  }
+
+  dispose(): void {
+    this.cancel();
     if (
       this.onVisibilityChange &&
       typeof document !== 'undefined' &&

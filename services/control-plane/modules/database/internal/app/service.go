@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/database/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
@@ -46,7 +47,8 @@ type UpsertInstanceInput struct {
 }
 
 type Service struct {
-	repo DBInstanceRepository
+	repo  DBInstanceRepository
+	guard kernel.GuardClient
 }
 
 func NewService(repo DBInstanceRepository) *Service {
@@ -54,6 +56,13 @@ func NewService(repo DBInstanceRepository) *Service {
 		repo = newMemoryRepo()
 	}
 	return &Service{repo: repo}
+}
+
+// WithGuard attaches an optional out-of-process intermind-guard client.
+// When configured, SQL probes that pass local checks are also validated by the guard (fail-closed).
+func (s *Service) WithGuard(guard kernel.GuardClient) *Service {
+	s.guard = guard
+	return s
 }
 
 func (s *Service) UpsertInstance(ctx context.Context, in UpsertInstanceInput) (domain.DBInstance, error) {
@@ -131,6 +140,19 @@ func (s *Service) InspectActiveQueries(ctx context.Context, ws contracts.Workspa
 	if strings.TrimSpace(probeQuery) != "" {
 		if err := domain.ValidateReadOnlySQL(probeQuery); err != nil {
 			return nil, err
+		}
+		if s.guard != nil {
+			decision, err := s.guard.CheckSQL(ctx, probeQuery)
+			if err != nil {
+				return nil, fmt.Errorf("%w: intermind-guard validation failed: %v", ErrMutatingQueryForbidden, err)
+			}
+			if !decision.Allowed {
+				reason := decision.Reason
+				if reason == "" {
+					reason = "query denied by intermind-guard"
+				}
+				return nil, fmt.Errorf("%w: %s", ErrMutatingQueryForbidden, reason)
+			}
 		}
 	}
 	queryText := strings.TrimSpace(probeQuery)

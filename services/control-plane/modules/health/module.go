@@ -2,6 +2,8 @@
 package health
 
 import (
+	"context"
+
 	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health/internal/app"
@@ -30,6 +32,13 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 		handler:  healthhttp.NewHandler(svc, registry),
 		registry: registry,
 	}
+}
+
+// WithDBPinger wires a live database ping function (such as *pgxpool.Pool.Ping)
+// into the health module for readiness probes.
+func (m *Module) WithDBPinger(ping func(context.Context) error) *Module {
+	m.svc.WithDBPinger(ping)
+	return m
 }
 
 // RegisterRoutes attaches health and capability discovery endpoints to the Gin engine.

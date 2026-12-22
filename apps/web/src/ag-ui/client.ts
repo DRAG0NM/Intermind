@@ -9,6 +9,17 @@ import {
 
 const EVENT_COUNT_THROTTLE_MS = 80;
 
+const NAMED_AG_UI_EVENTS: readonly string[] = [
+  EventType.RUN_STARTED,
+  EventType.RUN_FINISHED,
+  EventType.STATE_SNAPSHOT,
+  EventType.STATE_DELTA,
+  EventType.TOOL_CALL_START,
+  EventType.TOOL_CALL_ARGS,
+  EventType.TOOL_CALL_END,
+  EventType.CUSTOM,
+];
+
 export interface AgUiClientCallbacks {
   onState: (state: InvestigationState) => void;
   onToolTrace?: (steps: ToolTraceStep[]) => void;
@@ -24,11 +35,35 @@ export interface ConnectSseOptions {
   lastEventId?: string;
   signal?: AbortSignal;
   locale?: string;
+  transport?: 'auto' | 'fetch' | 'eventsource';
+  eventSourceFactory?: (url: string) => EventSource;
 }
 
 export interface ParsedSseFrame {
   id?: string;
   data: string;
+}
+
+function findLastSseBoundary(buffer: string): { index: number; length: number } {
+  const lfIdx = buffer.lastIndexOf('\n\n');
+  const crlfIdx = buffer.lastIndexOf('\r\n\r\n');
+  if (crlfIdx > lfIdx) {
+    return { index: crlfIdx, length: 4 };
+  }
+  return { index: lfIdx, length: 2 };
+}
+
+function appendLastEventIdParam(url: string, lastEventId: string): string {
+  try {
+    const parsed = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://localhost');
+    parsed.searchParams.set('lastEventId', lastEventId);
+    return url.startsWith('http://') || url.startsWith('https://')
+      ? parsed.toString()
+      : `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
+    const sep = url.includes('?') ? '&' : '?';
+    return `${url}${sep}lastEventId=${encodeURIComponent(lastEventId)}`;
+  }
 }
 
 export function parseSseChunk(rawChunk: string): ParsedSseFrame[] {
@@ -62,6 +97,9 @@ export class IntermindAgUiClient {
   private eventCountTimer: ReturnType<typeof setTimeout> | null = null;
   private toolSteps: ToolTraceStep[] = [];
   private toolStartTimes = new Map<string, number>();
+  private activeAbortController: AbortController | null = null;
+  private activeEventSource: EventSource | null = null;
+  private completedCurrentStream = false;
 
   constructor(initialState: InvestigationState, callbacks: AgUiClientCallbacks) {
     this.callbacks = callbacks;
@@ -77,8 +115,8 @@ export class IntermindAgUiClient {
     return this.lastEventId;
   }
 
-  processEnvelope(envelope: AgUiEnvelope): void {
-    this.lastEventId = String(envelope.seq);
+  processEnvelope(envelope: AgUiEnvelope, rawId?: string): void {
+    this.lastEventId = rawId && rawId.length > 0 ? rawId : String(envelope.seq);
     this.eventCount += 1;
     this.scheduleEventCountEmit();
 
@@ -130,16 +168,69 @@ export class IntermindAgUiClient {
     if (event.type === EventType.RUN_FINISHED) {
       this.batcher.flush();
       this.flushEventCountEmit();
+      this.completedCurrentStream = true;
       this.callbacks.onComplete?.();
     }
   }
 
-  async connectSse(options: ConnectSseOptions): Promise<void> {
+  async connectSse(options: ConnectSseOptions): Promise<boolean> {
+    this.abortActiveStream();
+    this.completedCurrentStream = false;
+
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+
+    const onExternalAbort = () => controller.abort();
+    if (options.signal) {
+      if (options.signal.aborted) {
+        this.activeAbortController = null;
+        return false;
+      }
+      options.signal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+
+    const resumeId = options.lastEventId ?? this.lastEventId;
+    const requestedTransport = options.transport ?? 'auto';
+    const hasFetch = typeof globalThis.fetch === 'function';
+    const hasEventSource =
+      typeof options.eventSourceFactory === 'function' ||
+      typeof globalThis.EventSource === 'function';
+
+    try {
+      if (requestedTransport === 'eventsource' || (requestedTransport === 'auto' && !hasFetch && hasEventSource)) {
+        return await this.connectViaEventSource(options, controller.signal, resumeId);
+      }
+      if (!hasFetch) {
+        this.callbacks.onError?.(new Error('AG-UI SSE transport unavailable: neither fetch nor EventSource is defined'));
+        return false;
+      }
+      return await this.connectViaFetch(options, controller.signal, resumeId);
+    } finally {
+      if (options.signal) {
+        options.signal.removeEventListener('abort', onExternalAbort);
+      }
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  private handleSseFrame(data: string, rawId?: string): void {
+    const parsed = JSON.parse(data) as AgUiEnvelope['event'];
+    const parsedId = rawId ? Number(rawId) : NaN;
+    const seq = Number.isFinite(parsedId) ? parsedId : this.eventCount + 1;
+    this.processEnvelope({ seq, event: parsed }, rawId);
+  }
+
+  private async connectViaFetch(
+    options: ConnectSseOptions,
+    signal: AbortSignal,
+    resumeId: string | undefined,
+  ): Promise<boolean> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
     };
-    const resumeId = options.lastEventId ?? this.lastEventId;
     if (resumeId) {
       headers['Last-Event-ID'] = resumeId;
     }
@@ -152,7 +243,7 @@ export class IntermindAgUiClient {
         method: 'POST',
         headers,
         body: JSON.stringify(options.body),
-        signal: options.signal,
+        signal,
       });
 
       if (!response.ok || !response.body) {
@@ -167,29 +258,140 @@ export class IntermindAgUiClient {
         const { done, value } = await reader.read();
         if (done) break;
         buffer += decoder.decode(value, { stream: true });
-        const boundary = buffer.lastIndexOf('\n\n');
-        if (boundary === -1) continue;
-        const complete = buffer.slice(0, boundary + 2);
-        buffer = buffer.slice(boundary + 2);
+        const boundary = findLastSseBoundary(buffer);
+        if (boundary.index === -1) continue;
+        const complete = buffer.slice(0, boundary.index + boundary.length);
+        buffer = buffer.slice(boundary.index + boundary.length);
 
         for (const frame of parseSseChunk(complete)) {
-          const parsed = JSON.parse(frame.data) as AgUiEnvelope['event'];
-          const seq = frame.id ? Number(frame.id) : this.eventCount + 1;
-          this.processEnvelope({ seq, event: parsed });
+          this.handleSseFrame(frame.data, frame.id);
         }
       }
+
+      buffer += decoder.decode();
+      if (buffer.trim()) {
+        for (const frame of parseSseChunk(buffer)) {
+          this.handleSseFrame(frame.data, frame.id);
+        }
+      }
+
+      if (signal.aborted) {
+        return false;
+      }
+
       this.batcher.flush();
       this.flushEventCountEmit();
-      this.callbacks.onComplete?.();
-    } catch (err) {
-      if ((err as Error).name !== 'AbortError') {
-        this.callbacks.onError?.(err as Error);
+      if (!this.completedCurrentStream) {
+        this.completedCurrentStream = true;
+        this.callbacks.onComplete?.();
       }
+      return true;
+    } catch (err) {
+      if ((err as Error)?.name !== 'AbortError' && !signal.aborted) {
+        this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+      return false;
     }
   }
 
-  reset(initialState: InvestigationState): void {
+  private connectViaEventSource(
+    options: ConnectSseOptions,
+    signal: AbortSignal,
+    resumeId: string | undefined,
+  ): Promise<boolean> {
+    const targetUrl = resumeId ? appendLastEventIdParam(options.url, resumeId) : options.url;
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let es: EventSource;
+
+      const finish = (ok: boolean, error?: Error) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        if (this.activeEventSource === es) {
+          this.activeEventSource = null;
+        }
+        try {
+          es.close();
+        } catch {
+          // Ignore close errors from mocked or already-closed EventSource instances.
+        }
+        if (error && !signal.aborted) {
+          this.callbacks.onError?.(error);
+        }
+        resolve(ok);
+      };
+
+      const onAbort = () => {
+        this.batcher.cancel();
+        this.clearEventCountTimer();
+        finish(false);
+      };
+
+      const onMessage = (event: MessageEvent) => {
+        if (settled || signal.aborted) return;
+        try {
+          const rawId =
+            typeof event.lastEventId === 'string' && event.lastEventId.length > 0
+              ? event.lastEventId
+              : undefined;
+          this.handleSseFrame(String(event.data), rawId);
+          if (this.completedCurrentStream) {
+            finish(true);
+          }
+        } catch (err) {
+          finish(false, err instanceof Error ? err : new Error(String(err)));
+        }
+      };
+
+      const onError = () => {
+        if (settled || signal.aborted) return;
+        if (this.completedCurrentStream) {
+          finish(true);
+          return;
+        }
+        finish(false, new Error(`AG-UI EventSource stream failed for ${targetUrl}`));
+      };
+
+      try {
+        es = options.eventSourceFactory
+          ? options.eventSourceFactory(targetUrl)
+          : new globalThis.EventSource(targetUrl);
+      } catch (err) {
+        if (!signal.aborted) {
+          this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+        }
+        resolve(false);
+        return;
+      }
+
+      this.activeEventSource = es;
+      signal.addEventListener('abort', onAbort, { once: true });
+
+      if (typeof es.addEventListener === 'function') {
+        es.addEventListener('message', onMessage as EventListener);
+        es.addEventListener('error', onError);
+        for (const eventName of NAMED_AG_UI_EVENTS) {
+          es.addEventListener(eventName, onMessage as EventListener);
+        }
+      } else {
+        es.onmessage = onMessage;
+        es.onerror = onError;
+      }
+    });
+  }
+
+  close(): void {
+    this.abortActiveStream();
     this.clearEventCountTimer();
+    this.batcher.cancel();
+  }
+
+  reset(initialState: InvestigationState): void {
+    this.abortActiveStream();
+    this.clearEventCountTimer();
+    this.completedCurrentStream = false;
     this.eventCount = 0;
     this.lastEmittedEventCount = 0;
     this.lastEventId = undefined;
@@ -201,8 +403,23 @@ export class IntermindAgUiClient {
   }
 
   dispose(): void {
-    this.clearEventCountTimer();
+    this.close();
     this.batcher.dispose();
+  }
+
+  private abortActiveStream(): void {
+    if (this.activeAbortController) {
+      this.activeAbortController.abort();
+      this.activeAbortController = null;
+    }
+    if (this.activeEventSource) {
+      try {
+        this.activeEventSource.close();
+      } catch {
+        // Ignore close errors.
+      }
+      this.activeEventSource = null;
+    }
   }
 
   private scheduleEventCountEmit(): void {

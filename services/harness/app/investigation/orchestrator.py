@@ -15,6 +15,7 @@ Pipeline:
 from __future__ import annotations
 
 import hashlib
+import json
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -41,7 +42,12 @@ from app.investigation.citation_verifier import (
     CitationVerificationResult,
     CitationVerifier,
 )
-from app.investigation.hypothesis_board import HypothesisBoard, HypothesisEntry
+from app.investigation.hypothesis_board import (
+    HypothesisBoard,
+    HypothesisEntry,
+    HypothesisStatus,
+)
+from app.investigation.llm_client import LLMProviderPort
 from app.investigation.monty_sandbox import run_codemode_sandbox
 from app.investigation.tnr_saga import TNRSagaResult, TNRSagaRunner
 from app.knowledge.public import (
@@ -49,7 +55,12 @@ from app.knowledge.public import (
     NegativeLessonDTO,
     ProvenanceAnchorResult,
 )
-from app.memory.public import BiTemporalFactDTO, MemTXGate, MemTXVerdict
+from app.memory.public import (
+    BiTemporalFactDTO,
+    MemoryRetrieverPort,
+    MemTXGate,
+    MemTXVerdict,
+)
 from app.shared.types import CausalEdge, EvidenceRef, MemTXZone, TaintLevel
 
 DEFAULT_CODEMODE_STUBS: tuple[CodeModeStubSpec, ...] = (
@@ -102,6 +113,11 @@ class InvestigationOutcome(BaseModel):
     tnr_result: TNRSagaResult | None = None
     memtx_verdict: MemTXVerdict | None = None
     tokens_used: int = 0
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    provider_mode: str = "deterministic_offline"
+    llm_model: str | None = None
+    recalled_facts_count: int = 0
     latency_ms: float = 0.0
 
 
@@ -120,6 +136,8 @@ class InvestigationOrchestrator:
         tnr_runner: TNRSagaRunner | None = None,
         memtx_gate: MemTXGate | None = None,
         zero_llm_builder: ZeroLLMReportBuilder | None = None,
+        llm_provider: LLMProviderPort | None = None,
+        memory_retriever: MemoryRetrieverPort | None = None,
     ) -> None:
         self._prefetcher = prefetcher or SpeculativePrefetcher()
         self._circuit_breaker = circuit_breaker or CostCircuitBreaker()
@@ -133,6 +151,8 @@ class InvestigationOrchestrator:
         self._tnr_runner = tnr_runner or TNRSagaRunner()
         self._memtx_gate = memtx_gate or MemTXGate()
         self._zero_llm_builder = zero_llm_builder or ZeroLLMReportBuilder()
+        self._llm_provider = llm_provider
+        self._memory_retriever = memory_retriever
 
     @property
     def tnr_runner(self) -> TNRSagaRunner:
@@ -241,6 +261,31 @@ class InvestigationOrchestrator:
                     )
                 )
 
+        # 3b. Optional bi-temporal memory recall via MemoryRetrieverPort.
+        recalled_facts_count = 0
+        if self._memory_retriever is not None:
+            recalled = await self._memory_retriever.get_active_facts(
+                str(incident.workspace_id),
+                incident.primary_urn,
+            )
+            for fact in recalled:
+                if (
+                    fact.memtx_zone != MemTXZone.VERIFIED
+                    or fact.taint_level == TaintLevel.BLOCKED
+                ):
+                    continue
+                recalled_facts_count += 1
+                evidence_list.append(
+                    EvidenceRef(
+                        evidenceId=f"ev_mem_{fact.fact_key}_{recalled_facts_count}",
+                        source="memory.bi_temporal",
+                        entityUrn=fact.entity_urn,
+                        summary=fact.summary_text[:240],
+                        tainted=fact.taint_level != TaintLevel.CLEAN,
+                        provenanceHash=fact.provenance_hash,
+                    )
+                )
+
         # 4. AsyncMonty Code Mode sandbox (optional).
         monty_summary: dict[str, Any] | None = None
         if monty_code:
@@ -258,17 +303,99 @@ class InvestigationOrchestrator:
         )
         prefix_hash = prompt.static_prefix_hash()
 
+        # 5b. Optional LLM provider call using the locked prefix & bounded evidence summary.
+        candidate_hypotheses = list(hypotheses)
+        candidate_edges = list(causal_chain)
+        prompt_tokens = 0
+        completion_tokens = 0
+        provider_tokens: int | None = None
+        provider_mode = "deterministic_offline"
+        llm_model: str | None = None
+
+        if self._llm_provider is not None:
+            system_prompt = (
+                "You are Intermind's read-only incident triage planner. "
+                "Respond with JSON containing keys: summary, hypotheses (list), causal_chain (list). "
+                "Every causal_chain item MUST cite an existing evidenceId from the provided evidence."
+            )
+            user_payload = {
+                "incidentId": incident.incident_id,
+                "primaryUrn": incident.primary_urn,
+                "severity": incident.severity,
+                "staticPrefixHash": prefix_hash,
+                "evidence": [e.model_dump(by_alias=True) for e in evidence_list[:16]],
+                "montyStatus": monty_summary.get("status") if monty_summary else None,
+            }
+            llm_result = await self._llm_provider.complete(
+                system_prompt=system_prompt,
+                user_prompt=json.dumps(user_payload, ensure_ascii=False),
+                temperature=0.0,
+                response_format_json=True,
+            )
+            prompt_tokens = llm_result.prompt_tokens
+            completion_tokens = llm_result.completion_tokens
+            provider_mode = llm_result.provider_mode
+            llm_model = llm_result.model
+            if llm_result.provider_mode == "openai_compatible":
+                provider_tokens = llm_result.total_tokens
+
+            parsed = llm_result.parse_json()
+            if parsed is not None:
+                if not candidate_hypotheses and isinstance(parsed.get("hypotheses"), list):
+                    for idx, raw_h in enumerate(parsed["hypotheses"][:3]):
+                        if not isinstance(raw_h, dict) or not raw_h.get("title"):
+                            continue
+                        raw_status = str(raw_h.get("status") or "inconclusive").lower()
+                        try:
+                            status = HypothesisStatus(raw_status)
+                        except ValueError:
+                            status = HypothesisStatus.INCONCLUSIVE
+                        conf = raw_h.get("confidence", 0.5)
+                        try:
+                            conf_val = max(0.0, min(1.0, float(conf)))
+                        except (TypeError, ValueError):
+                            conf_val = 0.5
+                        ev_ids = tuple(
+                            str(x)
+                            for x in (raw_h.get("evidenceIds") or raw_h.get("evidence_ids") or ())
+                            if str(x).strip()
+                        )
+                        sop_refs = tuple(
+                            str(x)
+                            for x in (raw_h.get("sopRefs") or raw_h.get("sop_refs") or ())
+                            if str(x).strip()
+                        )
+                        candidate_hypotheses.append(
+                            HypothesisEntry(
+                                id=str(raw_h.get("id") or f"H{idx + 1}"),
+                                title=str(raw_h["title"]),
+                                status=status,
+                                confidence=conf_val,
+                                evidence_ids=ev_ids,
+                                sop_refs=sop_refs,
+                                rationale=str(raw_h.get("rationale") or ""),
+                            )
+                        )
+                if not candidate_edges and isinstance(parsed.get("causal_chain"), list):
+                    for raw_e in parsed["causal_chain"][:8]:
+                        if not isinstance(raw_e, dict):
+                            continue
+                        try:
+                            candidate_edges.append(CausalEdge.model_validate(raw_e))
+                        except Exception:
+                            continue
+
         # 6. Bounded Top 2-3 Hypothesis Board.
         board = HypothesisBoard(
             static_prefix_hash=prefix_hash,
             max_hypotheses=3,
             token_budget_cap=max(2048, estimated_tokens),
         )
-        for hyp in hypotheses:
+        for hyp in candidate_hypotheses:
             board.add_or_update(hyp, allow_evict=True)
 
         # 7. Deterministic Citation Verifier.
-        verification = self._citation_verifier.verify(causal_chain, evidence_list)
+        verification = self._citation_verifier.verify(candidate_edges, evidence_list)
 
         # 8. SiteMind dual-provenance anchors & negative lessons.
         resolved_anchors: list[ProvenanceAnchorResult] = []
@@ -304,7 +431,7 @@ class InvestigationOrchestrator:
             )
             memtx_verdict = self._memtx_gate.evaluate(candidate_fact)
 
-        tokens_used = board.tokens_used
+        tokens_used = provider_tokens if provider_tokens is not None else board.tokens_used
         self._circuit_breaker.record_usage(
             workspace_id=str(incident.workspace_id),
             env=env,
@@ -330,5 +457,10 @@ class InvestigationOrchestrator:
             negative_lessons=negative_lessons,
             memtx_verdict=memtx_verdict,
             tokens_used=tokens_used,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            provider_mode=provider_mode,
+            llm_model=llm_model,
+            recalled_facts_count=recalled_facts_count,
             latency_ms=round(elapsed_ms, 3),
         )

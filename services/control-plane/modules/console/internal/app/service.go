@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
@@ -51,7 +52,8 @@ type VerifyResult struct {
 }
 
 type Service struct {
-	repo SessionRepository
+	repo  SessionRepository
+	guard kernel.GuardClient
 }
 
 func NewService(repo SessionRepository) *Service {
@@ -59,6 +61,13 @@ func NewService(repo SessionRepository) *Service {
 		repo = newMemoryRepo()
 	}
 	return &Service{repo: repo}
+}
+
+// WithGuard attaches an optional out-of-process intermind-guard client.
+// When configured, commands that pass local checks are also validated by the guard (fail-closed).
+func (s *Service) WithGuard(guard kernel.GuardClient) *Service {
+	s.guard = guard
+	return s
 }
 
 func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (domain.ConsoleSession, error) {
@@ -118,6 +127,34 @@ func (s *Service) ExecuteCommand(ctx context.Context, ws contracts.WorkspaceID, 
 	}
 
 	decision := domain.EvaluateCommand(sess.Kind, command)
+	if decision.Allowed && s.guard != nil {
+		var (
+			remote kernel.GuardDecision
+			gerr   error
+		)
+		if sess.Kind == domain.KindSQLWorkbench {
+			remote, gerr = s.guard.CheckSQL(ctx, command)
+		} else {
+			remote, gerr = s.guard.CheckShell(ctx, command)
+		}
+		if gerr != nil {
+			decision = domain.GuardDecision{
+				Allowed: false,
+				Reason:  fmt.Sprintf("intermind-guard validation failed: %v", gerr),
+				Kind:    string(sess.Kind),
+			}
+		} else if !remote.Allowed {
+			reason := remote.Reason
+			if reason == "" {
+				reason = "command denied by intermind-guard"
+			}
+			decision = domain.GuardDecision{
+				Allowed: false,
+				Reason:  reason,
+				Kind:    string(sess.Kind),
+			}
+		}
+	}
 	now := time.Now().UTC()
 	if !decision.Allowed {
 		sess.BlockedAttempts++

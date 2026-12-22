@@ -88,6 +88,35 @@ func (r *OutboxRelay) WithClock(nowFn func() time.Time) *OutboxRelay {
 	return r
 }
 
+// DefaultOutboxPollInterval is the default polling cadence for OutboxRelay.Run.
+const DefaultOutboxPollInterval = 250 * time.Millisecond
+
+// Run polls DispatchBatch on every interval tick until ctx is canceled.
+// It returns nil on graceful context cancellation.
+func (r *OutboxRelay) Run(ctx context.Context, interval time.Duration, onError func(error)) error {
+	if r == nil || r.store == nil || r.publisher == nil {
+		return errors.New("outbox relay requires both store and publisher")
+	}
+	if interval <= 0 {
+		interval = DefaultOutboxPollInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if _, err := r.DispatchBatch(ctx); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				if onError != nil {
+					onError(err)
+				}
+			}
+		}
+	}
+}
+
 // DispatchBatch fetches eligible unpublished records, publishes each CloudEvent,
 // and marks published records idempotently (or schedules exponential backoff on failure).
 func (r *OutboxRelay) DispatchBatch(ctx context.Context) (RelayStats, error) {

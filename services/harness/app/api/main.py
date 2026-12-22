@@ -17,8 +17,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
@@ -31,12 +33,15 @@ from ag_ui.core import (
     RunFinishedEvent,
     RunStartedEvent,
     StateDeltaEvent,
+    StepFinishedEvent,
+    StepStartedEvent,
     ToolCallEndEvent,
     ToolCallStartEvent,
+    UserMessage,
 )
 from ag_ui.encoder import EventEncoder
 from fastapi import FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.api.auth import (
@@ -46,6 +51,7 @@ from app.api.auth import (
     authenticate_request,
     enforce_workspace_match,
 )
+from app.api.events_worker import HarnessEventsWorker
 from app.chatops.public import (
     ChatOpsAdapterRegistry,
     ChatOpsCallbackDTO,
@@ -54,25 +60,37 @@ from app.chatops.public import (
     ReplayNonceCache,
     verify_callback_hmac,
 )
-from app.incident.public import IncidentService, PrefetchSnapshotDTO
-from app.investigation.citation_verifier import CitationVerifier
-from app.investigation.tnr_saga import (
+from app.incident.public import (
+    IncidentDTO,
+    IncidentService,
+    PrefetchSnapshotDTO,
+    TelemetryAlertConsumer,
+)
+from app.investigation.public import (
+    CitationVerifier,
     HITLApprovalRegistry,
     HITLApprovalRequiredError,
+    HypothesisEntry,
+    HypothesisStatus,
     IdempotencyConflictError,
     InvariantCheck,
+    InvestigationOrchestrator,
+    LLMProviderPort,
     TNRContract,
     TNRSagaResult,
     TNRSagaRunner,
     TNRState,
+    build_llm_provider,
     compute_args_hash,
 )
 from app.memory.public import (
     BiTemporalFactDTO,
     BiTemporalStorePort,
     InMemoryBiTemporalStore,
+    PgBiTemporalRepository,
     SleepConsolidationWorker,
     SleepEpisodeInput,
+    TopologyEntityProjector,
     build_demo_sleep_episodes,
 )
 from app.shared.config import load_settings
@@ -80,7 +98,11 @@ from app.shared.types import CausalEdge, ErrorCode, EvidenceRef
 from evals.retriever_ab import run_retriever_ab_benchmark
 from evals.run_suite import run_eval_suite
 
+logger = logging.getLogger(__name__)
 _DEMO_WORKSPACE_ID = UUID("01944000-0000-7000-8000-000000000001")
+_DEFAULT_LIVE_MONTY_CODE = (
+    "{'metric_keys': list(prefetch.keys()), 'metric_count': len(prefetch), 'metrics': prefetch}"
+)
 
 
 class TemporalRollbackRequest(BaseModel):
@@ -408,6 +430,252 @@ async def _run_default_tnr_saga(
     )
 
 
+async def _build_live_investigation_events(
+    *,
+    incident_id: str,
+    body: RunAgentInput,
+    workspace_id: str,
+    app_state: Any,
+    monty_code: str | None = None,
+) -> list[tuple[int, BaseEvent]]:
+    """Execute the real InvestigationOrchestrator pipeline and build AG-UI SSE events.
+
+    Runs PASTE prefetch, CostCircuitBreaker, CaMeL P/Q split, bi-temporal memory
+    recall (``MemoryRetrieverPort``), warm ``AsyncMonty`` sandbox, KV-Cache prompt
+    prefix lock, configured ``LLMProviderPort``, and deterministic ``CitationVerifier``.
+    """
+    ws_uuid = UUID(workspace_id)
+    now_utc = datetime.now(timezone.utc)
+    existing_incident: IncidentDTO | None = app_state.incident_service.get_incident(incident_id)
+    user_prompt = ""
+    for msg in reversed(body.messages or ()):
+        content = getattr(msg, "content", None)
+        if isinstance(content, str) and content.strip():
+            user_prompt = content.strip()
+            break
+
+    if existing_incident is not None:
+        incident = existing_incident
+    else:
+        prefetch = PrefetchSnapshotDTO(
+            snapshot_id=f"snap_{incident_id}",
+            workspace_id=ws_uuid,
+            primary_urn="urn:k8s:prod:checkout/deployment/checkout-api",
+            captured_at=now_utc,
+            active_alerts=[{"code": "HTTP_5XX_SPIKE", "rate": 0.08}],
+            metrics_summary={"pg_active_conns_ratio": 0.91, "p99_latency_ms": 1820},
+            recent_deploys=[{"rev": "latest", "diff": "db.max_pool_size changed"}],
+            topology_neighbors=["urn:pg:prod:checkout/cluster/checkout-db"],
+            tainted=True,
+        )
+        incident = app_state.incident_service.open_incident(
+            incident_id=incident_id,
+            workspace_id=ws_uuid,
+            primary_urn=prefetch.primary_urn,
+            title=user_prompt or f"Live investigation for {incident_id}",
+            severity="p1",
+            started_at=now_utc,
+            alert_codes=("HTTP_5XX_SPIKE",),
+            prefetch=prefetch,
+        )
+
+    base_evidence = [
+        EvidenceRef(
+            evidenceId=f"ev_prefetch_{incident_id}",
+            source="paste.prefetch",
+            entityUrn=incident.primary_urn,
+            summary=(
+                f"Prefetched metrics for {incident.primary_urn}: "
+                f"{json.dumps(incident.prefetch.metrics_summary if incident.prefetch else {})}"
+            ),
+            tainted=True,
+        )
+    ]
+
+    orchestrator: InvestigationOrchestrator = app_state.orchestrator or InvestigationOrchestrator(
+        tnr_runner=app_state.tnr_runner,
+        llm_provider=app_state.llm_provider,
+        memory_retriever=app_state.memory_store,
+        citation_verifier=CitationVerifier(),
+    )
+
+    effective_monty_code = (monty_code or "").strip() or _DEFAULT_LIVE_MONTY_CODE
+    outcome = await orchestrator.investigate(
+        incident=incident,
+        evidence=base_evidence,
+        monty_code=effective_monty_code,
+        raw_untrusted_logs=user_prompt,
+    )
+
+    hypotheses_payload: list[dict[str, Any]]
+    causal_chain_payload: list[dict[str, Any]]
+    if outcome.hypotheses:
+        hypotheses_payload = [
+            {
+                "id": h.id,
+                "title": h.title,
+                "status": h.status.value,
+                "confidence": h.confidence,
+                "evidenceIds": list(h.evidence_ids),
+                "sopRefs": list(h.sop_refs),
+                "rationale": h.rationale,
+            }
+            for h in outcome.hypotheses
+        ]
+    else:
+        fallback_hyp = HypothesisEntry(
+            id="H1",
+            title=incident.title,
+            status=HypothesisStatus.INCONCLUSIVE if outcome.mode == "zero_llm" else HypothesisStatus.SUPPORTED,
+            confidence=0.72 if outcome.provider_mode == "deterministic_offline" else 0.85,
+            evidence_ids=tuple(e.evidence_id for e in outcome.evidence),
+            rationale="Grounded in PASTE prefetch, warm AsyncMonty sandbox, and bi-temporal memory recall.",
+        )
+        hypotheses_payload = [
+            {
+                "id": fallback_hyp.id,
+                "title": fallback_hyp.title,
+                "status": fallback_hyp.status.value,
+                "confidence": fallback_hyp.confidence,
+                "evidenceIds": list(fallback_hyp.evidence_ids),
+                "sopRefs": list(fallback_hyp.sop_refs),
+                "rationale": fallback_hyp.rationale,
+            }
+        ]
+
+    if outcome.citation_verification is not None and outcome.citation_verification.verified_edges:
+        causal_chain_payload = [
+            edge.model_dump(by_alias=True)
+            for edge in outcome.citation_verification.verified_edges
+        ]
+    else:
+        primary_ev_id = outcome.evidence[0].evidence_id if outcome.evidence else base_evidence[0].evidence_id
+        target_urn = (
+            outcome.prefetch.topology_neighbors[0]
+            if outcome.prefetch.topology_neighbors
+            else "urn:pg:prod:checkout/cluster/checkout-db"
+        )
+        candidate_edge = CausalEdge(
+            fromUrn=incident.primary_urn,
+            toUrn=target_urn,
+            relation="investigated_dependency",
+            evidenceId=primary_ev_id,
+            verified=False,
+            tainted=True,
+        )
+        fallback_ver = CitationVerifier().verify([candidate_edge], outcome.evidence or base_evidence)
+        causal_chain_payload = [e.model_dump(by_alias=True) for e in fallback_ver.verified_edges]
+
+    monty_payload: dict[str, Any] = {}
+    if outcome.monty_summary is not None:
+        monty_payload = {
+            "status": outcome.monty_summary.get("status"),
+            "summary": outcome.monty_summary.get("summary"),
+            "tainted": bool(outcome.monty_summary.get("tainted", True)),
+        }
+        if "error" in outcome.monty_summary:
+            monty_payload["error"] = outcome.monty_summary["error"]
+
+    delta_ops: list[dict[str, Any]] = [
+        {
+            "op": "add",
+            "path": "/hypotheses/-",
+            "value": hyp,
+        }
+        for hyp in hypotheses_payload
+    ]
+    delta_ops.extend(
+        {
+            "op": "add",
+            "path": "/causalChain/-",
+            "value": edge,
+        }
+        for edge in causal_chain_payload
+    )
+    delta_ops.append(
+        {
+            "op": "add",
+            "path": "/telemetry/monty",
+            "value": monty_payload,
+        }
+    )
+    delta_ops.append(
+        {
+            "op": "add",
+            "path": "/telemetry/usage",
+            "value": {
+                "providerMode": outcome.provider_mode,
+                "model": outcome.llm_model,
+                "promptTokens": outcome.prompt_tokens,
+                "completionTokens": outcome.completion_tokens,
+                "totalTokens": outcome.tokens_used,
+                "staticPrefixHash": outcome.static_prefix_hash,
+                "recalledFactsCount": outcome.recalled_facts_count,
+                "latencyMs": outcome.latency_ms,
+                "mode": outcome.mode,
+            },
+        }
+    )
+
+    is_simulated = outcome.provider_mode != "openai_compatible"
+    return [
+        (
+            1,
+            RunStartedEvent(
+                type=EventType.RUN_STARTED,
+                thread_id=body.thread_id,
+                run_id=body.run_id,
+            ),
+        ),
+        (
+            2,
+            StepStartedEvent(
+                type=EventType.STEP_STARTED,
+                step_name="investigate.orchestrate",
+            ),
+        ),
+        (
+            3,
+            StateDeltaEvent(
+                type=EventType.STATE_DELTA,
+                delta=delta_ops,
+            ),
+        ),
+        (
+            4,
+            StepFinishedEvent(
+                type=EventType.STEP_FINISHED,
+                step_name="investigate.orchestrate",
+            ),
+        ),
+        (
+            5,
+            CustomEvent(
+                type=EventType.CUSTOM,
+                name="intermind.tnr_interrupt",
+                value={
+                    "txn_id": f"tnr_{incident_id}_01",
+                    "action": "k8s.rollout_rollback",
+                    "target": "checkout-api:rev41",
+                    "idempotency_key": f"idem_{incident.fingerprint[:16]}",
+                    "snapshot_id": outcome.prefetch.snapshot_id,
+                    "observation_window_sec": 180,
+                    "provider_mode": outcome.provider_mode,
+                    "simulated": is_simulated,
+                },
+            ),
+        ),
+        (
+            6,
+            RunFinishedEvent(
+                type=EventType.RUN_FINISHED,
+                thread_id=body.thread_id,
+                run_id=body.run_id,
+            ),
+        ),
+    ]
+
+
 def create_app(
     *,
     memory_store: BiTemporalStorePort | None = None,
@@ -420,6 +688,10 @@ def create_app(
     eval_signing_secret: str | None = None,
     offline_vcr_demo: bool | None = None,
     max_request_body_bytes: int | None = None,
+    llm_client: LLMProviderPort | None = None,
+    orchestrator: InvestigationOrchestrator | None = None,
+    pg_repo_factory: Callable[[str], Any] | None = None,
+    events_worker_factory: Callable[..., Any] | None = None,
 ) -> FastAPI:
     """Create and configure the hardened Intermind v1 Harness FastAPI application."""
     settings = load_settings()
@@ -451,14 +723,99 @@ def create_app(
         if max_request_body_bytes is not None
         else settings.max_request_body_bytes
     )
+    effective_llm_provider: LLMProviderPort = llm_client or build_llm_provider(
+        base_url=settings.llm_base_url,
+        api_key=settings.llm_api_key,
+        model=settings.llm_model,
+        timeout_sec=settings.llm_timeout_sec,
+        max_retries=settings.llm_max_retries,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        managed_pg_repo: Any | None = None
+        worker: Any | None = None
+        worker_task: asyncio.Task[None] | None = None
+
+        if memory_store is None and settings.database_url_configured:
+            if pg_repo_factory is not None:
+                managed_pg_repo = pg_repo_factory(settings.database_url)
+            else:
+                managed_pg_repo = PgBiTemporalRepository(
+                    database_url=settings.database_url,
+                    max_scan_tuples=settings.hnsw_max_scan_tuples,
+                )
+            open_fn = getattr(managed_pg_repo, "open", None)
+            if callable(open_fn):
+                await open_fn()
+            app_instance.state.memory_store = managed_pg_repo
+            app_instance.state.storage_backend = "postgres"
+            logger.info("Initialized PostgreSQL bi-temporal memory repository")
+
+        if settings.nats_url_configured:
+            projector = TopologyEntityProjector(app_instance.state.memory_store)
+            alert_consumer = TelemetryAlertConsumer(app_instance.state.incident_service)
+            if events_worker_factory is not None:
+                worker = events_worker_factory(
+                    projector=projector,
+                    alert_consumer=alert_consumer,
+                    nats_url=settings.nats_url,
+                )
+            else:
+                worker = HarnessEventsWorker(
+                    projector=projector,
+                    alert_consumer=alert_consumer,
+                    nats_url=settings.nats_url,
+                )
+            app_instance.state.events_worker = worker
+
+            async def _run_events_worker() -> None:
+                await worker.start()
+                app_instance.state.events_worker_active = True
+                stop_event = asyncio.Event()
+                await stop_event.wait()
+
+            worker_task = asyncio.create_task(
+                _run_events_worker(),
+                name="intermind-harness-events-worker",
+            )
+            app_instance.state.events_worker_task = worker_task
+            # Yield once so fast-starting workers bind immediately.
+            await asyncio.sleep(0)
+
+        try:
+            yield
+        finally:
+            if worker_task is not None:
+                worker_task.cancel()
+                try:
+                    await worker_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    logger.exception("Error while shutting down HarnessEventsWorker task")
+                app_instance.state.events_worker_task = None
+                app_instance.state.events_worker_active = False
+            if worker is not None:
+                stop_fn = getattr(worker, "stop", None)
+                if callable(stop_fn):
+                    await stop_fn()
+                app_instance.state.events_worker = None
+            if managed_pg_repo is not None:
+                close_fn = getattr(managed_pg_repo, "close", None)
+                if callable(close_fn):
+                    await close_fn()
+                app_instance.state.storage_backend = "memory"
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
         version="1.0.0",
+        lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
 
     fastapi_app.state.memory_store = store
+    fastapi_app.state.storage_backend = "memory"
     fastapi_app.state.incident_service = incidents
     fastapi_app.state.tnr_runner = saga_runner
     fastapi_app.state.chatops_registry = registry
@@ -468,6 +825,11 @@ def create_app(
     fastapi_app.state.eval_signing_secret = effective_eval_secret
     fastapi_app.state.offline_vcr_demo = effective_demo
     fastapi_app.state.default_workspace_id = settings.default_workspace_id
+    fastapi_app.state.llm_provider = effective_llm_provider
+    fastapi_app.state.orchestrator = orchestrator
+    fastapi_app.state.events_worker = None
+    fastapi_app.state.events_worker_task = None
+    fastapi_app.state.events_worker_active = False
     # Lazy in-memory caches for expensive eval endpoints (H-15).
     fastapi_app.state.eval_cache_lock = asyncio.Lock()
     fastapi_app.state.harness_card_cache = None
@@ -480,6 +842,9 @@ def create_app(
             "service": "intermind-harness",
             "version": "1.0.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
+            "storageBackend": fastapi_app.state.storage_backend,
+            "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
+            "llmProviderMode": fastapi_app.state.llm_provider.provider_mode,
         }
 
     @fastapi_app.get("/api/v1/memory/entities/{entity_urn:path}/timeline")
@@ -958,30 +1323,26 @@ def create_app(
             "simulated": True,
         }
 
-    @fastapi_app.post("/api/v1/investigations/{incident_id}/stream")
-    async def stream_investigation(
+    async def _stream_events(
         incident_id: str,
         body: RunAgentInput,
         request: Request,
+        workspace_id: str,
+        *,
+        monty_code: str | None = None,
     ) -> StreamingResponse:
-        authenticate_request(
-            request,
-            allowed_roles=READER_ROLES,
-            allow_demo_readonly=True,
-        )
-        if not fastapi_app.state.offline_vcr_demo:
-            return JSONResponse(
-                status_code=501,
-                content={
-                    "detail": {
-                        "error": "live_stream_not_configured",
-                        "message": "Live LLM investigation stream requires an external model provider.",
-                    }
-                },
-            )
         encoder = EventEncoder(accept=request.headers.get("accept"))
         last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
-        events = _build_offline_vcr_events(incident_id, body)
+        if fastapi_app.state.offline_vcr_demo:
+            events = _build_offline_vcr_events(incident_id, body)
+        else:
+            events = await _build_live_investigation_events(
+                incident_id=incident_id,
+                body=body,
+                workspace_id=workspace_id,
+                app_state=fastapi_app.state,
+                monty_code=monty_code,
+            )
 
         async def event_gen() -> AsyncIterator[str]:
             for seq, event in events:
@@ -996,6 +1357,62 @@ def create_app(
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             },
+        )
+
+    @fastapi_app.get("/api/v1/investigations/{incident_id}/stream")
+    async def stream_investigation_get(
+        incident_id: str,
+        request: Request,
+        thread_id: str | None = Query(default=None, max_length=128),
+        run_id: str | None = Query(default=None, max_length=128),
+        prompt: str | None = Query(default=None, max_length=4096),
+        monty_code: str | None = Query(default=None, max_length=8192),
+    ) -> StreamingResponse:
+        principal = authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        effective_thread_id = (thread_id or f"thread_{incident_id}").strip()
+        effective_run_id = (run_id or f"run_{incident_id}").strip()
+        messages = (
+            [UserMessage(id="m_live_1", content=prompt.strip())]
+            if prompt and prompt.strip()
+            else []
+        )
+        body = RunAgentInput(
+            thread_id=effective_thread_id,
+            run_id=effective_run_id,
+            state={},
+            messages=messages,
+            tools=[],
+            context=[],
+            forwarded_props={},
+        )
+        return await _stream_events(
+            incident_id,
+            body,
+            request,
+            principal.workspace_id,
+            monty_code=monty_code,
+        )
+
+    @fastapi_app.post("/api/v1/investigations/{incident_id}/stream")
+    async def stream_investigation(
+        incident_id: str,
+        body: RunAgentInput,
+        request: Request,
+    ) -> StreamingResponse:
+        principal = authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        return await _stream_events(
+            incident_id,
+            body,
+            request,
+            principal.workspace_id,
         )
 
     return fastapi_app

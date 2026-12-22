@@ -238,6 +238,7 @@ interface BackendIncidentDto {
 
 interface EnvLike {
   VITE_HARNESS_URL?: string;
+  VITE_HARNESS_API_URL?: string;
   VITE_CONTROL_PLANE_URL?: string;
   VITE_DEMO_MODE?: string;
 }
@@ -247,9 +248,17 @@ function readEnv(): EnvLike {
   return meta?.env ?? {};
 }
 
+export function isHarnessUrlConfigured(): boolean {
+  const env = readEnv();
+  return Boolean(env.VITE_HARNESS_URL || env.VITE_HARNESS_API_URL);
+}
+
 export function getHarnessBaseUrl(override?: string): string {
   const env = readEnv();
-  return (override || env.VITE_HARNESS_URL || 'http://localhost:8000').replace(/\/+$/, '');
+  return (override || env.VITE_HARNESS_URL || env.VITE_HARNESS_API_URL || 'http://localhost:8000').replace(
+    /\/+$/,
+    '',
+  );
 }
 
 export function getControlPlaneBaseUrl(override?: string): string {
@@ -265,6 +274,23 @@ export function isForceDemoMode(override?: boolean): boolean {
 
 export function getHarnessStreamUrl(incidentId: string, override?: string): string {
   return `${getHarnessBaseUrl(override)}/api/v1/investigations/${encodeURIComponent(incidentId)}/stream`;
+}
+
+export async function checkHarnessHealth(options: ApiRequestOptions = {}): Promise<boolean> {
+  if (isForceDemoMode(options.demoMode)) {
+    return false;
+  }
+  const url = `${getHarnessBaseUrl(options.harnessUrl)}/healthz`;
+  try {
+    const payload = await fetchJsonWithTimeout<{ status?: string }>(
+      url,
+      { method: 'GET' },
+      options,
+    );
+    return payload?.status === 'ok';
+  } catch {
+    return false;
+  }
 }
 
 async function fetchJsonWithTimeout<T>(

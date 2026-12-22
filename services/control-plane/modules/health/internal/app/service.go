@@ -21,12 +21,20 @@ type ProbeRepository interface {
 
 // Service coordinates health probes and capability discovery use cases.
 type Service struct {
-	repo ProbeRepository
+	repo     ProbeRepository
+	dbPinger func(context.Context) error
 }
 
 // NewService creates a health application Service.
 func NewService(repo ProbeRepository) *Service {
 	return &Service{repo: repo}
+}
+
+// WithDBPinger configures a live database ping hook (e.g. *pgxpool.Pool.Ping)
+// used when no GORM ProbeRepository is attached.
+func (s *Service) WithDBPinger(ping func(context.Context) error) *Service {
+	s.dbPinger = ping
+	return s
 }
 
 // Ping executes a liveness probe for the given workspace (or DefaultWorkspaceID if empty).
@@ -38,6 +46,13 @@ func (s *Service) Ping(ctx context.Context, ws contracts.WorkspaceID) (domain.Pr
 		return domain.Probe{}, err
 	}
 	if s.repo == nil {
+		if s.dbPinger != nil {
+			start := time.Now()
+			if err := s.dbPinger(ctx); err != nil {
+				return domain.Probe{}, fmt.Errorf("health postgres ping failed: %w", err)
+			}
+			return domain.NewProbe("pg-ping", ws, "postgres", domain.ProbeHealthy, time.Since(start).Milliseconds(), time.Now().UTC())
+		}
 		return domain.NewProbe("ping-self", ws, "control-plane", domain.ProbeHealthy, 0, time.Now().UTC())
 	}
 	probe, err := s.repo.Ping(ctx, ws)

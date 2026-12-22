@@ -29,6 +29,13 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 	}
 }
 
+// WithGuard attaches an optional intermind-guard client so SQL validation
+// is forwarded to the external guard in addition to local checks.
+func (m *Module) WithGuard(guard kernel.GuardClient) *Module {
+	m.svc.WithGuard(guard)
+	return m
+}
+
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
 	router.GET("/api/v1/databases/instances", m.handler.ListInstances)
 	router.GET("/api/v1/databases/instances/lookup", m.handler.GetInstance)

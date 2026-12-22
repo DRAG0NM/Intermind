@@ -15,7 +15,9 @@ vendors:
       - gorm.io/gorm
       - gorm.io/gorm/clause
   pgx:
-    in: github.com/jackc/pgx/v5
+    in:
+      - github.com/jackc/pgx/v5
+      - github.com/jackc/pgx/v5/pgxpool
   nats:
     in: github.com/nats-io/nats.go
   sonic:
@@ -53,13 +55,14 @@ commonComponents:
 deps:
   # contracts is a zero-dependency commonComponent (no project or vendor imports allowed).
 
-  # Thin technical microkernel (Gin transport middleware + NATS JetStream publisher only).
+  # Thin technical microkernel (Gin transport middleware, pgx pool bootstrap, and NATS JetStream publisher).
   kernel:
     mayDependOn:
       - contracts
     canUse:
       - gin
       - nats
+      - pgx
 
   # 领域层绝对纯净：禁止依赖任何 ORM / HTTP / 传输框架
   mod_domain:
