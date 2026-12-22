@@ -1,0 +1,50 @@
+{
+  "version": "1.0",
+  "locales": ["zh-CN", "en"],
+  "codes": {
+    "IM_COMMON_INTERNAL": {
+      "zh-CN": "服务内部错误：{detail}",
+      "en": "Internal service error: {detail}"
+    },
+    "IM_COMMON_INVALID_ARGUMENT": {
+      "zh-CN": "请求参数不合法：{field}",
+      "en": "Invalid request argument: {field}"
+    },
+    "IM_GUARD_SHELL_FORBIDDEN": {
+      "zh-CN": "Shell 命令未通过安全 AST 校验：{rule}",
+      "en": "Shell command blocked by AST guard policy: {rule}"
+    },
+    "IM_GUARD_SQL_FORBIDDEN": {
+      "zh-CN": "SQL 语句未通过只读安全校验：{rule}",
+      "en": "SQL statement blocked by readonly guard policy: {rule}"
+    },
+    "IM_AUTH_BISCUIT_INVALID": {
+      "zh-CN": "Biscuit 衰减令牌验签失败：{reason}",
+      "en": "Biscuit token verification failed: {reason}"
+    },
+    "IM_AUTH_WORKSPACE_REQUIRED": {
+      "zh-CN": "缺少有效的工作空间隔离上下文（workspace_id）",
+      "en": "Missing valid workspace isolation context (workspace_id)"
+    },
+    "IM_TNR_CONTRACT_VIOLATION": {
+      "zh-CN": "写操作缺少必需的 TNR 幂等或回滚契约：{field}",
+      "en": "Write capability missing required TNR idempotency or rollback contract: {field}"
+    },
+    "IM_TNR_COMPENSATION_FAILED": {
+      "zh-CN": "TNR 自动回滚失败，已锁定事务 {txn_id} 并升级人工介入",
+      "en": "TNR automatic rollback failed; transaction {txn_id} locked and escalated for human intervention"
+    },
+    "IM_MEMORY_MEMTX_BLOCKED": {
+      "zh-CN": "记忆写入被 MemTX 防投毒门禁拦截：{reason}",
+      "en": "Memory write blocked by MemTX anti-poisoning gate: {reason}"
+    },
+    "IM_HARNESS_TAINTED_WRITE": {
+      "zh-CN": "检测到受污染数据（tainted）尝试流入写操作参数，已阻断",
+      "en": "Blocked tainted data attempting to flow into a write operation argument"
+    },
+    "IM_HARNESS_BUDGET_EXCEEDED": {
+      "zh-CN": "已触发 LLM 成本熔断，已降级为确定性取证模式",
+      "en": "LLM cost circuit breaker triggered; degraded to deterministic forensics mode"
+    }
+  }
+}

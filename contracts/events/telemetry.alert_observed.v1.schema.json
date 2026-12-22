@@ -1,0 +1,53 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intermind.local/contracts/events/telemetry.alert_observed.v1.schema.json",
+  "title": "telemetry.alert.observed.v1",
+  "description": "Alert observation event emitted by cp.telemetry to trigger incident aggregation and T=0ms PASTE speculative prefetch in harness.incident.",
+  "allOf": [
+    { "$ref": "./cloudevent.schema.json" }
+  ],
+  "properties": {
+    "type": {
+      "const": "telemetry.alert.observed.v1"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^intermind\\.v1\\.[a-zA-Z0-9_-]+\\.telemetry\\.alert_observed$"
+    },
+    "data": {
+      "type": "object",
+      "required": [
+        "alert_id",
+        "fingerprint",
+        "severity",
+        "title",
+        "target_urn",
+        "starts_at",
+        "source_system"
+      ],
+      "properties": {
+        "alert_id": { "type": "string", "minLength": 1 },
+        "fingerprint": { "type": "string", "minLength": 1 },
+        "severity": {
+          "type": "string",
+          "enum": ["info", "warning", "error", "critical"]
+        },
+        "title": { "type": "string", "minLength": 1 },
+        "summary": { "type": "string" },
+        "target_urn": { "type": "string", "pattern": "^urn:[a-z0-9-]+:" },
+        "source_system": { "type": "string", "minLength": 1 },
+        "starts_at": { "type": "string", "format": "date-time" },
+        "ends_at": { "type": ["string", "null"], "format": "date-time" },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

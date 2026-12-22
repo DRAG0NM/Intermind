@@ -1,0 +1,128 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intermind.local/contracts/mcp/plugin.schema.json",
+  "title": "Intermind Dual-Tier External Plugin Manifest",
+  "description": "Manifest schema for L1 WASM Component Model (WIT/Wasmtime) micro-plugins and L2 OCI/HTTP+mTLS MCP Server connectors.",
+  "type": "object",
+  "required": ["apiVersion", "id", "name", "version", "tier", "capabilities", "runtime"],
+  "properties": {
+    "apiVersion": { "const": "intermind.local/v1" },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$"
+    },
+    "name": { "type": "string", "minLength": 1 },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+(-[a-zA-Z0-9.-]+)?$"
+    },
+    "description": { "type": "string" },
+    "tier": {
+      "type": "string",
+      "enum": ["l1_wasm", "l2_oci_mcp"]
+    },
+    "capabilities": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "risk_level"],
+        "properties": {
+          "name": { "type": "string", "pattern": "^[a-z0-9_]+\\.[a-z0-9_]+$" },
+          "risk_level": {
+            "type": "string",
+            "enum": ["read", "simulate", "write", "destructive"]
+          },
+          "tnr_contract_ref": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    },
+    "runtime": {
+      "type": "object"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "tier": { "const": "l1_wasm" } }
+      },
+      "then": {
+        "properties": {
+          "runtime": {
+            "type": "object",
+            "required": ["wasm_artifact", "wit_interface", "sandbox"],
+            "properties": {
+              "wasm_artifact": { "type": "string", "minLength": 1 },
+              "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "wit_interface": { "type": "string", "minLength": 1 },
+              "engine": {
+                "type": "string",
+                "enum": ["wasmtime", "wassette"],
+                "default": "wasmtime"
+              },
+              "sandbox": {
+                "type": "object",
+                "properties": {
+                  "allow_filesystem": { "type": "boolean", "default": false },
+                  "allow_network": { "type": "boolean", "default": false },
+                  "allow_env": { "type": "boolean", "default": false },
+                  "max_memory_mb": { "type": "integer", "minimum": 1, "maximum": 256, "default": 32 },
+                  "execution_timeout_ms": { "type": "integer", "minimum": 10, "maximum": 10000, "default": 1000 }
+                },
+                "additionalProperties": false
+              }
+            },
+            "additionalProperties": false
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "tier": { "const": "l2_oci_mcp" } }
+      },
+      "then": {
+        "properties": {
+          "runtime": {
+            "type": "object",
+            "required": ["transport", "auth"],
+            "properties": {
+              "image": { "type": "string", "minLength": 1 },
+              "endpoint": { "type": "string", "format": "uri" },
+              "transport": {
+                "type": "string",
+                "enum": ["streamable_http_mtls", "stdio"]
+              },
+              "auth": {
+                "type": "object",
+                "required": ["spiffe_id", "biscuit_operations"],
+                "properties": {
+                  "spiffe_id": {
+                    "type": "string",
+                    "pattern": "^spiffe://intermind\\.local/"
+                  },
+                  "biscuit_operations": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": ["read", "simulate", "write"]
+                    }
+                  }
+                },
+                "additionalProperties": false
+              },
+              "health_path": { "type": "string", "default": "/healthz" }
+            },
+            "anyOf": [
+              { "required": ["image"] },
+              { "required": ["endpoint"] }
+            ],
+            "additionalProperties": false
+          }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

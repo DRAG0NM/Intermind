@@ -1,0 +1,17 @@
+version: v2
+managed:
+  enabled: true
+  override:
+    - file_option: go_package_prefix
+      value: github.com/intermind-ai/intermind/v2/services/control-plane/pkg/proto
+plugins:
+  - remote: buf.build/protocolbuffers/go
+    out: ../services/control-plane/pkg/proto
+    opt: paths=source_relative
+  - remote: buf.build/grpc/go
+    out: ../services/control-plane/pkg/proto
+    opt: paths=source_relative
+  - remote: buf.build/protocolbuffers/python
+    out: ../services/harness/app/shared/proto
+  - remote: buf.build/grpc/python
+    out: ../services/harness/app/shared/proto

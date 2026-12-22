@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intermind.local/contracts/events/cloudevent.schema.json",
+  "title": "Intermind CloudEvent 1.0 Envelope",
+  "description": "Published Language envelope for all NATS JetStream events using subject format intermind.v1.<workspace_id>.<domain>.<event_name>.",
+  "type": "object",
+  "required": [
+    "specversion",
+    "id",
+    "source",
+    "type",
+    "time",
+    "datacontenttype",
+    "workspaceid",
+    "data"
+  ],
+  "properties": {
+    "specversion": {
+      "const": "1.0"
+    },
+    "id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "source": {
+      "type": "string",
+      "minLength": 1,
+      "description": "URI identifying the producer context, e.g. urn:intermind:control-plane:topology"
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+\\.[a-z0-9_]+\\.[a-z0-9_]+\\.v[0-9]+$"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^intermind\\.v1\\.[a-zA-Z0-9_-]+\\.[a-z0-9_]+\\.[a-z0-9_]+$",
+      "description": "NATS JetStream subject: intermind.v1.<workspace_id>.<domain>.<event_name>"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "datacontenttype": {
+      "const": "application/json"
+    },
+    "workspaceid": {
+      "type": "string",
+      "minLength": 1
+    },
+    "traceparent": {
+      "type": "string"
+    },
+    "data": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": true
+}

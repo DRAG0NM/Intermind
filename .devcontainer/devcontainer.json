@@ -1,0 +1,41 @@
+{
+  "name": "Intermind v2.2 Dev",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": "."
+  },
+  "workspaceFolder": "/workspace",
+  "remoteUser": "vscode",
+  "features": {
+    "ghcr.io/devcontainers/features/docker-outside-of-docker:1": {}
+  },
+  "forwardPorts": [5432, 6432, 4222, 8222, 8000, 8080, 5173],
+  "portsAttributes": {
+    "5432": { "label": "PostgreSQL 17 (pgvector)" },
+    "6432": { "label": "PgBouncer (transaction pool)" },
+    "4222": { "label": "NATS JetStream" },
+    "8222": { "label": "NATS Monitor" },
+    "8000": { "label": "Harness (Python/FastAPI)" },
+    "8080": { "label": "Control-Plane (Go)" },
+    "5173": { "label": "Web (Vite)" }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "rust-lang.rust-analyzer",
+        "ms-python.python",
+        "charliermarsh.ruff",
+        "dbaeumer.vscode-eslint",
+        "bradlc.vscode-tailwindcss",
+        "bufbuild.vscode-buf",
+        "skellock.just"
+      ],
+      "settings": {
+        "editor.formatOnSave": true,
+        "rust-analyzer.check.command": "clippy",
+        "go.useLanguageServer": true
+      }
+    }
+  }
+}

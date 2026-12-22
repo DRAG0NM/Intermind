@@ -1,0 +1,147 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intermind.local/contracts/ag-ui/intermind_events.schema.json",
+  "title": "Intermind AG-UI State & CustomEvent Extensions",
+  "description": "Documents Intermind's camelCase state shape carried in AG-UI STATE_SNAPSHOT / STATE_DELTA events and the intermind.tnr_interrupt CustomEvent payload.",
+  "$defs": {
+    "hypothesis": {
+      "type": "object",
+      "required": ["id", "title", "status", "confidence"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "status": {
+          "type": "string",
+          "enum": ["proposed", "testing", "supported", "falsified"]
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "evidenceIds": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sopRefs": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      },
+      "additionalProperties": false
+    },
+    "causalEdge": {
+      "type": "object",
+      "required": ["fromUrn", "toUrn", "relation", "evidenceId"],
+      "properties": {
+        "fromUrn": { "type": "string", "minLength": 1 },
+        "toUrn": { "type": "string", "minLength": 1 },
+        "relation": { "type": "string", "minLength": 1 },
+        "evidenceId": { "type": "string", "minLength": 1 },
+        "verified": { "type": "boolean" },
+        "tainted": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "verdict": {
+      "type": "object",
+      "required": ["summary", "rootCauseUrn", "confidence", "degradedMode"],
+      "properties": {
+        "summary": { "type": "string" },
+        "rootCauseUrn": { "type": "string" },
+        "confidence": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "degradedMode": { "type": "boolean" },
+        "paveScore": {
+          "type": ["number", "null"],
+          "minimum": 0.0,
+          "maximum": 1.0
+        }
+      },
+      "additionalProperties": false
+    },
+    "investigationState": {
+      "type": "object",
+      "required": ["hypotheses", "causalChain"],
+      "properties": {
+        "hypotheses": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/hypothesis" }
+        },
+        "causalChain": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/causalEdge" }
+        },
+        "verdict": {
+          "oneOf": [
+            { "$ref": "#/$defs/verdict" },
+            { "type": "null" }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "jsonPatchOp": {
+      "type": "object",
+      "required": ["op", "path"],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": ["add", "remove", "replace", "move", "copy", "test"]
+        },
+        "path": { "type": "string", "pattern": "^/" },
+        "value": {}
+      },
+      "additionalProperties": true
+    },
+    "tnrInterruptEvent": {
+      "type": "object",
+      "required": ["type", "name", "value"],
+      "properties": {
+        "type": { "const": "CUSTOM" },
+        "name": { "const": "intermind.tnr_interrupt" },
+        "value": {
+          "type": "object",
+          "required": ["txn_id", "action", "target"],
+          "properties": {
+            "txn_id": { "type": "string", "minLength": 1 },
+            "action": { "type": "string", "minLength": 1 },
+            "target": { "type": "string", "minLength": 1 },
+            "idempotency_key": { "type": "string" },
+            "snapshot_id": { "type": "string" },
+            "observation_window_sec": { "type": "integer", "minimum": 10 }
+          },
+          "additionalProperties": true
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "type": "object",
+      "required": ["type", "snapshot"],
+      "properties": {
+        "type": { "const": "STATE_SNAPSHOT" },
+        "snapshot": { "$ref": "#/$defs/investigationState" }
+      },
+      "additionalProperties": true
+    },
+    {
+      "type": "object",
+      "required": ["type", "delta"],
+      "properties": {
+        "type": { "const": "STATE_DELTA" },
+        "delta": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/jsonPatchOp" }
+        }
+      },
+      "additionalProperties": true
+    },
+    { "$ref": "#/$defs/tnrInterruptEvent" }
+  ]
+}

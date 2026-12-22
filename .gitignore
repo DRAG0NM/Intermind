@@ -1,0 +1,65 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/*
+!.vscode/extensions.json
+!.vscode/settings.json
+.idea/
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Rust
+target/
+**/*.rs.bk
+*.so
+*.pyd
+*.whl
+
+# Go
+services/control-plane/bin/
+services/control-plane/server
+services/control-plane/control-plane
+*.exe
+*.out
+coverage.out
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tach/
+*.egg-info/
+dist/
+build/
+
+# Node / TypeScript / Web
+node_modules/
+apps/web/dist/
+apps/web/.vite/
+apps/web/playwright-report/
+apps/web/test-results/
+.pnpm-store/
+
+# Generated Proto Stubs (regenerated via `just gen`)
+services/control-plane/pkg/proto/
+services/harness/app/shared/proto/
+
+# Local Infrastructure Data (PG / NATS)
+deploy/compose/data/
+*.pgdata/
+nats_data/
+*.wal
+*.log

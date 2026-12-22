@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package intermind.v1;
+
+import "intermind/v1/common.proto";
+
+option go_package = "github.com/intermind-ai/intermind/v2/services/control-plane/pkg/proto/intermind/v1;intermindv1";
+
+// Post-remediation invariant check evaluated inside the TNR observation window.
+message InvariantCheck {
+  string metric = 1;
+  string op = 2; // "<" | "<=" | ">" | ">=" | "==" | "!="
+  double threshold = 3;
+}
+
+// STRATUS TNR idempotent rollback contract required for risk_level >= WRITE.
+message TnrContract {
+  bool requires_idempotency_key = 1;
+  bool requires_target_version = 2;
+  bool supports_dry_run = 3;
+  string pre_snapshot_tool = 4;
+  string rollback_tool = 5;
+  uint32 default_observation_window_sec = 6;
+  uint32 rollback_timeout_sec = 7;
+  repeated InvariantCheck invariant_checks = 8;
+}
+
+// Declarative MCP capability exposed by control-plane modules or external plugins.
+message CapabilityManifest {
+  string capability = 1;
+  string description = 2;
+  string version = 3;
+  RiskLevel risk_level = 4;
+  bool requires_hitl = 5;
+  string input_schema_json = 6;
+  string output_schema_json = 7;
+  TnrContract tnr = 8;
+}
+
+message InvokeCapabilityRequest {
+  string workspace_id = 1;
+  string capability = 2;
+  string arguments_json = 3;
+  BiscuitHeader biscuit = 4;
+  string idempotency_key = 5;
+  string target_version = 6;
+  bool dry_run = 7;
+  string trace_id = 8;
+}
+
+message InvokeCapabilityResponse {
+  string status = 1; // "ok" | "dry_run_ok" | "denied" | "failed"
+  string result_json = 2;
+  string snapshot_id = 3;
+  bool tainted = 4;
+  repeated EvidenceRef evidence_refs = 5;
+  string error_code = 6;
+  string error_message = 7;
+}

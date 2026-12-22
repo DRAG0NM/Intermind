@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package intermind.v1;
+
+option go_package = "github.com/intermind-ai/intermind/v2/services/control-plane/pkg/proto/intermind/v1;intermindv1";
+
+// Risk classification for MCP capabilities and remediation operations.
+enum RiskLevel {
+  RISK_LEVEL_UNSPECIFIED = 0;
+  RISK_LEVEL_READ = 1;
+  RISK_LEVEL_SIMULATE = 2;
+  RISK_LEVEL_WRITE = 3;
+  RISK_LEVEL_DESTRUCTIVE = 4;
+}
+
+// Canonical entity identifier scoped to a workspace.
+// Example raw URN: "urn:k8s:prod:checkout/deployment/checkout-api"
+message EntityUrn {
+  string workspace_id = 1;
+  string domain = 2;
+  string scope = 3;
+  string resource_type = 4;
+  string name = 5;
+  string raw = 6;
+}
+
+// Deterministic evidence reference attached to causal chain edges and responses.
+message EvidenceRef {
+  string evidence_id = 1;
+  string source_type = 2;
+  string source_uri = 3;
+  string content_sha256 = 4;
+  string captured_at_rfc3339 = 5;
+  bool tainted = 6;
+}
+
+// Attenuated Biscuit authorization token carried across service boundaries.
+message BiscuitHeader {
+  string token_b64 = 1;
+  repeated string required_operations = 2;
+  repeated string target_urns = 3;
+  string expires_at_rfc3339 = 4;
+}

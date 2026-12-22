@@ -1,0 +1,18 @@
+version: "2.2"
+shell:
+  # 仅允许只读诊断命令进入自动执行（由 brush-parser 解析 AST 后逐节点校验）
+  allowed_binaries: ["ps", "ss", "ip", "df", "free", "uptime", "cat", "head", "tail", "grep", "kubectl", "journalctl"]
+  forbidden_redirections: [">", ">>", "<"]
+  allow_stderr_dev_null: true   # 仅放行 2>/dev/null
+  forbidden_kubectl_flags: ["--kubeconfig", "--token", "--as", "--as-group", "--client-key", "--server", "-s"]
+  sensitive_path_patterns:
+    - '(?i)(^|/)(shadow|passwd|sudoers|\.ssh|id_rsa|id_ed25519|kubeconfig|\.env(\..+)?|keyring|secrets?)($|/)'
+    - '(?i)\.(pem|key|p12|pfx|jks|kdbx)$'
+sql:
+  allowed_statements_readonly: ["SELECT", "EXPLAIN", "SHOW"]
+  enforce_max_limit: 500
+redaction:
+  hmac_token_prefix: "<SECRET:"
+  hmac_token_suffix: ">"
+  shannon_entropy_threshold: 4.5
+  min_secret_length: 20

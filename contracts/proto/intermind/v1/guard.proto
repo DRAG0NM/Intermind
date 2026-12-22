@@ -1,0 +1,78 @@
+syntax = "proto3";
+
+package intermind.v1;
+
+import "intermind/v1/common.proto";
+
+option go_package = "github.com/intermind-ai/intermind/v2/services/control-plane/pkg/proto/intermind/v1;intermindv1";
+
+// Security micro-engine exposed over gRPC (Linux UDS / Windows TCP), PyO3, and WASM.
+service GuardService {
+  rpc ValidateShell(ValidateShellRequest) returns (ValidateShellResponse);
+  rpc ValidateSQL(ValidateSQLRequest) returns (ValidateSQLResponse);
+  rpc RedactText(RedactTextRequest) returns (RedactTextResponse);
+  rpc VerifyBiscuit(VerifyBiscuitRequest) returns (VerifyBiscuitResponse);
+}
+
+message PolicyViolation {
+  string rule_id = 1;
+  string message = 2;
+  string token = 3;
+}
+
+message ValidateShellRequest {
+  string command = 1;
+  string workspace_id = 2;
+  BiscuitHeader biscuit = 3;
+}
+
+message ValidateShellResponse {
+  bool allowed = 1;
+  repeated PolicyViolation violations = 2;
+  repeated string detected_binaries = 3;
+}
+
+message ValidateSQLRequest {
+  string sql = 1;
+  string dialect = 2; // "postgres" | "mysql" | "generic"
+  string workspace_id = 3;
+  bool readonly_only = 4;
+}
+
+message ValidateSQLResponse {
+  bool allowed = 1;
+  string normalized_sql = 2;
+  repeated PolicyViolation violations = 3;
+  bool limit_enforced = 4;
+}
+
+message RedactionEntry {
+  string placeholder = 1; // e.g. "<SECRET:9f86d081>"
+  string category = 2;    // "hmac_secret" | "high_entropy" | "policy_pattern"
+}
+
+message RedactTextRequest {
+  string text = 1;
+  string workspace_id = 2;
+}
+
+message RedactTextResponse {
+  string redacted_text = 1;
+  repeated RedactionEntry entries = 2;
+  bool contains_secrets = 3;
+}
+
+message VerifyBiscuitRequest {
+  BiscuitHeader biscuit = 1;
+  string workspace_id = 2;
+  string resource_urn = 3;
+  string operation = 4;
+  string current_time_rfc3339 = 5;
+}
+
+message VerifyBiscuitResponse {
+  bool valid = 1;
+  string reason = 2;
+  string error_code = 3;
+  uint32 attenuation_depth = 4;
+}

@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://intermind.local/contracts/events/topology.entity_upserted.v1.schema.json",
+  "title": "topology.entity.upserted.v1",
+  "description": "One-way CQRS event published by cp.topology to project current-state entities into harness.memory L3 bi-temporal graph.",
+  "allOf": [
+    { "$ref": "./cloudevent.schema.json" }
+  ],
+  "properties": {
+    "type": {
+      "const": "topology.entity.upserted.v1"
+    },
+    "subject": {
+      "type": "string",
+      "pattern": "^intermind\\.v1\\.[a-zA-Z0-9_-]+\\.topology\\.entity_upserted$"
+    },
+    "data": {
+      "type": "object",
+      "required": ["entity_urn", "entity_kind", "name", "version", "observed_at"],
+      "properties": {
+        "entity_urn": {
+          "type": "string",
+          "pattern": "^urn:[a-z0-9-]+:"
+        },
+        "entity_kind": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "properties": {
+          "type": "object"
+        },
+        "relations": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["relation_type", "target_urn"],
+            "properties": {
+              "relation_type": { "type": "string", "minLength": 1 },
+              "target_urn": { "type": "string", "pattern": "^urn:[a-z0-9-]+:" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
