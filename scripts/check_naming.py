@@ -9,6 +9,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCAN_DIRS = ("contracts", "crates", "services", "apps", "deploy")
+ROOT_FILES = ("README.md", "README.zh-CN.md", "justfile", "Cargo.toml", "LICENSE")
 SKIP_DIR_NAMES = {".git", "node_modules", "target", ".venv", "dist", "__pycache__", ".pytest_cache"}
 FORBIDDEN_RE = re.compile(r"(aiops|opshub)", re.IGNORECASE)
 ALLOWED_SUFFIXES = {
@@ -37,6 +38,17 @@ def main() -> int:
                 for idx, line in enumerate(text.splitlines(), start=1):
                     if FORBIDDEN_RE.search(line):
                         violations.append(f"{rel}:{idx}: {line.strip()[:120]}")
+
+    for name in ROOT_FILES:
+        path = ROOT / name
+        if path.is_file():
+            try:
+                text = path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            for idx, line in enumerate(text.splitlines(), start=1):
+                if FORBIDDEN_RE.search(line):
+                    violations.append(f"{name}:{idx}: {line.strip()[:120]}")
 
     if violations:
         print("NAMING PURITY GATE FAILED — forbidden legacy naming (`aiops`/`opshub`) found:")

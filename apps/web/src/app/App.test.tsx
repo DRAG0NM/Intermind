@@ -75,4 +75,20 @@ describe('Intermind v1.0 U1 App Shell', () => {
     expect(i18n.language).toBe('pseudo');
     expect(screen.getByText(/Pŕöď/)).toBeInTheDocument();
   });
+
+  it('supports switching to Japanese (ja) and French (fr) locales', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const langSelect = screen.getByLabelText('Language switcher');
+    await user.selectOptions(langSelect, 'ja');
+    expect(i18n.language).toBe('ja');
+    expect(screen.getByText('エンティティ因果・影響範囲キャンバス')).toBeInTheDocument();
+    expect(screen.getByText('承認して実行')).toBeInTheDocument();
+
+    await user.selectOptions(langSelect, 'fr');
+    expect(i18n.language).toBe('fr');
+    expect(screen.getByText("Graphe causal et rayon d'impact")).toBeInTheDocument();
+    expect(screen.getByText('Approuver & exécuter')).toBeInTheDocument();
+  });
 });

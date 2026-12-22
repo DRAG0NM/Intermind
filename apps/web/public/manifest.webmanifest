@@ -1,0 +1,18 @@
+{
+  "name": "Intermind v1",
+  "short_name": "Intermind",
+  "description": "Autonomous Operations Control Plane — Investigation, Bi-Temporal Memory & Evals",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#09090B",
+  "theme_color": "#2563EB",
+  "icons": [
+    {
+      "src": "/intermind-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

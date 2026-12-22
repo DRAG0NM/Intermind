@@ -17,6 +17,7 @@ class HarnessSettings:
     offline_vcr_demo: bool
     llm_budget_usd: float
     hnsw_max_scan_tuples: int = 20000
+    chatops_webhook_secret: str = "intermind-dev-chatops-secret"
 
 
 def load_settings() -> HarnessSettings:
@@ -36,4 +37,8 @@ def load_settings() -> HarnessSettings:
         in {"1", "true", "yes"},
         llm_budget_usd=float(os.getenv("INTERMIND_LLM_BUDGET_USD", "2.0")),
         hnsw_max_scan_tuples=int(os.getenv("INTERMIND_HNSW_MAX_SCAN_TUPLES", "20000")),
+        chatops_webhook_secret=os.getenv(
+            "INTERMIND_CHATOPS_WEBHOOK_SECRET",
+            "intermind-dev-chatops-secret",
+        ),
     )

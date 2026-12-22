@@ -14,6 +14,16 @@ import type { ApiSource, NavRouteId, SupportedLocale } from '@/shared';
 import { AI_NAV_ITEMS, ALL_NAV_ITEMS, INFRA_NAV_ITEMS } from './navConfig';
 import { useTheme } from './ThemeProvider';
 
+const LOCALE_OPTIONS: ReadonlyArray<{ value: SupportedLocale; label: string }> = [
+  { value: 'zh-CN', label: '简体中文' },
+  { value: 'zh-TW', label: '繁體中文' },
+  { value: 'en', label: 'English' },
+  { value: 'ja', label: '日本語' },
+  { value: 'fr', label: 'Français' },
+  { value: 'ru', label: 'Русский' },
+  { value: 'pseudo', label: 'Pseudo (+35%)' },
+];
+
 export interface AppShellProps {
   activeRoute: NavRouteId;
   onNavigate: (route: NavRouteId) => void;
@@ -43,6 +53,7 @@ export function AppShell({
 
   const handleLanguageChange = (nextLocale: SupportedLocale) => {
     void i18n.changeLanguage(nextLocale);
+    document.documentElement.lang = nextLocale === 'pseudo' ? 'en' : nextLocale;
   };
 
   return (
@@ -244,9 +255,11 @@ export function AppShell({
                 onChange={(e) => handleLanguageChange(e.target.value as SupportedLocale)}
                 className="bg-transparent text-[11px] text-[var(--text-primary)] outline-none cursor-pointer"
               >
-                <option value="zh-CN">{t('app.langZh')}</option>
-                <option value="en">{t('app.langEn')}</option>
-                <option value="pseudo">{t('app.langPseudo')}</option>
+                {LOCALE_OPTIONS.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
               </select>
             </div>
           </div>

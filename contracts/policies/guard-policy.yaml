@@ -1,4 +1,4 @@
-version: "2.2"
+version: "1.0"
 shell:
   # 仅允许只读诊断命令进入自动执行（由 brush-parser 解析 AST 后逐节点校验）
   allowed_binaries: ["ps", "ss", "ip", "df", "free", "uptime", "cat", "head", "tail", "grep", "kubectl", "journalctl"]

@@ -211,6 +211,26 @@ class IncidentService:
         """Return an ingested incident by ID, if present."""
         return self._incidents_by_id.get(incident_id)
 
+    def register_incident(self, incident: IncidentDTO) -> IncidentDTO:
+        """Store or replace an incident episode in the in-memory index."""
+        self._incidents_by_id[incident.incident_id] = incident
+        self._active_by_fingerprint[incident.fingerprint] = (
+            incident.incident_id,
+            incident.started_at,
+        )
+        return incident
+
+    def update_status(self, incident_id: str, status: str) -> IncidentDTO | None:
+        """Update an existing incident's lifecycle status while validating invariants."""
+        existing = self._incidents_by_id.get(incident_id)
+        if existing is None:
+            return None
+        updated = IncidentDTO.model_validate(
+            {**existing.model_dump(), "status": status}
+        )
+        self._incidents_by_id[incident_id] = updated
+        return updated
+
     def list_incidents(
         self,
         *,

@@ -1,4 +1,4 @@
-# Intermind v2.2 Unified Developer Experience
+# Intermind v1 (v1.0.0) Unified Developer Experience
 # Cross-platform compatible (Linux / macOS / Windows PowerShell via `just`)
 
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
@@ -10,7 +10,7 @@ default:
 # Validate contracts and run all architecture lints, naming purity & test suites
 check: gen check-naming lint-arch test-rust test-go test-py test-web
 
-# Enforce strict `intermind` naming purity (forbids legacy `aiops`/`opshub` identifiers)
+# Enforce strict `intermind` naming purity across repository artifacts
 check-naming:
     python3 scripts/check_naming.py
 
@@ -26,9 +26,9 @@ dev-infra:
 dev-infra-down:
     docker compose -f deploy/compose/docker-compose.yml down
 
-# Zero-Key VCR offline demo (enabled in P2.5)
+# Zero-Key 3-minute Offline VCR demo (no Postgres, NATS, or LLM API key required)
 demo:
-    docker compose -f deploy/compose/docker-compose.yml --profile demo up
+    docker compose -f deploy/compose/docker-compose.yml --profile demo up --build
 
 # Run Rust workspace tests (intermind-guard, intermind-agent)
 test-rust:

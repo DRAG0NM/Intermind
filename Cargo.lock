@@ -955,7 +955,7 @@ dependencies = [
 
 [[package]]
 name = "intermind-agent"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -980,7 +980,7 @@ dependencies = [
 
 [[package]]
 name = "intermind-guard"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",

@@ -40,7 +40,7 @@ pub struct RedactionPolicy {
 impl Default for GuardPolicy {
     fn default() -> Self {
         Self {
-            version: "2.2".to_string(),
+            version: "1.0".to_string(),
             shell: ShellPolicy {
                 allowed_binaries: vec![
                     "ps",

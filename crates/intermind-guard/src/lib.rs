@@ -211,7 +211,7 @@ mod tests {
     #[test]
     fn policy_loads_from_contract_yaml() {
         let policy = load_repo_policy();
-        assert_eq!(policy.version, "2.2");
+        assert_eq!(policy.version, "1.0");
         assert!(policy.shell.allow_stderr_dev_null);
         assert_eq!(policy.sql.enforce_max_limit, 500);
         assert_eq!(policy.redaction.hmac_token_prefix, "<SECRET:");

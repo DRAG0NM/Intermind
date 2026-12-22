@@ -11,7 +11,7 @@ export type NavRouteId =
 
 export type ThemeMode = 'light' | 'dark';
 
-export type SupportedLocale = 'zh-CN' | 'en' | 'pseudo';
+export type SupportedLocale = 'zh-CN' | 'zh-TW' | 'en' | 'ja' | 'fr' | 'ru' | 'pseudo';
 
 export interface IncidentSummary {
   id: string;

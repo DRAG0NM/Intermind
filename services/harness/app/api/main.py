@@ -27,11 +27,24 @@ from ag_ui.core import (
 from ag_ui.encoder import EventEncoder
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
+from app.chatops.public import (
+    ChatOpsAdapterRegistry,
+    ChatOpsCallbackDTO,
+    ChatOpsCardDTO,
+    ChatOpsProvider,
+    verify_callback_hmac,
+)
 from app.incident.public import IncidentService, PrefetchSnapshotDTO
 from app.investigation.citation_verifier import CitationVerifier
-from app.investigation.tnr_saga import InvariantCheck, TNRContract, TNRSagaRunner
+from app.investigation.tnr_saga import (
+    InvariantCheck,
+    TNRContract,
+    TNRSagaResult,
+    TNRSagaRunner,
+    TNRState,
+)
 from app.memory.public import (
     BiTemporalFactDTO,
     BiTemporalStorePort,
@@ -215,17 +228,100 @@ def _build_offline_vcr_events(
     ]
 
 
+def _parse_chatops_provider(raw_provider: str) -> ChatOpsProvider:
+    try:
+        return ChatOpsProvider(raw_provider.strip().lower())
+    except ValueError as exc:
+        supported = ", ".join(p.value for p in ChatOpsProvider)
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "code": ErrorCode.COMMON_INVALID_ARGUMENT.value,
+                "message": f"Unsupported ChatOps provider '{raw_provider}'. Supported: {supported}",
+            },
+        ) from exc
+
+
+async def _run_default_tnr_saga(
+    *,
+    tnr_runner: TNRSagaRunner,
+    incident_id: str,
+    capability: str,
+    target_version: str,
+    idempotency_key: str | None,
+    dry_run: bool,
+    simulate_degradation: bool,
+    simulate_rollback_failure: bool,
+    txn_id: str | None = None,
+) -> TNRSagaResult:
+    idem_key = (
+        idempotency_key
+        or f"idem_{incident_id}_{target_version}_{int(simulate_degradation)}_{int(simulate_rollback_failure)}"
+    )
+    contract = TNRContract(
+        capability=capability,
+        risk_level="write",
+        requires_hitl=True,
+        pre_snapshot_tool="k8s.snapshot_deployment",
+        rollback_tool="k8s.restore_snapshot",
+        observation_window_sec=180,
+        rollback_timeout_sec=10.0,
+        invariant_checks=[
+            InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0),
+            InvariantCheck(metric="error_rate_5xx", op="<", threshold=0.02),
+        ],
+    )
+
+    async def _dry_run(target_ver: str) -> dict[str, object]:
+        return {"ok": True, "summary": f"dry-run validated {target_ver}"}
+
+    async def _snapshot(target_ver: str) -> str:
+        return f"snap_{incident_id}_{target_ver.replace(':', '_')}"
+
+    async def _execute(key: str, target_ver: str) -> dict[str, object]:
+        return {"ok": True, "idempotency_key": key, "target_version": target_ver}
+
+    async def _observe() -> dict[str, float]:
+        if simulate_degradation:
+            return {"p99_latency_ms": 2850.0, "error_rate_5xx": 0.19}
+        return {"p99_latency_ms": 145.0, "error_rate_5xx": 0.002}
+
+    async def _rollback(snapshot_id: str) -> dict[str, object]:
+        if simulate_rollback_failure:
+            raise RuntimeError(f"failed to restore snapshot {snapshot_id}: control-plane timeout")
+        return {"ok": True, "restored_snapshot": snapshot_id}
+
+    return await tnr_runner.run(
+        txn_id=txn_id or f"tnr_{incident_id}_01",
+        contract=contract,
+        idempotency_key=idem_key,
+        target_version=target_version,
+        dry_run_fn=_dry_run,
+        snapshot_fn=_snapshot,
+        execute_fn=_execute,
+        observe_fn=_observe,
+        rollback_fn=_rollback,
+        dry_run_only=dry_run,
+    )
+
+
 def create_app(
     *,
     memory_store: BiTemporalStorePort | None = None,
     incident_service: IncidentService | None = None,
     tnr_runner: TNRSagaRunner | None = None,
+    chatops_registry: ChatOpsAdapterRegistry | None = None,
+    chatops_secret: str | None = None,
 ) -> FastAPI:
     """Create and configure the Intermind v1 Harness FastAPI application."""
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
     saga_runner: TNRSagaRunner = tnr_runner or TNRSagaRunner()
+    registry: ChatOpsAdapterRegistry = chatops_registry or ChatOpsAdapterRegistry()
+    webhook_secret: str = (
+        chatops_secret if chatops_secret is not None else settings.chatops_webhook_secret
+    )
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
@@ -234,6 +330,8 @@ def create_app(
     fastapi_app.state.memory_store = store
     fastapi_app.state.incident_service = incidents
     fastapi_app.state.tnr_runner = saga_runner
+    fastapi_app.state.chatops_registry = registry
+    fastapi_app.state.chatops_secret = webhook_secret
 
     @fastapi_app.get("/healthz")
     async def healthz() -> dict[str, object]:
@@ -345,56 +443,151 @@ def create_app(
         incident_id: str,
         body: TNRExecuteRequest,
     ) -> dict[str, object]:
-        idem_key = (
-            body.idempotency_key
-            or f"idem_{incident_id}_{body.target_version}_{int(body.simulate_degradation)}_{int(body.simulate_rollback_failure)}"
-        )
-        contract = TNRContract(
+        result = await _run_default_tnr_saga(
+            tnr_runner=fastapi_app.state.tnr_runner,
+            incident_id=incident_id,
             capability=body.capability,
-            risk_level="write",
-            requires_hitl=True,
-            pre_snapshot_tool="k8s.snapshot_deployment",
-            rollback_tool="k8s.restore_snapshot",
-            observation_window_sec=180,
-            rollback_timeout_sec=10.0,
-            invariant_checks=[
-                InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0),
-                InvariantCheck(metric="error_rate_5xx", op="<", threshold=0.02),
-            ],
-        )
-
-        async def _dry_run(target_ver: str) -> dict[str, object]:
-            return {"ok": True, "summary": f"dry-run validated {target_ver}"}
-
-        async def _snapshot(target_ver: str) -> str:
-            return f"snap_{incident_id}_{target_ver.replace(':', '_')}"
-
-        async def _execute(key: str, target_ver: str) -> dict[str, object]:
-            return {"ok": True, "idempotency_key": key, "target_version": target_ver}
-
-        async def _observe() -> dict[str, float]:
-            if body.simulate_degradation:
-                return {"p99_latency_ms": 2850.0, "error_rate_5xx": 0.19}
-            return {"p99_latency_ms": 145.0, "error_rate_5xx": 0.002}
-
-        async def _rollback(snapshot_id: str) -> dict[str, object]:
-            if body.simulate_rollback_failure:
-                raise RuntimeError(f"failed to restore snapshot {snapshot_id}: control-plane timeout")
-            return {"ok": True, "restored_snapshot": snapshot_id}
-
-        result = await fastapi_app.state.tnr_runner.run(
-            txn_id=f"tnr_{incident_id}_01",
-            contract=contract,
-            idempotency_key=idem_key,
             target_version=body.target_version,
-            dry_run_fn=_dry_run,
-            snapshot_fn=_snapshot,
-            execute_fn=_execute,
-            observe_fn=_observe,
-            rollback_fn=_rollback,
-            dry_run_only=body.dry_run,
+            idempotency_key=body.idempotency_key,
+            dry_run=body.dry_run,
+            simulate_degradation=body.simulate_degradation,
+            simulate_rollback_failure=body.simulate_rollback_failure,
         )
         return result.model_dump(mode="json")
+
+    @fastapi_app.post("/api/v1/chatops/{provider}/cards/preview")
+    async def preview_chatops_card(
+        provider: str,
+        body: ChatOpsCardDTO,
+    ) -> dict[str, object]:
+        resolved_provider = _parse_chatops_provider(provider)
+        rendered = fastapi_app.state.chatops_registry.build_card(resolved_provider, body)
+        return {
+            "provider": resolved_provider.value,
+            "incidentId": body.incident_id,
+            "card": rendered,
+        }
+
+    @fastapi_app.post("/api/v1/chatops/{provider}/callback")
+    async def handle_chatops_callback(
+        provider: str,
+        request: Request,
+    ) -> dict[str, object]:
+        resolved_provider = _parse_chatops_provider(provider)
+        body_bytes = await request.body()
+        timestamp = request.headers.get("X-Intermind-Timestamp", "")
+        signature = request.headers.get("X-Intermind-Signature", "")
+
+        if not verify_callback_hmac(
+            fastapi_app.state.chatops_secret,
+            timestamp,
+            body_bytes,
+            signature,
+        ):
+            raise HTTPException(
+                status_code=401,
+                detail={
+                    "error": "invalid_signature",
+                    "message": "Invalid or expired ChatOps callback HMAC signature",
+                },
+            )
+
+        try:
+            callback = ChatOpsCallbackDTO.model_validate_json(body_bytes)
+        except ValidationError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": ErrorCode.COMMON_INVALID_ARGUMENT.value,
+                    "message": f"Invalid ChatOps callback payload: {exc.errors()}",
+                },
+            ) from exc
+
+        action_value = callback.action.value
+        incident = fastapi_app.state.incident_service.get_incident(callback.incident_id)
+        incident_status = incident.status if incident is not None else "open"
+        incident_title = (
+            incident.title if incident is not None else f"Incident {callback.incident_id}"
+        )
+        incident_severity = incident.severity if incident is not None else "p1"
+        target_version = callback.target_version or "checkout-api:rev41"
+        tnr_result_payload: dict[str, object] | None = None
+        confirmation_note: str
+
+        if action_value == "ack":
+            if incident is not None and incident.status == "open":
+                updated = fastapi_app.state.incident_service.update_status(
+                    callback.incident_id,
+                    "investigating",
+                )
+                if updated is not None:
+                    incident_status = updated.status
+            elif incident is None:
+                incident_status = "investigating"
+            confirmation_note = f"Acknowledged by {callback.actor}."
+        elif action_value == "approve_tnr":
+            tnr_result = await _run_default_tnr_saga(
+                tnr_runner=fastapi_app.state.tnr_runner,
+                incident_id=callback.incident_id,
+                capability=callback.capability,
+                target_version=target_version,
+                idempotency_key=callback.idempotency_key,
+                dry_run=callback.dry_run,
+                simulate_degradation=callback.simulate_degradation,
+                simulate_rollback_failure=callback.simulate_rollback_failure,
+                txn_id=callback.txn_id,
+            )
+            tnr_result_payload = tnr_result.model_dump(mode="json")
+            if tnr_result.state == TNRState.SUCCEEDED:
+                if incident is not None:
+                    updated = fastapi_app.state.incident_service.update_status(
+                        callback.incident_id,
+                        "mitigated",
+                    )
+                    if updated is not None:
+                        incident_status = updated.status
+                else:
+                    incident_status = "mitigated"
+            confirmation_note = (
+                f"TNR approved by {callback.actor}: txn={tnr_result.txn_id} "
+                f"state={tnr_result.state.value}."
+            )
+        elif action_value == "reject_tnr":
+            suffix = f" Reason: {callback.comment}" if callback.comment else ""
+            confirmation_note = f"TNR proposal rejected by {callback.actor}.{suffix}"
+        else:
+            confirmation_note = f"Memory verification requested by {callback.actor}."
+
+        confirmation_card = ChatOpsCardDTO(
+            incidentId=callback.incident_id,
+            title=incident_title,
+            severity=incident_severity,
+            status=incident_status,
+            causalSummary=confirmation_note,
+            dualProvenanceRefs=[f"callback:{resolved_provider.value}:{action_value}"],
+            tnrContractSummary=f"{callback.capability} -> {target_version}",
+            txnId=callback.txn_id,
+            capability=callback.capability,
+            targetVersion=target_version,
+            idempotencyKey=callback.idempotency_key,
+            actions=[],
+            confirmationNote=confirmation_note,
+        )
+        rendered_card = fastapi_app.state.chatops_registry.build_card(
+            resolved_provider,
+            confirmation_card,
+        )
+
+        return {
+            "provider": resolved_provider.value,
+            "incidentId": callback.incident_id,
+            "action": action_value,
+            "actor": callback.actor,
+            "status": incident_status,
+            "confirmation": confirmation_note,
+            "tnrResult": tnr_result_payload,
+            "card": rendered_card,
+        }
 
     @fastapi_app.post("/api/v1/investigations/{incident_id}/stream")
     async def stream_investigation(

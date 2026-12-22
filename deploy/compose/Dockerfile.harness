@@ -1,0 +1,25 @@
+# Intermind v1 (v1.0.0) — Zero-Key Offline VCR Demo Harness Image
+# Build context: v2/ (repository root)
+FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONPATH=/app \
+    UV_LINK_MODE=copy \
+    INTERMIND_OFFLINE_VCR_DEMO=true
+
+WORKDIR /app
+
+# Install locked Python runtime dependencies without requiring any LLM API key
+COPY services/harness/pyproject.toml services/harness/uv.lock ./
+COPY services/harness/app ./app
+COPY services/harness/evals ./evals
+
+RUN uv sync --frozen --no-dev
+
+EXPOSE 8000
+
+HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=10 \
+    CMD uv run --no-sync python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)" || exit 1
+
+CMD ["uv", "run", "--no-sync", "uvicorn", "app.api.main:app", "--host", "0.0.0.0", "--port", "8000"]

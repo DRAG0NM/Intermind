@@ -1,7 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import zhCN from './zh-CN/common.json';
+import zhTW from './zh-TW/common.json';
 import en from './en/common.json';
+import ja from './ja/common.json';
+import fr from './fr/common.json';
+import ru from './ru/common.json';
 import { pseudoLocalizeString } from './pseudo';
+
+const ALL_LOCALES: Record<string, Record<string, unknown>> = {
+  'zh-CN': zhCN,
+  'zh-TW': zhTW,
+  en,
+  ja,
+  fr,
+  ru,
+};
 
 function flattenKeys(obj: Record<string, unknown>, prefix = ''): Record<string, string> {
   const result: Record<string, string> = {};
@@ -21,33 +34,40 @@ function extractPlaceholders(text: string): string[] {
   return [...matches].sort();
 }
 
-describe('i18n locale parity (zh-CN vs en)', () => {
-  const zhMap = flattenKeys(zhCN);
-  const enMap = flattenKeys(en);
-  const zhKeys = Object.keys(zhMap).sort();
-  const enKeys = Object.keys(enMap).sort();
+describe('i18n 6-locale parity (zh-CN, zh-TW, en, ja, fr, ru)', () => {
+  const baseKeys = Object.keys(flattenKeys(en)).sort();
+  const localeMaps = Object.fromEntries(
+    Object.entries(ALL_LOCALES).map(([code, bundle]) => [code, flattenKeys(bundle)]),
+  );
+  const enMap = localeMaps.en;
 
-  it('has 100% key symmetry between zh-CN and en', () => {
-    const missingInEn = zhKeys.filter((k) => !(k in enMap));
-    const missingInZh = enKeys.filter((k) => !(k in zhMap));
+  it('has 100% key symmetry across all 6 locales', () => {
+    for (const [code, map] of Object.entries(localeMaps)) {
+      const keys = Object.keys(map).sort();
+      const missing = baseKeys.filter((k) => !(k in map));
+      const extra = keys.filter((k) => !(k in enMap));
 
-    expect(missingInEn, `Keys missing in en/common.json: ${missingInEn.join(', ')}`).toEqual([]);
-    expect(missingInZh, `Keys missing in zh-CN/common.json: ${missingInZh.join(', ')}`).toEqual([]);
-    expect(zhKeys).toEqual(enKeys);
-  });
-
-  it('preserves identical {{placeholder}} tokens for every key', () => {
-    for (const key of zhKeys) {
-      const zhTokens = extractPlaceholders(zhMap[key]);
-      const enTokens = extractPlaceholders(enMap[key]);
-      expect(zhTokens, `Placeholder mismatch for key "${key}"`).toEqual(enTokens);
+      expect(missing, `Keys missing in ${code}/common.json: ${missing.join(', ')}`).toEqual([]);
+      expect(extra, `Unexpected extra keys in ${code}/common.json: ${extra.join(', ')}`).toEqual([]);
+      expect(keys, `Key list mismatch for ${code}/common.json`).toEqual(baseKeys);
     }
   });
 
-  it('has no empty translation strings', () => {
-    for (const key of zhKeys) {
-      expect(zhMap[key].trim().length, `Empty zh-CN string for "${key}"`).toBeGreaterThan(0);
-      expect(enMap[key].trim().length, `Empty en string for "${key}"`).toBeGreaterThan(0);
+  it('preserves identical {{placeholder}} tokens across all 6 locales', () => {
+    for (const key of baseKeys) {
+      const expectedTokens = extractPlaceholders(enMap[key]);
+      for (const [code, map] of Object.entries(localeMaps)) {
+        const tokens = extractPlaceholders(map[key]);
+        expect(tokens, `Placeholder mismatch for "${key}" in ${code}`).toEqual(expectedTokens);
+      }
+    }
+  });
+
+  it('has no empty translation strings in any of the 6 locales', () => {
+    for (const [code, map] of Object.entries(localeMaps)) {
+      for (const key of baseKeys) {
+        expect(map[key].trim().length, `Empty ${code} string for "${key}"`).toBeGreaterThan(0);
+      }
     }
   });
 

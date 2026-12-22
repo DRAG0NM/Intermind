@@ -1,0 +1,396 @@
+"""Native interactive card builders and HMAC verification for ChatOps providers."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import time
+from typing import Any, Protocol, runtime_checkable
+from urllib.parse import urlencode
+
+from app.chatops.models import ChatOpsAction, ChatOpsCardDTO, ChatOpsProvider
+
+DEFAULT_MAX_SKEW_SECONDS = 300
+
+_ACTION_SPECS: dict[ChatOpsAction, tuple[str, str, str | None, int]] = {
+    # action -> (label, feishu_type, slack_style, wecom_style)
+    ChatOpsAction.ACK: ("Acknowledge", "default", None, 2),
+    ChatOpsAction.APPROVE_TNR: ("Approve TNR", "primary", "primary", 1),
+    ChatOpsAction.REJECT_TNR: ("Reject TNR", "danger", "danger", 3),
+    ChatOpsAction.VERIFY_MEMORY: ("Verify Memory", "default", None, 2),
+}
+
+_FEISHU_HEADER_TEMPLATES: dict[str, str] = {
+    "p0": "red",
+    "p1": "orange",
+    "p2": "yellow",
+    "p3": "blue",
+    "info": "grey",
+}
+
+
+def compute_callback_hmac(secret: str, timestamp: str, body_bytes: bytes) -> str:
+    """Compute hex-encoded HMAC-SHA256 signature over ``<timestamp>.<body>``."""
+    signed_payload = f"{timestamp}.".encode("utf-8") + body_bytes
+    return hmac.new(
+        secret.encode("utf-8"),
+        signed_payload,
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def verify_callback_hmac(
+    secret: str,
+    timestamp: str,
+    body_bytes: bytes,
+    signature: str,
+    *,
+    max_skew_seconds: int = DEFAULT_MAX_SKEW_SECONDS,
+    now: float | None = None,
+) -> bool:
+    """Verify constant-time HMAC-SHA256 callback signature within the replay window.
+
+    Args:
+        secret: Shared webhook signing secret.
+        timestamp: Unix epoch seconds string from ``X-Intermind-Timestamp``.
+        body_bytes: Raw request payload bytes.
+        signature: Hex digest (optionally prefixed with ``sha256=``) from
+            ``X-Intermind-Signature``.
+        max_skew_seconds: Maximum allowed absolute clock skew / replay age in seconds.
+        now: Optional epoch seconds override for deterministic tests.
+
+    Returns:
+        ``True`` only if the timestamp is within ``max_skew_seconds`` and the
+        HMAC digest matches in constant time.
+    """
+    if not secret or not timestamp or not signature:
+        return False
+
+    try:
+        ts_value = float(timestamp.strip())
+    except ValueError:
+        return False
+
+    current_ts = time.time() if now is None else now
+    if abs(current_ts - ts_value) > max_skew_seconds:
+        return False
+
+    candidate = signature.strip()
+    if candidate.lower().startswith("sha256="):
+        candidate = candidate[7:]
+    if not candidate:
+        return False
+
+    expected = compute_callback_hmac(secret, timestamp.strip(), body_bytes)
+    return hmac.compare_digest(expected, candidate.lower())
+
+
+def _format_card_header(card: ChatOpsCardDTO) -> str:
+    return f"[{card.severity.upper()}] {card.title}"
+
+
+def _format_provenance(card: ChatOpsCardDTO) -> str:
+    if not card.dual_provenance_refs:
+        return "none"
+    return ", ".join(card.dual_provenance_refs)
+
+
+def _format_tnr_summary(card: ChatOpsCardDTO) -> str:
+    if card.tnr_contract_summary:
+        return card.tnr_contract_summary
+    target = card.target_version or "pending"
+    return f"{card.capability} -> {target}"
+
+
+def _build_action_payload(card: ChatOpsCardDTO, action: ChatOpsAction) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "incidentId": card.incident_id,
+        "action": action.value,
+        "capability": card.capability,
+    }
+    if card.txn_id:
+        payload["txnId"] = card.txn_id
+    if card.target_version:
+        payload["targetVersion"] = card.target_version
+    if card.idempotency_key:
+        payload["idempotencyKey"] = card.idempotency_key
+    return payload
+
+
+def _build_markdown_body(card: ChatOpsCardDTO) -> str:
+    lines = [
+        f"**Incident:** `{card.incident_id}` | **Severity:** `{card.severity.upper()}` | **Status:** `{card.status}`",
+        f"**Causal Summary:** {card.causal_summary}",
+        f"**Dual Provenance:** {_format_provenance(card)}",
+        f"**TNR Contract:** {_format_tnr_summary(card)}",
+    ]
+    if card.confirmation_note:
+        lines.append(f"**Confirmation:** {card.confirmation_note}")
+    return "\n".join(lines)
+
+
+@runtime_checkable
+class ChatOpsCardAdapter(Protocol):
+    """Port for rendering provider-native interactive ChatOps approval cards."""
+
+    provider: ChatOpsProvider
+
+    def build_card(self, card: ChatOpsCardDTO) -> dict[str, Any]:
+        """Build a native interactive card JSON payload for this provider."""
+        ...
+
+
+class FeishuCardAdapter:
+    """Feishu interactive card JSON v2 builder with callback action buttons."""
+
+    provider: ChatOpsProvider = ChatOpsProvider.FEISHU
+
+    def build_card(self, card: ChatOpsCardDTO) -> dict[str, Any]:
+        elements: list[dict[str, Any]] = [
+            {
+                "tag": "markdown",
+                "content": _build_markdown_body(card),
+            }
+        ]
+        if card.actions:
+            buttons: list[dict[str, Any]] = []
+            for action in card.actions:
+                label, feishu_type, _, _ = _ACTION_SPECS[action]
+                action_payload = _build_action_payload(card, action)
+                buttons.append(
+                    {
+                        "tag": "button",
+                        "type": feishu_type,
+                        "text": {"tag": "plain_text", "content": label},
+                        "value": action_payload,
+                        "behaviors": [
+                            {
+                                "type": "callback",
+                                "value": action_payload,
+                            }
+                        ],
+                    }
+                )
+            elements.append(
+                {
+                    "tag": "column_set",
+                    "flex_mode": "none",
+                    "columns": [
+                        {
+                            "tag": "column",
+                            "width": "auto",
+                            "elements": [button],
+                        }
+                        for button in buttons
+                    ],
+                }
+            )
+
+        return {
+            "msg_type": "interactive",
+            "card": {
+                "schema": "2.0",
+                "header": {
+                    "template": _FEISHU_HEADER_TEMPLATES.get(card.severity, "blue"),
+                    "title": {
+                        "tag": "plain_text",
+                        "content": _format_card_header(card),
+                    },
+                },
+                "body": {
+                    "elements": elements,
+                },
+            },
+        }
+
+
+class WeComCardAdapter:
+    """WeCom template_card (button_interaction) builder."""
+
+    provider: ChatOpsProvider = ChatOpsProvider.WECOM
+
+    def build_card(self, card: ChatOpsCardDTO) -> dict[str, Any]:
+        horizontal_content: list[dict[str, str]] = [
+            {"keyname": "Incident", "value": card.incident_id},
+            {"keyname": "Status", "value": card.status},
+            {"keyname": "Provenance", "value": _format_provenance(card)},
+            {"keyname": "TNR Contract", "value": _format_tnr_summary(card)},
+        ]
+        if card.confirmation_note:
+            horizontal_content.append(
+                {"keyname": "Confirmation", "value": card.confirmation_note}
+            )
+
+        button_list: list[dict[str, Any]] = []
+        for action in card.actions:
+            label, _, _, wecom_style = _ACTION_SPECS[action]
+            button_list.append(
+                {
+                    "text": label,
+                    "style": wecom_style,
+                    "key": action.value,
+                }
+            )
+
+        return {
+            "msgtype": "template_card",
+            "template_card": {
+                "card_type": "button_interaction",
+                "source": {"desc": "Intermind", "desc_color": 1},
+                "main_title": {
+                    "title": _format_card_header(card),
+                    "desc": f"Incident {card.incident_id} ({card.status})",
+                },
+                "sub_title_text": card.causal_summary,
+                "horizontal_content_list": horizontal_content,
+                "task_id": card.txn_id or card.incident_id,
+                "button_list": button_list,
+            },
+        }
+
+
+class DingTalkCardAdapter:
+    """DingTalk multi-button actionCard builder."""
+
+    provider: ChatOpsProvider = ChatOpsProvider.DINGTALK
+
+    def build_card(self, card: ChatOpsCardDTO) -> dict[str, Any]:
+        base_url = (
+            card.callback_url
+            or "https://intermind.local/api/v1/chatops/dingtalk/callback"
+        )
+        btns: list[dict[str, str]] = []
+        for action in card.actions:
+            label, _, _, _ = _ACTION_SPECS[action]
+            query = urlencode(_build_action_payload(card, action))
+            separator = "&" if "?" in base_url else "?"
+            btns.append(
+                {
+                    "title": label,
+                    "actionURL": f"{base_url}{separator}{query}",
+                }
+            )
+
+        return {
+            "msgtype": "actionCard",
+            "actionCard": {
+                "title": _format_card_header(card),
+                "text": f"### {_format_card_header(card)}\n\n{_build_markdown_body(card)}",
+                "btnOrientation": "1",
+                "btns": btns,
+            },
+        }
+
+
+class SlackCardAdapter:
+    """Slack Block Kit interactive message builder with actions buttons."""
+
+    provider: ChatOpsProvider = ChatOpsProvider.SLACK
+
+    def build_card(self, card: ChatOpsCardDTO) -> dict[str, Any]:
+        blocks: list[dict[str, Any]] = [
+            {
+                "type": "header",
+                "text": {
+                    "type": "plain_text",
+                    "text": _format_card_header(card),
+                },
+            },
+            {
+                "type": "section",
+                "fields": [
+                    {"type": "mrkdwn", "text": f"*Incident:*\n`{card.incident_id}`"},
+                    {"type": "mrkdwn", "text": f"*Status:*\n`{card.status}`"},
+                    {"type": "mrkdwn", "text": f"*Severity:*\n`{card.severity.upper()}`"},
+                    {"type": "mrkdwn", "text": f"*Capability:*\n`{card.capability}`"},
+                ],
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": f"*Causal Summary*\n{card.causal_summary}",
+                },
+            },
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        f"*Dual Provenance:* {_format_provenance(card)}\n"
+                        f"*TNR Contract:* {_format_tnr_summary(card)}"
+                    ),
+                },
+            },
+        ]
+        if card.confirmation_note:
+            blocks.append(
+                {
+                    "type": "context",
+                    "elements": [
+                        {
+                            "type": "mrkdwn",
+                            "text": f":white_check_mark: {card.confirmation_note}",
+                        }
+                    ],
+                }
+            )
+        if card.actions:
+            elements: list[dict[str, Any]] = []
+            for action in card.actions:
+                label, _, slack_style, _ = _ACTION_SPECS[action]
+                btn: dict[str, Any] = {
+                    "type": "button",
+                    "text": {"type": "plain_text", "text": label},
+                    "action_id": f"intermind_{action.value}",
+                    "value": json.dumps(_build_action_payload(card, action), separators=(",", ":")),
+                }
+                if slack_style is not None:
+                    btn["style"] = slack_style
+                elements.append(btn)
+            blocks.append(
+                {
+                    "type": "actions",
+                    "block_id": f"intermind_{card.incident_id}",
+                    "elements": elements,
+                }
+            )
+
+        return {
+            "text": _format_card_header(card),
+            "blocks": blocks,
+        }
+
+
+class ChatOpsAdapterRegistry:
+    """Registry of native interactive card adapters for all supported providers."""
+
+    def __init__(self) -> None:
+        self._adapters: dict[ChatOpsProvider, ChatOpsCardAdapter] = {
+            ChatOpsProvider.FEISHU: FeishuCardAdapter(),
+            ChatOpsProvider.WECOM: WeComCardAdapter(),
+            ChatOpsProvider.DINGTALK: DingTalkCardAdapter(),
+            ChatOpsProvider.SLACK: SlackCardAdapter(),
+        }
+
+    def providers(self) -> tuple[ChatOpsProvider, ...]:
+        """Return all registered ChatOps providers."""
+        return tuple(self._adapters.keys())
+
+    def get(self, provider: ChatOpsProvider | str) -> ChatOpsCardAdapter:
+        """Resolve a registered adapter by enum value or provider string."""
+        resolved = (
+            provider
+            if isinstance(provider, ChatOpsProvider)
+            else ChatOpsProvider(provider.strip().lower())
+        )
+        return self._adapters[resolved]
+
+    def build_card(
+        self,
+        provider: ChatOpsProvider | str,
+        card: ChatOpsCardDTO,
+    ) -> dict[str, Any]:
+        """Render a provider-native interactive card JSON payload."""
+        return self.get(provider).build_card(card)

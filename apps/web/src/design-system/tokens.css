@@ -1,6 +1,6 @@
 @import "tailwindcss";
 
-/* Intermind v2.2 Dual-Theme Semantic Tokens (docs/ui_directions.md §2) */
+/* Intermind v1 Dual-Theme Semantic Tokens (docs/ui_directions.md §2) */
 
 :root,
 [data-theme="light"] {

@@ -116,5 +116,24 @@ path = "evals"
 depends_on = ["app.shared", "app.gateway", "app.incident", "app.investigation", "app.memory", "app.knowledge"]
 
 [[modules]]
+path = "app.chatops"
+depends_on = ["app.shared"]
+
+[[interfaces]]
+from = ["app.chatops"]
+expose = [
+    "ChatOpsProvider",
+    "ChatOpsCardDTO",
+    "ChatOpsCallbackDTO",
+    "ChatOpsAdapterRegistry",
+    "verify_callback_hmac",
+    "public.ChatOpsProvider",
+    "public.ChatOpsCardDTO",
+    "public.ChatOpsCallbackDTO",
+    "public.ChatOpsAdapterRegistry",
+    "public.verify_callback_hmac",
+]
+
+[[modules]]
 path = "app.api"
-depends_on = ["app.shared", "app.incident", "app.investigation", "app.memory", "app.knowledge", "evals"]
+depends_on = ["app.shared", "app.incident", "app.investigation", "app.memory", "app.knowledge", "app.chatops", "evals"]
