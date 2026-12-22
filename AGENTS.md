@@ -5,11 +5,11 @@
 > - Builder Execution Spec: [`../docs/implementation_spec.md`](../docs/implementation_spec.md)
 > - UI Directions & Tokens: [`../docs/ui_directions.md`](../docs/ui_directions.md)
 
-Follow **Karpathy Guidelines** (Think Before Coding · Simplicity First · Surgical Changes · Goal-Driven Execution) and **DDD** strictly. Do not touch `../AiOps-main/`.
+Follow **Karpathy Guidelines** (Think Before Coding · Simplicity First · Surgical Changes · Goal-Driven Execution) and **DDD** strictly. Do not touch any legacy v1 files outside `v2/`.
 
 ---
 
-## 8 Anti-Hallucination & Karpathy Coding Rules
+## 9 Anti-Hallucination, Naming Purity & Karpathy Coding Rules
 
 Source: `docs/implementation_spec.md` §5 (verbatim).
 
@@ -20,7 +20,8 @@ Source: `docs/implementation_spec.md` §5 (verbatim).
 5. **Python 跨子域只走 `public.py`**：永远从 `app.<domain>.public` 导入接口或 DTO，写完即跑 `tach check`。
 6. **跨平台 UDS/TCP 兼容**：`intermind-guard` 客户端与服务端通过环境变量 `INTERMIND_GUARD_ADDR` 切换 `unix://`（Linux/Docker）与 `tcp://`（Windows 本地开发），禁止写死 `/tmp/*.sock`。
 7. **禁止在 Prompt 前缀插入动态值**：构建 LLM Prompt 时严格保持 `[System] → [CodeMode Stubs] → [SOP Index] → [Dynamic Evidence]` 顺序，时间戳与会话 ID 只能放在尾部。
-8. **每步必跑客观验收命令（Goal-Driven）**：每个子任务结束必须执行对应验证命令（`cargo test` / `go test ./... && go-arch-lint check` / `uv run pytest && uv run tach check` / `pnpm typecheck && pnpm test`），全绿才算完成。
+8. **每步必跑客观验收命令（Goal-Driven）**：每个子任务结束必须执行对应验证命令（`cargo test` / `go test ./... && go-arch-lint check` / `uv run pytest && uv run tach check` / `pnpm typecheck && pnpm test` / `python scripts/check_naming.py`），全绿才算完成。
+9. **品牌与命名纯净度铁律（Strict `intermind` Naming）**：所有开发相关命名（代码标识符、包名、模块名、二进制名、Docker 容器/镜像/卷名、环境变量、路由、契约、UI 文案及注释）**严禁使用 `aiops` / `AIOps` / `opshub` 相关名称，必须统一以 `intermind` / `Intermind` 为标准**；由 `just check-naming`（`scripts/check_naming.py`）CI 硬门禁强制校验。
 
 ---
 

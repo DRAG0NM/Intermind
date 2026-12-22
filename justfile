@@ -7,8 +7,12 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 default:
     @just --list
 
-# Validate contracts and run all architecture lints & test suites
-check: gen lint-arch test-rust test-go test-py test-web
+# Validate contracts and run all architecture lints, naming purity & test suites
+check: gen check-naming lint-arch test-rust test-go test-py test-web
+
+# Enforce strict `intermind` naming purity (forbids legacy `aiops`/`opshub` identifiers)
+check-naming:
+    python3 scripts/check_naming.py
 
 # Lint and generate cross-language protobuf stubs from contracts/
 gen:
