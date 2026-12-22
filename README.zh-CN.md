@@ -6,7 +6,7 @@
   </picture>
 </p>
 
-<h3 align="center">把安全边界、双时态记忆和回滚契约写进运行时，而不是写在 Prompt 里</h3>
+<h3 align="center">把安全边界、双时态记忆和回滚契约写进运行时，而不是写在提示词里</h3>
 
 <p align="center">污点隔离沙箱 &nbsp;·&nbsp; 双时态认知记忆 &nbsp;·&nbsp; 事务无回退执行</p>
 
