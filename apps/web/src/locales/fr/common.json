@@ -230,7 +230,19 @@
     "ttlValid": "Valide",
     "sourceLive": "Plan de contrôle live",
     "sourceDemo": "Instantané démo",
-    "sourceLoading": "Synchronisation…"
+    "sourceLoading": "Synchronisation…",
+    "federationTitle": "Clusters fédérés",
+    "federationAllClusters": "Tous les clusters",
+    "federationNodes": "{{count}} nœuds",
+    "federationLinks": "{{healthy}}/{{total}} liens",
+    "federationSourceLive": "Topologie live",
+    "federationSourceDemo": "Topologie hors ligne",
+    "federationStatusHealthy": "Sain",
+    "federationStatusDegraded": "Dégradé",
+    "federationStatusOffline": "Hors ligne",
+    "federationEmpty": "Aucun élément d'inventaire dans le cluster {{cluster}}",
+    "federationTotalNodes": "{{nodes}} nœuds · {{clusters}} clusters",
+    "colCluster": "Cluster"
   },
   "capabilities": {
     "filterAll": "Tout",

@@ -230,7 +230,19 @@
     "ttlValid": "Valid",
     "sourceLive": "Live Control Plane",
     "sourceDemo": "Demo Snapshot",
-    "sourceLoading": "Syncing inventory…"
+    "sourceLoading": "Syncing inventory…",
+    "federationTitle": "Federated Clusters",
+    "federationAllClusters": "All Clusters",
+    "federationNodes": "{{count}} nodes",
+    "federationLinks": "{{healthy}}/{{total}} links",
+    "federationSourceLive": "Live Topology",
+    "federationSourceDemo": "Offline Topology",
+    "federationStatusHealthy": "Healthy",
+    "federationStatusDegraded": "Degraded",
+    "federationStatusOffline": "Offline",
+    "federationEmpty": "No inventory items in cluster {{cluster}}",
+    "federationTotalNodes": "{{nodes}} nodes · {{clusters}} clusters",
+    "colCluster": "Cluster"
   },
   "capabilities": {
     "filterAll": "All",

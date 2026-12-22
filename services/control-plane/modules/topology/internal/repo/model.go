@@ -16,6 +16,8 @@ type TopologyNodeModel struct {
 	URN            string          `gorm:"column:urn;not null;uniqueIndex:ux_topo_node_ws_urn"`
 	EntityKind     string          `gorm:"column:entity_kind;not null"`
 	Name           string          `gorm:"column:name;not null"`
+	ClusterID      string          `gorm:"column:cluster_id;not null;default:'default'"`
+	Region         string          `gorm:"column:region;not null;default:'us-east-1'"`
 	Version        int64           `gorm:"column:version;not null"`
 	LabelsJSON     json.RawMessage `gorm:"column:labels;type:jsonb;not null"`
 	PropertiesJSON json.RawMessage `gorm:"column:properties;type:jsonb;not null"`
@@ -37,7 +39,11 @@ func (m TopologyNodeModel) ToDomain() (domain.TopologyNode, error) {
 			return domain.TopologyNode{}, err
 		}
 	}
-	return domain.NewTopologyNode(m.ID, contracts.WorkspaceID(m.WorkspaceID), m.URN, m.EntityKind, m.Name, m.Version, labels, props, m.ObservedAt)
+	node, err := domain.NewTopologyNode(m.ID, contracts.WorkspaceID(m.WorkspaceID), m.URN, m.EntityKind, m.Name, m.Version, labels, props, m.ObservedAt)
+	if err != nil {
+		return domain.TopologyNode{}, err
+	}
+	return node.WithCluster(m.ClusterID, m.Region), nil
 }
 
 func NodeFromDomain(n domain.TopologyNode) (TopologyNodeModel, error) {
@@ -57,12 +63,15 @@ func NodeFromDomain(n domain.TopologyNode) (TopologyNodeModel, error) {
 		}
 		propsRaw = b
 	}
+	cid, reg := domain.NormalizeCluster(n.ClusterID, n.Region)
 	return TopologyNodeModel{
 		ID:             n.ID,
 		WorkspaceID:    n.WorkspaceID.String(),
 		URN:            n.URN,
 		EntityKind:     n.EntityKind,
 		Name:           n.Name,
+		ClusterID:      cid,
+		Region:         reg,
 		Version:        n.Version,
 		LabelsJSON:     labelsRaw,
 		PropertiesJSON: propsRaw,

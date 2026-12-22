@@ -4,6 +4,7 @@ import {
   fetchCapabilities,
   fetchDatabases,
   fetchEntityTimeline,
+  fetchFederatedClusters,
   fetchHarnessCard,
   fetchHarnessHealth,
   fetchIncidents,
@@ -447,5 +448,76 @@ describe('shared/api dual-mode client & strict write honesty', () => {
     expect(offlineHealth.source).toBe('demo');
     expect(offlineHealth.data.storageBackend).toBe('unavailable');
     expect(await fetchMetricsStatus({ fetchFn: failFetch as unknown as typeof fetch })).toBe('offline');
+  });
+
+  it('fetches federated clusters from /api/v1/topology/clusters with honest offline fallback', async () => {
+    const failingFetch = vi.fn().mockRejectedValue(new Error('topology unreachable'));
+    const fallbackClusters = [
+      {
+        id: 'prod-us-east',
+        region: 'us-east-1',
+        status: 'healthy' as const,
+        nodeCount: 12,
+        crossClusterLinksHealthy: 2,
+        crossClusterLinksTotal: 2,
+        avgRttMs: 4.5,
+      },
+    ];
+    const offlineRes = await fetchFederatedClusters(fallbackClusters, {
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+    expect(offlineRes.source).toBe('demo');
+    expect(offlineRes.simulated).toBe(true);
+    expect(offlineRes.data).toEqual(fallbackClusters);
+
+    const okFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        clusters: [
+          {
+            id: 'prod-eu-west',
+            region: 'eu-west-1',
+            status: 'degraded',
+            node_count: 16,
+            cross_cluster_links_healthy: 1,
+            cross_cluster_links_total: 2,
+            avg_rtt_ms: 9.2,
+            transport: 'yamux',
+          },
+        ],
+      }),
+    });
+    const liveRes = await fetchFederatedClusters([], {
+      controlPlaneUrl: 'http://cp.test:8080',
+      fetchFn: okFetch as unknown as typeof fetch,
+    });
+    expect(okFetch).toHaveBeenCalledWith(
+      'http://cp.test:8080/api/v1/topology/clusters',
+      expect.objectContaining({ method: 'GET' }),
+    );
+    expect(liveRes.source).toBe('live');
+    expect(liveRes.data).toEqual([
+      {
+        id: 'prod-eu-west',
+        region: 'eu-west-1',
+        status: 'degraded',
+        nodeCount: 16,
+        crossClusterLinksHealthy: 1,
+        crossClusterLinksTotal: 2,
+        avgRttMs: 9.2,
+        transport: 'yamux',
+      },
+    ]);
+
+    // Never backfill empty live array
+    const emptyFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ clusters: [] }),
+    });
+    const emptyRes = await fetchFederatedClusters(fallbackClusters, {
+      fetchFn: emptyFetch as unknown as typeof fetch,
+    });
+    expect(emptyRes.source).toBe('live');
+    expect(emptyRes.data).toEqual([]);
   });
 });

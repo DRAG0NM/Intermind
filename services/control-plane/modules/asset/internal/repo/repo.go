@@ -37,7 +37,7 @@ func (r *Repository) Upsert(ctx context.Context, host domain.ManagedHost) error 
 	return withWorkspaceTx(ctx, r.db, host.WorkspaceID, func(tx *gorm.DB) error {
 		return tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "workspace_id"}, {Name: "urn"}},
-			DoUpdates: clause.AssignmentColumns([]string{"hostname", "address", "os", "arch", "credential_ref", "labels", "status", "version", "updated_at"}),
+			DoUpdates: clause.AssignmentColumns([]string{"hostname", "address", "os", "arch", "credential_ref", "labels", "cluster_id", "region", "status", "version", "updated_at"}),
 		}).Create(&m).Error
 	})
 }

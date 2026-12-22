@@ -144,3 +144,134 @@ func TestTopologyIndexedNeighbors10kNodesFast(t *testing.T) {
 		t.Fatalf("1-hop neighbor lookup on 10k nodes took %v (want < 10ms)", elapsed)
 	}
 }
+
+func TestFederatedBlastRadiusAcrossThreeClusters(t *testing.T) {
+	svc := app.NewService(nil, nil)
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_fed_01")
+
+	nodes := []app.UpsertNodeInput{
+		{
+			WorkspaceID: ws,
+			URN:         "urn:k8s:prod-us-east/svc/edge-gw",
+			EntityKind:  "service",
+			Name:        "edge-gw",
+			ClusterID:   "prod-us-east",
+			Region:      "us-east-1",
+		},
+		{
+			WorkspaceID: ws,
+			URN:         "urn:k8s:prod-us-east/svc/auth",
+			EntityKind:  "service",
+			Name:        "auth",
+			ClusterID:   "prod-us-east",
+			Region:      "us-east-1",
+		},
+		{
+			WorkspaceID: ws,
+			URN:         "urn:k8s:prod-eu-west/svc/orders",
+			EntityKind:  "service",
+			Name:        "orders",
+			ClusterID:   "prod-eu-west",
+			Region:      "eu-west-1",
+		},
+		{
+			WorkspaceID: ws,
+			URN:         "urn:k8s:prod-ap-sg/db/ledger",
+			EntityKind:  "database",
+			Name:        "ledger",
+			ClusterID:   "prod-ap-sg",
+			Region:      "ap-southeast-1",
+		},
+		{
+			// Unspecified cluster/region should default to "default" / "us-east-1".
+			WorkspaceID: ws,
+			URN:         "urn:k8s:default/svc/isolated",
+			EntityKind:  "service",
+			Name:        "isolated",
+		},
+	}
+	for _, n := range nodes {
+		got, err := svc.UpsertNode(ctx, n)
+		if err != nil {
+			t.Fatalf("upsert node %s failed: %v", n.URN, err)
+		}
+		if n.ClusterID == "" && (got.ClusterID != "default" || got.Region != "us-east-1") {
+			t.Fatalf("expected default cluster/region, got cluster=%q region=%q", got.ClusterID, got.Region)
+		}
+	}
+
+	edges := []app.UpsertEdgeInput{
+		{
+			WorkspaceID:  ws,
+			SourceURN:    "urn:k8s:prod-us-east/svc/edge-gw",
+			RelationType: "calls",
+			TargetURN:    "urn:k8s:prod-us-east/svc/auth",
+		},
+		{
+			WorkspaceID:  ws,
+			SourceURN:    "urn:k8s:prod-us-east/svc/auth",
+			RelationType: "replicates_to",
+			TargetURN:    "urn:k8s:prod-eu-west/svc/orders",
+		},
+		{
+			WorkspaceID:  ws,
+			SourceURN:    "urn:k8s:prod-eu-west/svc/orders",
+			RelationType: "writes_to",
+			TargetURN:    "urn:k8s:prod-ap-sg/db/ledger",
+		},
+	}
+	for _, e := range edges {
+		if _, err := svc.UpsertEdge(ctx, e); err != nil {
+			t.Fatalf("upsert edge %s->%s failed: %v", e.SourceURN, e.TargetURN, err)
+		}
+	}
+
+	// Verify cluster summary aggregation.
+	clusters, err := svc.ListClusters(ctx, ws)
+	if err != nil {
+		t.Fatalf("ListClusters failed: %v", err)
+	}
+	if len(clusters) != 4 {
+		t.Fatalf("expected 4 clusters (3 prod + default), got %d: %+v", len(clusters), clusters)
+	}
+	if clusters[0].ClusterID != "default" || clusters[0].NodeCount != 1 ||
+		clusters[1].ClusterID != "prod-ap-sg" || clusters[1].NodeCount != 1 ||
+		clusters[2].ClusterID != "prod-eu-west" || clusters[2].NodeCount != 1 ||
+		clusters[3].ClusterID != "prod-us-east" || clusters[3].NodeCount != 2 {
+		t.Fatalf("unexpected cluster summaries: %+v", clusters)
+	}
+
+	// 1-hop from edge-gw stays within prod-us-east (no cross-cluster hops).
+	br1, err := svc.GetFederatedBlastRadius(ctx, ws, "urn:k8s:prod-us-east/svc/edge-gw", 1)
+	if err != nil {
+		t.Fatalf("GetFederatedBlastRadius 1-hop failed: %v", err)
+	}
+	if len(br1.AffectedClusters) != 1 || br1.AffectedClusters[0] != "prod-us-east" {
+		t.Fatalf("expected only prod-us-east at 1 hop, got %+v", br1.AffectedClusters)
+	}
+	if len(br1.CrossClusterHops) != 0 {
+		t.Fatalf("expected 0 cross-cluster hops at 1 hop, got %+v", br1.CrossClusterHops)
+	}
+
+	// 3-hop from edge-gw propagates across prod-us-east -> prod-eu-west -> prod-ap-sg.
+	br3, err := svc.GetFederatedBlastRadius(ctx, ws, "urn:k8s:prod-us-east/svc/edge-gw", 3)
+	if err != nil {
+		t.Fatalf("GetFederatedBlastRadius 3-hop failed: %v", err)
+	}
+	if br3.SeedURN != "urn:k8s:prod-us-east/svc/edge-gw" {
+		t.Fatalf("unexpected seed_urn: %q", br3.SeedURN)
+	}
+	if len(br3.AffectedClusters) != 3 ||
+		br3.AffectedClusters[0] != "prod-ap-sg" ||
+		br3.AffectedClusters[1] != "prod-eu-west" ||
+		br3.AffectedClusters[2] != "prod-us-east" {
+		t.Fatalf("expected 3 affected prod clusters, got %+v", br3.AffectedClusters)
+	}
+	if len(br3.CrossClusterHops) != 2 {
+		t.Fatalf("expected 2 cross-cluster hops, got %d: %+v", len(br3.CrossClusterHops), br3.CrossClusterHops)
+	}
+	if len(br3.ImpactedEntities) != 4 {
+		t.Fatalf("expected 4 impacted entities (excluding isolated), got %d", len(br3.ImpactedEntities))
+	}
+}

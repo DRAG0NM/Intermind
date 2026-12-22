@@ -289,6 +289,49 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     expect(screen.queryByTestId('sleep-consolidation-result')).not.toBeInTheDocument();
   });
 
+  it('AssetsView renders federated cluster strip and interactively filters hosts, K8s, and DBs', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    render(<AssetsView />);
+
+    const strip = screen.getByTestId('federated-clusters-strip');
+    expect(strip).toBeInTheDocument();
+    expect(screen.getByTestId('federation-source-badge')).toHaveTextContent('Offline Topology');
+    expect(screen.getByTestId('cluster-filter-prod-us-east')).toBeInTheDocument();
+    expect(screen.getByTestId('cluster-filter-prod-eu-west')).toBeInTheDocument();
+    expect(screen.getByTestId('cluster-filter-prod-ap-sg')).toBeInTheDocument();
+
+    // Unfiltered shows all 3 hosts
+    expect(screen.getByText('edge-gw-01.prod')).toBeInTheDocument();
+    expect(screen.getByText('checkout-node-04.prod')).toBeInTheDocument();
+    expect(screen.getByText('pg-pool-node-02.prod')).toBeInTheDocument();
+
+    // Filter to prod-ap-sg
+    await user.click(screen.getByTestId('cluster-filter-prod-ap-sg'));
+    expect(screen.getByTestId('cluster-filter-prod-ap-sg')).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('checkout-node-04.prod')).toBeInTheDocument();
+    expect(screen.queryByText('edge-gw-01.prod')).not.toBeInTheDocument();
+    expect(screen.queryByText('pg-pool-node-02.prod')).not.toBeInTheDocument();
+
+    // K8s tab respects prod-ap-sg filter
+    await user.click(screen.getByTestId('assets-tab-k8s'));
+    expect(screen.getByText('checkout-api')).toBeInTheDocument();
+    expect(screen.queryByText('orders-worker')).not.toBeInTheDocument();
+    expect(screen.queryByText('payments-gateway')).not.toBeInTheDocument();
+
+    // DB tab respects prod-ap-sg filter
+    await user.click(screen.getByTestId('assets-tab-databases'));
+    expect(screen.getByText('checkout-pg-primary')).toBeInTheDocument();
+    expect(screen.queryByText('checkout-pg-replica-01')).not.toBeInTheDocument();
+    expect(screen.queryByText('intermind-memory-db')).not.toBeInTheDocument();
+
+    // Reset via All Clusters
+    await user.click(screen.getByTestId('cluster-filter-all'));
+    expect(screen.getByText('checkout-pg-primary')).toBeInTheDocument();
+    expect(screen.getByText('checkout-pg-replica-01')).toBeInTheDocument();
+    expect(screen.getByText('intermind-memory-db')).toBeInTheDocument();
+  });
+
   it('renders honest zh-CN client preview translations', async () => {
     await i18n.changeLanguage('zh-CN');
     vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));

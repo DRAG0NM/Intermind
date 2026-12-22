@@ -7,6 +7,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset/internal/app"
 	assethttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/asset/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset/internal/repo"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/gorm"
 )
 
@@ -27,6 +28,14 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 		handler:  assethttp.NewHandler(svc),
 		registry: registry,
 	}
+}
+
+// WithPGPool attaches a PostgreSQL pgxpool-backed managed host repository enforcing FORCE RLS.
+func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
+	if pool != nil {
+		m.svc.WithRepository(repo.NewPGXRepository(pool))
+	}
+	return m
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

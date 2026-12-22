@@ -20,6 +20,8 @@ type ManagedHostModel struct {
 	Arch          string          `gorm:"column:arch;not null"`
 	CredentialRef string          `gorm:"column:credential_ref;not null"`
 	LabelsJSON    json.RawMessage `gorm:"column:labels;type:jsonb;not null"`
+	ClusterID     string          `gorm:"column:cluster_id;not null;default:'default'"`
+	Region        string          `gorm:"column:region;not null;default:'us-east-1'"`
 	Status        string          `gorm:"column:status;not null"`
 	Version       int64           `gorm:"column:version;not null"`
 	UpdatedAt     time.Time       `gorm:"column:updated_at;not null"`
@@ -34,7 +36,7 @@ func (m ManagedHostModel) ToDomain() (domain.ManagedHost, error) {
 			return domain.ManagedHost{}, err
 		}
 	}
-	return domain.NewManagedHost(
+	host, err := domain.NewManagedHost(
 		m.ID,
 		contracts.WorkspaceID(m.WorkspaceID),
 		m.URN,
@@ -48,6 +50,10 @@ func (m ManagedHostModel) ToDomain() (domain.ManagedHost, error) {
 		m.Version,
 		m.UpdatedAt,
 	)
+	if err != nil {
+		return domain.ManagedHost{}, err
+	}
+	return host.WithCluster(m.ClusterID, m.Region), nil
 }
 
 func FromDomain(h domain.ManagedHost) (ManagedHostModel, error) {
@@ -59,6 +65,7 @@ func FromDomain(h domain.ManagedHost) (ManagedHostModel, error) {
 		}
 		labelsRaw = b
 	}
+	cid, reg := domain.NormalizeCluster(h.ClusterID, h.Region)
 	return ManagedHostModel{
 		ID:            h.ID,
 		WorkspaceID:   h.WorkspaceID.String(),
@@ -69,6 +76,8 @@ func FromDomain(h domain.ManagedHost) (ManagedHostModel, error) {
 		Arch:          h.Arch,
 		CredentialRef: h.CredentialRef,
 		LabelsJSON:    labelsRaw,
+		ClusterID:     cid,
+		Region:        reg,
 		Status:        string(h.Status),
 		Version:       h.Version,
 		UpdatedAt:     h.UpdatedAt.UTC(),

@@ -1,4 +1,4 @@
-name: Intermind v1.1 CI
+name: Intermind CI
 
 on:
   push:
@@ -124,6 +124,9 @@ jobs:
 
       - name: Run evaluation suite
         run: uv run python -m evals.run_suite
+
+      - name: Run blind held-out evaluation suite
+        run: uv run python -m evals.blind_runner --mode offline
 
   chaos-lab:
     name: Chaos Lab

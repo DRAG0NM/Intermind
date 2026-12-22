@@ -88,6 +88,26 @@ func ValidateCredentialRef(ref string) error {
 	return nil
 }
 
+const (
+	// DefaultClusterID is assigned when a managed host omits cluster_id.
+	DefaultClusterID = "default"
+	// DefaultRegion is assigned when a managed host omits region.
+	DefaultRegion = "us-east-1"
+)
+
+// NormalizeCluster fills default cluster_id and region values when omitted.
+func NormalizeCluster(clusterID, region string) (string, string) {
+	cid := strings.TrimSpace(clusterID)
+	if cid == "" {
+		cid = DefaultClusterID
+	}
+	reg := strings.TrimSpace(region)
+	if reg == "" {
+		reg = DefaultRegion
+	}
+	return cid, reg
+}
+
 // ManagedHost is the aggregate root representing a host asset scoped by (workspace_id, urn).
 type ManagedHost struct {
 	ID            string
@@ -99,9 +119,17 @@ type ManagedHost struct {
 	Arch          string
 	CredentialRef string
 	Labels        map[string]string
+	ClusterID     string
+	Region        string
 	Status        HostStatus
 	Version       int64
 	UpdatedAt     time.Time
+}
+
+// WithCluster sets the host's cluster_id and region, applying defaults when omitted.
+func (h ManagedHost) WithCluster(clusterID, region string) ManagedHost {
+	h.ClusterID, h.Region = NormalizeCluster(clusterID, region)
+	return h
 }
 
 // NewManagedHost constructs a ManagedHost while enforcing all domain invariants.
@@ -166,6 +194,8 @@ func NewManagedHost(
 		Arch:          arch,
 		CredentialRef: credentialRef,
 		Labels:        copiedLabels,
+		ClusterID:     DefaultClusterID,
+		Region:        DefaultRegion,
 		Status:        status,
 		Version:       version,
 		UpdatedAt:     updatedAt.UTC(),

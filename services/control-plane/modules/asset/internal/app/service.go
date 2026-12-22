@@ -34,6 +34,8 @@ type UpsertHostInput struct {
 	Arch          string
 	CredentialRef string
 	Labels        map[string]string
+	ClusterID     string
+	Region        string
 	Status        domain.HostStatus
 }
 
@@ -47,6 +49,14 @@ func NewService(repo ManagedHostRepository) *Service {
 		repo = newMemoryRepo()
 	}
 	return &Service{repo: repo}
+}
+
+// WithRepository replaces the backing repository (used when wiring pgxpool after construction).
+func (s *Service) WithRepository(repo ManagedHostRepository) *Service {
+	if repo != nil {
+		s.repo = repo
+	}
+	return s
 }
 
 func (s *Service) UpsertHost(ctx context.Context, in UpsertHostInput) (domain.ManagedHost, error) {
@@ -76,6 +86,7 @@ func (s *Service) UpsertHost(ctx context.Context, in UpsertHostInput) (domain.Ma
 	if err != nil {
 		return domain.ManagedHost{}, err
 	}
+	host = host.WithCluster(in.ClusterID, in.Region)
 	if err := s.repo.Upsert(ctx, host); err != nil {
 		return domain.ManagedHost{}, err
 	}

@@ -18,8 +18,15 @@ type upsertNodeReq struct {
 	URN        string            `json:"urn"`
 	EntityKind string            `json:"entity_kind"`
 	Name       string            `json:"name"`
+	ClusterID  string            `json:"cluster_id"`
+	Region     string            `json:"region"`
 	Labels     map[string]string `json:"labels"`
 	Properties map[string]any    `json:"properties"`
+}
+
+type federatedBlastRadiusReq struct {
+	SeedURN string `json:"seed_urn"`
+	MaxHops int    `json:"max_hops"`
 }
 
 type upsertEdgeReq struct {
@@ -48,6 +55,8 @@ func (h *Handler) UpsertNode(c *gin.Context) {
 		URN:         req.URN,
 		EntityKind:  req.EntityKind,
 		Name:        req.Name,
+		ClusterID:   req.ClusterID,
+		Region:      req.Region,
 		Labels:      req.Labels,
 		Properties:  req.Properties,
 	})
@@ -105,6 +114,40 @@ func (h *Handler) GetNeighbors(c *gin.Context) {
 	writeJSON(c, http.StatusOK, gin.H{"root_urn": res.RootURN, "hops": res.Hops, "nodes": nodes, "edges": edges})
 }
 
+func (h *Handler) ListClusters(c *gin.Context) {
+	ws := workspaceFromGin(c)
+	clusters, err := h.svc.ListClusters(c.Request.Context(), ws)
+	if err != nil {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "TOPOLOGY_CLUSTERS_FAILED", "message": err.Error()})
+		return
+	}
+	writeJSON(c, http.StatusOK, gin.H{"clusters": clusters, "count": len(clusters)})
+}
+
+func (h *Handler) FederatedBlastRadius(c *gin.Context) {
+	ws := workspaceFromGin(c)
+	var req federatedBlastRadiusReq
+	if err := sonic.ConfigDefault.NewDecoder(c.Request.Body).Decode(&req); err != nil {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "INVALID_BODY", "message": err.Error()})
+		return
+	}
+	res, err := h.svc.GetFederatedBlastRadius(c.Request.Context(), ws, req.SeedURN, req.MaxHops)
+	if err != nil {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "TOPOLOGY_FEDERATED_FAILED", "message": err.Error()})
+		return
+	}
+	impacted := make([]map[string]any, 0, len(res.ImpactedEntities))
+	for _, n := range res.ImpactedEntities {
+		impacted = append(impacted, nodeToDTO(n))
+	}
+	writeJSON(c, http.StatusOK, gin.H{
+		"seed_urn":           res.SeedURN,
+		"affected_clusters":  res.AffectedClusters,
+		"cross_cluster_hops": res.CrossClusterHops,
+		"impacted_entities":  impacted,
+	})
+}
+
 func nodeToDTO(n domain.TopologyNode) map[string]any {
 	return map[string]any{
 		"id":           n.ID,
@@ -112,6 +155,8 @@ func nodeToDTO(n domain.TopologyNode) map[string]any {
 		"urn":          n.URN,
 		"entity_kind":  n.EntityKind,
 		"name":         n.Name,
+		"cluster_id":   n.ClusterID,
+		"region":       n.Region,
 		"version":      n.Version,
 		"labels":       n.Labels,
 		"properties":   n.Properties,

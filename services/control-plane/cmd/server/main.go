@@ -187,12 +187,31 @@ func main() {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 
+	var publisher kernel.EventPublisher
+	if natsURL := os.Getenv("NATS_URL"); natsURL != "" {
+		jsPub, err := kernel.NewNATSJetStreamPublisher(natsURL)
+		if err != nil {
+			log.Fatalf("connect NATS JetStream: %v", err)
+		}
+		defer jsPub.Close()
+		if err := jsPub.EnsureStream(kernel.DefaultJetStreamName); err != nil {
+			log.Fatalf("ensure JetStream stream: %v", err)
+		}
+		publisher = jsPub
+		log.Printf("NATS JetStream publisher connected: %s", natsURL)
+	} else {
+		publisher = kernel.NewInMemoryEventPublisher()
+		log.Printf("NATS_URL unset; using in-memory event publisher")
+	}
+
 	var (
 		dbPinger    func(context.Context) error
 		outboxStore kernel.OutboxStore = kernel.NewInMemoryOutboxStore()
 	)
 	trustDomain := os.Getenv("INTERMIND_TRUST_DOMAIN")
 	registry := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	assetMod := asset.New(nil, registry)
+	topologyMod := topology.New(nil, publisher, registry)
 	dbMod := database.New(nil, registry)
 	k8sMod := kubernetes.New(nil, registry)
 	nginxMod := nginx.New(nil, registry)
@@ -205,8 +224,10 @@ func main() {
 		defer pgPool.Close()
 		dbPinger = pgPool.Ping
 		outboxStore = kernel.NewPgOutboxStore(pgPool)
+		assetMod.WithPGPool(pgPool)
+		topologyMod.WithPGPool(pgPool)
 		dbMod.WithPGPool(pgPool)
-		log.Printf("postgresql pool connected via %s (persistent outbox + read-only pg inspector enabled)", kernel.DatabaseURLEnvVar)
+		log.Printf("postgresql pool connected via %s (persistent outbox, asset/topology pgx repos, read-only pg inspector enabled)", kernel.DatabaseURLEnvVar)
 	} else {
 		log.Printf("%s unset; running with in-memory repositories, outbox, and db simulator", kernel.DatabaseURLEnvVar)
 	}
@@ -237,23 +258,6 @@ func main() {
 	}
 	listenAddr := net.JoinHostPort(host, port)
 
-	var publisher kernel.EventPublisher
-	if natsURL := os.Getenv("NATS_URL"); natsURL != "" {
-		jsPub, err := kernel.NewNATSJetStreamPublisher(natsURL)
-		if err != nil {
-			log.Fatalf("connect NATS JetStream: %v", err)
-		}
-		defer jsPub.Close()
-		if err := jsPub.EnsureStream(kernel.DefaultJetStreamName); err != nil {
-			log.Fatalf("ensure JetStream stream: %v", err)
-		}
-		publisher = jsPub
-		log.Printf("NATS JetStream publisher connected: %s", natsURL)
-	} else {
-		publisher = kernel.NewInMemoryEventPublisher()
-		log.Printf("NATS_URL unset; using in-memory event publisher")
-	}
-
 	outboxRelay := kernel.NewOutboxRelay(outboxStore, publisher, 100, 500*time.Millisecond, 30*time.Second)
 
 	healthMod := health.New(nil, registry)
@@ -279,9 +283,9 @@ func main() {
 		healthMod,
 		iam.New(nil, registry),
 		pkiMod,
-		asset.New(nil, registry),
+		assetMod,
 		gwMod,
-		topology.New(nil, publisher, registry),
+		topologyMod,
 		telemetry.New(nil, publisher, registry),
 		compMod,
 		k8sMod,

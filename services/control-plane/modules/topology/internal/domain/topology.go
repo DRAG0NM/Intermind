@@ -11,20 +11,48 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
+const (
+	// DefaultClusterID is assigned when a topology node omits cluster_id.
+	DefaultClusterID = "default"
+	// DefaultRegion is assigned when a topology node omits region.
+	DefaultRegion = "us-east-1"
+)
+
+// NormalizeCluster fills default cluster_id and region values when omitted.
+func NormalizeCluster(clusterID, region string) (string, string) {
+	cid := strings.TrimSpace(clusterID)
+	if cid == "" {
+		cid = DefaultClusterID
+	}
+	reg := strings.TrimSpace(region)
+	if reg == "" {
+		reg = DefaultRegion
+	}
+	return cid, reg
+}
+
 // ErrNodeNotFound is returned when a requested topology node does not exist in the workspace.
 var ErrNodeNotFound = errors.New("topology node not found")
 
-// TopologyNode represents a current-state objective entity in cp.topology.
+// TopologyNode represents a current-state objective entity in cp.topology_nodes.
 type TopologyNode struct {
 	ID          string
 	WorkspaceID contracts.WorkspaceID
 	URN         string
 	EntityKind  string
 	Name        string
+	ClusterID   string
+	Region      string
 	Version     int64
 	Labels      map[string]string
 	Properties  map[string]any
 	ObservedAt  time.Time
+}
+
+// WithCluster sets the node's cluster_id and region, applying defaults when omitted.
+func (n TopologyNode) WithCluster(clusterID, region string) TopologyNode {
+	n.ClusterID, n.Region = NormalizeCluster(clusterID, region)
+	return n
 }
 
 // NewTopologyNode constructs a validated TopologyNode.
@@ -80,6 +108,8 @@ func NewTopologyNode(
 		URN:         urn,
 		EntityKind:  entityKind,
 		Name:        name,
+		ClusterID:   DefaultClusterID,
+		Region:      DefaultRegion,
 		Version:     version,
 		Labels:      copiedLabels,
 		Properties:  copiedProps,
@@ -236,5 +266,127 @@ func ComputeKHopNeighborsIndexed(
 		Hops:    maxHops,
 		Nodes:   outNodes,
 		Edges:   outEdges,
+	}
+}
+
+// FederatedClusterSummary aggregates topology entity counts per cluster.
+type FederatedClusterSummary struct {
+	ClusterID string `json:"cluster_id"`
+	Region    string `json:"region"`
+	NodeCount int    `json:"node_count"`
+}
+
+// CrossClusterHop describes an edge propagating impact across two distinct clusters.
+type CrossClusterHop struct {
+	EdgeID        string `json:"edge_id"`
+	SourceURN     string `json:"source_urn"`
+	SourceCluster string `json:"source_cluster"`
+	SourceRegion  string `json:"source_region"`
+	RelationType  string `json:"relation_type"`
+	TargetURN     string `json:"target_urn"`
+	TargetCluster string `json:"target_cluster"`
+	TargetRegion  string `json:"target_region"`
+}
+
+// FederatedBlastRadius captures multi-cluster impact propagation from a seed entity.
+type FederatedBlastRadius struct {
+	SeedURN          string            `json:"seed_urn"`
+	AffectedClusters []string          `json:"affected_clusters"`
+	CrossClusterHops []CrossClusterHop `json:"cross_cluster_hops"`
+	ImpactedEntities []TopologyNode    `json:"impacted_entities"`
+}
+
+// SummarizeClusters aggregates nodes into deterministic cluster summaries sorted by cluster_id.
+func SummarizeClusters(nodes []TopologyNode) []FederatedClusterSummary {
+	byCluster := make(map[string]*FederatedClusterSummary)
+	for _, n := range nodes {
+		cid, reg := NormalizeCluster(n.ClusterID, n.Region)
+		summary, exists := byCluster[cid]
+		if !exists {
+			byCluster[cid] = &FederatedClusterSummary{
+				ClusterID: cid,
+				Region:    reg,
+				NodeCount: 1,
+			}
+			continue
+		}
+		summary.NodeCount++
+		if summary.Region == DefaultRegion && reg != DefaultRegion {
+			summary.Region = reg
+		}
+	}
+	out := make([]FederatedClusterSummary, 0, len(byCluster))
+	for _, s := range byCluster {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ClusterID < out[j].ClusterID })
+	return out
+}
+
+// ComputeFederatedBlastRadius uses ComputeKHopNeighborsIndexed to compute multi-cluster
+// impact propagation from seedURN, identifying every affected cluster and cross-cluster edge.
+func ComputeFederatedBlastRadius(
+	seedURN string,
+	maxHops int,
+	getNode func(urn string) (TopologyNode, bool),
+	getIncidentEdges func(urn string) []TopologyEdge,
+) FederatedBlastRadius {
+	res := ComputeKHopNeighborsIndexed(seedURN, maxHops, getNode, getIncidentEdges)
+
+	nodeByURN := make(map[string]TopologyNode, len(res.Nodes))
+	clusterSet := make(map[string]struct{})
+	impacted := make([]TopologyNode, 0, len(res.Nodes))
+	for _, n := range res.Nodes {
+		norm := n.WithCluster(n.ClusterID, n.Region)
+		nodeByURN[norm.URN] = norm
+		clusterSet[norm.ClusterID] = struct{}{}
+		impacted = append(impacted, norm)
+	}
+
+	crossHops := make([]CrossClusterHop, 0)
+	for _, e := range res.Edges {
+		src, srcOK := nodeByURN[e.SourceURN]
+		if !srcOK {
+			if n, ok := getNode(e.SourceURN); ok {
+				src = n.WithCluster(n.ClusterID, n.Region)
+				srcOK = true
+			}
+		}
+		dst, dstOK := nodeByURN[e.TargetURN]
+		if !dstOK {
+			if n, ok := getNode(e.TargetURN); ok {
+				dst = n.WithCluster(n.ClusterID, n.Region)
+				dstOK = true
+			}
+		}
+		if !srcOK || !dstOK {
+			continue
+		}
+		if src.ClusterID == dst.ClusterID {
+			continue
+		}
+		crossHops = append(crossHops, CrossClusterHop{
+			EdgeID:        e.ID,
+			SourceURN:     e.SourceURN,
+			SourceCluster: src.ClusterID,
+			SourceRegion:  src.Region,
+			RelationType:  e.RelationType,
+			TargetURN:     e.TargetURN,
+			TargetCluster: dst.ClusterID,
+			TargetRegion:  dst.Region,
+		})
+	}
+
+	affectedClusters := make([]string, 0, len(clusterSet))
+	for cid := range clusterSet {
+		affectedClusters = append(affectedClusters, cid)
+	}
+	sort.Strings(affectedClusters)
+
+	return FederatedBlastRadius{
+		SeedURN:          seedURN,
+		AffectedClusters: affectedClusters,
+		CrossClusterHops: crossHops,
+		ImpactedEntities: impacted,
 	}
 }

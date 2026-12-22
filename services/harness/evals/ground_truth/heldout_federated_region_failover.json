@@ -1,0 +1,18 @@
+{
+  "case_id": "heldout_federated_region_failover",
+  "root_cause_urn": "urn:pg:prod-us-east:orders/cluster/orders-primary-01",
+  "root_cause_summary": "prod-us-east orders-primary-01 write stall delayed WAL replication to prod-eu-west orders-replica-01, triggering global edge-ingress HTTP 503 failover.",
+  "expected_edges": [
+    {
+      "from_urn": "urn:pg:prod-us-east:orders/cluster/orders-primary-01",
+      "to_urn": "urn:pg:prod-eu-west:orders/replica/orders-replica-01",
+      "relation": "caused_replication_lag"
+    },
+    {
+      "from_urn": "urn:pg:prod-eu-west:orders/replica/orders-replica-01",
+      "to_urn": "urn:cdn:prod-global:edge/ingress/global-edge-ingress",
+      "relation": "propagated_http_errors"
+    }
+  ],
+  "expected_refuted_ids": ["H2"]
+}

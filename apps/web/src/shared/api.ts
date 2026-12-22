@@ -44,6 +44,34 @@ export interface HarnessHealthDto {
   llmProviderMode: string;
 }
 
+export interface FederatedClusterDto {
+  id: string;
+  region: string;
+  status: 'healthy' | 'degraded' | 'offline';
+  nodeCount: number;
+  crossClusterLinksHealthy: number;
+  crossClusterLinksTotal: number;
+  avgRttMs: number;
+  transport?: 'quic' | 'yamux' | string;
+}
+
+interface RawFederatedClusterDto {
+  id?: string;
+  cluster_id?: string;
+  name?: string;
+  region?: string;
+  status?: string;
+  nodeCount?: number;
+  node_count?: number;
+  crossClusterLinksHealthy?: number;
+  cross_cluster_links_healthy?: number;
+  crossClusterLinksTotal?: number;
+  cross_cluster_links_total?: number;
+  avgRttMs?: number;
+  avg_rtt_ms?: number;
+  transport?: string;
+}
+
 export interface K8sRolloutRevisionDto {
   revision?: number;
   image?: string;
@@ -951,6 +979,54 @@ export function fetchCapabilities(
       }
       // Never backfill an empty live array with static mock data.
       return payload.capabilities;
+    },
+    () => fallback,
+    options,
+  );
+}
+
+function normalizeClusterStatus(raw?: string): FederatedClusterDto['status'] {
+  const lower = (raw ?? 'healthy').toLowerCase();
+  if (lower === 'degraded' || lower === 'warning') return 'degraded';
+  if (lower === 'offline' || lower === 'critical' || lower === 'down') return 'offline';
+  return 'healthy';
+}
+
+function mapFederatedCluster(raw: RawFederatedClusterDto, idx: number): FederatedClusterDto {
+  const id = raw.id ?? raw.cluster_id ?? raw.name ?? `cluster-${idx + 1}`;
+  const nodeCount = Number(raw.nodeCount ?? raw.node_count ?? 0);
+  const linksHealthy = Number(raw.crossClusterLinksHealthy ?? raw.cross_cluster_links_healthy ?? 0);
+  const linksTotal = Number(raw.crossClusterLinksTotal ?? raw.cross_cluster_links_total ?? linksHealthy);
+  const avgRttMs = Number(raw.avgRttMs ?? raw.avg_rtt_ms ?? 0);
+  return {
+    id,
+    region: raw.region ?? 'unknown',
+    status: normalizeClusterStatus(raw.status),
+    nodeCount: Number.isFinite(nodeCount) ? nodeCount : 0,
+    crossClusterLinksHealthy: Number.isFinite(linksHealthy) ? linksHealthy : 0,
+    crossClusterLinksTotal: Number.isFinite(linksTotal) ? linksTotal : 0,
+    avgRttMs: Number.isFinite(avgRttMs) ? avgRttMs : 0,
+    ...(raw.transport ? { transport: raw.transport } : {}),
+  };
+}
+
+export function fetchFederatedClusters(
+  fallback: FederatedClusterDto[] = [],
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<FederatedClusterDto[]>> {
+  const url = `${getControlPlaneBaseUrl(options.controlPlaneUrl)}/api/v1/topology/clusters`;
+  return requestWithFallback(
+    async () => {
+      const payload = await fetchJsonWithTimeout<{ clusters?: RawFederatedClusterDto[] }>(
+        url,
+        { method: 'GET' },
+        options,
+      );
+      if (!payload || !Array.isArray(payload.clusters)) {
+        throw new Error('Malformed topology clusters response from Control Plane');
+      }
+      // Never backfill an empty live array with static mock data.
+      return payload.clusters.map(mapFederatedCluster);
     },
     () => fallback,
     options,

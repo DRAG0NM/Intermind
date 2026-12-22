@@ -230,7 +230,19 @@
     "ttlValid": "Действует",
     "sourceLive": "Живая плоскость управления",
     "sourceDemo": "Демо-снимок",
-    "sourceLoading": "Синхронизация…"
+    "sourceLoading": "Синхронизация…",
+    "federationTitle": "Федеративные кластеры",
+    "federationAllClusters": "Все кластеры",
+    "federationNodes": "Узлов: {{count}}",
+    "federationLinks": "Каналы: {{healthy}}/{{total}}",
+    "federationSourceLive": "Живая топология",
+    "federationSourceDemo": "Офлайн-топология",
+    "federationStatusHealthy": "В норме",
+    "federationStatusDegraded": "Деградирован",
+    "federationStatusOffline": "Офлайн",
+    "federationEmpty": "Нет активов в кластере {{cluster}}",
+    "federationTotalNodes": "Узлов: {{nodes}} · Кластеров: {{clusters}}",
+    "colCluster": "Кластер"
   },
   "capabilities": {
     "filterAll": "Все",

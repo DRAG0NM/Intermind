@@ -230,7 +230,19 @@
     "ttlValid": "有效",
     "sourceLive": "控制面实时数据",
     "sourceDemo": "演示快照",
-    "sourceLoading": "正在同步资产…"
+    "sourceLoading": "正在同步资产…",
+    "federationTitle": "联邦集群",
+    "federationAllClusters": "全部集群",
+    "federationNodes": "{{count}} 节点",
+    "federationLinks": "{{healthy}}/{{total}} 链路",
+    "federationSourceLive": "实时拓扑",
+    "federationSourceDemo": "离线拓扑",
+    "federationStatusHealthy": "健康",
+    "federationStatusDegraded": "降级",
+    "federationStatusOffline": "离线",
+    "federationEmpty": "集群 {{cluster}} 暂无匹配资产",
+    "federationTotalNodes": "{{nodes}} 节点 · {{clusters}} 集群",
+    "colCluster": "集群"
   },
   "capabilities": {
     "filterAll": "全部",

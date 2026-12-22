@@ -117,8 +117,8 @@ pub fn attenuate_token(
 }
 
 /// Verify a Biscuit token offline against the Ed25519 root public key using the
-/// server wall-clock (`Utc::now()`). Preferred for server/RPC endpoints so callers
-/// cannot roll back expiration checks.
+/// server wall-clock (`SystemTime::now()`). Preferred for server/RPC endpoints so
+/// callers cannot roll back expiration checks.
 pub fn verify_biscuit_now(
     token_b64: &str,
     root_public_key: &PublicKey,
@@ -126,13 +126,18 @@ pub fn verify_biscuit_now(
     resource_urn: &str,
     operation: &str,
 ) -> BiscuitVerificationResult {
+    let now_utc = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => DateTime::<Utc>::from_timestamp(d.as_secs() as i64, d.subsec_nanos())
+            .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch")),
+        Err(_) => DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch"),
+    };
     verify_biscuit_at(
         token_b64,
         root_public_key,
         workspace_id,
         resource_urn,
         operation,
-        Utc::now(),
+        now_utc,
     )
 }
 

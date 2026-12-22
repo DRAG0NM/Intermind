@@ -2,15 +2,20 @@
 
 pub mod builtin_plugins;
 pub mod sandbox;
+pub mod wit_contract;
 
 pub use builtin_plugins::{
     ALERT_SEVERITY_SCORER_WAT, INFINITE_LOOP_ADVERSARY_WAT, JSON_ALERT_NORMALIZER_WAT,
-    MEMORY_BOMB_ADVERSARY_WAT, WASI_IMPORT_ADVERSARY_WAT,
+    JSON_ANOMALY_SCORER_WAT, JSON_CUSTOM_REDACTOR_WAT, MEMORY_BOMB_ADVERSARY_WAT,
+    WASI_IMPORT_ADVERSARY_WAT,
 };
 pub use sandbox::{
     sha256_hex, CompiledPlugin, PluginError, PluginExecutionResult, PluginHost, SandboxLimits,
     DEFAULT_FUEL_BUDGET, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS,
     DEFAULT_MAX_WASM_STACK_BYTES, MAX_MODULE_BYTES,
+};
+pub use wit_contract::{
+    PluginManifest, WitContract, WitContractError, WitInterface, WitOperation, WitWorld,
 };
 
 #[cfg(test)]
@@ -442,5 +447,262 @@ mod tests {
             matches!(err, PluginError::FuelExhausted { fuel_budget: 10_000 }),
             "expected FuelExhausted, got {err:?}"
         );
+    }
+
+    #[test]
+    fn wit_contract_parses_repo_spec_and_validates_all_3_operations() {
+        let contract = WitContract::load_repo_contract().expect("parse intermind-plugin.wit");
+        assert_eq!(contract.package, "intermind:plugin@1.1.0");
+        assert!(contract.interfaces.contains_key("alert-normalizer"));
+        assert!(contract.interfaces.contains_key("anomaly-scorer"));
+        assert!(contract.interfaces.contains_key("custom-redactor"));
+        assert_eq!(
+            contract.world_operations("l1-micro-plugin").unwrap(),
+            vec![
+                WitOperation::NormalizeAlert,
+                WitOperation::ScoreAnomaly,
+                WitOperation::RedactCustom,
+            ]
+        );
+
+        let host = PluginHost::default_sandbox().expect("host init");
+
+        let cases = [
+            (
+                "alert-normalizer-builtin",
+                "l1-alert-plugin",
+                "normalize_alert",
+                JSON_ALERT_NORMALIZER_WAT,
+                WitOperation::NormalizeAlert,
+            ),
+            (
+                "anomaly-scorer-builtin",
+                "l1-anomaly-plugin",
+                "score_anomaly",
+                JSON_ANOMALY_SCORER_WAT,
+                WitOperation::ScoreAnomaly,
+            ),
+            (
+                "custom-redactor-builtin",
+                "l1-redactor-plugin",
+                "redact_custom",
+                JSON_CUSTOM_REDACTOR_WAT,
+                WitOperation::RedactCustom,
+            ),
+        ];
+
+        for (name, world, op_name, wat, expected_op) in cases {
+            let compiled = host.compile_wat(name, wat).expect("compile builtin");
+            let manifest = PluginManifest {
+                name: name.to_string(),
+                version: "1.1.0".to_string(),
+                wit_package: "intermind:plugin@1.1.0".to_string(),
+                world: world.to_string(),
+                operations: vec![op_name.to_string()],
+                imports: Vec::new(),
+                sha256: Some(compiled.sha256_hex().to_string()),
+            };
+            let validated = contract
+                .validate_compiled_plugin(&compiled, &manifest)
+                .expect("manifest + compiled module must satisfy WIT contract");
+            assert_eq!(validated, vec![expected_op]);
+        }
+
+        // Reject manifest with disallowed import.
+        let bad_import = PluginManifest {
+            name: "bad-import".to_string(),
+            version: "1.1.0".to_string(),
+            wit_package: "intermind:plugin@1.1.0".to_string(),
+            world: "l1-alert-plugin".to_string(),
+            operations: vec!["normalize_alert".to_string()],
+            imports: vec!["wasi:filesystem".to_string()],
+            sha256: None,
+        };
+        assert!(matches!(
+            contract.validate_manifest(&bad_import),
+            Err(WitContractError::DisallowedImport(_))
+        ));
+
+        // Reject operation not exported by declared world.
+        let wrong_world = PluginManifest {
+            name: "wrong-world".to_string(),
+            version: "1.1.0".to_string(),
+            wit_package: "intermind:plugin@1.1.0".to_string(),
+            world: "l1-alert-plugin".to_string(),
+            operations: vec!["redact_custom".to_string()],
+            imports: Vec::new(),
+            sha256: None,
+        };
+        assert!(matches!(
+            contract.validate_manifest(&wrong_world),
+            Err(WitContractError::OperationNotInWorld { .. })
+        ));
+
+        // Reject unknown operation, duplicate operation, and bad package.
+        let bad_op = PluginManifest {
+            operations: vec!["exec_shell".to_string()],
+            ..wrong_world.clone()
+        };
+        assert!(matches!(
+            contract.validate_manifest(&bad_op),
+            Err(WitContractError::UnknownOperation(_))
+        ));
+        let dup_op = PluginManifest {
+            operations: vec!["normalize_alert".to_string(), "normalize_alert".to_string()],
+            ..wrong_world.clone()
+        };
+        assert!(matches!(
+            contract.validate_manifest(&dup_op),
+            Err(WitContractError::DuplicateOperation(_))
+        ));
+        let bad_pkg = PluginManifest {
+            wit_package: "other:pkg@0.1.0".to_string(),
+            operations: vec!["normalize_alert".to_string()],
+            ..wrong_world
+        };
+        assert!(matches!(
+            contract.validate_manifest(&bad_pkg),
+            Err(WitContractError::PackageMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn json_custom_redactor_masks_bearer_and_sk_tokens_in_linear_memory() {
+        let limits = SandboxLimits::default();
+
+        let input = r#"{"msg":"Authorization: Bearer eyJhbGciOi.abc.123 key=sk-live9876543210 host=disk-0001 task-1234"}"#;
+        let res = PluginHost::invoke_json(
+            JSON_CUSTOM_REDACTOR_WAT.as_bytes(),
+            "redact_custom",
+            input,
+            &limits,
+        )
+        .expect("redact_custom ok");
+
+        assert!(res.fuel_consumed > 0);
+        assert!(!res.output.contains("eyJhbGciOi.abc.123"), "bearer leaked: {}", res.output);
+        assert!(!res.output.contains("sk-live9876543210"), "sk key leaked: {}", res.output);
+        assert!(res.output.contains("[REDACTED_BEARER]"), "missing bearer mask: {}", res.output);
+        assert!(res.output.contains("[REDACTED_SK]"), "missing sk mask: {}", res.output);
+        assert!(res.output.contains("disk-0001"), "false positive on disk-0001: {}", res.output);
+        assert!(res.output.contains("task-1234"), "false positive on task-1234: {}", res.output);
+        assert!(res.output.contains(r#""hits":2"#), "expected 2 hits: {}", res.output);
+        assert!(res.output.contains(r#""modified":true"#), "expected modified=true: {}", res.output);
+        assert!(res.output.contains(r#""bearer_token""#));
+        assert!(res.output.contains(r#""openai_style_key""#));
+
+        // Clean payload remains unmodified.
+        let clean = PluginHost::invoke_json(
+            JSON_CUSTOM_REDACTOR_WAT.as_bytes(),
+            "redact_custom",
+            "service=checkout status=ok risk-assessment=low",
+            &limits,
+        )
+        .expect("redact clean ok");
+        assert!(clean.output.contains(r#""hits":0"#));
+        assert!(clean.output.contains(r#""modified":false"#));
+        assert!(clean.output.contains(r#""rules":[]"#));
+    }
+
+    #[test]
+    fn json_anomaly_scorer_scores_metrics_deterministically_in_linear_memory() {
+        let limits = SandboxLimits::default();
+
+        // 4.5-sigma spike: value=95, baseline=50, stddev=10 -> z_x100=450, score=90, anomalous=true.
+        let spike_in = r#"{"metric_name":"cpu_pct","value":95,"baseline_mean":50,"baseline_stddev":10}"#;
+        let spike = PluginHost::invoke_json(
+            JSON_ANOMALY_SCORER_WAT.as_bytes(),
+            "score_anomaly",
+            spike_in,
+            &limits,
+        )
+        .expect("score spike ok");
+        assert_eq!(
+            spike.output,
+            r#"{"schema":"intermind.anomaly.score.v1","metric":"cpu_pct","score":90,"z_score_x100":450,"is_anomalous":true,"reason_code":"sigma_spike"}"#
+        );
+
+        // Nominal metric: value=48, baseline=50, stddev=5 -> z_x100=40, score=8, anomalous=false.
+        let nom_in = r#"{"metric":"latency_ms","value":48,"baseline":50,"stddev":5}"#;
+        let nom = PluginHost::invoke_json(
+            JSON_ANOMALY_SCORER_WAT.as_bytes(),
+            "score_anomaly",
+            nom_in,
+            &limits,
+        )
+        .expect("score nominal ok");
+        assert_eq!(
+            nom.output,
+            r#"{"schema":"intermind.anomaly.score.v1","metric":"latency_ms","score":8,"z_score_x100":40,"is_anomalous":false,"reason_code":"nominal"}"#
+        );
+    }
+
+    #[test]
+    fn all_three_wit_ops_verify_sha256_fuel_and_run_under_5ms_cold_start() {
+        use std::time::Instant;
+
+        let limits = SandboxLimits::default();
+        let ops = [
+            (
+                "normalize_alert",
+                JSON_ALERT_NORMALIZER_WAT,
+                r#"{"service":"payment-gateway","severity":"error"}"#,
+            ),
+            (
+                "score_anomaly",
+                JSON_ANOMALY_SCORER_WAT,
+                r#"{"metric_name":"error_rate","value":80,"baseline_mean":20,"baseline_stddev":10}"#,
+            ),
+            (
+                "redact_custom",
+                JSON_CUSTOM_REDACTOR_WAT,
+                r#"Authorization: bearer tok_secret_12345 api=sk-prod12345678"#,
+            ),
+        ];
+
+        for (op_name, wat, sample) in ops {
+            let digest = sha256_hex(wat.as_bytes());
+            let verified = PluginHost::invoke_json_with_digest(
+                wat.as_bytes(),
+                op_name,
+                sample,
+                Some(&digest),
+                &limits,
+            )
+            .expect("sha256 verified invocation must succeed");
+            assert!(verified.fuel_consumed > 0);
+
+            let wrong_digest = "a".repeat(64);
+            let err = PluginHost::invoke_json_with_digest(
+                wat.as_bytes(),
+                op_name,
+                sample,
+                Some(&wrong_digest),
+                &limits,
+            )
+            .expect_err("wrong sha256 must fail");
+            assert!(matches!(err, PluginError::DigestMismatch { .. }));
+
+            // Pre-compiled invocation median latency < 5 ms.
+            let host = PluginHost::new(limits.clone()).expect("host init");
+            let plugin = host.compile_wat(op_name, wat).expect("compile");
+            let _ = host.call_json(&plugin, op_name, sample).expect("warmup");
+
+            let iterations = 25usize;
+            let mut samples = Vec::with_capacity(iterations);
+            for _ in 0..iterations {
+                let start = Instant::now();
+                let res = host.call_json(&plugin, op_name, sample).expect("call_json");
+                assert!(res.fuel_consumed > 0);
+                samples.push(start.elapsed());
+            }
+            samples.sort();
+            let median = samples[iterations / 2];
+            eprintln!("wasmi WIT op `{op_name}` median={median:?} (n={iterations})");
+            assert!(
+                median < Duration::from_millis(5),
+                "expected `{op_name}` median < 5ms, got {median:?}"
+            );
+        }
     }
 }

@@ -24,6 +24,8 @@ type hostDTO struct {
 	Arch          string            `json:"arch"`
 	CredentialRef string            `json:"credential_ref"`
 	Labels        map[string]string `json:"labels,omitempty"`
+	ClusterID     string            `json:"cluster_id"`
+	Region        string            `json:"region"`
 	Status        string            `json:"status"`
 	Version       int64             `json:"version"`
 	UpdatedAt     string            `json:"updated_at"`
@@ -37,6 +39,8 @@ type upsertHostReq struct {
 	Arch          string            `json:"arch"`
 	CredentialRef string            `json:"credential_ref"`
 	Labels        map[string]string `json:"labels"`
+	ClusterID     string            `json:"cluster_id"`
+	Region        string            `json:"region"`
 	Status        string            `json:"status"`
 }
 
@@ -91,6 +95,8 @@ func (h *Handler) UpsertHost(c *gin.Context) {
 		Arch:          req.Arch,
 		CredentialRef: req.CredentialRef,
 		Labels:        req.Labels,
+		ClusterID:     req.ClusterID,
+		Region:        req.Region,
 		Status:        domain.HostStatus(req.Status),
 	})
 	if err != nil {
@@ -118,6 +124,8 @@ func toDTO(h domain.ManagedHost) hostDTO {
 		Arch:          h.Arch,
 		CredentialRef: h.CredentialRef,
 		Labels:        h.Labels,
+		ClusterID:     h.ClusterID,
+		Region:        h.Region,
 		Status:        string(h.Status),
 		Version:       h.Version,
 		UpdatedAt:     h.UpdatedAt.Format(time.RFC3339Nano),

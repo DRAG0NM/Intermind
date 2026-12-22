@@ -3,6 +3,7 @@ import {
   Activity,
   Container,
   Database,
+  Globe,
   GlobeLock,
   Network,
   Server,
@@ -11,10 +12,12 @@ import { useTranslation } from 'react-i18next';
 import { Badge, Card } from '@/design-system';
 import {
   fetchDatabases,
+  fetchFederatedClusters,
   fetchK8sDeployments,
   fetchNginxUpstreams,
   type ApiSource,
   type DatabaseInstanceDto,
+  type FederatedClusterDto,
   type K8sDeploymentDto,
   type NginxUpstreamDto,
 } from '@/shared';
@@ -23,6 +26,7 @@ type AssetTab = 'hosts' | 'k8s' | 'databases' | 'nginx';
 
 interface HostInventoryItem {
   id: string;
+  cluster: string;
   hostname: string;
   zone: string;
   transport: 'quic' | 'yamux';
@@ -35,6 +39,7 @@ interface HostInventoryItem {
 
 interface EbpfEdgeItem {
   id: string;
+  cluster: string;
   source: string;
   dest: string;
   port: number;
@@ -46,6 +51,7 @@ interface EbpfEdgeItem {
 
 interface K8sWorkloadItem {
   id: string;
+  cluster: string;
   workload: string;
   namespace: string;
   revisionTransition: string;
@@ -57,6 +63,7 @@ interface K8sWorkloadItem {
 
 interface DatabaseInstanceItem {
   id: string;
+  cluster: string;
   instance: string;
   engine: string;
   poolUsed: number;
@@ -69,6 +76,7 @@ interface DatabaseInstanceItem {
 
 interface NginxTlsItem {
   id: string;
+  cluster: string;
   gateway: string;
   sni: string;
   tlsVersion: string;
@@ -77,11 +85,45 @@ interface NginxTlsItem {
   alpn: string;
 }
 
+const FEDERATED_CLUSTERS: FederatedClusterDto[] = [
+  {
+    id: 'prod-us-east',
+    region: 'us-east-1',
+    status: 'healthy',
+    nodeCount: 18,
+    crossClusterLinksHealthy: 2,
+    crossClusterLinksTotal: 2,
+    avgRttMs: 4.2,
+    transport: 'quic',
+  },
+  {
+    id: 'prod-eu-west',
+    region: 'eu-west-1',
+    status: 'healthy',
+    nodeCount: 14,
+    crossClusterLinksHealthy: 2,
+    crossClusterLinksTotal: 2,
+    avgRttMs: 6.8,
+    transport: 'quic',
+  },
+  {
+    id: 'prod-ap-sg',
+    region: 'ap-southeast-1',
+    status: 'degraded',
+    nodeCount: 12,
+    crossClusterLinksHealthy: 1,
+    crossClusterLinksTotal: 2,
+    avgRttMs: 14.6,
+    transport: 'yamux',
+  },
+];
+
 const HOSTS: HostInventoryItem[] = [
   {
     id: 'host-01',
+    cluster: 'prod-us-east',
     hostname: 'edge-gw-01.prod',
-    zone: 'ap-east-1a',
+    zone: 'us-east-1a',
     transport: 'quic',
     rttMs: '4.2 ms',
     cpuPct: 38,
@@ -91,8 +133,9 @@ const HOSTS: HostInventoryItem[] = [
   },
   {
     id: 'host-02',
+    cluster: 'prod-ap-sg',
     hostname: 'checkout-node-04.prod',
-    zone: 'ap-east-1b',
+    zone: 'ap-southeast-1b',
     transport: 'quic',
     rttMs: '5.8 ms',
     cpuPct: 79,
@@ -102,8 +145,9 @@ const HOSTS: HostInventoryItem[] = [
   },
   {
     id: 'host-03',
+    cluster: 'prod-eu-west',
     hostname: 'pg-pool-node-02.prod',
-    zone: 'ap-east-1c',
+    zone: 'eu-west-1c',
     transport: 'yamux',
     rttMs: '11.4 ms',
     cpuPct: 64,
@@ -116,6 +160,7 @@ const HOSTS: HostInventoryItem[] = [
 const EBPF_EDGES: EbpfEdgeItem[] = [
   {
     id: 'edge-01',
+    cluster: 'prod-us-east',
     source: 'nginx-edge-01',
     dest: 'checkout-api',
     port: 8443,
@@ -126,6 +171,7 @@ const EBPF_EDGES: EbpfEdgeItem[] = [
   },
   {
     id: 'edge-02',
+    cluster: 'prod-ap-sg',
     source: 'checkout-api',
     dest: 'pgbouncer-checkout',
     port: 6432,
@@ -136,6 +182,7 @@ const EBPF_EDGES: EbpfEdgeItem[] = [
   },
   {
     id: 'edge-03',
+    cluster: 'prod-eu-west',
     source: 'pgbouncer-checkout',
     dest: 'checkout-pg-primary',
     port: 5432,
@@ -146,6 +193,7 @@ const EBPF_EDGES: EbpfEdgeItem[] = [
   },
   {
     id: 'edge-04',
+    cluster: 'prod-us-east',
     source: 'checkout-api',
     dest: 'redis-session-01',
     port: 6379,
@@ -159,6 +207,7 @@ const EBPF_EDGES: EbpfEdgeItem[] = [
 const K8S_WORKLOADS: K8sWorkloadItem[] = [
   {
     id: 'k8s-01',
+    cluster: 'prod-ap-sg',
     workload: 'checkout-api',
     namespace: 'checkout',
     revisionTransition: 'rev41 → rev42',
@@ -169,6 +218,7 @@ const K8S_WORKLOADS: K8sWorkloadItem[] = [
   },
   {
     id: 'k8s-02',
+    cluster: 'prod-us-east',
     workload: 'orders-worker',
     namespace: 'checkout',
     revisionTransition: 'rev18 → rev18',
@@ -179,6 +229,7 @@ const K8S_WORKLOADS: K8sWorkloadItem[] = [
   },
   {
     id: 'k8s-03',
+    cluster: 'prod-eu-west',
     workload: 'payments-gateway',
     namespace: 'payments',
     revisionTransition: 'rev29 → rev29',
@@ -192,6 +243,7 @@ const K8S_WORKLOADS: K8sWorkloadItem[] = [
 const DB_INSTANCES: DatabaseInstanceItem[] = [
   {
     id: 'db-01',
+    cluster: 'prod-ap-sg',
     instance: 'checkout-pg-primary',
     engine: 'PostgreSQL 17 + pgvector',
     poolUsed: 100,
@@ -203,6 +255,7 @@ const DB_INSTANCES: DatabaseInstanceItem[] = [
   },
   {
     id: 'db-02',
+    cluster: 'prod-eu-west',
     instance: 'checkout-pg-replica-01',
     engine: 'PostgreSQL 17',
     poolUsed: 34,
@@ -214,6 +267,7 @@ const DB_INSTANCES: DatabaseInstanceItem[] = [
   },
   {
     id: 'db-03',
+    cluster: 'prod-us-east',
     instance: 'intermind-memory-db',
     engine: 'PostgreSQL 17 + pgvector',
     poolUsed: 22,
@@ -228,6 +282,7 @@ const DB_INSTANCES: DatabaseInstanceItem[] = [
 const NGINX_TLS_ITEMS: NginxTlsItem[] = [
   {
     id: 'tls-01',
+    cluster: 'prod-ap-sg',
     gateway: 'nginx-edge-01',
     sni: 'checkout.prod.intermind.io',
     tlsVersion: 'TLS 1.3',
@@ -237,6 +292,7 @@ const NGINX_TLS_ITEMS: NginxTlsItem[] = [
   },
   {
     id: 'tls-02',
+    cluster: 'prod-us-east',
     gateway: 'nginx-edge-02',
     sni: 'api.prod.intermind.io',
     tlsVersion: 'TLS 1.3',
@@ -246,6 +302,7 @@ const NGINX_TLS_ITEMS: NginxTlsItem[] = [
   },
   {
     id: 'tls-03',
+    cluster: 'prod-eu-west',
     gateway: 'nginx-internal-01',
     sni: 'mcp.mesh.intermind.internal',
     tlsVersion: 'TLS 1.3 mTLS',
@@ -275,6 +332,7 @@ function mapK8sDeployment(dto: K8sDeploymentDto, idx: number): K8sWorkloadItem {
     prevRev !== rev;
   return {
     id: dto.id ?? dto.urn ?? `k8s-live-${idx}`,
+    cluster: dto.cluster ?? dto.labels?.cluster ?? 'prod-us-east',
     workload: dto.name ?? dto.urn ?? 'unknown',
     namespace: dto.namespace ?? 'default',
     revisionTransition: prevRev !== rev ? `rev${prevRev} → rev${rev}` : `rev${rev}`,
@@ -291,6 +349,7 @@ function mapDatabaseInstance(dto: DatabaseInstanceDto, idx: number): DatabaseIns
   const waitingVal = Number(dto.metadata?.waiting ?? 0);
   return {
     id: dto.id ?? dto.urn ?? `db-live-${idx}`,
+    cluster: dto.metadata?.cluster ?? 'prod-us-east',
     instance: dto.name ?? dto.database_name ?? dto.urn ?? 'unknown',
     engine: dto.engine ?? 'postgres',
     poolUsed: activeConns,
@@ -315,10 +374,12 @@ function mapNginxUpstreams(items: NginxUpstreamDto[]): NginxTlsItem[] {
           ? '0.0%'
           : u.status ?? 'n/a';
     const alpn = u.version_tag ?? (u.last_test_passed ? 'verified' : 'unverified');
+    const cluster = u.cluster ?? 'prod-us-east';
 
     if (vhosts.length === 0) {
       rows.push({
         id: u.id ?? u.urn ?? `nginx-live-${uIdx}`,
+        cluster,
         gateway: u.name ?? u.urn ?? 'unknown',
         sni: u.cluster ?? u.host_urn ?? 'n/a',
         tlsVersion: 'HTTP',
@@ -339,6 +400,7 @@ function mapNginxUpstreams(items: NginxUpstreamDto[]): NginxTlsItem[] {
       }
       rows.push({
         id: `${u.id ?? u.urn ?? `nginx-live-${uIdx}`}-${vIdx}`,
+        cluster,
         gateway: u.name ?? u.urn ?? 'unknown',
         sni: vh.server_name ?? u.cluster ?? 'n/a',
         tlsVersion: vh.tls_enabled ? 'TLS 1.3' : 'HTTP',
@@ -354,6 +416,9 @@ function mapNginxUpstreams(items: NginxUpstreamDto[]): NginxTlsItem[] {
 export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<AssetTab>('hosts');
+  const [clusters, setClusters] = useState<FederatedClusterDto[]>(FEDERATED_CLUSTERS);
+  const [clustersSource, setClustersSource] = useState<ApiSource>('demo');
+  const [selectedCluster, setSelectedCluster] = useState<string>('all');
   const [k8sWorkloads, setK8sWorkloads] = useState<K8sWorkloadItem[]>(K8S_WORKLOADS);
   const [dbInstances, setDbInstances] = useState<DatabaseInstanceItem[]>(DB_INSTANCES);
   const [nginxItems, setNginxItems] = useState<NginxTlsItem[]>(NGINX_TLS_ITEMS);
@@ -364,12 +429,23 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
     const controller = new AbortController();
     setSyncing(true);
     void Promise.all([
+      fetchFederatedClusters(FEDERATED_CLUSTERS, { signal: controller.signal }),
       fetchK8sDeployments([], { signal: controller.signal }),
       fetchDatabases([], { signal: controller.signal }),
       fetchNginxUpstreams([], { signal: controller.signal }),
-    ]).then(([k8sRes, dbRes, nginxRes]) => {
+    ]).then(([clustersRes, k8sRes, dbRes, nginxRes]) => {
       if (controller.signal.aborted) return;
       setSyncing(false);
+
+      if (clustersRes.source === 'live') {
+        setClusters(clustersRes.data);
+        setClustersSource('live');
+        setSelectedCluster((prev) =>
+          prev === 'all' || clustersRes.data.some((c) => c.id === prev) ? prev : 'all',
+        );
+      } else {
+        setClustersSource('demo');
+      }
 
       if (k8sRes.source === 'live') {
         setK8sWorkloads(k8sRes.data.map(mapK8sDeployment));
@@ -382,7 +458,10 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
       }
 
       const anyLive =
-        k8sRes.source === 'live' || dbRes.source === 'live' || nginxRes.source === 'live';
+        clustersRes.source === 'live' ||
+        k8sRes.source === 'live' ||
+        dbRes.source === 'live' ||
+        nginxRes.source === 'live';
       const nextSource: ApiSource = anyLive ? 'live' : 'demo';
       setAssetsSource(nextSource);
       onDataSourceChange?.(nextSource);
@@ -390,7 +469,17 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
     return () => controller.abort();
   }, [onDataSourceChange]);
 
-  const peakDb = dbInstances.reduce<DatabaseInstanceItem | null>((best, curr) => {
+  const matchesCluster = (cluster: string) =>
+    selectedCluster === 'all' || cluster === selectedCluster;
+
+  const filteredHosts = HOSTS.filter((h) => matchesCluster(h.cluster));
+  const filteredEbpfEdges = EBPF_EDGES.filter((e) => matchesCluster(e.cluster));
+  const filteredK8s = k8sWorkloads.filter((w) => matchesCluster(w.cluster));
+  const filteredDbs = dbInstances.filter((d) => matchesCluster(d.cluster));
+  const filteredNginx = nginxItems.filter((n) => matchesCluster(n.cluster));
+  const totalFederatedNodes = clusters.reduce((sum, c) => sum + c.nodeCount, 0);
+
+  const peakDb = filteredDbs.reduce<DatabaseInstanceItem | null>((best, curr) => {
     if (!best) return curr;
     const bestRatio = best.poolMax > 0 ? best.poolUsed / best.poolMax : 0;
     const currRatio = curr.poolMax > 0 ? curr.poolUsed / curr.poolMax : 0;
@@ -398,7 +487,7 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
   }, null);
   const peakDbRatio = peakDb && peakDb.poolMax > 0 ? Math.round((peakDb.poolUsed / peakDb.poolMax) * 100) : 0;
   const minTtlDays =
-    nginxItems.length > 0 ? Math.min(...nginxItems.map((item) => item.ttlDays)) : null;
+    filteredNginx.length > 0 ? Math.min(...filteredNginx.map((item) => item.ttlDays)) : null;
 
   const tabs: ReadonlyArray<{ id: AssetTab; label: string; icon: typeof Server }> = [
     { id: 'hosts', label: t('assets.tabHosts'), icon: Network },
@@ -441,19 +530,117 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
         </div>
       </div>
 
+      {/* Federated Clusters Strip */}
+      <Card className="p-3 space-y-2.5 max-w-6xl" data-testid="federated-clusters-strip">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Globe className="w-4 h-4 text-[var(--accent-primary)]" />
+            <h2 className="text-xs font-semibold m-0">{t('assets.federationTitle')}</h2>
+            <span className="text-[11px] font-mono text-[var(--text-secondary)] tabular-nums">
+              {t('assets.federationTotalNodes', {
+                nodes: totalFederatedNodes,
+                clusters: clusters.length,
+              })}
+            </span>
+          </div>
+          <Badge
+            tone={clustersSource === 'live' ? 'healthy' : 'warning'}
+            mono
+            data-testid="federation-source-badge"
+          >
+            {clustersSource === 'live'
+              ? t('assets.federationSourceLive')
+              : t('assets.federationSourceDemo')}
+          </Badge>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2" role="group" aria-label={t('assets.federationTitle')}>
+          <button
+            type="button"
+            data-testid="cluster-filter-all"
+            aria-pressed={selectedCluster === 'all'}
+            onClick={() => setSelectedCluster('all')}
+            className={`inline-flex items-center gap-1.5 h-8 px-3 rounded-md text-xs font-medium border transition-colors cursor-pointer ${
+              selectedCluster === 'all'
+                ? 'bg-[var(--accent-primary-soft)] text-[var(--text-primary)] border-[var(--accent-primary)]/40'
+                : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+            }`}
+          >
+            {t('assets.federationAllClusters')}
+          </button>
+
+          {clusters.map((cluster) => {
+            const active = selectedCluster === cluster.id;
+            const tone =
+              cluster.status === 'healthy'
+                ? 'healthy'
+                : cluster.status === 'degraded'
+                  ? 'warning'
+                  : 'critical';
+            const statusLabel =
+              cluster.status === 'healthy'
+                ? t('assets.federationStatusHealthy')
+                : cluster.status === 'degraded'
+                  ? t('assets.federationStatusDegraded')
+                  : t('assets.federationStatusOffline');
+            const linksHealthy = cluster.crossClusterLinksHealthy >= cluster.crossClusterLinksTotal;
+            return (
+              <button
+                key={cluster.id}
+                type="button"
+                data-testid={`cluster-filter-${cluster.id}`}
+                aria-pressed={active}
+                onClick={() => setSelectedCluster(active ? 'all' : cluster.id)}
+                className={`inline-flex flex-wrap items-center gap-2 px-2.5 py-1.5 rounded-md text-xs border transition-colors cursor-pointer ${
+                  active
+                    ? 'bg-[var(--accent-primary-soft)] text-[var(--text-primary)] border-[var(--accent-primary)]/50'
+                    : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-subtle)] hover:bg-[var(--bg-elevated)] hover:text-[var(--text-primary)]'
+                }`}
+              >
+                <span className="font-mono font-semibold text-[var(--text-primary)]">
+                  {cluster.id}
+                </span>
+                <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                  {cluster.region}
+                </span>
+                <Badge tone={tone}>{statusLabel}</Badge>
+                <span className="font-mono text-[11px] tabular-nums">
+                  {t('assets.federationNodes', { count: cluster.nodeCount })}
+                </span>
+                <span
+                  className={`font-mono text-[11px] tabular-nums ${
+                    linksHealthy ? 'text-[var(--status-healthy)]' : 'text-[var(--status-warning)]'
+                  }`}
+                >
+                  {t('assets.federationLinks', {
+                    healthy: cluster.crossClusterLinksHealthy,
+                    total: cluster.crossClusterLinksTotal,
+                  })}
+                </span>
+                <span className="font-mono text-[10px] text-[var(--text-secondary)] tabular-nums">
+                  {cluster.avgRttMs} ms
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </Card>
+
       {/* KPI Summary Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 max-w-6xl">
         <Card className="p-3 space-y-1">
           <div className="text-[11px] text-[var(--text-secondary)]">{t('assets.kpiHostsOnline')}</div>
           <div className="flex items-baseline justify-between">
-            <span className="font-mono text-lg font-semibold tabular-nums">3/3</span>
+            <span className="font-mono text-lg font-semibold tabular-nums">
+              {filteredHosts.length}/{filteredHosts.length}
+            </span>
             <Badge tone="healthy" mono>quinn ↔ quic-go</Badge>
           </div>
         </Card>
         <Card className="p-3 space-y-1">
           <div className="text-[11px] text-[var(--text-secondary)]">{t('assets.kpiEbpfEdges')}</div>
           <div className="flex items-baseline justify-between">
-            <span className="font-mono text-lg font-semibold tabular-nums">{EBPF_EDGES.length}</span>
+            <span className="font-mono text-lg font-semibold tabular-nums">{filteredEbpfEdges.length}</span>
             <Badge tone="accent" mono>
               <Activity className="w-3 h-3" />
               eBPF
@@ -539,38 +726,48 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                   </tr>
                 </thead>
                 <tbody>
-                  {HOSTS.map((host) => (
-                    <tr
-                      key={host.id}
-                      className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
-                    >
-                      <td className="py-2.5 px-3">
-                        <div className="font-mono font-semibold text-[var(--text-primary)]">
-                          {host.hostname}
-                        </div>
-                        <div className="text-[11px] text-[var(--text-secondary)]">{host.zone}</div>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <Badge tone={host.transport === 'quic' ? 'healthy' : 'warning'} mono>
-                          {host.transport === 'quic'
-                            ? t('assets.transportQuic')
-                            : t('assets.transportYamux')}
-                        </Badge>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">{host.rttMs}</td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">
-                        CPU {host.cpuPct}% · MEM {host.memPct}%
-                      </td>
-                      <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
-                        {host.probeVersion}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <Badge tone={host.status === 'online' ? 'healthy' : 'warning'}>
-                          {host.status === 'online' ? 'ONLINE' : 'DEGRADED'}
-                        </Badge>
+                  {filteredHosts.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-4 px-3 text-center text-[var(--text-secondary)]">
+                        {t('assets.federationEmpty', { cluster: selectedCluster })}
                       </td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredHosts.map((host) => (
+                      <tr
+                        key={host.id}
+                        className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
+                      >
+                        <td className="py-2.5 px-3">
+                          <div className="font-mono font-semibold text-[var(--text-primary)]">
+                            {host.hostname}
+                          </div>
+                          <div className="text-[11px] text-[var(--text-secondary)]">
+                            {host.cluster} · {host.zone}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <Badge tone={host.transport === 'quic' ? 'healthy' : 'warning'} mono>
+                            {host.transport === 'quic'
+                              ? t('assets.transportQuic')
+                              : t('assets.transportYamux')}
+                          </Badge>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums">{host.rttMs}</td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums">
+                          CPU {host.cpuPct}% · MEM {host.memPct}%
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {host.probeVersion}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <Badge tone={host.status === 'online' ? 'healthy' : 'warning'}>
+                            {host.status === 'online' ? 'ONLINE' : 'DEGRADED'}
+                          </Badge>
+                        </td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </Card>
@@ -595,28 +792,36 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                   </tr>
                 </thead>
                 <tbody>
-                  {EBPF_EDGES.map((edge) => (
-                    <tr
-                      key={edge.id}
-                      className="border-b border-[var(--border-subtle)] last:border-b-0"
-                    >
-                      <td className="py-2 px-2 font-mono">{edge.source}</td>
-                      <td className="py-2 px-2 font-mono">{edge.dest}</td>
-                      <td className="py-2 px-2 font-mono tabular-nums">{edge.port}</td>
-                      <td className="py-2 px-2">
-                        <Badge tone="neutral" mono>{edge.proto}</Badge>
+                  {filteredEbpfEdges.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-4 px-2 text-center text-[var(--text-secondary)]">
+                        {t('assets.federationEmpty', { cluster: selectedCluster })}
                       </td>
-                      <td
-                        className={`py-2 px-2 font-mono tabular-nums ${
-                          edge.retransmits > 20 ? 'text-[var(--status-critical)] font-semibold' : ''
-                        }`}
-                      >
-                        {edge.rttP95Ms}
-                      </td>
-                      <td className="py-2 px-2 font-mono tabular-nums">{edge.retransmits}</td>
-                      <td className="py-2 px-2 font-mono tabular-nums">{edge.throughput}</td>
                     </tr>
-                  ))}
+                  ) : (
+                    filteredEbpfEdges.map((edge) => (
+                      <tr
+                        key={edge.id}
+                        className="border-b border-[var(--border-subtle)] last:border-b-0"
+                      >
+                        <td className="py-2 px-2 font-mono">{edge.source}</td>
+                        <td className="py-2 px-2 font-mono">{edge.dest}</td>
+                        <td className="py-2 px-2 font-mono tabular-nums">{edge.port}</td>
+                        <td className="py-2 px-2">
+                          <Badge tone="neutral" mono>{edge.proto}</Badge>
+                        </td>
+                        <td
+                          className={`py-2 px-2 font-mono tabular-nums ${
+                            edge.retransmits > 20 ? 'text-[var(--status-critical)] font-semibold' : ''
+                          }`}
+                        >
+                          {edge.rttP95Ms}
+                        </td>
+                        <td className="py-2 px-2 font-mono tabular-nums">{edge.retransmits}</td>
+                        <td className="py-2 px-2 font-mono tabular-nums">{edge.throughput}</td>
+                      </tr>
+                    ))
+                  )}
                 </tbody>
               </table>
             </Card>
@@ -629,6 +834,7 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)]">
                   <th className="py-2.5 px-3 font-medium">{t('assets.colWorkload')}</th>
+                  <th className="py-2.5 px-3 font-medium">{t('assets.colCluster')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colNamespace')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colRevision')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colReplicas')}</th>
@@ -637,31 +843,42 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                 </tr>
               </thead>
               <tbody>
-                {k8sWorkloads.map((w) => (
-                  <tr
-                    key={w.id}
-                    className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
-                  >
-                    <td className="py-2.5 px-3 font-mono font-semibold">{w.workload}</td>
-                    <td className="py-2.5 px-3 font-mono text-[var(--text-secondary)]">
-                      {w.namespace}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <Badge tone={w.drift === 'drift' ? 'warning' : 'neutral'} mono>
-                        {w.revisionTransition}
-                      </Badge>
-                    </td>
-                    <td className="py-2.5 px-3 font-mono tabular-nums">{w.replicas}</td>
-                    <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
-                      {w.imageTag}
-                    </td>
-                    <td className="py-2.5 px-3">
-                      <Badge tone={w.drift === 'drift' ? 'warning' : 'healthy'}>
-                        {w.drift === 'drift' ? t('assets.driftDetected') : t('assets.driftSynced')}
-                      </Badge>
+                {filteredK8s.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-4 px-3 text-center text-[var(--text-secondary)]">
+                      {t('assets.federationEmpty', { cluster: selectedCluster })}
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  filteredK8s.map((w) => (
+                    <tr
+                      key={w.id}
+                      className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
+                    >
+                      <td className="py-2.5 px-3 font-mono font-semibold">{w.workload}</td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {w.cluster}
+                      </td>
+                      <td className="py-2.5 px-3 font-mono text-[var(--text-secondary)]">
+                        {w.namespace}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <Badge tone={w.drift === 'drift' ? 'warning' : 'neutral'} mono>
+                          {w.revisionTransition}
+                        </Badge>
+                      </td>
+                      <td className="py-2.5 px-3 font-mono tabular-nums">{w.replicas}</td>
+                      <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                        {w.imageTag}
+                      </td>
+                      <td className="py-2.5 px-3">
+                        <Badge tone={w.drift === 'drift' ? 'warning' : 'healthy'}>
+                          {w.drift === 'drift' ? t('assets.driftDetected') : t('assets.driftSynced')}
+                        </Badge>
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </Card>
@@ -673,6 +890,7 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)]">
                   <th className="py-2.5 px-3 font-medium">{t('assets.colInstance')}</th>
+                  <th className="py-2.5 px-3 font-medium">{t('assets.colCluster')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colEngine')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colPoolUsage')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colActiveWaiting')}</th>
@@ -681,48 +899,59 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                 </tr>
               </thead>
               <tbody>
-                {dbInstances.map((db) => {
-                  const ratio = db.poolMax > 0 ? Math.round((db.poolUsed / db.poolMax) * 100) : 0;
-                  const saturated = ratio >= 95;
-                  return (
-                    <tr
-                      key={db.id}
-                      className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
-                    >
-                      <td className="py-2.5 px-3 font-mono font-semibold">{db.instance}</td>
-                      <td className="py-2.5 px-3 text-[var(--text-secondary)]">{db.engine}</td>
-                      <td className="py-2.5 px-3 min-w-[180px]">
-                        <div className="flex items-center justify-between gap-2 mb-1">
-                          <span
-                            className={`font-mono font-semibold tabular-nums ${
-                              saturated ? 'text-[var(--status-critical)]' : ''
-                            }`}
-                          >
-                            {db.poolUsed}/{db.poolMax}
-                          </span>
-                          <Badge tone={saturated ? 'critical' : 'healthy'}>
-                            {saturated ? t('assets.poolSaturated') : t('assets.poolHealthy')}
-                          </Badge>
-                        </div>
-                        <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
-                          <div
-                            className={`h-full rounded-full ${
-                              saturated ? 'bg-[var(--status-critical)]' : 'bg-[var(--status-healthy)]'
-                            }`}
-                            style={{ width: `${ratio}%` }}
-                          />
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">
-                        {db.active} / {db.waiting}
-                      </td>
-                      <td className="py-2.5 px-3 font-mono tabular-nums">{db.lag}</td>
-                      <td className="py-2.5 px-3">
-                        <Badge tone="neutral" mono>{db.mode}</Badge>
-                      </td>
-                    </tr>
-                  );
-                })}
+                {filteredDbs.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-4 px-3 text-center text-[var(--text-secondary)]">
+                      {t('assets.federationEmpty', { cluster: selectedCluster })}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredDbs.map((db) => {
+                    const ratio = db.poolMax > 0 ? Math.round((db.poolUsed / db.poolMax) * 100) : 0;
+                    const saturated = ratio >= 95;
+                    return (
+                      <tr
+                        key={db.id}
+                        className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
+                      >
+                        <td className="py-2.5 px-3 font-mono font-semibold">{db.instance}</td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {db.cluster}
+                        </td>
+                        <td className="py-2.5 px-3 text-[var(--text-secondary)]">{db.engine}</td>
+                        <td className="py-2.5 px-3 min-w-[180px]">
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span
+                              className={`font-mono font-semibold tabular-nums ${
+                                saturated ? 'text-[var(--status-critical)]' : ''
+                              }`}
+                            >
+                              {db.poolUsed}/{db.poolMax}
+                            </span>
+                            <Badge tone={saturated ? 'critical' : 'healthy'}>
+                              {saturated ? t('assets.poolSaturated') : t('assets.poolHealthy')}
+                            </Badge>
+                          </div>
+                          <div className="h-1.5 w-full rounded-full bg-[var(--bg-elevated)] overflow-hidden">
+                            <div
+                              className={`h-full rounded-full ${
+                                saturated ? 'bg-[var(--status-critical)]' : 'bg-[var(--status-healthy)]'
+                              }`}
+                              style={{ width: `${ratio}%` }}
+                            />
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums">
+                          {db.active} / {db.waiting}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono tabular-nums">{db.lag}</td>
+                        <td className="py-2.5 px-3">
+                          <Badge tone="neutral" mono>{db.mode}</Badge>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </Card>
@@ -734,6 +963,7 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
               <thead>
                 <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 text-[var(--text-secondary)]">
                   <th className="py-2.5 px-3 font-medium">{t('assets.colGateway')}</th>
+                  <th className="py-2.5 px-3 font-medium">{t('assets.colCluster')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colSni')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colTlsVersion')}</th>
                   <th className="py-2.5 px-3 font-medium">{t('assets.colCertTtl')}</th>
@@ -742,44 +972,55 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                 </tr>
               </thead>
               <tbody>
-                {nginxItems.map((item) => {
-                  const expiring = item.ttlDays <= 14;
-                  const highErr = Number.parseFloat(item.upstream5xx) >= 5;
-                  return (
-                    <tr
-                      key={item.id}
-                      className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
-                    >
-                      <td className="py-2.5 px-3 font-mono font-semibold">{item.gateway}</td>
-                      <td className="py-2.5 px-3 font-mono text-[var(--text-secondary)]">
-                        {item.sni}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <Badge tone="neutral" mono>{item.tlsVersion}</Badge>
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <div className="flex items-center gap-1.5">
-                          <Badge tone={expiring ? 'warning' : 'healthy'} mono>
-                            {t('assets.ttlDays', { days: item.ttlDays })}
-                          </Badge>
-                          <Badge tone={expiring ? 'warning' : 'healthy'}>
-                            {expiring ? t('assets.ttlExpiring') : t('assets.ttlValid')}
-                          </Badge>
-                        </div>
-                      </td>
-                      <td
-                        className={`py-2.5 px-3 font-mono tabular-nums font-semibold ${
-                          highErr ? 'text-[var(--status-critical)]' : 'text-[var(--status-healthy)]'
-                        }`}
+                {filteredNginx.length === 0 ? (
+                  <tr>
+                    <td colSpan={7} className="py-4 px-3 text-center text-[var(--text-secondary)]">
+                      {t('assets.federationEmpty', { cluster: selectedCluster })}
+                    </td>
+                  </tr>
+                ) : (
+                  filteredNginx.map((item) => {
+                    const expiring = item.ttlDays <= 14;
+                    const highErr = Number.parseFloat(item.upstream5xx) >= 5;
+                    return (
+                      <tr
+                        key={item.id}
+                        className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
                       >
-                        {item.upstream5xx}
-                      </td>
-                      <td className="py-2.5 px-3">
-                        <Badge tone="accent" mono>{item.alpn}</Badge>
-                      </td>
-                    </tr>
-                  );
-                })}
+                        <td className="py-2.5 px-3 font-mono font-semibold">{item.gateway}</td>
+                        <td className="py-2.5 px-3 font-mono text-[11px] text-[var(--text-secondary)]">
+                          {item.cluster}
+                        </td>
+                        <td className="py-2.5 px-3 font-mono text-[var(--text-secondary)]">
+                          {item.sni}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <Badge tone="neutral" mono>{item.tlsVersion}</Badge>
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <div className="flex items-center gap-1.5">
+                            <Badge tone={expiring ? 'warning' : 'healthy'} mono>
+                              {t('assets.ttlDays', { days: item.ttlDays })}
+                            </Badge>
+                            <Badge tone={expiring ? 'warning' : 'healthy'}>
+                              {expiring ? t('assets.ttlExpiring') : t('assets.ttlValid')}
+                            </Badge>
+                          </div>
+                        </td>
+                        <td
+                          className={`py-2.5 px-3 font-mono tabular-nums font-semibold ${
+                            highErr ? 'text-[var(--status-critical)]' : 'text-[var(--status-healthy)]'
+                          }`}
+                        >
+                          {item.upstream5xx}
+                        </td>
+                        <td className="py-2.5 px-3">
+                          <Badge tone="accent" mono>{item.alpn}</Badge>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
               </tbody>
             </table>
           </Card>

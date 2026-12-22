@@ -1,4 +1,4 @@
-"""Gateway subdomain — KV-Cache aware prompt prefix builder."""
+"""Gateway subdomain — KV-Cache aware prompt prefix builder and Rust Guard bridge."""
 
 from app.gateway.prompt_prefix import (
     CodeModeStubSpec,
@@ -6,10 +6,36 @@ from app.gateway.prompt_prefix import (
     KVCachePromptBuilder,
     SOPIndexEntry,
 )
+from app.gateway.rust_guard_client import (
+    DEFAULT_GUARD_HTTP_ADDR,
+    DEFAULT_GUARD_TIMEOUT_SEC,
+    GUARD_ADDR_ENV,
+    GUARD_HTTP_ADDR_ENV,
+    GuardBiscuitVerifyResult,
+    GuardRedactResult,
+    GuardValidationResult,
+    GuardViolation,
+    ParsedGuardAddr,
+    RedactionEntryDTO,
+    RustGuardBridgeClient,
+    parse_guard_http_addr,
+)
 
 __all__ = [
     "CodeModeStubSpec",
+    "DEFAULT_GUARD_HTTP_ADDR",
+    "DEFAULT_GUARD_TIMEOUT_SEC",
+    "GUARD_ADDR_ENV",
+    "GUARD_HTTP_ADDR_ENV",
+    "GuardBiscuitVerifyResult",
+    "GuardRedactResult",
+    "GuardValidationResult",
+    "GuardViolation",
     "KVCachePrompt",
     "KVCachePromptBuilder",
+    "ParsedGuardAddr",
+    "RedactionEntryDTO",
+    "RustGuardBridgeClient",
     "SOPIndexEntry",
+    "parse_guard_http_addr",
 ]

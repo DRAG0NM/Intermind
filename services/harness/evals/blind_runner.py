@@ -83,11 +83,26 @@ def _infer_relation_from_signals(source_text: str, target_text: str) -> str:
 
     if any(
         tok in target_lower
-        for tok in ("active_conns_ratio", "pool saturated", "replica_lag", "conn_spike")
+        for tok in ("active_conns_ratio", "pool saturated", "conn_spike")
     ):
+        return "exhausted_pool"
+    if (
+        "replica_lag" in target_lower
+        and any(tok in source_lower for tok in ("write_stall", "wal_sync_wait", "replication"))
+    ):
+        return "caused_replication_lag"
+    if "replica_lag" in target_lower:
         return "exhausted_pool"
     if any(tok in target_lower for tok in ("consumer_lag", "rebalance storm")):
         return "caused_consumer_lag"
+    if any(
+        tok in combined_lower
+        for tok in ("mtls_handshake", "ca_bundle_skew", "trust bundle", "x509")
+    ) and not any(
+        tok in target_lower
+        for tok in ("http 5xx", "5xx rate", "http 502", "http 503", "http 504")
+    ):
+        return "caused_mtls_rejection"
     if any(
         tok in target_lower
         for tok in ("http 5xx", "5xx rate", "http 502", "http 503", "http 504")

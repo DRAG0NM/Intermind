@@ -10,6 +10,47 @@ utility = true
 path = "app.gateway"
 depends_on = ["app.shared"]
 
+[[interfaces]]
+from = ["app.gateway"]
+expose = [
+    "CodeModeStubSpec",
+    "KVCachePrompt",
+    "KVCachePromptBuilder",
+    "SOPIndexEntry",
+    "RustGuardBridgeClient",
+    "ParsedGuardAddr",
+    "GuardViolation",
+    "GuardValidationResult",
+    "RedactionEntryDTO",
+    "GuardRedactResult",
+    "GuardBiscuitVerifyResult",
+    "parse_guard_http_addr",
+    "DEFAULT_GUARD_HTTP_ADDR",
+    "DEFAULT_GUARD_TIMEOUT_SEC",
+    "GUARD_ADDR_ENV",
+    "GUARD_HTTP_ADDR_ENV",
+    "prompt_prefix.CodeModeStubSpec",
+    "prompt_prefix.KVCachePrompt",
+    "prompt_prefix.KVCachePromptBuilder",
+    "prompt_prefix.SOPIndexEntry",
+    "public.CodeModeStubSpec",
+    "public.KVCachePrompt",
+    "public.KVCachePromptBuilder",
+    "public.SOPIndexEntry",
+    "public.RustGuardBridgeClient",
+    "public.ParsedGuardAddr",
+    "public.GuardViolation",
+    "public.GuardValidationResult",
+    "public.RedactionEntryDTO",
+    "public.GuardRedactResult",
+    "public.GuardBiscuitVerifyResult",
+    "public.parse_guard_http_addr",
+    "public.DEFAULT_GUARD_HTTP_ADDR",
+    "public.DEFAULT_GUARD_TIMEOUT_SEC",
+    "public.GUARD_ADDR_ENV",
+    "public.GUARD_HTTP_ADDR_ENV",
+]
+
 [[modules]]
 path = "app.memory"
 depends_on = ["app.shared"]

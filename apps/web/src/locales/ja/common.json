@@ -230,7 +230,19 @@
     "ttlValid": "有効",
     "sourceLive": "ライブコントロールプレーン",
     "sourceDemo": "デモスナップショット",
-    "sourceLoading": "インベントリ同期中…"
+    "sourceLoading": "インベントリ同期中…",
+    "federationTitle": "フェデレーテッドクラスタ",
+    "federationAllClusters": "すべてのクラスタ",
+    "federationNodes": "{{count}} ノード",
+    "federationLinks": "{{healthy}}/{{total}} リンク",
+    "federationSourceLive": "ライブトポロジ",
+    "federationSourceDemo": "オフライントポロジ",
+    "federationStatusHealthy": "正常",
+    "federationStatusDegraded": "縮退",
+    "federationStatusOffline": "オフライン",
+    "federationEmpty": "クラスタ {{cluster}} に該当する資産はありません",
+    "federationTotalNodes": "{{nodes}} ノード · {{clusters}} クラスタ",
+    "colCluster": "クラスタ"
   },
   "capabilities": {
     "filterAll": "すべて",

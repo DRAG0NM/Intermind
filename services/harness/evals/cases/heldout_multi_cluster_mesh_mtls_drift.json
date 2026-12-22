@@ -1,0 +1,79 @@
+{
+  "case_id": "heldout_multi_cluster_mesh_mtls_drift",
+  "workspace_id": "01944000-0000-7000-8000-000000000001",
+  "incident_id": "blind_inc_05",
+  "title": "Cross-cluster checkout-edge 502 after prod-ap-sg SPIFFE CA intermediate rotation drift",
+  "severity": "p0",
+  "started_at": "2026-12-22T10:15:00Z",
+  "primary_urn": "urn:gateway:prod-global:checkout/edge/checkout-edge",
+  "alert_codes": [
+    "SPIFFE_CA_BUNDLE_DRIFT",
+    "MESH_MTLS_HANDSHAKE_REJECT",
+    "CHECKOUT_EDGE_HTTP_502"
+  ],
+  "telemetry": {
+    "metrics_summary": {
+      "ca_bundle_skew": 1,
+      "mtls_handshake_failures": 1420,
+      "checkout_edge_502_rate": 0.28,
+      "upstream_queue_drop_rate": 0.0
+    },
+    "active_alerts": [
+      {"code": "SPIFFE_CA_BUNDLE_DRIFT", "cluster": "prod-ap-sg", "skew": 1},
+      {"code": "MESH_MTLS_HANDSHAKE_REJECT", "cluster": "prod-ap-sg", "failures": 1420},
+      {"code": "CHECKOUT_EDGE_HTTP_502", "cluster": "prod-global", "rate": 0.28}
+    ],
+    "recent_deploys": [
+      {
+        "service": "urn:security:prod-ap-sg:spire/ca/spiffe-intermediate-ca",
+        "rev": "rev4",
+        "diff": "intermediate_cert: bundle_v3 -> bundle_v4 (cross-cluster trust sync delayed)"
+      }
+    ],
+    "topology_neighbors": [
+      "urn:security:prod-ap-sg:spire/ca/spiffe-intermediate-ca",
+      "urn:mesh:prod-ap-sg:gateway/proxy/gateway-mesh"
+    ],
+    "topology_edges": [
+      {
+        "from_urn": "urn:security:prod-ap-sg:spire/ca/spiffe-intermediate-ca",
+        "to_urn": "urn:mesh:prod-ap-sg:gateway/proxy/gateway-mesh"
+      },
+      {
+        "from_urn": "urn:mesh:prod-ap-sg:gateway/proxy/gateway-mesh",
+        "to_urn": "urn:gateway:prod-global:checkout/edge/checkout-edge"
+      }
+    ],
+    "raw_logs": "2026-12-22T10:15:01Z WARN prod-ap-sg spiffe-intermediate-ca rotated trust bundle ca_bundle_skew=1\n2026-12-22T10:15:02Z ERROR prod-ap-sg gateway-mesh mtls_handshake_failures=1420 x509 certificate verification reject\n2026-12-22T10:15:04Z ERROR prod-global checkout-edge HTTP 502 rate=0.28 upstream prod-ap-sg rejected"
+  },
+  "evidence_items": [
+    {
+      "evidenceId": "ev_obs_spiffe_ca_drift",
+      "source": "k8s.get_deployment_diff",
+      "entityUrn": "urn:security:prod-ap-sg:spire/ca/spiffe-intermediate-ca",
+      "summary": "spiffe-intermediate-ca in prod-ap-sg rotated trust bundle with ca_bundle_skew=1 causing mTLS handshake reject on urn:mesh:prod-ap-sg:gateway/proxy/gateway-mesh",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_mesh_mtls_reject",
+      "source": "logs.query_top_errors",
+      "entityUrn": "urn:mesh:prod-ap-sg:gateway/proxy/gateway-mesh",
+      "summary": "gateway-mesh reported mtls_handshake_failures=1420 and x509 certificate verification reject forwarding to urn:gateway:prod-global:checkout/edge/checkout-edge",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_checkout_edge_502",
+      "source": "logs.query_top_errors",
+      "entityUrn": "urn:gateway:prod-global:checkout/edge/checkout-edge",
+      "summary": "checkout-edge returned HTTP 502 rate=0.28 for cross-cluster prod-ap-sg upstream routes",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_ap_sg_queue_clean",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:gateway:prod-global:checkout/edge/checkout-edge",
+      "summary": "upstream_queue_drop_rate=0.0 and backend CPU headroom healthy across prod-ap-sg nodes",
+      "tainted": true
+    }
+  ]
+}

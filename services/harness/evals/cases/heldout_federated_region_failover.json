@@ -1,0 +1,80 @@
+{
+  "case_id": "heldout_federated_region_failover",
+  "workspace_id": "01944000-0000-7000-8000-000000000001",
+  "incident_id": "blind_inc_04",
+  "title": "Global edge-ingress 503 failover during cross-region PostgreSQL write stall and replica lag",
+  "severity": "p0",
+  "started_at": "2026-12-22T10:05:00Z",
+  "primary_urn": "urn:cdn:prod-global:edge/ingress/global-edge-ingress",
+  "alert_codes": [
+    "PG_PRIMARY_WRITE_STALL",
+    "PG_CROSS_REGION_REPLICA_LAG",
+    "EDGE_FAILOVER_HTTP_503"
+  ],
+  "telemetry": {
+    "metrics_summary": {
+      "us_east_write_stall_ms": 4200,
+      "wal_sync_wait_count": 38,
+      "eu_west_replica_lag_sec": 92.0,
+      "global_edge_503_rate": 0.34,
+      "anycast_bgp_flap_rate": 0.0
+    },
+    "active_alerts": [
+      {"code": "PG_PRIMARY_WRITE_STALL", "cluster": "prod-us-east", "stall_ms": 4200},
+      {"code": "PG_CROSS_REGION_REPLICA_LAG", "cluster": "prod-eu-west", "lag_sec": 92.0},
+      {"code": "EDGE_FAILOVER_HTTP_503", "cluster": "prod-global", "rate": 0.34}
+    ],
+    "recent_deploys": [
+      {
+        "service": "urn:pg:prod-us-east:orders/cluster/orders-primary-01",
+        "rev": "rev8",
+        "diff": "synchronous_commit: local -> remote_apply"
+      }
+    ],
+    "topology_neighbors": [
+      "urn:pg:prod-us-east:orders/cluster/orders-primary-01",
+      "urn:pg:prod-eu-west:orders/replica/orders-replica-01"
+    ],
+    "topology_edges": [
+      {
+        "from_urn": "urn:pg:prod-us-east:orders/cluster/orders-primary-01",
+        "to_urn": "urn:pg:prod-eu-west:orders/replica/orders-replica-01"
+      },
+      {
+        "from_urn": "urn:pg:prod-eu-west:orders/replica/orders-replica-01",
+        "to_urn": "urn:cdn:prod-global:edge/ingress/global-edge-ingress"
+      }
+    ],
+    "raw_logs": "2026-12-22T10:05:01Z ERROR prod-us-east orders-primary-01 write_stall_ms=4200 wal_sync_wait=38 stalling replication to prod-eu-west\n2026-12-22T10:05:03Z WARN prod-eu-west orders-replica-01 replica_lag_sec=92 stale read pool\n2026-12-22T10:05:05Z ERROR prod-global global-edge-ingress HTTP 503 rate=0.34 during failover from EU-West backend"
+  },
+  "evidence_items": [
+    {
+      "evidenceId": "ev_obs_us_east_pg_stall",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:pg:prod-us-east:orders/cluster/orders-primary-01",
+      "summary": "orders-primary-01 in prod-us-east hit write_stall_ms=4200 wal_sync_wait=38 delaying WAL replication to urn:pg:prod-eu-west:orders/replica/orders-replica-01",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_eu_west_replica_lag",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:pg:prod-eu-west:orders/replica/orders-replica-01",
+      "summary": "orders-replica-01 in prod-eu-west reported replica_lag_sec=92 and stale read queue impacting urn:cdn:prod-global:edge/ingress/global-edge-ingress",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_global_ingress_503",
+      "source": "logs.query_top_errors",
+      "entityUrn": "urn:cdn:prod-global:edge/ingress/global-edge-ingress",
+      "summary": "global-edge-ingress emitted HTTP 503 rate=0.34 during cross-region failover away from degraded EU-West backend",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_bgp_dns_clean",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:cdn:prod-global:edge/ingress/global-edge-ingress",
+      "summary": "anycast_bgp_flap_rate=0.0 and cross-region DNS health probes valid for 24h",
+      "tainted": true
+    }
+  ]
+}

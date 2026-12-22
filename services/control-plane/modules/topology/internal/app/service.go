@@ -6,7 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +39,8 @@ type UpsertNodeInput struct {
 	URN         string
 	EntityKind  string
 	Name        string
+	ClusterID   string
+	Region      string
 	Labels      map[string]string
 	Properties  map[string]any
 }
@@ -62,6 +66,14 @@ func NewService(repo TopologyRepository, publisher kernel.EventPublisher) *Servi
 	return &Service{repo: repo, publisher: publisher}
 }
 
+// WithRepository replaces the backing repository (used when wiring pgxpool after construction).
+func (s *Service) WithRepository(repo TopologyRepository) *Service {
+	if repo != nil {
+		s.repo = repo
+	}
+	return s
+}
+
 func (s *Service) UpsertNode(ctx context.Context, in UpsertNodeInput) (domain.TopologyNode, error) {
 	id, err := newUUID()
 	if err != nil {
@@ -77,6 +89,7 @@ func (s *Service) UpsertNode(ctx context.Context, in UpsertNodeInput) (domain.To
 	if err != nil {
 		return domain.TopologyNode{}, err
 	}
+	node = node.WithCluster(in.ClusterID, in.Region)
 
 	subject, err := kernel.BuildSubject(node.WorkspaceID, "topology", "entity_upserted")
 	if err != nil {
@@ -86,6 +99,8 @@ func (s *Service) UpsertNode(ctx context.Context, in UpsertNodeInput) (domain.To
 		"entity_urn":  node.URN,
 		"entity_kind": node.EntityKind,
 		"name":        node.Name,
+		"cluster_id":  node.ClusterID,
+		"region":      node.Region,
 		"version":     node.Version,
 		"observed_at": node.ObservedAt.Format(time.RFC3339Nano),
 	}
@@ -176,6 +191,101 @@ func (s *Service) UpsertEdge(ctx context.Context, in UpsertEdgeInput) (domain.To
 // from per-workspace adjacency indexes without copying the entire graph.
 type IndexedTopologyRepository interface {
 	GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error)
+}
+
+// ClusterSummaryRepository optionally serves cluster summaries directly from storage/index.
+type ClusterSummaryRepository interface {
+	ListClusters(ctx context.Context, ws contracts.WorkspaceID) ([]domain.FederatedClusterSummary, error)
+}
+
+// FederatedTopologyRepository optionally serves federated blast-radius queries directly from index.
+type FederatedTopologyRepository interface {
+	GetFederatedBlastRadius(ctx context.Context, ws contracts.WorkspaceID, seedURN string, maxHops int) (domain.FederatedBlastRadius, error)
+}
+
+// ListClusters aggregates cluster summaries for all topology nodes in ws.
+func (s *Service) ListClusters(ctx context.Context, ws contracts.WorkspaceID) ([]domain.FederatedClusterSummary, error) {
+	if err := ws.Validate(); err != nil {
+		return nil, err
+	}
+	if summaryRepo, ok := s.repo.(ClusterSummaryRepository); ok {
+		return summaryRepo.ListClusters(ctx, ws)
+	}
+	nodes, _, err := s.repo.ListGraph(ctx, ws)
+	if err != nil {
+		return nil, err
+	}
+	return domain.SummarizeClusters(nodes), nil
+}
+
+// GetFederatedBlastRadius computes multi-cluster blast-radius propagation from seedURN.
+func (s *Service) GetFederatedBlastRadius(ctx context.Context, ws contracts.WorkspaceID, seedURN string, maxHops int) (domain.FederatedBlastRadius, error) {
+	if err := ws.Validate(); err != nil {
+		return domain.FederatedBlastRadius{}, err
+	}
+	if strings.TrimSpace(seedURN) == "" {
+		return domain.FederatedBlastRadius{}, errors.New("seed_urn is required")
+	}
+	if maxHops <= 0 {
+		maxHops = 2
+	}
+	if fedRepo, ok := s.repo.(FederatedTopologyRepository); ok {
+		return fedRepo.GetFederatedBlastRadius(ctx, ws, seedURN, maxHops)
+	}
+	if indexed, ok := s.repo.(IndexedTopologyRepository); ok {
+		res, err := indexed.GetNeighbors(ctx, ws, seedURN, maxHops)
+		if err != nil {
+			return domain.FederatedBlastRadius{}, err
+		}
+		nodeByURN := make(map[string]domain.TopologyNode, len(res.Nodes))
+		for _, n := range res.Nodes {
+			nodeByURN[n.URN] = n
+		}
+		adj := make(map[string][]domain.TopologyEdge)
+		for _, e := range res.Edges {
+			adj[e.SourceURN] = append(adj[e.SourceURN], e)
+			if e.TargetURN != e.SourceURN {
+				adj[e.TargetURN] = append(adj[e.TargetURN], e)
+			}
+		}
+		return domain.ComputeFederatedBlastRadius(
+			seedURN,
+			maxHops,
+			func(urn string) (domain.TopologyNode, bool) {
+				n, found := nodeByURN[urn]
+				return n, found
+			},
+			func(urn string) []domain.TopologyEdge {
+				return adj[urn]
+			},
+		), nil
+	}
+	nodes, edges, err := s.repo.ListGraph(ctx, ws)
+	if err != nil {
+		return domain.FederatedBlastRadius{}, err
+	}
+	nodeByURN := make(map[string]domain.TopologyNode, len(nodes))
+	for _, n := range nodes {
+		nodeByURN[n.URN] = n
+	}
+	adj := make(map[string][]domain.TopologyEdge)
+	for _, e := range edges {
+		adj[e.SourceURN] = append(adj[e.SourceURN], e)
+		if e.TargetURN != e.SourceURN {
+			adj[e.TargetURN] = append(adj[e.TargetURN], e)
+		}
+	}
+	return domain.ComputeFederatedBlastRadius(
+		seedURN,
+		maxHops,
+		func(urn string) (domain.TopologyNode, bool) {
+			n, found := nodeByURN[urn]
+			return n, found
+		},
+		func(urn string) []domain.TopologyEdge {
+			return adj[urn]
+		},
+	), nil
 }
 
 func (s *Service) GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error) {
@@ -323,6 +433,56 @@ func (m *memoryRepo) GetNeighbors(_ context.Context, ws contracts.WorkspaceID, r
 	return domain.ComputeKHopNeighborsIndexed(
 		rootURN,
 		hops,
+		func(urn string) (domain.TopologyNode, bool) {
+			n, found := g.nodeByURN[urn]
+			return n, found
+		},
+		func(urn string) []domain.TopologyEdge {
+			out := g.outEdges[urn]
+			in := g.inEdges[urn]
+			if len(in) == 0 {
+				return out
+			}
+			if len(out) == 0 {
+				return in
+			}
+			combined := make([]domain.TopologyEdge, 0, len(out)+len(in))
+			combined = append(combined, out...)
+			combined = append(combined, in...)
+			return combined
+		},
+	), nil
+}
+
+func (m *memoryRepo) ListClusters(_ context.Context, ws contracts.WorkspaceID) ([]domain.FederatedClusterSummary, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.graphs[ws]
+	if !ok {
+		return []domain.FederatedClusterSummary{}, nil
+	}
+	nodes := make([]domain.TopologyNode, 0, len(g.nodeByURN))
+	for _, n := range g.nodeByURN {
+		nodes = append(nodes, n)
+	}
+	return domain.SummarizeClusters(nodes), nil
+}
+
+func (m *memoryRepo) GetFederatedBlastRadius(_ context.Context, ws contracts.WorkspaceID, seedURN string, maxHops int) (domain.FederatedBlastRadius, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	g, ok := m.graphs[ws]
+	if !ok {
+		return domain.FederatedBlastRadius{
+			SeedURN:          seedURN,
+			AffectedClusters: []string{},
+			CrossClusterHops: []domain.CrossClusterHop{},
+			ImpactedEntities: []domain.TopologyNode{},
+		}, nil
+	}
+	return domain.ComputeFederatedBlastRadius(
+		seedURN,
+		maxHops,
 		func(urn string) (domain.TopologyNode, bool) {
 			n, found := g.nodeByURN[urn]
 			return n, found

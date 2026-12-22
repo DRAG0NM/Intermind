@@ -188,7 +188,7 @@ async def test_runtime_instrumentation_increments_monty_memtx_tnr_and_llm_tokens
 def test_blind_cases_contain_zero_ground_truth_keys() -> None:
     case_files = sorted(DEFAULT_CASES_DIR.glob("*.json"))
     gt_files = sorted(DEFAULT_GROUND_TRUTH_DIR.glob("*.json"))
-    assert len(case_files) == 3
+    assert len(case_files) == 5
     assert [p.name for p in case_files] == [p.name for p in gt_files]
 
     for case_path in case_files:
@@ -211,7 +211,7 @@ async def test_blind_case_runner_works_without_ground_truth_directory(tmp_path: 
         llm_provider=BlindOfflineObservationPlanner(),
     )
     artifacts = await runner.run_all()
-    assert len(artifacts) == 3
+    assert len(artifacts) == 5
     for art in artifacts:
         assert art.outcome.causal_chain
         assert art.outcome.citation_verification is not None
@@ -223,9 +223,10 @@ async def test_blind_eval_offline_and_live_llm_token_recording() -> None:
     secret = "test-blind-eval-signing-secret"
     offline_report = await run_blind_eval(mode="offline", signing_secret=secret)
     assert offline_report.mode == "offline"
-    assert len(offline_report.cases) == 3
+    assert len(offline_report.cases) == 5
     assert offline_report.harness_card.evaluation_mode == "blind_heldout_offline"
-    assert offline_report.harness_card.pave_causal_score >= 0.80
+    assert offline_report.harness_card.pave_causal_score >= 0.90
+    assert all(case.score >= 0.90 for case in offline_report.cases)
     assert offline_report.harness_card.citation_accuracy == 1.0
     assert verify_harness_card_signature(offline_report.harness_card, secret) is True
 
@@ -283,7 +284,7 @@ async def test_blind_eval_offline_and_live_llm_token_recording() -> None:
         llm_provider=mock_llm,
     )
     assert live_report.harness_card.evaluation_mode == "blind_heldout_live_llm"
-    assert live_report.prompt_tokens == 150
-    assert live_report.completion_tokens == 60
-    assert live_report.total_tokens == 210
+    assert live_report.prompt_tokens == 250
+    assert live_report.completion_tokens == 100
+    assert live_report.total_tokens == 350
     assert verify_harness_card_signature(live_report.harness_card, secret) is True

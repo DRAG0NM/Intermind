@@ -1,0 +1,18 @@
+{
+  "case_id": "heldout_multi_cluster_mesh_mtls_drift",
+  "root_cause_urn": "urn:security:prod-ap-sg:spire/ca/spiffe-intermediate-ca",
+  "root_cause_summary": "prod-ap-sg SPIFFE intermediate CA rotation drift caused cross-cluster gateway-mesh mTLS handshake rejections, surfacing as checkout-edge HTTP 502.",
+  "expected_edges": [
+    {
+      "from_urn": "urn:security:prod-ap-sg:spire/ca/spiffe-intermediate-ca",
+      "to_urn": "urn:mesh:prod-ap-sg:gateway/proxy/gateway-mesh",
+      "relation": "caused_mtls_rejection"
+    },
+    {
+      "from_urn": "urn:mesh:prod-ap-sg:gateway/proxy/gateway-mesh",
+      "to_urn": "urn:gateway:prod-global:checkout/edge/checkout-edge",
+      "relation": "propagated_http_errors"
+    }
+  ],
+  "expected_refuted_ids": ["H2"]
+}

@@ -34,6 +34,7 @@ struct GuardState {
     policy: Arc<GuardPolicy>,
     hmac_key: Arc<Vec<u8>>,
     biscuit_public_key: Option<PublicKey>,
+    allow_request_biscuit_pubkey: bool,
     allow_non_readonly_sql: bool,
 }
 
@@ -60,6 +61,59 @@ impl GuardState {
         }
         let redactor = Redactor::new(session_key, self.policy.redaction.clone());
         redactor.redact(text)
+    }
+
+    fn resolve_biscuit_pubkey(
+        &self,
+        request_pubkey_hex: Option<&str>,
+    ) -> Result<PublicKey, String> {
+        if let Some(ref pub_key) = self.biscuit_public_key {
+            return Ok(*pub_key);
+        }
+        if self.allow_request_biscuit_pubkey {
+            if let Some(raw) = request_pubkey_hex {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    let bytes = hex::decode(trimmed)
+                        .map_err(|e| format!("invalid root_public_key_hex: {e}"))?;
+                    return PublicKey::from_bytes(&bytes)
+                        .map_err(|e| format!("invalid Ed25519 root public key: {e}"));
+                }
+            }
+            return Err(
+                "INTERMIND_GUARD_BISCUIT_PUBKEY_HEX is not configured and root_public_key_hex was not provided"
+                    .to_string(),
+            );
+        }
+        Err("INTERMIND_GUARD_BISCUIT_PUBKEY_HEX is not configured".to_string())
+    }
+
+    fn verify_biscuit_request(
+        &self,
+        token_b64: &str,
+        workspace_id: &str,
+        resource_urn: &str,
+        operation: &str,
+        request_pubkey_hex: Option<&str>,
+    ) -> HttpGuardBiscuitVerifyResponse {
+        let start = std::time::Instant::now();
+        let pub_key = match self.resolve_biscuit_pubkey(request_pubkey_hex) {
+            Ok(pk) => pk,
+            Err(reason) => {
+                return HttpGuardBiscuitVerifyResponse {
+                    valid: false,
+                    reason,
+                    verify_latency_us: start.elapsed().as_micros() as u64,
+                };
+            }
+        };
+        // Always use server wall-clock for Biscuit expiration verification; never trust client clock.
+        let res = verify_biscuit_now(token_b64, &pub_key, workspace_id, resource_urn, operation);
+        HttpGuardBiscuitVerifyResponse {
+            valid: res.valid,
+            reason: res.reason,
+            verify_latency_us: start.elapsed().as_micros() as u64,
+        }
     }
 }
 
@@ -202,6 +256,23 @@ struct HttpGuardRedactRequest {
     text: String,
     #[serde(default)]
     workspace_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpGuardBiscuitVerifyRequest {
+    token_b64: String,
+    workspace_id: String,
+    resource_urn: String,
+    operation: String,
+    #[serde(default)]
+    root_public_key_hex: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct HttpGuardBiscuitVerifyResponse {
+    valid: bool,
+    reason: String,
+    verify_latency_us: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -571,10 +642,31 @@ fn dispatch_http_request(state: &GuardState, method: &str, path: &str, body: &[u
                 },
             )
         }
+        ("POST", "/v1/guard/biscuit/verify") => {
+            let req: HttpGuardBiscuitVerifyRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        format!("invalid biscuit verify JSON: {e}"),
+                    );
+                }
+            };
+            let resp = state.verify_biscuit_request(
+                &req.token_b64,
+                &req.workspace_id,
+                &req.resource_urn,
+                &req.operation,
+                req.root_public_key_hex.as_deref(),
+            );
+            HttpResponse::json(200, "OK", &resp)
+        }
         (_, "/healthz")
         | (_, "/v1/guard/shell")
         | (_, "/v1/guard/sql")
-        | (_, "/v1/guard/redact") => HttpResponse::error(
+        | (_, "/v1/guard/redact")
+        | (_, "/v1/guard/biscuit/verify") => HttpResponse::error(
             405,
             "Method Not Allowed",
             format!("method {method} not allowed for {path}"),
@@ -724,7 +816,9 @@ fn default_listen_addr() -> String {
 }
 
 fn load_biscuit_pubkey() -> Option<PublicKey> {
-    let raw = env::var("INTERMIND_GUARD_BISCUIT_PUBKEY").ok()?;
+    let raw = env::var("INTERMIND_GUARD_BISCUIT_PUBKEY_HEX")
+        .or_else(|_| env::var("INTERMIND_GUARD_BISCUIT_PUBKEY"))
+        .ok()?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
@@ -757,12 +851,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let hmac_key = Arc::new(resolve_hmac_key(env_hmac_key.as_deref(), allow_ephemeral)?);
 
     let allow_non_readonly_sql = parse_env_bool("INTERMIND_GUARD_ALLOW_NON_READONLY_SQL");
+    let allow_request_biscuit_pubkey = parse_env_bool("INTERMIND_DEV_ALLOW_REQUEST_PUBKEY");
     let biscuit_public_key = load_biscuit_pubkey();
 
     let state = GuardState {
         policy,
         hmac_key,
         biscuit_public_key,
+        allow_request_biscuit_pubkey,
         allow_non_readonly_sql,
     };
 
@@ -881,7 +977,7 @@ async fn shutdown_signal() {
 mod tests {
     use super::*;
     use chrono::{Duration as ChronoDuration, Utc};
-    use intermind_guard::biscuit::{generate_keypair, mint_root_token};
+    use intermind_guard::biscuit::{attenuate_token, generate_keypair, mint_root_token};
     use tokio::net::TcpStream;
 
     fn test_state() -> GuardState {
@@ -889,6 +985,7 @@ mod tests {
             policy: Arc::new(GuardPolicy::default()),
             hmac_key: Arc::new(vec![1u8; 32]),
             biscuit_public_key: None,
+            allow_request_biscuit_pubkey: false,
             allow_non_readonly_sql: false,
         }
     }
@@ -1138,10 +1235,173 @@ mod tests {
         assert_eq!(status, 404);
         let (status, _) = send_http_request(addr, "GET", "/v1/guard/shell", None).await;
         assert_eq!(status, 405);
+        let (status, _) = send_http_request(addr, "GET", "/v1/guard/biscuit/verify", None).await;
+        assert_eq!(status, 405);
         let (status, _) = send_http_request(addr, "POST", "/v1/guard/shell", Some("{bad")).await;
+        assert_eq!(status, 400);
+        let (status, _) =
+            send_http_request(addr, "POST", "/v1/guard/biscuit/verify", Some("{bad")).await;
         assert_eq!(status, 400);
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn http_biscuit_verify_enforces_attenuation_workspace_and_server_clock() {
+        let kp = generate_keypair();
+        let pub_hex = hex::encode(kp.public().to_bytes());
+        let now = Utc::now();
+        let root_exp = now + ChronoDuration::hours(1);
+        let att_exp = now + ChronoDuration::minutes(15);
+
+        let root_tok = mint_root_token(
+            &kp,
+            "ws_prod_01",
+            &["urn:k8s:prod:checkout/"],
+            &["read", "write"],
+            root_exp,
+        )
+        .expect("mint root biscuit");
+
+        let read_only_tok = attenuate_token(
+            &root_tok,
+            Some("ws_prod_01"),
+            Some("urn:k8s:prod:checkout/pod/"),
+            Some(&["read"]),
+            Some(att_exp),
+        )
+        .expect("attenuate read-only biscuit");
+
+        let expired_tok = mint_root_token(
+            &kp,
+            "ws_prod_01",
+            &["urn:k8s:prod:checkout/"],
+            &["read"],
+            now - ChronoDuration::minutes(5),
+        )
+        .expect("mint expired biscuit");
+
+        let mut state = test_state();
+        state.biscuit_public_key = Some(kp.public());
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP port");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http_tcp(listener, state, shutdown_rx));
+
+        // 1. Valid attenuated read-only token succeeds.
+        let ok_req = serde_json::json!({
+            "token_b64": read_only_tok,
+            "workspace_id": "ws_prod_01",
+            "resource_urn": "urn:k8s:prod:checkout/pod/api-0",
+            "operation": "read"
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/biscuit/verify", Some(&ok_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("ok json");
+        assert_eq!(v["valid"], true, "unexpected deny: {v}");
+        assert!(v["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(v["verify_latency_us"].as_u64().is_some());
+
+        // 2. Privilege escalation (`write` on read-only token) is denied.
+        let esc_req = serde_json::json!({
+            "token_b64": read_only_tok,
+            "workspace_id": "ws_prod_01",
+            "resource_urn": "urn:k8s:prod:checkout/pod/api-0",
+            "operation": "write"
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/biscuit/verify", Some(&esc_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("esc json");
+        assert_eq!(v["valid"], false);
+        assert!(v["verify_latency_us"].as_u64().is_some());
+
+        // 3. Cross-workspace access is denied.
+        let xws_req = serde_json::json!({
+            "token_b64": read_only_tok,
+            "workspace_id": "ws_staging_02",
+            "resource_urn": "urn:k8s:prod:checkout/pod/api-0",
+            "operation": "read"
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/biscuit/verify", Some(&xws_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("xws json");
+        assert_eq!(v["valid"], false);
+
+        // 4. Expired token is rejected even if client supplies a past timestamp.
+        let exp_req = serde_json::json!({
+            "token_b64": expired_tok,
+            "workspace_id": "ws_prod_01",
+            "resource_urn": "urn:k8s:prod:checkout/pod/api-0",
+            "operation": "read",
+            "current_time_rfc3339": (now - ChronoDuration::hours(2)).to_rfc3339()
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/biscuit/verify", Some(&exp_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("exp json");
+        assert_eq!(v["valid"], false);
+
+        // 5. Server-configured pubkey cannot be overridden by a request-supplied pubkey.
+        let attacker_kp = generate_keypair();
+        let attacker_tok = mint_root_token(
+            &attacker_kp,
+            "ws_prod_01",
+            &["urn:k8s:prod:checkout/"],
+            &["read"],
+            root_exp,
+        )
+        .expect("mint attacker biscuit");
+        let attacker_pub_hex = hex::encode(attacker_kp.public().to_bytes());
+        let spoof_req = serde_json::json!({
+            "token_b64": attacker_tok,
+            "workspace_id": "ws_prod_01",
+            "resource_urn": "urn:k8s:prod:checkout/pod/api-0",
+            "operation": "read",
+            "root_public_key_hex": attacker_pub_hex
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/biscuit/verify", Some(&spoof_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("spoof json");
+        assert_eq!(v["valid"], false);
+
+        // Suppress unused warning on pub_hex by checking dev-flag mode separately below.
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+
+        // 6. Without server key configured, request pubkey is rejected unless dev flag is true.
+        let mut dev_state = test_state();
+        dev_state.allow_request_biscuit_pubkey = false;
+        let denied = dev_state.verify_biscuit_request(
+            &read_only_tok,
+            "ws_prod_01",
+            "urn:k8s:prod:checkout/pod/api-0",
+            "read",
+            Some(&pub_hex),
+        );
+        assert!(!denied.valid);
+        assert!(denied.reason.contains("not configured"));
+
+        dev_state.allow_request_biscuit_pubkey = true;
+        let allowed = dev_state.verify_biscuit_request(
+            &read_only_tok,
+            "ws_prod_01",
+            "urn:k8s:prod:checkout/pod/api-0",
+            "read",
+            Some(&pub_hex),
+        );
+        assert!(allowed.valid, "expected dev pubkey allow: {}", allowed.reason);
     }
 }

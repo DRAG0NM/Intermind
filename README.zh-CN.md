@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.2.0" src="https://img.shields.io/badge/release-v1.2.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.3.0" src="https://img.shields.io/badge/release-v1.3.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-199%20unit%20%2F%2023%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-215%20tests%20%2F%2026%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -195,7 +195,7 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 | **Rust** (`crates/`) | `intermind-guard` · `intermind-agent` · `intermind-plugin-host` | 安全与边缘关键路径要求低延迟和内存安全。`intermind-guard` 编出 **PyO3**、**gRPC（UDS/TCP）** 与 **WASM**；`intermind-plugin-host` 基于纯 Rust `wasmi` 运行零文件/零网络 L1 微插件；`intermind-agent` 负责 QUIC / TCP-Yamux 双向 mTLS、64 KB `zstd` 字典压缩、分段 WAL 与零侵入连接拓扑发现。 |
 | **Go** (`services/control-plane`) | `iam` · `pki` · `asset` · `gateway` · `topology` · `telemetry` · `compliance` · `kubernetes` · `database` · `nginx` · `console` · `plugin` | 云原生网络与基础设施生态成熟（`quic-go`、`yamux`、`nats.go`、`pgx/v5`）。统一签名 Token 中间件、编译器 `internal/` + `go-arch-lint`、邻接表拓扑索引、后台 Outbox Relay 与实时 QUIC/Yamux mTLS 网关。 |
 | **Python** (`services/harness`) | `incident` · `investigation` · `memory` · `knowledge` · `chatops` · `evals` | 智能体编排、`Pydantic Monty` 沙箱、OpenAI 兼容多模型接入、`HippoRAG`/`A-MEM` 检索与评测生态完整。跨模块导入经 `tach` 约束只走 `public.py`。 |
-| **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA 控制台 | 路由级懒加载（入口 `213 kB`）、`@xyflow/react` + Web Worker 拓扑布局、`@tanstack/react-virtual` 虚拟表格、实时 AG-UI SSE 流式消费、防原型污染 JSON Patch，原生内置 6 语种。 |
+| **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA 控制台 | 路由级懒加载（入口 `224 kB`）、`@xyflow/react` + Web Worker 拓扑布局、`@tanstack/react-virtual` 虚拟表格、实时 AG-UI SSE 流式消费、多集群联邦纳管视图、防原型污染 JSON Patch，原生内置 6 语种。 |
 
 ### 零信任执行与事务无回退闭环
 
@@ -224,31 +224,32 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 
 以下数据均在 Docker Linux/amd64 环境下实测，并由 `.github/workflows/ci.yml` 持续校验：
 
-| 指标 | `v1.2.0` 实测 | 门禁 / 目标 | 验证入口 |
+| 指标 | `v1.3.0` 实测 | 门禁 / 目标 | 验证入口 |
 | :--- | :---: | :---: | :--- |
-| **`wasmi` L1 Wasm 冷启动与 JSON ABI** | **`70.6 µs`** 中位（`p95 185 µs`） | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
+| **`wasmi` L1 Wasm 冷启动与 3-op WIT ABI** | **`70.6 µs`** 中位（`p95 185 µs`） | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
 | **`AsyncMonty` 预热沙箱池** | **`1.43 ms`** 中位 | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
-| **`Biscuit` 衰减令牌验签** | **`~145 µs`** 中位（`p95 225 µs`） | 离线 Ed25519 | `cargo test -p intermind-guard --release` |
+| **`Biscuit` 衰减令牌验签与 HTTP 桥接** | **`~145 µs`** 中位（`p95 225 µs`） | 离线 Ed25519 | `cargo test -p intermind-guard --release` |
 | **边缘 `zstd` 64 KB 字典压缩** | **`4.98×`**（压缩 `2.73 µs`） | `≥ 2.0×` | `cargo test -p intermind-agent` |
 | **分段 WAL（3k × 300 B / 256 KiB）** | **`6.28 ms`** Release | O(1) 淘汰 | `cargo test -p intermind-agent --release` |
 | **缓存 `/api/v1/evals/harness-card`** | **`2.42 ms`** 中位 | `< 100 ms`（`ETag`） | `pytest tests/test_v11_audit_hardening.py` |
 | **`AMem` / `HippoRAG`（N=800 事实）** | **`96 ms`** / **`6.0 ms`** | 索引加速召回 | `pytest tests/test_v11_audit_hardening.py` |
-| **Go 拓扑 1 跳查询（10k 节点）** | **`< 10 ms`** | `< 50 ms` | `go test -race ./modules/topology/...` |
-| **前端入口包体积** | **`220 kB`**（gzip `61.1 kB`） | `< 500 kB` | `cd apps/web && pnpm build` |
-| **OpenRCA (`PAVE`)、盲测与红队** | **`15 / 15`**（`1.00` PAVE，盲测 `3/3`，红队 `3/3`） | `≥ 0.80` / `3/3` | `uv run python -m evals.run_suite && uv run python -m evals.blind_runner` |
+| **Go 联邦拓扑 1 跳查询（10k 节点）** | **`< 10 ms`** | `< 50 ms` | `go test -race ./modules/topology/...` |
+| **前端入口包体积** | **`224 kB`**（gzip `62.1 kB`） | `< 500 kB` | `cd apps/web && pnpm build` |
+| **OpenRCA (`PAVE`)、盲测与红队** | **`17 / 17`**（`1.00` PAVE，盲测 `5/5`，红队 `3/3`） | `≥ 0.80` / `3/3` | `uv run python -m evals.run_suite && uv run python -m evals.blind_runner` |
+| **全栈 Docker Compose 实机冒烟** | **`7 / 7` 全部通过** | 非 root 容器 | `python3 scripts/e2e_smoke.py` |
 
 <details>
 <summary>查看 7 项自动化 CI 校验（定义于 <code>.github/workflows/ci.yml</code>）</summary>
 
-| 校验项 | 工具 | `v1.2.0` 结果 |
+| 校验项 | 工具 | `v1.3.0` 结果 |
 | :--- | :--- | :--- |
-| **1. 命名与契约** | `scripts/check_naming.py` + `buf lint` | 扫描全仓 385 个文件，0 违规；Protobuf 契约通过 |
-| **2. Rust 工作区** | `cargo test --workspace`（Rust 1.85） | **60 通过**（`guard` 30 含 HTTP 桥接、`plugin-host` 11、`agent` 19） |
-| **3. Go 控制面** | `go test -race ./...` + `go-arch-lint` | **23 个测试包通过**（`-race`，含 K8s/Nginx/PG 驱动与 PG Outbox）；`OK` |
-| **4. Python 研判与真机 PG17** | `tach` + `pytest` + `evals` + 真机 PG 17 | 全模块通过；**78 通过**（含 5 项真机 PG 17 测试）；`/metrics` + 盲测 |
+| **1. 命名与契约** | `scripts/check_naming.py` + `buf lint` | 扫描全仓 401 个文件，0 违规；Protobuf 契约通过 |
+| **2. Rust 工作区** | `cargo test --workspace`（Rust 1.85） | **69 通过**（`guard` 31 含 Biscuit HTTP 桥接、`plugin-host` 15 含 3-op WIT、`agent` 23 含 `aya` eBPF 探测） |
+| **3. Go 控制面** | `go test -race ./...` + `go-arch-lint` | **26 个测试包通过**（`-race`，含多集群联邦与 PGX 持久化仓储）；`OK` |
+| **4. Python 研判、真机 PG17 与 Rust Guard** | `tach` + `pytest` + `evals` + 真机联动 | 全模块通过；**83 通过**（含 5 项真机 PG 17 + 实时 Rust Guard 桥接）；盲测 `5/5` |
 | **5. 混沌靶场** | `pytest deploy/chaos-lab` | **19 通过**（5 场景恢复 + 恶化自动回滚双路径） |
-| **6. 前端与 6 语种** | `typecheck` + `vitest` + `depcruise` + `build` | **42 通过**；88 模块 0 违规；入口 `220 kB` |
-| **7. Compose 与 PG 17 RLS** | `docker compose config` + 真机 PG 17 实测 | `demo`/`dev` 通过；5 Go + 2 Alembic 迁移与 `FORCE RLS` 实测生效 |
+| **6. 前端与 6 语种** | `typecheck` + `vitest` + `depcruise` + `build` | **44 通过**；88 模块 0 违规；入口 `224 kB` |
+| **7. Compose、PG 17 RLS 与全栈 E2E** | `docker compose` + PG 17 + `scripts/e2e_smoke.py` | `7/7` 非 root 容器实机冒烟通过；6 Go + 2 Alembic 迁移与 `FORCE RLS` 实测生效 |
 
 </details>
 
@@ -272,7 +273,7 @@ intermind/
 │   └── harness/                # Python（PG harness.*）：CaMeL、预热 Monty 池、OpenAI 兼容 LLM、双时态记忆、TNR
 ├── plugins/
 │   └── l2-finops-billing-mcp/  # 外部 L2 MCP 插件参考实现（云账单连接器）
-├── apps/web/                   # React 19 + PWA + 6 语种 + 实时 AG-UI SSE + 路由拆包控制台（入口 213 kB）
+├── apps/web/                   # React 19 + PWA + 6 语种 + 实时 AG-UI SSE + 多集群联邦控制台（入口 224 kB）
 ├── deploy/
 │   ├── compose/                # 多阶段非 root Dockerfiles、127.0.0.1 Compose（demo 与 dev 分离）、Nginx
 │   └── chaos-lab/              # 5 场景确定性故障靶场 + TNR 双路径验证器 + 离线 VCR 导出器
@@ -286,8 +287,9 @@ intermind/
 
 - **`v1.0.0`：** 完成 Rust、Go、Python 与 React 基础架构、双时态记忆、TNR 契约与零 Key 演示。
 - **`v1.1.0`：** 扩展 Go 基础设施模块（`kubernetes`、`database`、`nginx`、`console`、`plugin`）、纯 Rust `wasmi` L1 插件宿主、L2 FinOps 参考插件、可插拔 `HippoRAG` / `A-MEM` 检索器、`SleepConsolidationWorker`、OpenAI 兼容多模型与实时 AG-UI SSE 链路、7 任务 GitHub Actions CI，以及全仓安全与性能加固。
-- **`v1.2.0`（当前版本）：** 落地持久化 PostgreSQL `FOR UPDATE SKIP LOCKED` Outbox Relay（`00005`）、原生 Go 驱动（`KubeRESTClient`、实时 `LiveTLSInspector` + `nginx -t`、只读事务 `PGReadOnlyInspector`）、Rust `guard-server` HTTP/JSON 桥接、`wasmi` 线性内存 JSON ABI（`json_alert_normalizer`）、双栈 IPv4/IPv6 拓扑发现、Prometheus `/metrics`、盲测 Held-Out 评测、真机 PG 17 集成测试套件，以及前端实时双时态滑块与多域资产 API 联动。
-- **`v1.3`（下一阶段）：** 多集群联邦拓扑、`aya` 内核 eBPF 探针与完整 WASM Component Model WIT 代码生成。
+- **`v1.2.0`：** 落地持久化 PostgreSQL `FOR UPDATE SKIP LOCKED` Outbox Relay（`00005`）、原生 Go 驱动（`KubeRESTClient`、实时 `LiveTLSInspector` + `nginx -t`、只读事务 `PGReadOnlyInspector`）、Rust `guard-server` HTTP/JSON 桥接、`wasmi` 线性内存 JSON ABI（`json_alert_normalizer`）、双栈 IPv4/IPv6 拓扑发现、Prometheus `/metrics`、盲测 Held-Out 评测、真机 PG 17 集成测试套件，以及前端实时双时态滑块与多域资产 API 联动。
+- **`v1.3.0`（当前版本）：** 落地多集群联邦拓扑与跨集群爆炸半径扩散（`00006_cp_federated_clusters.sql` + 真机 PGX 持久化仓储）、Rust `guard-server` Biscuit 在线验签接口与 Python 异步 HTTP/UDS `RustGuardClient`、3 操作完整 WIT 线性内存 Wasm 插件契约（`normalize_alert` / `score_anomaly` / `redact_custom`）、Linux `aya` eBPF 内核能力探针与 32 字节 `SockConnectEvent` ABI、5 场景跨集群盲测 Held-Out 评测、前端多集群联邦纳管视图，以及 7 项全栈非 root Docker Compose 实机冒烟脚本。
+- **`v1.4`（下一阶段）：** 多活控制面跨地域容灾切换、签名 eBPF CO-RE 字节码分发与多智能体混沌基准测试。
 
 ---
 
@@ -361,10 +363,10 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 ## 引用与开源许可
 
 ```bibtex
-@software{intermind_v1_2_2026,
+@software{intermind_v1_3_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.2.0},
+  version = {1.3.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
@@ -373,4 +375,4 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 
 本仓库全部代码采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（`PolyForm-Noncommercial-1.0.0`）协议：允许个人学习、学术研究、教学及非商业用途免费使用与修改，**禁止任何形式的商业用途**；如需商业授权，请联系作者另行获取书面许可。
 
-<p align="center"><sub>Intermind · v1.2.0</sub></p>
+<p align="center"><sub>Intermind · v1.3.0</sub></p>

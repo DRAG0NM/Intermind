@@ -230,7 +230,19 @@
     "ttlValid": "有效",
     "sourceLive": "控制平面即時資料",
     "sourceDemo": "演示快照",
-    "sourceLoading": "正在同步資產…"
+    "sourceLoading": "正在同步資產…",
+    "federationTitle": "聯邦叢集",
+    "federationAllClusters": "全部叢集",
+    "federationNodes": "{{count}} 節點",
+    "federationLinks": "{{healthy}}/{{total}} 鏈路",
+    "federationSourceLive": "即時拓撲",
+    "federationSourceDemo": "離線拓撲",
+    "federationStatusHealthy": "健康",
+    "federationStatusDegraded": "降級",
+    "federationStatusOffline": "離線",
+    "federationEmpty": "叢集 {{cluster}} 暫無符合資產",
+    "federationTotalNodes": "{{nodes}} 節點 · {{clusters}} 叢集",
+    "colCluster": "叢集"
   },
   "capabilities": {
     "filterAll": "全部",

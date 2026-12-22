@@ -39,7 +39,7 @@ func (r *Repository) UpsertNodeWithOutbox(ctx context.Context, node domain.Topol
 	return withWorkspaceTx(ctx, r.db, node.WorkspaceID, func(tx *gorm.DB) error {
 		if err := tx.Clauses(clause.OnConflict{
 			Columns:   []clause.Column{{Name: "workspace_id"}, {Name: "urn"}},
-			DoUpdates: clause.AssignmentColumns([]string{"entity_kind", "name", "version", "labels", "properties", "observed_at"}),
+			DoUpdates: clause.AssignmentColumns([]string{"entity_kind", "name", "cluster_id", "region", "version", "labels", "properties", "observed_at"}),
 		}).Create(&m).Error; err != nil {
 			return err
 		}
