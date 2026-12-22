@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 410" fill="none">
+  <rect width="1280" height="410" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+  <text x="36" y="42" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="16" font-weight="700">Figure 4 · Intermind Open-Source Stack, Protocols &amp; Research Lineage</text>
+  <text x="36" y="62" fill="#64748B" font-family="Inter, sans-serif" font-size="12">Built on production-grade runtimes, open wire standards, and peer-reviewed security and root-cause analysis research.</text>
+  <line x1="36" y1="76" x2="1244" y2="76" stroke="#E2E8F0" stroke-width="1" />
+
+  <!-- Row 1: Academic Papers & Benchmarks (accented softly in blue) -->
+  <rect x="36" y="94" width="1208" height="66" rx="8" fill="#EFF6FF" stroke="#BFDBFE" stroke-width="1.2" />
+  <text x="54" y="116" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">PAPERS &amp; BENCHMARKS</text>
+  <g font-family="Inter, sans-serif" font-size="11.5" font-weight="600">
+    <rect x="54" y="126" width="182" height="24" rx="5" fill="#FFFFFF" stroke="#93C5FD" /><text x="145" y="142" text-anchor="middle" fill="#0F172A">CaMeL (DeepMind '25)</text>
+    <rect x="246" y="126" width="192" height="24" rx="5" fill="#FFFFFF" stroke="#93C5FD" /><text x="342" y="142" text-anchor="middle" fill="#0F172A">OpenRCA 2.0 / PAVE</text>
+    <rect x="448" y="126" width="184" height="24" rx="5" fill="#FFFFFF" stroke="#93C5FD" /><text x="540" y="142" text-anchor="middle" fill="#0F172A">STRATUS (NeurIPS '25)</text>
+    <rect x="642" y="126" width="160" height="24" rx="5" fill="#FFFFFF" stroke="#93C5FD" /><text x="722" y="142" text-anchor="middle" fill="#0F172A">RCAEval (WWW '25)</text>
+    <rect x="812" y="126" width="186" height="24" rx="5" fill="#FFFFFF" stroke="#93C5FD" /><text x="905" y="142" text-anchor="middle" fill="#0F172A">Zep / Graphiti Temporal</text>
+    <rect x="1008" y="126" width="218" height="24" rx="5" fill="#FFFFFF" stroke="#93C5FD" /><text x="1117" y="142" text-anchor="middle" fill="#0F172A">PASTE · OWASP ASI06 · SiteMind</text>
+  </g>
+
+  <!-- Row 2: Open Standards & Security Protocols -->
+  <rect x="36" y="172" width="1208" height="66" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="194" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">OPEN PROTOCOLS &amp; SECURITY PRIMITIVES</text>
+  <g font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" font-weight="600">
+    <rect x="54" y="204" width="150" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="129" y="220" text-anchor="middle" fill="#0F172A">Eclipse Biscuit</text>
+    <rect x="214" y="204" width="136" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="282" y="220" text-anchor="middle" fill="#0F172A">SPIFFE / SVID</text>
+    <rect x="360" y="204" width="136" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="428" y="220" text-anchor="middle" fill="#0F172A">MCP Protocol</text>
+    <rect x="506" y="204" width="144" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="578" y="220" text-anchor="middle" fill="#0F172A">AG-UI (SSE)</text>
+    <rect x="660" y="204" width="166" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="743" y="220" text-anchor="middle" fill="#0F172A">CloudEvents 1.0</text>
+    <rect x="836" y="204" width="194" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="933" y="220" text-anchor="middle" fill="#0F172A">Protobuf / Buf</text>
+    <rect x="1040" y="204" width="186" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="1133" y="220" text-anchor="middle" fill="#0F172A">OTel GenAI SemConv</text>
+  </g>
+
+  <!-- Row 3: Rust & Go Systems Core -->
+  <rect x="36" y="250" width="1208" height="66" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="272" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">SYSTEMS CORE &amp; DATA BACKBONE (RUST · GO · INFRA)</text>
+  <g font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" font-weight="600">
+    <rect x="54" y="282" width="132" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="120" y="298" text-anchor="middle" fill="#0F172A">brush-parser</text>
+    <rect x="196" y="282" width="118" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="255" y="298" text-anchor="middle" fill="#0F172A">sqlparser</text>
+    <rect x="324" y="282" width="142" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="395" y="298" text-anchor="middle" fill="#0F172A">quinn / quic-go</text>
+    <rect x="476" y="282" width="126" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="539" y="298" text-anchor="middle" fill="#0F172A">PyO3 / zstd</text>
+    <rect x="612" y="282" width="150" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="687" y="298" text-anchor="middle" fill="#0F172A">PostgreSQL 17</text>
+    <rect x="772" y="282" width="146" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="845" y="298" text-anchor="middle" fill="#0F172A">pgvector 1.0</text>
+    <rect x="928" y="282" width="126" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="991" y="298" text-anchor="middle" fill="#0F172A">PgBouncer</text>
+    <rect x="1064" y="282" width="162" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="1145" y="298" text-anchor="middle" fill="#0F172A">NATS JetStream</text>
+  </g>
+
+  <!-- Row 4: Cognitive Runtime, Web Console & Quality Tooling -->
+  <rect x="36" y="328" width="1208" height="66" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="350" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">COGNITIVE RUNTIME, CONSOLE &amp; VERIFICATION TOOLING</text>
+  <g font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" font-weight="600">
+    <rect x="54" y="360" width="150" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="129" y="376" text-anchor="middle" fill="#0F172A">Pydantic Monty</text>
+    <rect x="214" y="360" width="146" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="287" y="376" text-anchor="middle" fill="#0F172A">FastAPI / uv</text>
+    <rect x="370" y="360" width="164" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="452" y="376" text-anchor="middle" fill="#0F172A">React 19 / Vite</text>
+    <rect x="544" y="360" width="136" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="612" y="376" text-anchor="middle" fill="#0F172A">React Flow</text>
+    <rect x="690" y="360" width="164" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="772" y="376" text-anchor="middle" fill="#0F172A">TanStack Virtual</text>
+    <rect x="864" y="360" width="136" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="932" y="376" text-anchor="middle" fill="#0F172A">go-arch-lint</text>
+    <rect x="1010" y="360" width="216" height="24" rx="5" fill="#FFFFFF" stroke="#CBD5E1" /><text x="1118" y="376" text-anchor="middle" fill="#0F172A">tach · depcruise · Vitest</text>
+  </g>
+</svg>

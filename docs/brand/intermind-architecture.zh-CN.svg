@@ -1,0 +1,145 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 680" fill="none">
+  <defs>
+    <marker id="p-arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#475569" />
+    </marker>
+    <marker id="p-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#2563EB" />
+    </marker>
+  </defs>
+
+  <!-- Crisp Academic Paper Canvas -->
+  <rect width="1280" height="680" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+
+  <!-- Figure Header with Official Guarded Topology Mark -->
+  <g transform="translate(36, 24)">
+    <g transform="scale(0.54)">
+      <path d="M22 7H42L57 22V42L42 57H22L7 42V22L22 7Z" stroke="#0F172A" stroke-width="4.5" stroke-linejoin="round" />
+      <path d="M22 39L32 23L43 37" stroke="#0F172A" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M22 39H43" stroke="#94A3B8" stroke-width="2.4" stroke-dasharray="3 3" />
+      <circle cx="22" cy="39" r="4.6" fill="#0F172A" />
+      <circle cx="43" cy="37" r="4.6" fill="#0F172A" />
+      <circle cx="32" cy="22" r="5.8" fill="#2563EB" />
+    </g>
+    <text x="48" y="15" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="16" font-weight="700">图 1 · Intermind 系统架构与隔离边界</text>
+    <text x="48" y="34" fill="#64748B" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="12">基础设施执行控制面（cp.*）与认知研判记忆面（harness.*）在进程、协议与数据库角色三层物理隔离</text>
+  </g>
+  <line x1="36" y1="72" x2="1244" y2="72" stroke="#E2E8F0" stroke-width="1" />
+
+  <!-- TIER 1: Operator & External Touchpoints -->
+  <rect x="36" y="88" width="1208" height="84" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="110" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600">交互与运维触点</text>
+  <rect x="54" y="122" width="764" height="36" rx="6" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="70" y="144" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500">Web 研判控制台与 PWA（React / TypeScript）· 因果拓扑 · 双时态时间轴 · 6 语种 · AG-UI 流式推送</text>
+  <rect x="834" y="122" width="392" height="36" rx="6" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="850" y="144" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="500">双向 ChatOps 审批卡片（飞书 · 企微 · 钉钉 · Slack）</text>
+
+  <!-- Vertical Connectors Tier 1 -> Tier 2 -->
+  <line x1="330" y1="172" x2="330" y2="210" stroke="#2563EB" stroke-width="1.6" marker-end="url(#p-arr-blue)" />
+  <text x="342" y="196" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">AG-UI over SSE (Last-Event-ID · rAF 16ms)</text>
+  <line x1="940" y1="172" x2="940" y2="210" stroke="#475569" stroke-width="1.4" marker-end="url(#p-arr-dark)" />
+  <text x="952" y="196" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11">REST / WebSocket（资产控制与审计）</text>
+
+  <!-- TIER 2 LEFT: Cognitive Investigation Runtime (Python) -->
+  <rect x="36" y="214" width="584" height="238" rx="10" fill="#F8FAFC" stroke="#2563EB" stroke-opacity="0.55" stroke-width="1.4" />
+  <text x="54" y="238" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">认知研判与记忆引擎</text>
+  <text x="192" y="238" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">(Python · services/harness)</text>
+  <rect x="474" y="222" width="130" height="22" rx="4" fill="#EFF6FF" stroke="#BFDBFE" />
+  <text x="539" y="237" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">Schema: harness.*</text>
+
+  <rect x="54" y="256" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="68" y="277" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">告警归并与推测预取</text>
+  <text x="68" y="296" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">三层指纹去重 · Singleflight 并发合并</text>
+  <text x="68" y="314" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">T=0ms PASTE 预取 · 零模型降级</text>
+  <text x="68" y="331" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/incident</text>
+
+  <rect x="336" y="256" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" />
+  <text x="350" y="277" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">CaMeL + Monty 沙箱编排</text>
+  <text x="350" y="296" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">P-LLM / Q-LLM 污点隔离 · &lt;2ms 沙箱</text>
+  <text x="350" y="314" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">Top-3 假设证伪 · STRATUS TNR 事务</text>
+  <text x="350" y="331" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/investigation</text>
+
+  <rect x="54" y="352" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="68" y="373" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">4+1 双时态记忆</text>
+  <text x="68" y="392" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">业务生效窗 × 系统认知窗（L3 图谱）</text>
+  <text x="68" y="410" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">MemTX 四态门禁 · ASI06 时光清毒</text>
+  <text x="68" y="427" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/memory</text>
+
+  <rect x="336" y="352" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="350" y="373" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">版本化知识与回归评测</text>
+  <text x="350" y="392" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">SiteMind 规程锚点与 Monty 代码技能</text>
+  <text x="350" y="410" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">VCR 回放 · OpenRCA PAVE · 指纹卡</text>
+  <text x="350" y="427" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/knowledge · evals/</text>
+
+  <!-- Cross-boundary MCP arrow -->
+  <line x1="620" y1="298" x2="656" y2="298" stroke="#2563EB" stroke-width="1.8" marker-end="url(#p-arr-blue)" />
+  <text x="638" y="286" text-anchor="middle" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">MCP</text>
+  <text x="638" y="314" text-anchor="middle" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">Biscuit</text>
+
+  <!-- TIER 2 RIGHT: Infrastructure Control Plane (Go) -->
+  <rect x="660" y="214" width="584" height="238" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.4" />
+  <text x="678" y="238" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">基础设施控制面</text>
+  <text x="786" y="238" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">(Go · services/control-plane)</text>
+  <rect x="1124" y="222" width="102" height="22" rx="4" fill="#F1F5F9" stroke="#CBD5E1" />
+  <text x="1175" y="237" text-anchor="middle" fill="#334155" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">Schema: cp.*</text>
+
+  <rect x="678" y="256" width="548" height="44" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="694" y="282" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600">微内核总线：显式装配根 · 事件总线 · 分区 Outbox · MCP 能力注册中心</text>
+
+  <rect x="678" y="312" width="548" height="124" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="694" y="334" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="600">隔离控制面模块（编译器 internal/ 隔离 · 核心域零 ORM / HTTP 依赖）</text>
+  <g font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11" font-weight="600">
+    <rect x="694" y="348" width="84" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="736" y="368" text-anchor="middle" fill="#0F172A">iam</text>
+    <rect x="788" y="348" width="128" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="852" y="368" text-anchor="middle" fill="#0F172A">pki (SPIFFE)</text>
+    <rect x="926" y="348" width="86" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="969" y="368" text-anchor="middle" fill="#0F172A">asset</text>
+    <rect x="1022" y="348" width="188" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="1116" y="368" text-anchor="middle" fill="#0F172A">gateway (QUIC/Yamux)</text>
+
+    <rect x="694" y="390" width="154" height="32" rx="5" fill="#EFF6FF" stroke="#BFDBFE" /><text x="771" y="410" text-anchor="middle" fill="#1D4ED8">topology (SoT)</text>
+    <rect x="858" y="390" width="136" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="926" y="410" text-anchor="middle" fill="#0F172A">telemetry</text>
+    <rect x="1004" y="390" width="206" height="32" rx="5" fill="#F8FAFC" stroke="#CBD5E1" /><text x="1107" y="410" text-anchor="middle" fill="#0F172A">compliance (LegalHold)</text>
+  </g>
+
+  <!-- TIER 3 LEFT: Rust Critical Path -->
+  <rect x="36" y="492" width="584" height="154" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="516" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">安全与边缘关键路径</text>
+  <text x="192" y="516" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">(Rust · crates/)</text>
+
+  <rect x="54" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="68" y="553" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5" font-weight="600">intermind-guard</text>
+  <text x="68" y="572" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">Shell + SQL 双 AST 校验（brush / sqlparser）</text>
+  <text x="68" y="590" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">HMAC 脱敏 · Biscuit 离线验签（&lt;0.05ms）</text>
+  <text x="68" y="614" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">PyO3 · gRPC (UDS/TCP) · WASM</text>
+
+  <rect x="336" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="350" y="553" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5" font-weight="600">intermind-agent</text>
+  <text x="350" y="572" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">QUIC (quinn) / TCP-Yamux 双向 mTLS</text>
+  <text x="350" y="590" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">64KB zstd 字典压缩（≥2×）· CRC32 WAL</text>
+  <text x="350" y="614" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5">常态 15s 采样 → 异常 1–2s 自适应升频</text>
+
+  <!-- TIER 3 RIGHT: Storage & Event Backbone -->
+  <rect x="660" y="492" width="584" height="154" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="678" y="516" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="13.5" font-weight="700">存储与事件底座</text>
+  <text x="786" y="516" fill="#64748B" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11">（数据库物理角色隔离）</text>
+
+  <rect x="678" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="692" y="553" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5" font-weight="600">PostgreSQL 17 + PgBouncer</text>
+  <text x="692" y="572" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">pgvector 1.0（hnsw.iterative_scan）</text>
+  <text x="692" y="590" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">FORCE RLS 行级隔离 · 事务级连接池</text>
+  <text x="692" y="614" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">cp_role ⊥ harness_role</text>
+
+  <rect x="958" y="532" width="268" height="98" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="972" y="553" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12.5" font-weight="600">NATS JetStream + Chaos Lab</text>
+  <text x="972" y="572" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">CloudEvents 1.0（intermind.v1.*）</text>
+  <text x="972" y="590" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">单向 CQRS 投影写入 L3 双时态图谱</text>
+  <text x="972" y="614" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5">5 场景混沌靶场 · 离线 VCR 录制</text>
+
+  <!-- Vertical Connectors Tier 2 <-> Tier 3 -->
+  <line x1="188" y1="452" x2="188" y2="488" stroke="#475569" stroke-width="1.5" marker-end="url(#p-arr-dark)" />
+  <text x="200" y="475" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5">PyO3 进程内直调</text>
+
+  <line x1="812" y1="452" x2="812" y2="488" stroke="#2563EB" stroke-width="1.5" marker-end="url(#p-arr-blue)" />
+  <text x="824" y="475" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">SET LOCAL RLS</text>
+
+  <line x1="1092" y1="452" x2="1092" y2="488" stroke="#475569" stroke-width="1.5" marker-end="url(#p-arr-dark)" />
+  <text x="1104" y="475" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5">CloudEvents</text>
+</svg>

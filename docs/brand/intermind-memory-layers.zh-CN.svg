@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 380" fill="none">
+  <defs>
+    <marker id="m-arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#475569" />
+    </marker>
+    <marker id="m-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#2563EB" />
+    </marker>
+  </defs>
+
+  <rect width="1280" height="380" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+  <text x="36" y="42" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="16" font-weight="700">图 3 · 4+1 双时态认知记忆与 OWASP ASI06 写入防投毒治理</text>
+  <text x="36" y="62" fill="#64748B" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="12">只追加记录业务生效时间 × 系统认知时间，发版后不覆盖旧事实，并支持按血缘一键时光回滚清毒。</text>
+  <line x1="36" y1="76" x2="1244" y2="76" stroke="#E2E8F0" stroke-width="1" />
+
+  <!-- L0 -> L4 Layers -->
+  <g font-family="'PingFang SC', 'Microsoft YaHei', sans-serif">
+    <rect x="36" y="96" width="212" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="52" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L0 · 感知过滤</text>
+    <text x="52" y="144" fill="#0F172A" font-size="13.5" font-weight="700">零模型预处理</text>
+    <text x="52" y="168" fill="#475569" font-size="11.5">Drain3 日志模板聚合</text>
+    <text x="52" y="186" fill="#475569" font-size="11.5">突发毛刺与告警折叠</text>
+    <text x="52" y="204" fill="#475569" font-size="11.5">PyO3 HMAC 凭据脱敏</text>
+    <text x="52" y="230" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Ring Buffer / NATS</text>
+
+    <line x1="248" y1="171" x2="278" y2="171" stroke="#475569" stroke-width="1.5" marker-end="url(#m-arr-dark)" />
+
+    <rect x="282" y="96" width="212" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="298" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L1 · 工作记忆</text>
+    <text x="298" y="144" fill="#0F172A" font-size="13.5" font-weight="700">沙箱聚合与分页</text>
+    <text x="298" y="168" fill="#475569" font-size="11.5">Monty 沙箱内本地过滤</text>
+    <text x="298" y="186" fill="#475569" font-size="11.5">artifact:// 虚拟分页句柄</text>
+    <text x="298" y="204" fill="#475569" font-size="11.5">假设-证据对账台账</text>
+    <text x="298" y="230" fill="#64748B" font-size="10">临时会话区（阅后即焚）</text>
+
+    <line x1="494" y1="171" x2="524" y2="171" stroke="#475569" stroke-width="1.5" marker-end="url(#m-arr-dark)" />
+
+    <rect x="528" y="96" width="212" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="544" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L2 · 情景归档</text>
+    <text x="544" y="144" fill="#0F172A" font-size="13.5" font-weight="700">事故轨迹档案</text>
+    <text x="544" y="168" fill="#475569" font-size="11.5">PostgreSQL 按月分区表</text>
+    <text x="544" y="186" fill="#475569" font-size="11.5">因果链与 VCR 完整录制</text>
+    <text x="544" y="204" fill="#475569" font-size="11.5">支持 LegalHold 合规冻结</text>
+    <text x="544" y="230" fill="#64748B" font-size="10">不可变历史事件流</text>
+
+    <line x1="740" y1="171" x2="770" y2="171" stroke="#2563EB" stroke-width="1.6" marker-end="url(#m-arr-blue)" />
+
+    <!-- Highlighted Core: L3 Bi-Temporal -->
+    <rect x="774" y="96" width="228" height="150" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6" />
+    <text x="790" y="120" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L3 · 双时态语义图谱</text>
+    <text x="790" y="144" fill="#0F172A" font-size="13.5" font-weight="700">双时间轴版本真相</text>
+    <text x="790" y="168" fill="#1E293B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">valid_from / valid_to</text>
+    <text x="790" y="186" fill="#1E293B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11">recorded_at / invalidated</text>
+    <text x="790" y="204" fill="#334155" font-size="11.5">pgvector 迭代扫描 + 行级隔离</text>
+    <text x="790" y="230" fill="#1D4ED8" font-size="10.5" font-weight="600">只追加 · 支持 AS-OF 历史回看</text>
+
+    <line x1="1002" y1="171" x2="1032" y2="171" stroke="#475569" stroke-width="1.5" marker-end="url(#m-arr-dark)" />
+
+    <rect x="1036" y="96" width="208" height="150" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+    <text x="1052" y="120" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">L4 · 程序性知识</text>
+    <text x="1052" y="144" fill="#0F172A" font-size="13.5" font-weight="700">SOP 与已验技能</text>
+    <text x="1052" y="168" fill="#475569" font-size="11.5">带版本号的规程原文锚点</text>
+    <text x="1052" y="186" fill="#475569" font-size="11.5">经验证的 Monty 排障脚本</text>
+    <text x="1052" y="204" fill="#475569" font-size="11.5">踩坑记录与负样本库</text>
+    <text x="1052" y="230" fill="#64748B" font-size="10">结论双溯源（证据 + 规程）</text>
+  </g>
+
+  <!-- Bottom Governance Bar: MemTX + OWASP ASI06 -->
+  <rect x="36" y="272" width="1208" height="82" rx="8" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.3" />
+  <rect x="54" y="288" width="224" height="24" rx="5" fill="#0F172A" />
+  <text x="166" y="304" text-anchor="middle" fill="#FFFFFF" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">MemTX 写门禁 · OWASP ASI06</text>
+  <text x="294" y="304" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">三区隔离（临时区 → 隔离待审区 → 已签名真相区）· 四态判定（放行 / 脱敏 / 隔离 / 阻断）</text>
+  <text x="54" y="336" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">每个持久化节点均绑定 SHA-256 来源血缘哈希与写入时间戳，发现投毒可一键按血缘精确作废，零误伤正常历史事实。</text>
+</svg>
