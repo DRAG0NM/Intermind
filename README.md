@@ -2,13 +2,13 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/brand/intermind-logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/brand/intermind-logo-light.svg" />
-    <img alt="Intermind — Zero-Trust AIOps &amp; Autonomous SRE Platform" src="./docs/brand/intermind-logo-light.svg" width="380" />
+    <img alt="Intermind — Full-Stack Zero-Trust AIOps Platform" src="./docs/brand/intermind-logo-light.svg" width="380" />
   </picture>
 </p>
 
-<h3 align="center">Zero-trust AIOps platform for automated root-cause analysis and safe remediation</h3>
+<h3 align="center">Full-stack zero-trust AIOps platform: unified multi-platform operations meets verifiable autonomous RCA</h3>
 
-<p align="center">Causal RCA &nbsp;·&nbsp; Sandboxed Diagnostics &nbsp;·&nbsp; Bi-Temporal History &nbsp;·&nbsp; Rollback-Guarded Actions</p>
+<p align="center">Hosts · Kubernetes · Databases · Nginx/TLS · Gateways · Consoles &nbsp;|&nbsp; Causal RCA · Bi-Temporal Memory · Auto-Rollback</p>
 
 <p align="center">
   <b>English</b> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a>
@@ -34,7 +34,7 @@
 
 <br />
 
-**Intermind** is a zero-trust **AIOps** and autonomous incident-response platform for production infrastructure—turning raw alerts, logs, traces, and deployment diffs into hash-verified causal root-cause graphs and rollback-guarded remediation.
+**Intermind** is a **full-stack AIOps platform** for production infrastructure—uniting edge agents, mTLS tunnels, multi-platform infrastructure operations (Hosts, Kubernetes, PostgreSQL/MySQL/Redis, Nginx/TLS, guarded diagnostic consoles, and 4-provider ChatOps) with hash-verified causal root-cause analysis and rollback-guarded remediation.
 
 When AIOps agents fail in production, the cause is rarely model intelligence—it is missing system boundaries. An indirect prompt injection hidden in a pod log can pivot straight into a write tool; an overwrite-in-place vector store erases what `db.max_pool_size` actually was at `02:00Z` once a `04:41Z` rollout lands; and a root-cause guess without checked evidence hashes or a rollback contract is not something an on-call engineer can safely approve.
 

@@ -2,13 +2,13 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/brand/intermind-logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/brand/intermind-logo-light.svg" />
-    <img alt="Intermind — 零信任 AIOps 与可验证自主运维平台" src="./docs/brand/intermind-logo-light.svg" width="380" />
+    <img alt="Intermind — 零信任全栈 AIOps 平台" src="./docs/brand/intermind-logo-light.svg" width="380" />
   </picture>
 </p>
 
-<h3 align="center">面向生产环境的零信任 AIOps 与自主排障平台</h3>
+<h3 align="center">零信任全栈 AIOps 平台：统一多平台运维底座与可验证自主排障</h3>
 
-<p align="center">因果根因定位 &nbsp;·&nbsp; 沙箱自动取证 &nbsp;·&nbsp; 历史状态回溯 &nbsp;·&nbsp; 带回滚保护的变更执行</p>
+<p align="center">主机 · K8s · 数据库 · Nginx · 网关 · 控制台 &nbsp;|&nbsp; 因果根因定位 · 双时态记忆 · 自动回滚修复</p>
 
 <p align="center">
   <a href="./README.md">English</a> &nbsp;·&nbsp; <b>简体中文</b>
@@ -34,7 +34,7 @@
 
 <br />
 
-**Intermind** 是一套面向生产环境的**零信任 AIOps（智能运维）与自主故障研判平台**——将告警风暴、日志、链路和发版记录收敛为可核验的因果根因图谱与带回滚保护的修复动作。
+**Intermind** 是一套面向生产环境的**全栈 AIOps（智能运维）平台**——从边缘探针、专网隧道、多平台基础设施纳管（主机、Kubernetes、PostgreSQL/MySQL/Redis、Nginx/TLS、Web 诊断台与 4 平台 ChatOps）到 AI 因果排障与安全自愈，在统一架构下全链路打通，并针对生产级安全、记忆漂移与变更风险做了系统层深度优化。
 
 把大模型接进 AIOps 排障，踩坑往往不是因为模型不够聪明，而是工程边界没立住。容器日志里混进一条间接提示词注入，就可能顺着工具调用改掉线上配置；凌晨 04:41Z 发版把连接池从 250 改到 100，普通向量库原地覆盖之后，白天复盘 02:00Z 的故障已经查不到当时真实的运行状态；至于只丢出一个根因服务名、既查不到证据哈希也没有回滚预案的结论，值班工程师根本不敢点执行。
 
