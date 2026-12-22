@@ -13,6 +13,7 @@ CREATE ROLE harness_role LOGIN PASSWORD 'change_me_harness';
 CREATE ROLE sleep_worker_role LOGIN PASSWORD 'change_me_sleep';
 
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
+GRANT USAGE ON SCHEMA public TO cp_role, harness_role, sleep_worker_role; -- allow reading pgvector/pgcrypto/pg_trgm extensions without CREATE
 GRANT USAGE, CREATE ON SCHEMA cp TO cp_role;
 GRANT USAGE, CREATE ON SCHEMA harness TO harness_role;
 GRANT USAGE ON SCHEMA harness TO sleep_worker_role;

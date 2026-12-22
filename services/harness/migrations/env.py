@@ -15,7 +15,7 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-env_url = os.getenv("INTERMIND_HARNESS_DATABASE_URL")
+env_url = os.getenv("INTERMIND_HARNESS_DATABASE_URL") or os.getenv("DATABASE_URL")
 if env_url:
     config.set_main_option("sqlalchemy.url", env_url)
 

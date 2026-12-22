@@ -1,0 +1,383 @@
+//! Static 64KB `zstd` dictionary compression for small telemetry frames.
+//!
+//! Small protobuf frames (~250-600 bytes) compress poorly standalone because
+//! repeated schema strings, workspace prefixes, and label keys have little room
+//! to form back-references. Sharing a pre-trained 64KB static dictionary
+//! between `intermind-agent` and the gateway boosts compression ratios 2x-4x.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use prost::Message;
+use thiserror::Error;
+use zstd::dict::{DecoderDictionary, EncoderDictionary};
+
+use crate::protocol::{BurstProcessSample, KeyValue, ProcessEntry, TelemetryDeltaFrame};
+
+/// Default static dictionary target size (64 KiB).
+pub const DEFAULT_DICT_SIZE_BYTES: usize = 64 * 1024;
+
+/// Default zstd compression level (balanced CPU vs ratio for edge nodes).
+pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
+
+#[derive(Debug, Error)]
+pub enum CompressionError {
+    #[error("zstd dictionary training failed: {0}")]
+    Train(std::io::Error),
+    #[error("zstd compress failed: {0}")]
+    Compress(std::io::Error),
+    #[error("zstd decompress failed: {0}")]
+    Decompress(std::io::Error),
+    #[error("frame requires zstd dictionary, but none was configured")]
+    MissingDictionary,
+    #[error("dictionary must not be empty")]
+    EmptyDictionary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DictStats {
+    pub frames_compressed: u64,
+    pub raw_bytes: u64,
+    pub compressed_bytes: u64,
+}
+
+impl DictStats {
+    /// Ratio of `raw_bytes / compressed_bytes`. Returns `1.0` when empty.
+    pub fn compression_ratio(&self) -> f64 {
+        if self.compressed_bytes == 0 {
+            1.0
+        } else {
+            self.raw_bytes as f64 / self.compressed_bytes as f64
+        }
+    }
+}
+
+/// Thread-safe static dictionary codec holding pre-parsed encoder/decoder dictionaries.
+#[derive(Clone)]
+pub struct DictCodec {
+    dict_bytes: Arc<Vec<u8>>,
+    dict_id: u32,
+    level: i32,
+    encoder_dict: Arc<EncoderDictionary<'static>>,
+    decoder_dict: Arc<DecoderDictionary<'static>>,
+    frames_compressed: Arc<AtomicU64>,
+    raw_bytes: Arc<AtomicU64>,
+    compressed_bytes: Arc<AtomicU64>,
+}
+
+impl DictCodec {
+    /// Deterministically train a 64KB static dictionary from representative telemetry samples.
+    pub fn train_default() -> Result<Self, CompressionError> {
+        let samples = build_default_training_corpus();
+        Self::train_from_samples(&samples, DEFAULT_DICT_SIZE_BYTES, DEFAULT_COMPRESSION_LEVEL)
+    }
+
+    /// Train a dictionary from arbitrary caller-supplied representative frames.
+    pub fn train_from_samples(
+        samples: &[Vec<u8>],
+        max_dict_size: usize,
+        level: i32,
+    ) -> Result<Self, CompressionError> {
+        let refs: Vec<&[u8]> = samples.iter().map(|s| s.as_slice()).collect();
+        let dict_bytes =
+            zstd::dict::from_samples(&refs, max_dict_size).map_err(CompressionError::Train)?;
+        Self::from_dict_bytes(dict_bytes, level)
+    }
+
+    /// Load a shared pre-trained dictionary (e.g., distributed by control-plane gateway).
+    pub fn from_dict_bytes(dict_bytes: Vec<u8>, level: i32) -> Result<Self, CompressionError> {
+        if dict_bytes.is_empty() {
+            return Err(CompressionError::EmptyDictionary);
+        }
+        let dict_id = crc32fast::hash(&dict_bytes);
+        let encoder_dict = EncoderDictionary::copy(&dict_bytes, level);
+        let decoder_dict = DecoderDictionary::copy(&dict_bytes);
+        Ok(Self {
+            dict_bytes: Arc::new(dict_bytes),
+            dict_id,
+            level,
+            encoder_dict: Arc::new(encoder_dict),
+            decoder_dict: Arc::new(decoder_dict),
+            frames_compressed: Arc::new(AtomicU64::new(0)),
+            raw_bytes: Arc::new(AtomicU64::new(0)),
+            compressed_bytes: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    pub fn dict_bytes(&self) -> &[u8] {
+        self.dict_bytes.as_slice()
+    }
+
+    pub fn dictionary_id(&self) -> u32 {
+        self.dict_id
+    }
+
+    pub fn level(&self) -> i32 {
+        self.level
+    }
+
+    /// Compress a single frame using the prepared static dictionary and record metrics.
+    pub fn compress(&self, input: &[u8]) -> Result<Vec<u8>, CompressionError> {
+        let mut compressor = zstd::bulk::Compressor::with_prepared_dictionary(&self.encoder_dict)
+            .map_err(CompressionError::Compress)?;
+        let out = compressor
+            .compress(input)
+            .map_err(CompressionError::Compress)?;
+        self.frames_compressed.fetch_add(1, Ordering::Relaxed);
+        self.raw_bytes.fetch_add(input.len() as u64, Ordering::Relaxed);
+        self.compressed_bytes
+            .fetch_add(out.len() as u64, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    /// Decompress a dictionary-compressed frame bounded by `max_output_bytes`.
+    pub fn decompress(
+        &self,
+        input: &[u8],
+        max_output_bytes: usize,
+    ) -> Result<Vec<u8>, CompressionError> {
+        let mut decompressor =
+            zstd::bulk::Decompressor::with_prepared_dictionary(&self.decoder_dict)
+                .map_err(CompressionError::Decompress)?;
+        decompressor
+            .decompress(input, max_output_bytes)
+            .map_err(CompressionError::Decompress)
+    }
+
+    pub fn stats(&self) -> DictStats {
+        DictStats {
+            frames_compressed: self.frames_compressed.load(Ordering::Relaxed),
+            raw_bytes: self.raw_bytes.load(Ordering::Relaxed),
+            compressed_bytes: self.compressed_bytes.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn compression_ratio(&self) -> f64 {
+        self.stats().compression_ratio()
+    }
+}
+
+/// Deterministic corpus of representative Intermind protobuf frames (~500KB total)
+/// so `zstd::dict::from_samples` learns high-gain schema & label patterns.
+pub fn build_default_training_corpus() -> Vec<Vec<u8>> {
+    let services = [
+        "checkout-api",
+        "payments-worker",
+        "inventory-svc",
+        "edge-gateway",
+        "identity-proxy",
+        "telemetry-ingest",
+    ];
+    let regions = ["us-east-1", "eu-central-1", "ap-southeast-1"];
+    let envs = ["production", "staging"];
+    let clusters = ["cluster-primary", "cluster-canary"];
+    let modes = ["baseline", "burst"];
+
+    let mut samples = Vec::with_capacity(1400);
+    for i in 0..1200u64 {
+        let svc = services[(i as usize) % services.len()];
+        let region = regions[(i as usize) % regions.len()];
+        let env = envs[(i as usize) % envs.len()];
+        let cluster = clusters[(i as usize) % clusters.len()];
+        let mode = modes[((i / 7) as usize) % modes.len()];
+        let host_num = (i % 64) + 1;
+
+        let frame = TelemetryDeltaFrame {
+            seq: 1000 + i,
+            agent_id: format!("agent-{svc}-{host_num:02}"),
+            workspace_id: format!("ws_{env}_{region}_01"),
+            timestamp_ms: 1_766_380_000_000 + i * 15_000,
+            sampling_mode: mode.to_string(),
+            cpu_usage_pct: 12.5 + ((i * 13) % 85) as f64,
+            memory_used_bytes: 2_147_483_648 + (i % 200) * 16_777_216,
+            memory_total_bytes: 17_179_869_184,
+            load_avg_1m: 0.45 + ((i * 7) % 60) as f64 / 10.0,
+            net_rx_bytes_delta: 40_960 + (i % 50) * 8_192,
+            net_tx_bytes_delta: 32_768 + (i % 40) * 4_096,
+            disk_read_bytes_delta: 16_384 + (i % 30) * 2_048,
+            disk_write_bytes_delta: 24_576 + (i % 25) * 4_096,
+            error_rate_pct: if i % 19 == 0 { 6.2 } else { 0.05 * ((i % 5) as f64) },
+            open_fds: 180 + ((i * 3) % 420) as u32,
+            labels: vec![
+                KeyValue {
+                    key: "service.name".to_string(),
+                    value: svc.to_string(),
+                },
+                KeyValue {
+                    key: "deployment.environment".to_string(),
+                    value: env.to_string(),
+                },
+                KeyValue {
+                    key: "cloud.region".to_string(),
+                    value: region.to_string(),
+                },
+                KeyValue {
+                    key: "k8s.cluster.name".to_string(),
+                    value: cluster.to_string(),
+                },
+                KeyValue {
+                    key: "host.urn".to_string(),
+                    value: format!("urn:host:{env}:{svc}/node-{host_num:02}"),
+                },
+                KeyValue {
+                    key: "spiffe.id".to_string(),
+                    value: format!("spiffe://intermind.local/ns/{env}/sa/agent-{svc}-{host_num:02}"),
+                },
+                KeyValue {
+                    key: "telemetry.schema".to_string(),
+                    value: "intermind.telemetry.delta.v1".to_string(),
+                },
+            ],
+        };
+        samples.push(frame.encode_to_vec());
+    }
+
+    for i in 0..200u64 {
+        let svc = services[(i as usize) % services.len()];
+        let env = envs[(i as usize) % envs.len()];
+        let burst = BurstProcessSample {
+            seq: 5000 + i,
+            agent_id: format!("agent-{svc}-{:02}", (i % 16) + 1),
+            workspace_id: format!("ws_{env}_us-east-1_01"),
+            timestamp_ms: 1_766_380_000_000 + i * 1_000,
+            trigger_reason: if i % 2 == 0 {
+                "cpu_spike_threshold_exceeded".to_string()
+            } else {
+                "error_rate_spike_threshold_exceeded".to_string()
+            },
+            top_processes: vec![
+                ProcessEntry {
+                    pid: 1000 + (i as u32 % 500),
+                    name: svc.to_string(),
+                    cpu_pct: 42.5 + (i % 40) as f64,
+                    rss_bytes: 512 * 1024 * 1024,
+                    threads: 32,
+                    state: "R".to_string(),
+                },
+                ProcessEntry {
+                    pid: 412,
+                    name: "intermind-agent".to_string(),
+                    cpu_pct: 0.8,
+                    rss_bytes: 18 * 1024 * 1024,
+                    threads: 6,
+                    state: "S".to_string(),
+                },
+                ProcessEntry {
+                    pid: 221,
+                    name: "systemd-journald".to_string(),
+                    cpu_pct: 1.4,
+                    rss_bytes: 64 * 1024 * 1024,
+                    threads: 2,
+                    state: "S".to_string(),
+                },
+            ],
+        };
+        samples.push(burst.encode_to_vec());
+    }
+
+    samples
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zstd_dict_achieves_2x_plus_on_small_telemetry_frames() {
+        let codec = DictCodec::train_default().expect("train default 64KB dict");
+        assert!(
+            codec.dict_bytes().len() <= DEFAULT_DICT_SIZE_BYTES,
+            "dictionary must respect 64KB ceiling"
+        );
+
+        let mut raw_total = 0usize;
+        let mut dict_total = 0usize;
+
+        for i in 0..50u64 {
+            let frame = TelemetryDeltaFrame {
+                seq: 90_000 + i,
+                agent_id: "agent-checkout-api-07".to_string(),
+                workspace_id: "ws_production_us-east-1_01".to_string(),
+                timestamp_ms: 1_766_390_000_000 + i * 15_000,
+                sampling_mode: "baseline".to_string(),
+                cpu_usage_pct: 37.2 + (i as f64) * 0.4,
+                memory_used_bytes: 4_294_967_296 + i * 4_194_304,
+                memory_total_bytes: 17_179_869_184,
+                load_avg_1m: 1.35 + (i as f64) * 0.03,
+                net_rx_bytes_delta: 81_920 + i * 1_024,
+                net_tx_bytes_delta: 65_536 + i * 512,
+                disk_read_bytes_delta: 12_288 + i * 256,
+                disk_write_bytes_delta: 28_672 + i * 512,
+                error_rate_pct: 0.12,
+                open_fds: 245 + (i as u32),
+                labels: vec![
+                    KeyValue {
+                        key: "service.name".to_string(),
+                        value: "checkout-api".to_string(),
+                    },
+                    KeyValue {
+                        key: "deployment.environment".to_string(),
+                        value: "production".to_string(),
+                    },
+                    KeyValue {
+                        key: "cloud.region".to_string(),
+                        value: "us-east-1".to_string(),
+                    },
+                    KeyValue {
+                        key: "k8s.cluster.name".to_string(),
+                        value: "cluster-primary".to_string(),
+                    },
+                    KeyValue {
+                        key: "host.urn".to_string(),
+                        value: "urn:host:production:checkout-api/node-07".to_string(),
+                    },
+                    KeyValue {
+                        key: "spiffe.id".to_string(),
+                        value: "spiffe://intermind.local/ns/production/sa/agent-checkout-api-07"
+                            .to_string(),
+                    },
+                    KeyValue {
+                        key: "telemetry.schema".to_string(),
+                        value: "intermind.telemetry.delta.v1".to_string(),
+                    },
+                ],
+            };
+
+            let raw = frame.encode_to_vec();
+            assert!(
+                (250..=600).contains(&raw.len()),
+                "expected small telemetry frame 250..=600 bytes, got {}",
+                raw.len()
+            );
+
+            let compressed = codec.compress(&raw).expect("dict compress");
+            let roundtrip = codec
+                .decompress(&compressed, 16 * 1024)
+                .expect("dict decompress");
+            assert_eq!(roundtrip, raw, "byte-for-byte roundtrip mismatch at frame {i}");
+
+            raw_total += raw.len();
+            dict_total += compressed.len();
+        }
+
+        let ratio = raw_total as f64 / dict_total as f64;
+        assert!(
+            ratio >= 2.0,
+            "expected zstd dict compression ratio >= 2.0x over raw frames, got {ratio:.2}x (raw={raw_total}, dict={dict_total})"
+        );
+        assert_eq!(codec.stats().frames_compressed, 50);
+        assert!(codec.compression_ratio() >= 2.0);
+    }
+
+    #[test]
+    fn dict_bytes_reload_matches_original_codec() {
+        let original = DictCodec::train_default().unwrap();
+        let reloaded = DictCodec::from_dict_bytes(original.dict_bytes().to_vec(), 3).unwrap();
+        assert_eq!(original.dictionary_id(), reloaded.dictionary_id());
+
+        let sample = build_default_training_corpus().remove(0);
+        let compressed = original.compress(&sample).unwrap();
+        let decompressed = reloaded.decompress(&compressed, 64 * 1024).unwrap();
+        assert_eq!(decompressed, sample);
+    }
+}

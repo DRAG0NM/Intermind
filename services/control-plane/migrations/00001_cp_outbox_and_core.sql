@@ -1,5 +1,6 @@
 -- +goose Up
-CREATE SCHEMA IF NOT EXISTS cp;
+-- Note: schema `cp` is pre-created by deploy/compose/init/00_init_schemas_roles.sql
+-- so least-privilege `cp_role` can run migrations without database-level CREATE privileges.
 
 -- Core workspace registry with forced tenant RLS.
 CREATE TABLE IF NOT EXISTS cp.workspaces (

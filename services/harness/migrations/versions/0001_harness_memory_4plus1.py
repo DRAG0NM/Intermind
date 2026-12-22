@@ -17,8 +17,8 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    # Ensure harness schema exists (idempotent when init SQL already ran).
-    op.execute("CREATE SCHEMA IF NOT EXISTS harness;")
+    # Schema `harness` is pre-created by deploy/compose/init/00_init_schemas_roles.sql
+    # so least-privilege `harness_role` runs migrations without DB-level CREATE privileges.
 
     # ------------------------------------------------------------------
     # L3: harness.bi_temporal_facts (implementation_spec.md §2.3)

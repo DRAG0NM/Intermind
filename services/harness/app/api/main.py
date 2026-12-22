@@ -1,9 +1,10 @@
-"""FastAPI entrypoint exposing health checks and AG-UI SSE investigation streams.
+"""FastAPI entrypoint exposing health checks, AG-UI SSE streams, and CQRS query APIs.
 
 Protocol alignment:
 - Uses real ``ag_ui.core`` events and ``ag_ui.encoder.EventEncoder`` (camelCase JSON).
 - Emits SSE ``id: <seq>`` frames and honors ``Last-Event-ID`` for seamless resume.
 - Emits Offline VCR demo fixtures matching ``v2/contracts/ag-ui/intermind_events.schema.json``.
+- Exposes bi-temporal memory timeline, OWASP ASI06 temporal rollback, and incident queries.
 """
 
 from __future__ import annotations
@@ -24,15 +25,36 @@ from ag_ui.core import (
     ToolCallStartEvent,
 )
 from ag_ui.encoder import EventEncoder
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from app.incident.public import IncidentService, PrefetchSnapshotDTO
 from app.investigation.citation_verifier import CitationVerifier
+from app.memory.public import (
+    BiTemporalFactDTO,
+    BiTemporalStorePort,
+    InMemoryBiTemporalStore,
+)
 from app.shared.config import load_settings
-from app.shared.types import CausalEdge, EvidenceRef
+from app.shared.types import CausalEdge, ErrorCode, EvidenceRef
 
 _DEMO_WORKSPACE_ID = UUID("01944000-0000-7000-8000-000000000001")
+
+
+class TemporalRollbackRequest(BaseModel):
+    """Request body for POST /api/v1/memory/rollback (OWASP ASI06)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    workspace_id: str | None = Field(default=None, alias="workspaceId")
+    since_recorded_at: datetime = Field(alias="sinceRecordedAt")
+    provenance_hashes: list[str] = Field(alias="provenanceHashes", min_length=1)
+    dry_run: bool = Field(default=True, alias="dryRun")
+
+
+def _serialize_fact(fact: BiTemporalFactDTO) -> dict[str, object]:
+    return fact.model_dump(mode="json")
 
 
 def _parse_last_event_id(raw_value: str | None) -> int:
@@ -178,13 +200,22 @@ def _build_offline_vcr_events(
     ]
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *,
+    memory_store: BiTemporalStorePort | None = None,
+    incident_service: IncidentService | None = None,
+) -> FastAPI:
     """Create and configure the Intermind v2.2 Harness FastAPI application."""
     settings = load_settings()
+    store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
+    incidents: IncidentService = incident_service or IncidentService()
+
     fastapi_app = FastAPI(
         title="Intermind v2.2 AI Harness",
         version="2.2.0",
     )
+    fastapi_app.state.memory_store = store
+    fastapi_app.state.incident_service = incidents
 
     @fastapi_app.get("/healthz")
     async def healthz() -> dict[str, object]:
@@ -193,6 +224,94 @@ def create_app() -> FastAPI:
             "service": "intermind-harness",
             "version": "2.2.0",
             "offlineVcrDemo": settings.offline_vcr_demo,
+        }
+
+    @fastapi_app.get("/api/v1/memory/entities/{entity_urn:path}/timeline")
+    async def get_entity_timeline(
+        entity_urn: str,
+        workspace_id: str | None = Query(default=None),
+        as_of: datetime | None = Query(default=None),
+        system_time: datetime | None = Query(default=None),
+        include_invalidated: bool = Query(default=True),
+    ) -> dict[str, object]:
+        ws = workspace_id or settings.default_workspace_id
+        try:
+            timeline = await fastapi_app.state.memory_store.get_timeline(
+                workspace_id=ws,
+                entity_urn=entity_urn,
+                include_invalidated=include_invalidated,
+            )
+            if as_of is not None:
+                active = await fastapi_app.state.memory_store.query_as_of(
+                    workspace_id=ws,
+                    entity_urn=entity_urn,
+                    as_of_valid_time=as_of,
+                    as_of_system_time=system_time,
+                )
+            else:
+                active = await fastapi_app.state.memory_store.get_active_facts(
+                    workspace_id=ws,
+                    entity_urn=entity_urn,
+                )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": ErrorCode.AUTH_WORKSPACE_REQUIRED.value, "message": str(exc)},
+            ) from exc
+
+        return {
+            "workspaceId": ws,
+            "entityUrn": entity_urn,
+            "asOf": as_of.isoformat() if as_of is not None else None,
+            "asOfSystemTime": system_time.isoformat() if system_time is not None else None,
+            "facts": [_serialize_fact(f) for f in timeline],
+            "activeFacts": [_serialize_fact(f) for f in active],
+        }
+
+    @fastapi_app.post("/api/v1/memory/rollback")
+    async def temporal_rollback(body: TemporalRollbackRequest) -> dict[str, object]:
+        ws = body.workspace_id or settings.default_workspace_id
+        try:
+            affected_ids = await fastapi_app.state.memory_store.execute_temporal_rollback(
+                workspace_id=ws,
+                since_recorded_at=body.since_recorded_at,
+                provenance_hashes=body.provenance_hashes,
+                dry_run=body.dry_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": ErrorCode.COMMON_INVALID_ARGUMENT.value, "message": str(exc)},
+            ) from exc
+
+        return {
+            "workspaceId": ws,
+            "sinceRecordedAt": body.since_recorded_at.isoformat(),
+            "provenanceHashes": body.provenance_hashes,
+            "dryRun": body.dry_run,
+            "affectedCount": len(affected_ids),
+            "affectedFactIds": [str(uid) for uid in affected_ids],
+        }
+
+    @fastapi_app.get("/api/v1/incidents")
+    async def list_incidents(
+        workspace_id: str | None = Query(default=None),
+        status: str | None = Query(default=None),
+    ) -> dict[str, object]:
+        try:
+            rows = fastapi_app.state.incident_service.list_incidents(
+                workspace_id=workspace_id,
+                status=status,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": ErrorCode.AUTH_WORKSPACE_REQUIRED.value, "message": str(exc)},
+            ) from exc
+
+        return {
+            "incidents": [inc.model_dump(mode="json") for inc in rows],
+            "total": len(rows),
         }
 
     @fastapi_app.post("/api/v1/investigations/{incident_id}/stream")

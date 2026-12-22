@@ -11,13 +11,21 @@ vendors:
   gin:
     in: github.com/gin-gonic/gin
   gorm:
-    in: gorm.io/gorm
+    in:
+      - gorm.io/gorm
+      - gorm.io/gorm/clause
   pgx:
     in: github.com/jackc/pgx/v5
   nats:
     in: github.com/nats-io/nats.go
   sonic:
     in: github.com/bytedance/sonic
+  quic:
+    in: github.com/quic-go/quic-go
+  yamux:
+    in: github.com/hashicorp/yamux
+  zstd:
+    in: github.com/klauspost/compress/zstd
 
 components:
   contracts:
@@ -30,6 +38,8 @@ components:
     in: modules/*/internal/app/**
   mod_repo:
     in: modules/*/internal/repo/**
+  mod_adapter:
+    in: modules/*/internal/adapter/**
   mod_http:
     in: modules/*/internal/http/**
   mod_entry:
@@ -43,14 +53,15 @@ commonComponents:
 deps:
   # contracts is a zero-dependency commonComponent (no project or vendor imports allowed).
 
-  # Thin technical microkernel (Gin transport middleware adapter only).
+  # Thin technical microkernel (Gin transport middleware + NATS JetStream publisher only).
   kernel:
     mayDependOn:
       - contracts
     canUse:
       - gin
+      - nats
 
-  # 领域层绝对纯净：禁止依赖任何 ORM / HTTP 框架
+  # 领域层绝对纯净：禁止依赖任何 ORM / HTTP / 传输框架
   mod_domain:
     mayDependOn:
       - contracts
@@ -70,6 +81,16 @@ deps:
       - gorm
       - pgx
 
+  mod_adapter:
+    mayDependOn:
+      - mod_domain
+      - mod_app
+      - kernel
+    canUse:
+      - quic
+      - yamux
+      - zstd
+
   mod_http:
     mayDependOn:
       - mod_app
@@ -85,6 +106,7 @@ deps:
       - mod_domain
       - mod_app
       - mod_repo
+      - mod_adapter
       - mod_http
       - kernel
     canUse:
