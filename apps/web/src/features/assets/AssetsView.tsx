@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
   Container,
@@ -9,6 +9,15 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Badge, Card } from '@/design-system';
+import {
+  fetchDatabases,
+  fetchK8sDeployments,
+  fetchNginxUpstreams,
+  type ApiSource,
+  type DatabaseInstanceDto,
+  type K8sDeploymentDto,
+  type NginxUpstreamDto,
+} from '@/shared';
 
 type AssetTab = 'hosts' | 'k8s' | 'databases' | 'nginx';
 
@@ -246,9 +255,150 @@ const NGINX_TLS_ITEMS: NginxTlsItem[] = [
   },
 ];
 
-export function AssetsView() {
+export interface AssetsViewProps {
+  onDataSourceChange?: (source: ApiSource) => void;
+}
+
+function mapK8sDeployment(dto: K8sDeploymentDto, idx: number): K8sWorkloadItem {
+  const rev = typeof dto.revision === 'number' ? dto.revision : 1;
+  const history = Array.isArray(dto.rollout_history) ? dto.rollout_history : [];
+  const prevRev =
+    history.length >= 2 && typeof history[history.length - 2]?.revision === 'number'
+      ? history[history.length - 2].revision
+      : rev;
+  const totalReplicas = typeof dto.replicas === 'number' ? dto.replicas : 0;
+  const availReplicas = typeof dto.available_replicas === 'number' ? dto.available_replicas : totalReplicas;
+  const isDrift =
+    dto.status === 'degraded' ||
+    dto.status === 'progressing' ||
+    availReplicas < totalReplicas ||
+    prevRev !== rev;
+  return {
+    id: dto.id ?? dto.urn ?? `k8s-live-${idx}`,
+    workload: dto.name ?? dto.urn ?? 'unknown',
+    namespace: dto.namespace ?? 'default',
+    revisionTransition: prevRev !== rev ? `rev${prevRev} → rev${rev}` : `rev${rev}`,
+    replicas: `${availReplicas} / ${totalReplicas}`,
+    imageTag: dto.image ?? 'unknown',
+    drift: isDrift ? 'drift' : 'synced',
+    status: isDrift ? 'warning' : 'healthy',
+  };
+}
+
+function mapDatabaseInstance(dto: DatabaseInstanceDto, idx: number): DatabaseInstanceItem {
+  const maxConns = typeof dto.pool_max_conns === 'number' && dto.pool_max_conns > 0 ? dto.pool_max_conns : 100;
+  const activeConns = typeof dto.pool_active_conns === 'number' ? dto.pool_active_conns : 0;
+  const waitingVal = Number(dto.metadata?.waiting ?? 0);
+  return {
+    id: dto.id ?? dto.urn ?? `db-live-${idx}`,
+    instance: dto.name ?? dto.database_name ?? dto.urn ?? 'unknown',
+    engine: dto.engine ?? 'postgres',
+    poolUsed: activeConns,
+    poolMax: maxConns,
+    active: activeConns,
+    waiting: Number.isFinite(waitingVal) ? waitingVal : 0,
+    lag: dto.metadata?.replica_lag ?? (dto.status === 'online' ? '0 ms' : dto.status ?? 'n/a'),
+    mode: dto.metadata?.pool_mode ?? dto.engine ?? 'session',
+  };
+}
+
+function mapNginxUpstreams(items: NginxUpstreamDto[]): NginxTlsItem[] {
+  const rows: NginxTlsItem[] = [];
+  items.forEach((u, uIdx) => {
+    const vhosts = Array.isArray(u.vhosts) ? u.vhosts : [];
+    const backends = Array.isArray(u.backends) ? u.backends : [];
+    const failedCount = backends.filter((b) => b.status && b.status !== 'up').length;
+    const errSummary =
+      backends.length > 0
+        ? `${((failedCount / backends.length) * 100).toFixed(1)}%`
+        : u.status === 'healthy'
+          ? '0.0%'
+          : u.status ?? 'n/a';
+    const alpn = u.version_tag ?? (u.last_test_passed ? 'verified' : 'unverified');
+
+    if (vhosts.length === 0) {
+      rows.push({
+        id: u.id ?? u.urn ?? `nginx-live-${uIdx}`,
+        gateway: u.name ?? u.urn ?? 'unknown',
+        sni: u.cluster ?? u.host_urn ?? 'n/a',
+        tlsVersion: 'HTTP',
+        ttlDays: 365,
+        upstream5xx: errSummary,
+        alpn,
+      });
+      return;
+    }
+
+    vhosts.forEach((vh, vIdx) => {
+      let ttlDays = 365;
+      if (vh.cert_expires_at) {
+        const expMs = Date.parse(vh.cert_expires_at);
+        if (Number.isFinite(expMs)) {
+          ttlDays = Math.max(0, Math.floor((expMs - Date.now()) / (1000 * 60 * 60 * 24)));
+        }
+      }
+      rows.push({
+        id: `${u.id ?? u.urn ?? `nginx-live-${uIdx}`}-${vIdx}`,
+        gateway: u.name ?? u.urn ?? 'unknown',
+        sni: vh.server_name ?? u.cluster ?? 'n/a',
+        tlsVersion: vh.tls_enabled ? 'TLS 1.3' : 'HTTP',
+        ttlDays,
+        upstream5xx: errSummary,
+        alpn,
+      });
+    });
+  });
+  return rows;
+}
+
+export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<AssetTab>('hosts');
+  const [k8sWorkloads, setK8sWorkloads] = useState<K8sWorkloadItem[]>(K8S_WORKLOADS);
+  const [dbInstances, setDbInstances] = useState<DatabaseInstanceItem[]>(DB_INSTANCES);
+  const [nginxItems, setNginxItems] = useState<NginxTlsItem[]>(NGINX_TLS_ITEMS);
+  const [assetsSource, setAssetsSource] = useState<ApiSource>('demo');
+  const [syncing, setSyncing] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    setSyncing(true);
+    void Promise.all([
+      fetchK8sDeployments([], { signal: controller.signal }),
+      fetchDatabases([], { signal: controller.signal }),
+      fetchNginxUpstreams([], { signal: controller.signal }),
+    ]).then(([k8sRes, dbRes, nginxRes]) => {
+      if (controller.signal.aborted) return;
+      setSyncing(false);
+
+      if (k8sRes.source === 'live') {
+        setK8sWorkloads(k8sRes.data.map(mapK8sDeployment));
+      }
+      if (dbRes.source === 'live') {
+        setDbInstances(dbRes.data.map(mapDatabaseInstance));
+      }
+      if (nginxRes.source === 'live') {
+        setNginxItems(mapNginxUpstreams(nginxRes.data));
+      }
+
+      const anyLive =
+        k8sRes.source === 'live' || dbRes.source === 'live' || nginxRes.source === 'live';
+      const nextSource: ApiSource = anyLive ? 'live' : 'demo';
+      setAssetsSource(nextSource);
+      onDataSourceChange?.(nextSource);
+    });
+    return () => controller.abort();
+  }, [onDataSourceChange]);
+
+  const peakDb = dbInstances.reduce<DatabaseInstanceItem | null>((best, curr) => {
+    if (!best) return curr;
+    const bestRatio = best.poolMax > 0 ? best.poolUsed / best.poolMax : 0;
+    const currRatio = curr.poolMax > 0 ? curr.poolUsed / curr.poolMax : 0;
+    return currRatio > bestRatio ? curr : best;
+  }, null);
+  const peakDbRatio = peakDb && peakDb.poolMax > 0 ? Math.round((peakDb.poolUsed / peakDb.poolMax) * 100) : 0;
+  const minTtlDays =
+    nginxItems.length > 0 ? Math.min(...nginxItems.map((item) => item.ttlDays)) : null;
 
   const tabs: ReadonlyArray<{ id: AssetTab; label: string; icon: typeof Server }> = [
     { id: 'hosts', label: t('assets.tabHosts'), icon: Network },
@@ -274,9 +424,20 @@ export function AssetsView() {
           <Badge tone="healthy" mono>
             ALPN intermind-tunnel/1
           </Badge>
-          <Badge tone="accent" mono>
-            {t('shells.phaseBadge')}
-          </Badge>
+          {assetsSource === 'live' ? (
+            <Badge tone="healthy" mono data-testid="assets-source-badge">
+              {t('assets.sourceLive')}
+            </Badge>
+          ) : (
+            <>
+              <Badge tone="warning" mono data-testid="assets-source-badge">
+                {syncing ? t('assets.sourceLoading') : t('assets.sourceDemo')}
+              </Badge>
+              <Badge tone="accent" mono>
+                {t('shells.phaseBadge')}
+              </Badge>
+            </>
+          )}
         </div>
       </div>
 
@@ -302,19 +463,31 @@ export function AssetsView() {
         <Card className="p-3 space-y-1">
           <div className="text-[11px] text-[var(--text-secondary)]">{t('assets.kpiPgPool')}</div>
           <div className="flex items-baseline justify-between">
-            <span className="font-mono text-lg font-semibold tabular-nums text-[var(--status-critical)]">
-              100/100
+            <span
+              className={`font-mono text-lg font-semibold tabular-nums ${
+                peakDbRatio >= 95 ? 'text-[var(--status-critical)]' : ''
+              }`}
+            >
+              {peakDb ? `${peakDb.poolUsed}/${peakDb.poolMax}` : '0/0'}
             </span>
-            <Badge tone="critical">{t('assets.poolSaturated')}</Badge>
+            <Badge tone={peakDbRatio >= 95 ? 'critical' : 'healthy'}>
+              {peakDbRatio >= 95 ? t('assets.poolSaturated') : t('assets.poolHealthy')}
+            </Badge>
           </div>
         </Card>
         <Card className="p-3 space-y-1">
           <div className="text-[11px] text-[var(--text-secondary)]">{t('assets.kpiTlsMinTtl')}</div>
           <div className="flex items-baseline justify-between">
-            <span className="font-mono text-lg font-semibold tabular-nums text-[var(--status-warning)]">
-              {t('assets.ttlDays', { days: 9 })}
+            <span
+              className={`font-mono text-lg font-semibold tabular-nums ${
+                minTtlDays !== null && minTtlDays <= 14 ? 'text-[var(--status-warning)]' : ''
+              }`}
+            >
+              {minTtlDays !== null ? t('assets.ttlDays', { days: minTtlDays }) : '—'}
             </span>
-            <Badge tone="warning">{t('assets.ttlExpiring')}</Badge>
+            <Badge tone={minTtlDays !== null && minTtlDays <= 14 ? 'warning' : 'healthy'}>
+              {minTtlDays !== null && minTtlDays <= 14 ? t('assets.ttlExpiring') : t('assets.ttlValid')}
+            </Badge>
           </div>
         </Card>
       </div>
@@ -464,7 +637,7 @@ export function AssetsView() {
                 </tr>
               </thead>
               <tbody>
-                {K8S_WORKLOADS.map((w) => (
+                {k8sWorkloads.map((w) => (
                   <tr
                     key={w.id}
                     className="border-b border-[var(--border-subtle)] last:border-b-0 hover:bg-[var(--bg-elevated)]/40"
@@ -508,8 +681,8 @@ export function AssetsView() {
                 </tr>
               </thead>
               <tbody>
-                {DB_INSTANCES.map((db) => {
-                  const ratio = Math.round((db.poolUsed / db.poolMax) * 100);
+                {dbInstances.map((db) => {
+                  const ratio = db.poolMax > 0 ? Math.round((db.poolUsed / db.poolMax) * 100) : 0;
                   const saturated = ratio >= 95;
                   return (
                     <tr
@@ -569,7 +742,7 @@ export function AssetsView() {
                 </tr>
               </thead>
               <tbody>
-                {NGINX_TLS_ITEMS.map((item) => {
+                {nginxItems.map((item) => {
                   const expiring = item.ttlDays <= 14;
                   const highErr = Number.parseFloat(item.upstream5xx) >= 5;
                   return (

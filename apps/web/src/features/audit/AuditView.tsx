@@ -1,9 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Activity,
+  Cpu,
+  Database,
+  Gauge,
   KeyRound,
   Lock,
   MoonStar,
+  Server,
   Shield,
   ShieldCheck,
   Unlock,
@@ -11,8 +15,11 @@ import {
 import { useTranslation } from 'react-i18next';
 import { Badge, Button, Card } from '@/design-system';
 import {
+  fetchHarnessHealth,
+  fetchMetricsStatus,
   postSleepConsolidation,
   type ApiSource,
+  type HarnessHealthDto,
   type SleepConsolidationResponse,
 } from '@/shared';
 
@@ -92,6 +99,31 @@ export function AuditView({ dataMode = 'demo' }: AuditViewProps = {}) {
   const [sleepResult, setSleepResult] = useState<SleepConsolidationResponse | null>(null);
   const [sleepSource, setSleepSource] = useState<ApiSource>('demo');
   const [sleepError, setSleepError] = useState<string | null>(null);
+  const [health, setHealth] = useState<HarnessHealthDto>({
+    status: 'offline',
+    service: 'intermind-harness',
+    version: 'unknown',
+    offlineVcrDemo: true,
+    storageBackend: 'unavailable',
+    natsWorkerActive: false,
+    llmProviderMode: 'offline_demo',
+  });
+  const [healthSource, setHealthSource] = useState<ApiSource>('demo');
+  const [metricsStatus, setMetricsStatus] = useState<'online' | 'offline'>('offline');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void Promise.all([
+      fetchHarnessHealth({ signal: controller.signal }),
+      fetchMetricsStatus({ signal: controller.signal }),
+    ]).then(([healthRes, metricsRes]) => {
+      if (controller.signal.aborted) return;
+      setHealth(healthRes.data);
+      setHealthSource(healthRes.source);
+      setMetricsStatus(metricsRes);
+    });
+    return () => controller.abort();
+  }, []);
 
   const handleRunSleep = async () => {
     setSleepLoading(true);
@@ -132,6 +164,83 @@ export function AuditView({ dataMode = 'demo' }: AuditViewProps = {}) {
           </Badge>
         </div>
       </div>
+
+      {/* Runtime Telemetry Strip */}
+      <Card className="p-4 space-y-3 max-w-6xl" data-testid="runtime-telemetry-strip">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Server className="w-4 h-4 text-[var(--accent-primary)]" />
+            <h2 className="text-xs font-semibold m-0">{t('audit.telemetryTitle')}</h2>
+          </div>
+          <Badge
+            tone={healthSource === 'live' ? 'healthy' : 'neutral'}
+            mono
+            data-testid="runtime-telemetry-source"
+          >
+            {healthSource === 'live'
+              ? t('audit.telemetrySourceLive')
+              : t('audit.telemetrySourceDemo')}
+          </Badge>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+          <div
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 space-y-1"
+            data-testid="telemetry-storage-backend"
+          >
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              <Database className="w-3.5 h-3.5" />
+              <span>{t('audit.telemetryStorage')}</span>
+            </div>
+            <div className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+              {health.storageBackend}
+            </div>
+          </div>
+
+          <div
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 space-y-1"
+            data-testid="telemetry-nats-worker"
+          >
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              <Activity className="w-3.5 h-3.5" />
+              <span>{t('audit.telemetryNats')}</span>
+            </div>
+            <Badge tone={health.natsWorkerActive ? 'healthy' : 'neutral'} mono>
+              {health.natsWorkerActive
+                ? t('audit.telemetryActive')
+                : t('audit.telemetryInactive')}
+            </Badge>
+          </div>
+
+          <div
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 space-y-1"
+            data-testid="telemetry-llm-provider"
+          >
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              <Cpu className="w-3.5 h-3.5" />
+              <span>{t('audit.telemetryLlm')}</span>
+            </div>
+            <div className="font-mono text-xs font-semibold text-[var(--text-primary)] truncate">
+              {health.llmProviderMode}
+            </div>
+          </div>
+
+          <div
+            className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 space-y-1"
+            data-testid="telemetry-metrics-status"
+          >
+            <div className="flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)]">
+              <Gauge className="w-3.5 h-3.5" />
+              <span>{t('audit.telemetryMetrics')}</span>
+            </div>
+            <Badge tone={metricsStatus === 'online' ? 'healthy' : 'neutral'} mono>
+              {metricsStatus === 'online'
+                ? t('audit.telemetryOnline')
+                : t('audit.telemetryOffline')}
+            </Badge>
+          </div>
+        </div>
+      </Card>
 
       {/* Top Row: 4-Level Cost Circuit Breaker + LegalHold */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 max-w-6xl">

@@ -1,0 +1,18 @@
+{
+  "case_id": "heldout_cdn_ingress_pg_replica",
+  "root_cause_urn": "urn:k8s:prod:auth/deployment/auth-service",
+  "root_cause_summary": "auth-service rev19 reduced db.retry_timeout_ms (800->150) and increased db.max_retries (1->5), saturating auth-db-ro-01 and surfacing as global-ingress-01 HTTP 5xx.",
+  "expected_edges": [
+    {
+      "from_urn": "urn:cdn:prod:edge/ingress/global-ingress-01",
+      "to_urn": "urn:k8s:prod:auth/deployment/auth-service",
+      "relation": "propagated_http_errors"
+    },
+    {
+      "from_urn": "urn:k8s:prod:auth/deployment/auth-service",
+      "to_urn": "urn:pg:prod:auth/replica/auth-db-ro-01",
+      "relation": "exhausted_pool"
+    }
+  ],
+  "expected_refuted_ids": ["H2"]
+}

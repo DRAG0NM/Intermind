@@ -1,0 +1,79 @@
+{
+  "case_id": "heldout_k8s_hpa_kafka_consumer",
+  "workspace_id": "01944000-0000-7000-8000-000000000001",
+  "incident_id": "blind_inc_02",
+  "title": "Billing API 503 responses alongside Kafka consumer lag growth",
+  "severity": "p0",
+  "started_at": "2026-12-22T09:20:00Z",
+  "primary_urn": "urn:k8s:prod:billing/api/billing-api",
+  "alert_codes": [
+    "BILLING_503_SPIKE",
+    "KAFKA_REBALANCE_STORM",
+    "K8S_HPA_THRASH"
+  ],
+  "telemetry": {
+    "metrics_summary": {
+      "billing_503_rate": 0.24,
+      "hpa_replica_churn_per_min": 9,
+      "kafka_consumer_lag": 184000,
+      "cpu_throttled_ratio": 0.68,
+      "storage_disk_free_pct": 74.0
+    },
+    "active_alerts": [
+      {"code": "BILLING_503_SPIKE", "rate": 0.24},
+      {"code": "KAFKA_REBALANCE_STORM", "lag": 184000}
+    ],
+    "recent_deploys": [
+      {
+        "service": "urn:k8s:prod:billing/deployment/billing-consumer",
+        "rev": "rev31",
+        "diff": "hpa.targetCPUUtilizationPercentage: 75 -> 30"
+      }
+    ],
+    "topology_neighbors": [
+      "urn:k8s:prod:billing/deployment/billing-consumer",
+      "urn:kafka:prod:billing/group/invoices-cg"
+    ],
+    "topology_edges": [
+      {
+        "from_urn": "urn:k8s:prod:billing/deployment/billing-consumer",
+        "to_urn": "urn:kafka:prod:billing/group/invoices-cg"
+      },
+      {
+        "from_urn": "urn:kafka:prod:billing/group/invoices-cg",
+        "to_urn": "urn:k8s:prod:billing/api/billing-api"
+      }
+    ],
+    "raw_logs": "2026-12-22T09:20:01Z WARN billing-consumer rev31 hpa.targetCPUUtilizationPercentage=30 replica_churn=9/min cpu_throttled_ratio=0.68\n2026-12-22T09:20:02Z ERROR invoices-cg rebalance storm consumer_lag=184000\n2026-12-22T09:20:03Z ERROR billing-api HTTP 503 rate=0.24 awaiting invoice settlement"
+  },
+  "evidence_items": [
+    {
+      "evidenceId": "ev_obs_hpa_churn",
+      "source": "k8s.get_deployment_diff",
+      "entityUrn": "urn:k8s:prod:billing/deployment/billing-consumer",
+      "summary": "billing-consumer rev31 lowered hpa.targetCPUUtilizationPercentage 75->30; replica_churn=9/min cpu_throttled_ratio=0.68 affecting urn:kafka:prod:billing/group/invoices-cg",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_kafka_lag",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:kafka:prod:billing/group/invoices-cg",
+      "summary": "invoices-cg rebalance storm pushed consumer_lag=184000 impacting downstream urn:k8s:prod:billing/api/billing-api",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_billing_503",
+      "source": "logs.query_top_errors",
+      "entityUrn": "urn:k8s:prod:billing/api/billing-api",
+      "summary": "billing-api emitted HTTP 503 rate=0.24 due to stale invoice settlement queue",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_disk_ok",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:kafka:prod:billing/group/invoices-cg",
+      "summary": "Kafka broker storage_disk_free_pct=74.0 across all partitions",
+      "tainted": true
+    }
+  ]
+}

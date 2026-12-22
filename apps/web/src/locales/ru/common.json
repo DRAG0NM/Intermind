@@ -121,7 +121,10 @@
     "rollbackDone": "Очистка завершена: для {{count}} производных узлов задан invalidated_at",
     "rollbackError": "Ошибка отката (состояние не изменено): {{error}}",
     "cancel": "Отмена",
-    "sopHits": "Исторических совпадений: {{count}}"
+    "sopHits": "Исторических совпадений: {{count}}",
+    "sourceLive": "Живой API",
+    "sourceDemo": "Демо-снимок",
+    "querying": "Запрос на момент…"
   },
   "evals": {
     "title": "Оценки и HarnessCard",
@@ -224,7 +227,10 @@
     "colAlpn": "ALPN",
     "ttlDays": "осталось {{days}} дн.",
     "ttlExpiring": "Скоро истекает",
-    "ttlValid": "Действует"
+    "ttlValid": "Действует",
+    "sourceLive": "Живая плоскость управления",
+    "sourceDemo": "Демо-снимок",
+    "sourceLoading": "Синхронизация…"
   },
   "capabilities": {
     "filterAll": "Все",
@@ -306,6 +312,17 @@
     "sleepConsolidated": "Объединено: {{count}}",
     "sleepSops": "Продвинуто SOP: {{count}}",
     "sleepConflicts": "Разрешено противоречий: {{count}}",
-    "sleepDuration": "{{ms}} мс"
+    "sleepDuration": "{{ms}} мс",
+    "telemetryTitle": "Телеметрия среды выполнения",
+    "telemetrySourceLive": "Живой Harness",
+    "telemetrySourceDemo": "Офлайн / Демо",
+    "telemetryStorage": "Бэкенд хранилища",
+    "telemetryNats": "Воркер NATS",
+    "telemetryLlm": "Режим провайдера LLM",
+    "telemetryMetrics": "Prometheus /metrics",
+    "telemetryActive": "Активен",
+    "telemetryInactive": "Неактивен",
+    "telemetryOnline": "Онлайн",
+    "telemetryOffline": "Офлайн"
   }
 }

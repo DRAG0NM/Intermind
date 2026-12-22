@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.1.0" src="https://img.shields.io/badge/release-v1.1.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.2.0" src="https://img.shields.io/badge/release-v1.2.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(9%2F9)-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-174%20unit%20%2F%2020%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-199%20unit%20%2F%2023%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -224,9 +224,9 @@ On the write path, every memory candidate passes through the four-state `MemTX` 
 
 Measured on Docker Linux/amd64 across the `v1.1.0` codebase and enforced in `.github/workflows/ci.yml`:
 
-| Metric | Measured `v1.1.0` | Target / Gate | Verification Entry |
+| Metric | Measured `v1.2.0` | Target / Gate | Verification Entry |
 | :--- | :---: | :---: | :--- |
-| **`wasmi` L1 Wasm cold start** | **`70.6 µs`** median (`p95 185 µs`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
+| **`wasmi` L1 Wasm cold start & JSON ABI** | **`70.6 µs`** median (`p95 185 µs`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
 | **`AsyncMonty` warm sandbox pool** | **`1.43 ms`** median | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
 | **`Biscuit` attenuated verify** | **`~145 µs`** median (`p95 225 µs`) | offline Ed25519 | `cargo test -p intermind-guard --release` |
 | **Edge `zstd` 64 KB dict compression** | **`4.98×`** (`2.73 µs` compress) | `≥ 2.0×` | `cargo test -p intermind-agent` |
@@ -234,21 +234,21 @@ Measured on Docker Linux/amd64 across the `v1.1.0` codebase and enforced in `.gi
 | **Cached `/api/v1/evals/harness-card`** | **`2.42 ms`** median | `< 100 ms` (`ETag`) | `pytest tests/test_v11_audit_hardening.py` |
 | **`AMem` / `HippoRAG` (N=800 facts)** | **`96 ms`** / **`6.0 ms`** | indexed recall | `pytest tests/test_v11_audit_hardening.py` |
 | **Go Topology 1-hop (10k nodes)** | **`< 10 ms`** | `< 50 ms` | `go test -race ./modules/topology/...` |
-| **Frontend entry bundle** | **`213 kB`** (`59.7 kB` gzip) | `< 500 kB` | `cd apps/web && pnpm build` |
-| **OpenRCA 2.0 (`PAVE`) & Red-Team Suite** | **`12 / 12`** (`1.00` PAVE, `3/3` blocked) | `≥ 0.80` / `3/3` | `uv run python -m evals.run_suite` |
+| **Frontend entry bundle** | **`220 kB`** (`61.1 kB` gzip) | `< 500 kB` | `cd apps/web && pnpm build` |
+| **OpenRCA (`PAVE`), Blind Eval & Red-Team** | **`15 / 15`** (`1.00` PAVE, `3/3` blind, `3/3` red-team) | `≥ 0.80` / `3/3` | `uv run python -m evals.run_suite && uv run python -m evals.blind_runner` |
 
 <details>
 <summary>Automated CI pipeline (7 GitHub Actions jobs in <code>.github/workflows/ci.yml</code>)</summary>
 
-| Job | Tools | Result (`v1.1.0`) |
+| Job | Tools | Result (`v1.2.0`) |
 | :--- | :--- | :--- |
-| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 365 files scanned, 0 violations; Protobuf contracts valid |
-| **2. Rust Workspace** | `cargo test --workspace` (Rust 1.85) | **52 passed** (`guard` 22, `guard-server` 6, `plugin-host` 8, `agent` 16) |
-| **3. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **20 packages passed** (`-race`); `OK - No warnings found` |
-| **4. Python Harness & Evals** | `tach check` + `pytest` + `evals.run_suite` | All modules validated; **68 passed**; 12/12 eval & red-team suite |
+| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 385 files scanned, 0 violations; Protobuf contracts valid |
+| **2. Rust Workspace** | `cargo test --workspace` (Rust 1.85) | **60 passed** (`guard` 30 incl. HTTP bridge, `plugin-host` 11, `agent` 19) |
+| **3. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **23 packages passed** (`-race`, incl. K8s/Nginx/PG drivers & PG Outbox); `OK` |
+| **4. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 | All modules validated; **78 passed** (incl. 5 live PG 17 tests); `/metrics` + blind eval |
 | **5. Chaos Lab** | `pytest deploy/chaos-lab` | **19 passed** (5 scenarios × recover + regression auto-rollback) |
-| **6. Web Console & 6 Locales** | `typecheck` + `vitest` + `depcruise` + `build` | **35 passed**; 87 modules 0 violations; `213 kB` entry chunk |
-| **7. Compose & PG 17 RLS** | `docker compose config` + Live PG 17 proof | `demo` / `dev` valid; `FORCE RLS` verified on `cp.*` (incl. default partition) & `harness.*` |
+| **6. Web Console & 6 Locales** | `typecheck` + `vitest` + `depcruise` + `build` | **42 passed**; 88 modules 0 violations; `220 kB` entry chunk |
+| **7. Compose & PG 17 RLS** | `docker compose config` + Live PG 17 proof | `demo` / `dev` valid; 5 Go + 2 Alembic migrations + `FORCE RLS` verified live |
 
 </details>
 
@@ -285,8 +285,9 @@ intermind/
 </details>
 
 - **`v1.0.0`:** Initial core architecture across Rust, Go, Python, and React with bi-temporal memory, TNR contracts, and zero-key demo.
-- **`v1.1.0` (Current):** Expanded Go infrastructure modules (`kubernetes`, `database`, `nginx`, `console`, `plugin`), pure-Rust `wasmi` L1 plugin host, L2 FinOps reference plugin, pluggable `HippoRAG` / `A-MEM` retrievers, `SleepConsolidationWorker`, live OpenAI-compatible LLM & AG-UI SSE wiring, 7-job GitHub Actions CI, and comprehensive security & performance hardening.
-- **`v1.2` (Next):** Native Kubernetes/Nginx/PostgreSQL execution drivers, full WASM Component Model WIT bindings, `aya` kernel eBPF probes, and multi-cluster federated topology.
+- **`v1.1.0`:** Expanded Go infrastructure modules (`kubernetes`, `database`, `nginx`, `console`, `plugin`), pure-Rust `wasmi` L1 plugin host, L2 FinOps reference plugin, pluggable `HippoRAG` / `A-MEM` retrievers, `SleepConsolidationWorker`, live OpenAI-compatible LLM & AG-UI SSE wiring, 7-job GitHub Actions CI, and full security & performance hardening.
+- **`v1.2.0` (Current):** Persistent PostgreSQL `FOR UPDATE SKIP LOCKED` Outbox Relay (`00005`), native Go drivers (`KubeRESTClient`, `LiveTLSInspector` + `nginx -t`, `PGReadOnlyInspector`), Rust `guard-server` HTTP/JSON bridge, `wasmi` linear-memory JSON ABI (`json_alert_normalizer`), dual-stack IPv4/IPv6 agent topology discovery, native Prometheus `/metrics`, blind held-out evaluation runner, live PG 17 integration suite, and live bi-temporal slider / multi-domain UI API wiring.
+- **`v1.3` (Next):** Multi-cluster federated topology, `aya` kernel eBPF probes, and full WASM Component Model WIT codegen.
 
 ---
 
@@ -360,10 +361,10 @@ Intermind builds on work from the systems, security, and agent research communit
 ## Citation & License
 
 ```bibtex
-@software{intermind_v1_1_2026,
+@software{intermind_v1_2_2026,
   title   = {Intermind: Verifiable Causal Investigation and Zero-Trust Infrastructure Operations},
   author  = {DRAG0NM},
-  version = {1.1.0},
+  version = {1.2.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
@@ -372,4 +373,4 @@ Intermind builds on work from the systems, security, and agent research communit
 
 This repository is licensed under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal, academic, research, educational, and other noncommercial uses are permitted; **commercial use is strictly prohibited** without a separate written commercial license from the author.
 
-<p align="center"><sub>Intermind · v1.1.0</sub></p>
+<p align="center"><sub>Intermind · v1.2.0</sub></p>

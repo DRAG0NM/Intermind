@@ -4,9 +4,11 @@ package database
 import (
 	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/database/internal/adapter"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/database/internal/app"
 	dbhttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/database/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/database/internal/repo"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/gorm"
 )
 
@@ -36,7 +38,22 @@ func (m *Module) WithGuard(guard kernel.GuardClient) *Module {
 	return m
 }
 
+// WithLiveInspector attaches an optional live read-only database inspector.
+func (m *Module) WithLiveInspector(inspector app.LiveDBInspector) *Module {
+	m.svc.WithLiveInspector(inspector)
+	return m
+}
+
+// WithPGPool attaches a read-only PostgreSQL diagnostic driver backed by pool.
+func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
+	if pool != nil {
+		m.svc.WithLiveInspector(adapter.NewPGReadOnlyInspector(pool))
+	}
+	return m
+}
+
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
+	router.GET("/api/v1/databases", m.handler.ListInstances)
 	router.GET("/api/v1/databases/instances", m.handler.ListInstances)
 	router.GET("/api/v1/databases/instances/lookup", m.handler.GetInstance)
 	router.POST("/api/v1/databases/instances", m.handler.UpsertInstance)

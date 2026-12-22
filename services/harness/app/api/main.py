@@ -52,6 +52,12 @@ from app.api.auth import (
     enforce_workspace_match,
 )
 from app.api.events_worker import HarnessEventsWorker
+from app.api.metrics import (
+    PROMETHEUS_CONTENT_TYPE,
+    IntermindMetricsRegistry,
+    PrometheusMetricsMiddleware,
+    metrics_registry,
+)
 from app.chatops.public import (
     ChatOpsAdapterRegistry,
     ChatOpsCallbackDTO,
@@ -692,6 +698,7 @@ def create_app(
     orchestrator: InvestigationOrchestrator | None = None,
     pg_repo_factory: Callable[[str], Any] | None = None,
     events_worker_factory: Callable[..., Any] | None = None,
+    metrics: IntermindMetricsRegistry | None = None,
 ) -> FastAPI:
     """Create and configure the hardened Intermind v1 Harness FastAPI application."""
     settings = load_settings()
@@ -813,6 +820,9 @@ def create_app(
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
+    active_metrics: IntermindMetricsRegistry = metrics or metrics_registry
+    fastapi_app.add_middleware(PrometheusMetricsMiddleware, registry=active_metrics)
+    fastapi_app.state.metrics_registry = active_metrics
 
     fastapi_app.state.memory_store = store
     fastapi_app.state.storage_backend = "memory"
@@ -846,6 +856,14 @@ def create_app(
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
             "llmProviderMode": fastapi_app.state.llm_provider.provider_mode,
         }
+
+    @fastapi_app.get("/metrics")
+    async def prometheus_metrics() -> Response:
+        """Expose Prometheus 0.0.4 text metrics for loopback/monitoring scraping."""
+        return Response(
+            content=fastapi_app.state.metrics_registry.render_prometheus(),
+            media_type=PROMETHEUS_CONTENT_TYPE,
+        )
 
     @fastapi_app.get("/api/v1/memory/entities/{entity_urn:path}/timeline")
     async def get_entity_timeline(
@@ -894,6 +912,24 @@ def create_app(
             "facts": [_serialize_fact(f) for f in timeline],
             "activeFacts": [_serialize_fact(f) for f in active],
         }
+
+    @fastapi_app.get("/api/v1/memory/timeline")
+    async def get_memory_timeline_query(
+        request: Request,
+        entity: str = Query(..., min_length=1, max_length=256),
+        workspace_id: str | None = Query(default=None),
+        as_of: datetime | None = Query(default=None),
+        system_time: datetime | None = Query(default=None),
+        include_invalidated: bool = Query(default=True),
+    ) -> dict[str, object]:
+        return await get_entity_timeline(
+            request=request,
+            entity_urn=entity,
+            workspace_id=workspace_id,
+            as_of=as_of,
+            system_time=system_time,
+            include_invalidated=include_invalidated,
+        )
 
     @fastapi_app.post("/api/v1/memory/rollback")
     async def temporal_rollback(

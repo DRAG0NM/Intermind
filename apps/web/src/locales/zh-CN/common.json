@@ -121,7 +121,10 @@
     "rollbackDone": "已完成清毒：{{count}} 个衍生节点已标记 invalidated_at",
     "rollbackError": "清毒请求失败（未变更状态）：{{error}}",
     "cancel": "取消",
-    "sopHits": "历史命中 {{count}} 次"
+    "sopHits": "历史命中 {{count}} 次",
+    "sourceLive": "实时 API",
+    "sourceDemo": "演示快照",
+    "querying": "正在查询历史快照…"
   },
   "evals": {
     "title": "评测与 HarnessCard",
@@ -224,7 +227,10 @@
     "colAlpn": "ALPN 协商",
     "ttlDays": "剩余 {{days}} 天",
     "ttlExpiring": "即将过期",
-    "ttlValid": "有效"
+    "ttlValid": "有效",
+    "sourceLive": "控制面实时数据",
+    "sourceDemo": "演示快照",
+    "sourceLoading": "正在同步资产…"
   },
   "capabilities": {
     "filterAll": "全部",
@@ -306,6 +312,17 @@
     "sleepConsolidated": "整合 {{count}} 条",
     "sleepSops": "晋升 {{count}} 份 SOP",
     "sleepConflicts": "消解 {{count}} 处冲突",
-    "sleepDuration": "{{ms}} 毫秒"
+    "sleepDuration": "{{ms}} 毫秒",
+    "telemetryTitle": "运行时遥测",
+    "telemetrySourceLive": "实时 Harness",
+    "telemetrySourceDemo": "离线 / 演示",
+    "telemetryStorage": "存储后端",
+    "telemetryNats": "NATS 工作器",
+    "telemetryLlm": "LLM 提供方模式",
+    "telemetryMetrics": "Prometheus /metrics",
+    "telemetryActive": "运行中",
+    "telemetryInactive": "未启用",
+    "telemetryOnline": "在线",
+    "telemetryOffline": "离线"
   }
 }

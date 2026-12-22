@@ -4,8 +4,8 @@ pub mod builtin_plugins;
 pub mod sandbox;
 
 pub use builtin_plugins::{
-    ALERT_SEVERITY_SCORER_WAT, INFINITE_LOOP_ADVERSARY_WAT, MEMORY_BOMB_ADVERSARY_WAT,
-    WASI_IMPORT_ADVERSARY_WAT,
+    ALERT_SEVERITY_SCORER_WAT, INFINITE_LOOP_ADVERSARY_WAT, JSON_ALERT_NORMALIZER_WAT,
+    MEMORY_BOMB_ADVERSARY_WAT, WASI_IMPORT_ADVERSARY_WAT,
 };
 pub use sandbox::{
     sha256_hex, CompiledPlugin, PluginError, PluginExecutionResult, PluginHost, SandboxLimits,
@@ -244,6 +244,203 @@ mod tests {
         assert!(
             median < Duration::from_millis(5),
             "expected median end-to-end cold-start < 5ms, got {median:?}"
+        );
+    }
+
+    #[test]
+    fn json_alert_normalizer_transforms_inputs_in_linear_memory() {
+        let limits = SandboxLimits::default();
+
+        let crit_input = r#"{"service":"checkout-api","severity":"CRITICAL","msg":"p99 spike"}"#;
+        let crit = PluginHost::invoke_json(
+            JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+            "normalize_alert",
+            crit_input,
+            &limits,
+        )
+        .expect("normalize critical");
+        assert_eq!(
+            crit.output,
+            format!(
+                r#"{{"schema":"intermind.alert.normalized.v1","service":"checkout-api","severity":"critical","tier":2,"input_bytes":{},"valid_envelope":true}}"#,
+                crit_input.len()
+            )
+        );
+        assert!(crit.fuel_consumed > 0);
+
+        let emerg_input = r#"{ "severity" : "P0" , "service" : "ledger-db" }"#;
+        let emerg = PluginHost::invoke_json(
+            JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+            "normalize_alert",
+            emerg_input,
+            &limits,
+        )
+        .expect("normalize emergency");
+        assert_eq!(
+            emerg.output,
+            format!(
+                r#"{{"schema":"intermind.alert.normalized.v1","service":"ledger-db","severity":"emergency","tier":3,"input_bytes":{},"valid_envelope":true}}"#,
+                emerg_input.len()
+            )
+        );
+
+        let warn_input = r#"{"severity":"warn","msg":"no critical issue"}"#;
+        let warn = PluginHost::invoke_json(
+            JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+            "normalize_alert",
+            warn_input,
+            &limits,
+        )
+        .expect("normalize warn with missing service");
+        assert_eq!(
+            warn.output,
+            format!(
+                r#"{{"schema":"intermind.alert.normalized.v1","service":"unknown","severity":"warning","tier":1,"input_bytes":{},"valid_envelope":true}}"#,
+                warn_input.len()
+            )
+        );
+
+        let bad_env = "not-a-json-object";
+        let info = PluginHost::invoke_json(
+            JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+            "normalize_alert",
+            bad_env,
+            &limits,
+        )
+        .expect("normalize invalid envelope");
+        assert_eq!(
+            info.output,
+            format!(
+                r#"{{"schema":"intermind.alert.normalized.v1","service":"unknown","severity":"info","tier":0,"input_bytes":{},"valid_envelope":false}}"#,
+                bad_env.len()
+            )
+        );
+    }
+
+    #[test]
+    fn json_alert_normalizer_verifies_sha256_and_runs_under_5ms_median() {
+        use std::time::Instant;
+
+        let limits = SandboxLimits::default();
+        let digest = sha256_hex(JSON_ALERT_NORMALIZER_WAT.as_bytes());
+        let input = r#"{"service":"payment-gateway","severity":"error","latency_ms":1450}"#;
+
+        // Digest verification pass
+        let ok = PluginHost::invoke_json_with_digest(
+            JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+            "normalize_alert",
+            input,
+            Some(&digest),
+            &limits,
+        )
+        .expect("valid sha256 must pass");
+        assert!(ok.output.contains(r#""severity":"critical""#));
+
+        // Digest verification fail
+        let wrong = "f".repeat(64);
+        let err = PluginHost::invoke_json_with_digest(
+            JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+            "normalize_alert",
+            input,
+            Some(&wrong),
+            &limits,
+        )
+        .expect_err("wrong sha256 must fail");
+        assert!(matches!(err, PluginError::DigestMismatch { .. }));
+
+        // Pre-compiled JSON ABI latency assertion (< 5 ms median)
+        let host = PluginHost::new(limits).expect("host init");
+        let plugin = host
+            .compile_wat("json_alert_normalizer", JSON_ALERT_NORMALIZER_WAT)
+            .expect("compile normalizer");
+        let _ = host
+            .call_json(&plugin, "normalize_alert", input)
+            .expect("warmup");
+
+        let iterations = 30usize;
+        let mut samples = Vec::with_capacity(iterations);
+        for _ in 0..iterations {
+            let start = Instant::now();
+            let res = host
+                .call_json(&plugin, "normalize_alert", input)
+                .expect("benchmark call_json");
+            assert!(res.output.contains(r#""tier":2"#));
+            samples.push(start.elapsed());
+        }
+        samples.sort();
+        let median = samples[iterations / 2];
+        let p95 = samples[(iterations * 95) / 100];
+        eprintln!(
+            "wasmi json_alert_normalizer linear-memory ABI (n={iterations}): median={median:?}, p95={p95:?}"
+        );
+        assert!(
+            median < Duration::from_millis(5),
+            "expected median linear-memory JSON invocation < 5ms, got {median:?}"
+        );
+    }
+
+    #[test]
+    fn json_abi_rejects_out_of_bounds_output_and_negative_alloc() {
+        let oob_wat = r#"
+        (module
+          (memory (export "memory") 1 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 16))
+          (func (export "bad_out") (param i32 i32) (result i64)
+            ;; out_ptr = 65530, out_len = 32 -> exceeds 65536 byte memory
+            (i64.or (i64.shl (i64.const 65530) (i64.const 32)) (i64.const 32))
+          )
+        )
+        "#;
+        let err = PluginHost::invoke_json(
+            oob_wat.as_bytes(),
+            "bad_out",
+            r#"{"a":1}"#,
+            &SandboxLimits::default(),
+        )
+        .expect_err("OOB output slice must be rejected");
+        assert!(
+            matches!(err, PluginError::MemoryBoundsViolation(_)),
+            "expected MemoryBoundsViolation, got {err:?}"
+        );
+
+        let neg_alloc_wat = r#"
+        (module
+          (memory (export "memory") 1 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const -1))
+          (func (export "run") (param i32 i32) (result i64) (i64.const 0))
+        )
+        "#;
+        let err = PluginHost::invoke_json(
+            neg_alloc_wat.as_bytes(),
+            "run",
+            r#"{"a":1}"#,
+            &SandboxLimits::default(),
+        )
+        .expect_err("negative alloc pointer must be rejected");
+        assert!(
+            matches!(err, PluginError::MemoryBoundsViolation(_)),
+            "expected MemoryBoundsViolation, got {err:?}"
+        );
+
+        let loop_wat = r#"
+        (module
+          (memory (export "memory") 1 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 16))
+          (func (export "spin") (param i32 i32) (result i64)
+            (loop $l (br $l))
+            (i64.const 0)
+          )
+        )
+        "#;
+        let low_fuel = SandboxLimits {
+            fuel_budget: 10_000,
+            ..SandboxLimits::default()
+        };
+        let err = PluginHost::invoke_json(loop_wat.as_bytes(), "spin", "{}", &low_fuel)
+            .expect_err("infinite loop must exhaust fuel");
+        assert!(
+            matches!(err, PluginError::FuelExhausted { fuel_budget: 10_000 }),
+            "expected FuelExhausted, got {err:?}"
         );
     }
 }

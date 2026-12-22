@@ -46,9 +46,16 @@ type UpsertInstanceInput struct {
 	Metadata        map[string]string
 }
 
+// LiveDBInspector executes live read-only diagnostic queries against PostgreSQL.
+type LiveDBInspector interface {
+	InspectPoolStats(ctx context.Context, inst domain.DBInstance) (domain.PoolStats, error)
+	InspectActiveQueries(ctx context.Context, probeQuery string) ([]domain.ActiveQuery, error)
+}
+
 type Service struct {
-	repo  DBInstanceRepository
-	guard kernel.GuardClient
+	repo      DBInstanceRepository
+	guard     kernel.GuardClient
+	inspector LiveDBInspector
 }
 
 func NewService(repo DBInstanceRepository) *Service {
@@ -62,6 +69,12 @@ func NewService(repo DBInstanceRepository) *Service {
 // When configured, SQL probes that pass local checks are also validated by the guard (fail-closed).
 func (s *Service) WithGuard(guard kernel.GuardClient) *Service {
 	s.guard = guard
+	return s
+}
+
+// WithLiveInspector attaches an optional live read-only PostgreSQL inspector.
+func (s *Service) WithLiveInspector(inspector LiveDBInspector) *Service {
+	s.inspector = inspector
 	return s
 }
 
@@ -126,6 +139,9 @@ func (s *Service) InspectPool(ctx context.Context, ws contracts.WorkspaceID, urn
 	if err != nil {
 		return domain.PoolStats{}, err
 	}
+	if s.inspector != nil && inst.Engine == domain.EnginePostgres {
+		return s.inspector.InspectPoolStats(ctx, inst)
+	}
 	return inst.ComputePoolStats(), nil
 }
 
@@ -154,6 +170,9 @@ func (s *Service) InspectActiveQueries(ctx context.Context, ws contracts.Workspa
 				return nil, fmt.Errorf("%w: %s", ErrMutatingQueryForbidden, reason)
 			}
 		}
+	}
+	if s.inspector != nil && inst.Engine == domain.EnginePostgres {
+		return s.inspector.InspectActiveQueries(ctx, probeQuery)
 	}
 	queryText := strings.TrimSpace(probeQuery)
 	if queryText == "" {

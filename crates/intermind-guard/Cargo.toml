@@ -40,7 +40,7 @@ chrono = { version = "0.4", default-features = false, features = ["std", "serde"
 # Optional gRPC server feature (Unix UDS + cross-platform TCP)
 tonic = { version = "0.12", optional = true }
 prost = { version = "0.13", optional = true }
-tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "signal", "io-util", "time", "sync"] }
 tokio-stream = { version = "0.1", optional = true, features = ["net"] }
 getrandom = { version = "0.2", optional = true }
 

@@ -2,9 +2,15 @@ import { describe, expect, it, vi } from 'vitest';
 import type { IncidentSummary } from './types';
 import {
   fetchCapabilities,
+  fetchDatabases,
   fetchEntityTimeline,
   fetchHarnessCard,
+  fetchHarnessHealth,
   fetchIncidents,
+  fetchK8sDeployments,
+  fetchMemoryTimeline,
+  fetchMetricsStatus,
+  fetchNginxUpstreams,
   postInvestigationTnr,
   postMemoryRollback,
   postSleepConsolidation,
@@ -301,5 +307,145 @@ describe('shared/api dual-mode client & strict write honesty', () => {
       expect(sleepRes.data.sopsPromoted).toBe(3);
       expect(sleepRes.data.durationMs).toBe(1250);
     }
+  });
+
+  it('supports abortable fetchMemoryTimeline queries with entity and as_of params', async () => {
+    const controller = new AbortController();
+    const okFetch = vi.fn().mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      expect(String(input)).toContain('/api/v1/memory/timeline?');
+      expect(String(input)).toContain('entity=urn%3Ak8s%3Aprod%3Acheckout%2Fdeployment%2Fcheckout-api');
+      expect(String(input)).toContain('as_of=2026-12-21T02%3A00%3A00Z');
+      expect(init?.signal).toBeDefined();
+      return {
+        ok: true,
+        json: async () => ({
+          workspaceId: 'ws_1',
+          entityUrn: 'urn:k8s:prod:checkout/deployment/checkout-api',
+          asOf: '2026-12-21T02:00:00Z',
+          asOfSystemTime: null,
+          facts: [
+            {
+              fact_key: 'db.max_pool_size',
+              value: 250,
+              valid_from: '2026-12-21T02:00:00Z',
+              valid_to: '2026-12-22T04:38:59Z',
+              provenance_hash: 'sha256:live250',
+            },
+          ],
+          activeFacts: [
+            {
+              fact_key: 'db.max_pool_size',
+              value: 250,
+              valid_from: '2026-12-21T02:00:00Z',
+              valid_to: '2026-12-22T04:38:59Z',
+              provenance_hash: 'sha256:live250',
+            },
+          ],
+        }),
+      };
+    });
+
+    const liveRes = await fetchMemoryTimeline(
+      'urn:k8s:prod:checkout/deployment/checkout-api',
+      '2026-12-21T02:00:00Z',
+      controller.signal,
+      { fetchFn: okFetch as unknown as typeof fetch },
+    );
+    expect(liveRes.source).toBe('live');
+    expect(liveRes.data.facts).toHaveLength(1);
+    expect(liveRes.data.activeFacts[0].value).toBe(250);
+
+    // Pre-aborted signal falls back without calling fetch
+    const abortCtrl = new AbortController();
+    abortCtrl.abort();
+    const abortedFetch = vi.fn();
+    const abortRes = await fetchMemoryTimeline(
+      'urn:k8s:prod:checkout/deployment/checkout-api',
+      '2026-12-21T02:00:00Z',
+      abortCtrl.signal,
+      { fetchFn: abortedFetch as unknown as typeof fetch },
+    );
+    expect(abortRes.source).toBe('demo');
+    expect(abortedFetch).not.toHaveBeenCalled();
+  });
+
+  it('fetches multi-domain K8s, database, and Nginx inventory with honest fallback', async () => {
+    const failingFetch = vi.fn().mockRejectedValue(new Error('cp unreachable'));
+    const k8sFallback = await fetchK8sDeployments([], {
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+    const dbFallback = await fetchDatabases([], {
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+    const nginxFallback = await fetchNginxUpstreams([], {
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+    expect(k8sFallback.source).toBe('demo');
+    expect(dbFallback.source).toBe('demo');
+    expect(nginxFallback.source).toBe('demo');
+
+    const okFetch = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/k8s/deployments')) {
+        return { ok: true, json: async () => ({ deployments: [{ name: 'api-live', namespace: 'prod', revision: 7 }] }) };
+      }
+      if (url.endsWith('/api/v1/databases')) {
+        return { ok: true, json: async () => ({ instances: [{ name: 'pg-live', engine: 'postgres', pool_max_conns: 80, pool_active_conns: 20 }] }) };
+      }
+      if (url.endsWith('/api/v1/nginx/upstreams')) {
+        return { ok: true, json: async () => ({ upstreams: [{ name: 'gw-live', status: 'healthy', vhosts: [] }] }) };
+      }
+      return { ok: false, status: 404, json: async () => ({}) };
+    });
+
+    const k8sLive = await fetchK8sDeployments([], { fetchFn: okFetch as unknown as typeof fetch });
+    const dbLive = await fetchDatabases([], { fetchFn: okFetch as unknown as typeof fetch });
+    const nginxLive = await fetchNginxUpstreams([], { fetchFn: okFetch as unknown as typeof fetch });
+
+    expect(k8sLive.source).toBe('live');
+    expect(k8sLive.data[0].name).toBe('api-live');
+    expect(dbLive.source).toBe('live');
+    expect(dbLive.data[0].name).toBe('pg-live');
+    expect(nginxLive.source).toBe('live');
+    expect(nginxLive.data[0].name).toBe('gw-live');
+  });
+
+  it('parses /healthz runtime backend telemetry and probes /metrics status', async () => {
+    const okFetch = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/healthz')) {
+        return {
+          ok: true,
+          json: async () => ({
+            status: 'ok',
+            service: 'intermind-harness',
+            version: '1.2.0',
+            offlineVcrDemo: false,
+            storageBackend: 'postgres',
+            natsWorkerActive: true,
+            llmProviderMode: 'openai_compatible',
+          }),
+        };
+      }
+      if (url.endsWith('/metrics')) {
+        return { ok: true, text: async () => '# HELP intermind_requests_total 1\n' };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const health = await fetchHarnessHealth({ fetchFn: okFetch as unknown as typeof fetch });
+    expect(health.source).toBe('live');
+    expect(health.data.storageBackend).toBe('postgres');
+    expect(health.data.natsWorkerActive).toBe(true);
+    expect(health.data.llmProviderMode).toBe('openai_compatible');
+
+    const metricsStatus = await fetchMetricsStatus({ fetchFn: okFetch as unknown as typeof fetch });
+    expect(metricsStatus).toBe('online');
+
+    const failFetch = vi.fn().mockRejectedValue(new Error('offline'));
+    const offlineHealth = await fetchHarnessHealth({ fetchFn: failFetch as unknown as typeof fetch });
+    expect(offlineHealth.source).toBe('demo');
+    expect(offlineHealth.data.storageBackend).toBe('unavailable');
+    expect(await fetchMetricsStatus({ fetchFn: failFetch as unknown as typeof fetch })).toBe('offline');
   });
 });

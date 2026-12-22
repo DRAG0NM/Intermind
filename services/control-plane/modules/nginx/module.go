@@ -4,6 +4,7 @@ package nginx
 import (
 	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/adapter"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/app"
 	nginxhttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/repo"
@@ -27,6 +28,32 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 		handler:  nginxhttp.NewHandler(svc),
 		registry: registry,
 	}
+}
+
+// WithConfigTester attaches an optional live nginx -t config tester.
+func (m *Module) WithConfigTester(tester app.ConfigTester) *Module {
+	m.svc.WithConfigTester(tester)
+	return m
+}
+
+// WithTLSInspector attaches an optional live TLS certificate inspector.
+func (m *Module) WithTLSInspector(inspector app.TLSInspector) *Module {
+	m.svc.WithTLSInspector(inspector)
+	return m
+}
+
+// ConfigureFromEnv attaches a live NginxConfigTester when NGINX_BIN is set.
+// It returns (false, nil) when NGINX_BIN is unset (simulator mode).
+func (m *Module) ConfigureFromEnv(getenv func(string) string) (bool, error) {
+	tester, err := adapter.NewNginxConfigTesterFromEnv(getenv)
+	if err != nil {
+		return false, err
+	}
+	if tester == nil {
+		return false, nil
+	}
+	m.svc.WithConfigTester(tester)
+	return true, nil
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

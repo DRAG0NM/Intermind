@@ -121,7 +121,10 @@
     "rollbackDone": "Purge terminée : {{count}} nœuds dérivés marqués invalidated_at",
     "rollbackError": "Échec du rollback (état inchangé) : {{error}}",
     "cancel": "Annuler",
-    "sopHits": "{{count}} occurrences historiques"
+    "sopHits": "{{count}} occurrences historiques",
+    "sourceLive": "API live",
+    "sourceDemo": "Instantané démo",
+    "querying": "Requête temporelle…"
   },
   "evals": {
     "title": "Évaluations & HarnessCard",
@@ -224,7 +227,10 @@
     "colAlpn": "ALPN",
     "ttlDays": "{{days}} j restants",
     "ttlExpiring": "Expire bientôt",
-    "ttlValid": "Valide"
+    "ttlValid": "Valide",
+    "sourceLive": "Plan de contrôle live",
+    "sourceDemo": "Instantané démo",
+    "sourceLoading": "Synchronisation…"
   },
   "capabilities": {
     "filterAll": "Tout",
@@ -306,6 +312,17 @@
     "sleepConsolidated": "{{count}} consolidés",
     "sleepSops": "{{count}} SOP promues",
     "sleepConflicts": "{{count}} contradictions résolues",
-    "sleepDuration": "{{ms}} ms"
+    "sleepDuration": "{{ms}} ms",
+    "telemetryTitle": "Télémétrie d'exécution",
+    "telemetrySourceLive": "Harness live",
+    "telemetrySourceDemo": "Hors ligne / Démo",
+    "telemetryStorage": "Backend de stockage",
+    "telemetryNats": "Worker NATS",
+    "telemetryLlm": "Mode fournisseur LLM",
+    "telemetryMetrics": "Prometheus /metrics",
+    "telemetryActive": "Actif",
+    "telemetryInactive": "Inactif",
+    "telemetryOnline": "En ligne",
+    "telemetryOffline": "Hors ligne"
   }
 }

@@ -92,6 +92,10 @@ pub enum PluginError {
         limit_bytes: usize,
         requested_bytes: usize,
     },
+    #[error("plugin linear memory ABI bounds violation: {0}")]
+    MemoryBoundsViolation(String),
+    #[error("plugin returned invalid UTF-8 output: {0}")]
+    InvalidOutput(String),
     #[error("plugin execution trapped: {0}")]
     Execution(String),
 }
@@ -323,6 +327,182 @@ impl PluginHost {
         d: i32,
     ) -> Result<PluginExecutionResult<i32>, PluginError> {
         self.call_typed::<(i32, i32, i32, i32), i32>(plugin, export_name, (a, b, c, d))
+    }
+
+    /// Invoke a pre-compiled plugin using the linear-memory JSON ABI:
+    /// - guest exports `memory`
+    /// - guest exports `alloc(len: i32) -> i32`
+    /// - guest exports `<func_name>(ptr: i32, len: i32) -> i64`
+    ///   where the upper 32 bits are `out_ptr` and the lower 32 bits are `out_len`.
+    ///
+    /// Strictly validates input and output ranges against guest linear memory,
+    /// enforces per-call fuel budget and memory/table/instance caps.
+    pub fn call_json(
+        &self,
+        plugin: &CompiledPlugin,
+        func_name: &str,
+        input_json: &str,
+    ) -> Result<PluginExecutionResult<String>, PluginError> {
+        let total_start = Instant::now();
+        let inst_start = Instant::now();
+
+        let input_bytes = input_json.as_bytes();
+        if input_bytes.len() > self.limits.max_memory_bytes {
+            return Err(PluginError::MemoryLimitExceeded {
+                limit_bytes: self.limits.max_memory_bytes,
+                requested_bytes: input_bytes.len(),
+            });
+        }
+        let input_len_i32 = i32::try_from(input_bytes.len()).map_err(|_| {
+            PluginError::MemoryLimitExceeded {
+                limit_bytes: self.limits.max_memory_bytes,
+                requested_bytes: input_bytes.len(),
+            }
+        })?;
+
+        let store_limits = StoreLimitsBuilder::new()
+            .memory_size(self.limits.max_memory_bytes)
+            .table_elements(self.limits.max_table_elements as usize)
+            .instances(self.limits.max_instances)
+            .memories(self.limits.max_memories)
+            .tables(self.limits.max_tables)
+            .trap_on_grow_failure(false)
+            .build();
+
+        let mut store = Store::new(&self.engine, store_limits);
+        store.limiter(|state| state);
+        store
+            .set_fuel(self.limits.fuel_budget)
+            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+
+        let instance_pre = self
+            .linker
+            .instantiate(&mut store, &plugin.module)
+            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+        let instance = instance_pre
+            .start(&mut store)
+            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+
+        let instantiation_time = inst_start.elapsed();
+
+        let memory = instance
+            .get_memory(&mut store, "memory")
+            .ok_or_else(|| PluginError::MissingExport("memory".to_string()))?;
+        let alloc_fn = instance
+            .get_typed_func::<i32, i32>(&mut store, "alloc")
+            .map_err(|_| PluginError::MissingExport("alloc".to_string()))?;
+        let target_fn = instance
+            .get_typed_func::<(i32, i32), i64>(&mut store, func_name)
+            .map_err(|_| PluginError::MissingExport(func_name.to_string()))?;
+
+        let exec_start = Instant::now();
+
+        let in_ptr_i32 = alloc_fn.call(&mut store, input_len_i32).map_err(|e| {
+            if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
+                return PluginError::FuelExhausted {
+                    fuel_budget: self.limits.fuel_budget,
+                };
+            }
+            PluginError::Execution(e.to_string())
+        })?;
+
+        if in_ptr_i32 < 0 {
+            return Err(PluginError::MemoryBoundsViolation(format!(
+                "guest alloc({input_len_i32}) returned negative pointer {in_ptr_i32}"
+            )));
+        }
+        let in_ptr = in_ptr_i32 as usize;
+        let mem_size_after_alloc = memory.data_size(&store);
+        let in_end = in_ptr.checked_add(input_bytes.len()).ok_or_else(|| {
+            PluginError::MemoryBoundsViolation("input pointer + length overflow".to_string())
+        })?;
+        if in_end > mem_size_after_alloc {
+            return Err(PluginError::MemoryBoundsViolation(format!(
+                "input slice [{in_ptr}..{in_end}) exceeds linear memory size {mem_size_after_alloc}"
+            )));
+        }
+
+        memory
+            .write(&mut store, in_ptr, input_bytes)
+            .map_err(|e| PluginError::MemoryBoundsViolation(format!("memory write failed: {e}")))?;
+
+        let packed = target_fn
+            .call(&mut store, (in_ptr_i32, input_len_i32))
+            .map_err(|e| {
+                if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
+                    return PluginError::FuelExhausted {
+                        fuel_budget: self.limits.fuel_budget,
+                    };
+                }
+                PluginError::Execution(e.to_string())
+            })?;
+
+        let packed_u64 = packed as u64;
+        let out_ptr = (packed_u64 >> 32) as u32 as usize;
+        let out_len = (packed_u64 & 0xFFFF_FFFF) as u32 as usize;
+
+        if out_len > self.limits.max_memory_bytes {
+            return Err(PluginError::MemoryLimitExceeded {
+                limit_bytes: self.limits.max_memory_bytes,
+                requested_bytes: out_len,
+            });
+        }
+        let mem_size_after_call = memory.data_size(&store);
+        let out_end = out_ptr.checked_add(out_len).ok_or_else(|| {
+            PluginError::MemoryBoundsViolation("output pointer + length overflow".to_string())
+        })?;
+        if out_end > mem_size_after_call {
+            return Err(PluginError::MemoryBoundsViolation(format!(
+                "output slice [{out_ptr}..{out_end}) exceeds linear memory size {mem_size_after_call}"
+            )));
+        }
+
+        let mut out_buf = vec![0u8; out_len];
+        memory
+            .read(&store, out_ptr, &mut out_buf)
+            .map_err(|e| PluginError::MemoryBoundsViolation(format!("memory read failed: {e}")))?;
+
+        let execution_time = exec_start.elapsed();
+        let total_time = total_start.elapsed();
+
+        let output = String::from_utf8(out_buf)
+            .map_err(|e| PluginError::InvalidOutput(e.to_string()))?;
+
+        let fuel_remaining = store.get_fuel().unwrap_or(0);
+        let fuel_consumed = self.limits.fuel_budget.saturating_sub(fuel_remaining);
+
+        Ok(PluginExecutionResult {
+            output,
+            fuel_consumed,
+            fuel_remaining,
+            instantiation_time,
+            execution_time,
+            total_time,
+        })
+    }
+
+    /// Compile and invoke raw WASM/WAT bytes via the linear-memory JSON ABI
+    /// (`alloc(len) -> ptr`, `memory`, `<func_name>(ptr, len) -> (out_ptr << 32) | out_len`).
+    pub fn invoke_json(
+        wasm_bytes: &[u8],
+        func_name: &str,
+        input_json: &str,
+        limits: &SandboxLimits,
+    ) -> Result<PluginExecutionResult<String>, PluginError> {
+        Self::invoke_json_with_digest(wasm_bytes, func_name, input_json, None, limits)
+    }
+
+    /// Same as `invoke_json`, with optional SHA-256 hex digest verification before compilation.
+    pub fn invoke_json_with_digest(
+        wasm_bytes: &[u8],
+        func_name: &str,
+        input_json: &str,
+        expected_sha256_hex: Option<&str>,
+        limits: &SandboxLimits,
+    ) -> Result<PluginExecutionResult<String>, PluginError> {
+        let host = Self::new(limits.clone())?;
+        let plugin = host.compile_bytes_with_digest(func_name, wasm_bytes, expected_sha256_hex)?;
+        host.call_json(&plugin, func_name, input_json)
     }
 }
 

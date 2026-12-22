@@ -1,8 +1,13 @@
 use std::env;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use biscuit_auth::PublicKey;
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
@@ -13,13 +18,53 @@ use intermind_guard::proto::{
     RedactionEntry as ProtoRedactionEntry, ValidateShellRequest, ValidateShellResponse,
     ValidateSqlRequest, ValidateSqlResponse, VerifyBiscuitRequest, VerifyBiscuitResponse,
 };
-use intermind_guard::{validate_shell, validate_sql, GuardPolicy, Redactor};
+use intermind_guard::{
+    validate_shell, validate_sql, GuardPolicy, PolicyViolation, RedactionEntry, Redactor,
+};
 
-struct GuardServiceImpl {
+/// Maximum accepted HTTP request body size for the JSON guard bridge (256 KiB).
+pub(crate) const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
+/// Maximum accepted HTTP request header section size (16 KiB).
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+/// Per-connection HTTP read/write timeout.
+const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+struct GuardState {
     policy: Arc<GuardPolicy>,
-    hmac_key: Vec<u8>,
+    hmac_key: Arc<Vec<u8>>,
     biscuit_public_key: Option<PublicKey>,
     allow_non_readonly_sql: bool,
+}
+
+impl GuardState {
+    fn check_shell(&self, command: &str) -> intermind_guard::ShellValidationResult {
+        validate_shell(command, &self.policy.shell)
+    }
+
+    fn check_sql(
+        &self,
+        sql: &str,
+        dialect: &str,
+        requested_readonly: bool,
+    ) -> intermind_guard::SqlValidationResult {
+        let readonly_only = effective_readonly_only(requested_readonly, self.allow_non_readonly_sql);
+        validate_sql(sql, dialect, readonly_only, &self.policy.sql)
+    }
+
+    fn redact(&self, text: &str, workspace_id: &str) -> intermind_guard::RedactionResult {
+        let mut session_key = self.hmac_key.as_ref().clone();
+        if !workspace_id.is_empty() {
+            session_key.push(b':');
+            session_key.extend_from_slice(workspace_id.as_bytes());
+        }
+        let redactor = Redactor::new(session_key, self.policy.redaction.clone());
+        redactor.redact(text)
+    }
+}
+
+struct GuardServiceImpl {
+    state: GuardState,
 }
 
 #[tonic::async_trait]
@@ -29,7 +74,7 @@ impl GuardService for GuardServiceImpl {
         request: Request<ValidateShellRequest>,
     ) -> Result<Response<ValidateShellResponse>, Status> {
         let req = request.into_inner();
-        let res = validate_shell(&req.command, &self.policy.shell);
+        let res = self.state.check_shell(&req.command);
         Ok(Response::new(ValidateShellResponse {
             allowed: res.allowed,
             violations: res
@@ -50,8 +95,9 @@ impl GuardService for GuardServiceImpl {
         request: Request<ValidateSqlRequest>,
     ) -> Result<Response<ValidateSqlResponse>, Status> {
         let req = request.into_inner();
-        let readonly_only = effective_readonly_only(req.readonly_only, self.allow_non_readonly_sql);
-        let res = validate_sql(&req.sql, &req.dialect, readonly_only, &self.policy.sql);
+        let res = self
+            .state
+            .check_sql(&req.sql, &req.dialect, req.readonly_only);
         Ok(Response::new(ValidateSqlResponse {
             allowed: res.allowed,
             normalized_sql: res.normalized_sql,
@@ -73,13 +119,7 @@ impl GuardService for GuardServiceImpl {
         request: Request<RedactTextRequest>,
     ) -> Result<Response<RedactTextResponse>, Status> {
         let req = request.into_inner();
-        let mut session_key = self.hmac_key.clone();
-        if !req.workspace_id.is_empty() {
-            session_key.push(b':');
-            session_key.extend_from_slice(req.workspace_id.as_bytes());
-        }
-        let redactor = Redactor::new(session_key, self.policy.redaction.clone());
-        let res = redactor.redact(&req.text);
+        let res = self.state.redact(&req.text, &req.workspace_id);
         Ok(Response::new(RedactTextResponse {
             redacted_text: res.redacted_text,
             entries: res
@@ -99,7 +139,7 @@ impl GuardService for GuardServiceImpl {
         request: Request<VerifyBiscuitRequest>,
     ) -> Result<Response<VerifyBiscuitResponse>, Status> {
         let req = request.into_inner();
-        let Some(ref pub_key) = self.biscuit_public_key else {
+        let Some(ref pub_key) = self.state.biscuit_public_key else {
             return Ok(Response::new(VerifyBiscuitResponse {
                 valid: false,
                 reason: "INTERMIND_GUARD_BISCUIT_PUBKEY is not configured".to_string(),
@@ -123,6 +163,514 @@ impl GuardService for GuardServiceImpl {
             attenuation_depth: res.attenuation_depth,
         }))
     }
+}
+
+// ---------------------------------------------------------------------------
+// Lightweight HTTP/1.1 JSON Guard Bridge (matches Go RemoteGuardClient)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+struct HttpGuardShellRequest {
+    command: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    workspace_id: String,
+}
+
+fn default_dialect() -> String {
+    "generic".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpGuardSqlRequest {
+    sql: String,
+    #[serde(default = "default_dialect")]
+    dialect: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    workspace_id: String,
+    #[serde(default = "default_true")]
+    readonly_only: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct HttpGuardRedactRequest {
+    text: String,
+    #[serde(default)]
+    workspace_id: String,
+}
+
+#[derive(Debug, Serialize)]
+struct HttpGuardViolation {
+    rule_id: String,
+    message: String,
+    token: String,
+}
+
+impl From<PolicyViolation> for HttpGuardViolation {
+    fn from(v: PolicyViolation) -> Self {
+        Self {
+            rule_id: v.rule_id,
+            message: v.message,
+            token: v.token,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct HttpGuardValidationResponse {
+    allowed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    violations: Vec<HttpGuardViolation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    normalized_sql: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    limit_enforced: Option<bool>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    detected_binaries: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct HttpGuardRedactResponse {
+    redacted_text: String,
+    contains_secrets: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    entries: Vec<RedactionEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct HttpErrorResponse {
+    error: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HttpListenAddr {
+    Tcp(SocketAddr),
+    #[cfg_attr(not(unix), allow(dead_code))]
+    Unix(String),
+}
+
+fn parse_http_listen_addr(raw: &str) -> Result<HttpListenAddr, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("INTERMIND_GUARD_HTTP_ADDR is empty".to_string());
+    }
+    if let Some(uds_path) = trimmed.strip_prefix("unix://") {
+        if uds_path.is_empty() {
+            return Err("unix:// HTTP address must include a socket path".to_string());
+        }
+        return Ok(HttpListenAddr::Unix(uds_path.to_string()));
+    }
+    let host_port = trimmed.strip_prefix("tcp://").unwrap_or(trimmed);
+    let addr: SocketAddr = host_port.parse().map_err(|e| {
+        format!("invalid INTERMIND_GUARD_HTTP_ADDR '{trimmed}' (expected host:port, tcp://host:port, or unix:///path): {e}")
+    })?;
+    Ok(HttpListenAddr::Tcp(addr))
+}
+
+fn format_denial_reason(violations: &[PolicyViolation], fallback: &str) -> String {
+    if violations.is_empty() {
+        return fallback.to_string();
+    }
+    violations
+        .iter()
+        .map(|v| {
+            let msg = v.message.trim();
+            if v.rule_id.is_empty() {
+                msg.to_string()
+            } else {
+                format!("{}: {msg}", v.rule_id)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+struct HttpResponse {
+    status_code: u16,
+    reason_phrase: &'static str,
+    body: Vec<u8>,
+}
+
+impl HttpResponse {
+    fn json<T: Serialize>(status_code: u16, reason_phrase: &'static str, payload: &T) -> Self {
+        let body = serde_json::to_vec(payload)
+            .unwrap_or_else(|_| br#"{"error":"serialization failed"}"#.to_vec());
+        Self {
+            status_code,
+            reason_phrase,
+            body,
+        }
+    }
+
+    fn error(status_code: u16, reason_phrase: &'static str, message: impl Into<String>) -> Self {
+        Self::json(
+            status_code,
+            reason_phrase,
+            &HttpErrorResponse {
+                error: message.into(),
+            },
+        )
+    }
+
+    async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> std::io::Result<()> {
+        let header = format!(
+            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            self.status_code,
+            self.reason_phrase,
+            self.body.len()
+        );
+        writer.write_all(header.as_bytes()).await?;
+        writer.write_all(&self.body).await?;
+        writer.flush().await
+    }
+}
+
+async fn read_http_request<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(String, String, Vec<u8>), HttpResponse> {
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+
+    let header_end = loop {
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+        if buf.len() >= MAX_HTTP_HEADER_BYTES {
+            return Err(HttpResponse::error(
+                431,
+                "Request Header Fields Too Large",
+                "HTTP request headers exceed 16 KiB limit",
+            ));
+        }
+        let n = reader.read(&mut chunk).await.map_err(|_| {
+            HttpResponse::error(400, "Bad Request", "failed to read HTTP request")
+        })?;
+        if n == 0 {
+            return Err(HttpResponse::error(
+                400,
+                "Bad Request",
+                "unexpected EOF while reading HTTP headers",
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if buf.len() > MAX_HTTP_HEADER_BYTES && find_header_end(&buf).is_none() {
+            return Err(HttpResponse::error(
+                431,
+                "Request Header Fields Too Large",
+                "HTTP request headers exceed 16 KiB limit",
+            ));
+        }
+    };
+
+    let header_bytes = &buf[..header_end];
+    let body_prefix = &buf[header_end + 4..];
+
+    let header_str = std::str::from_utf8(header_bytes).map_err(|_| {
+        HttpResponse::error(400, "Bad Request", "HTTP headers must be valid UTF-8")
+    })?;
+
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().ok_or_else(|| {
+        HttpResponse::error(400, "Bad Request", "missing HTTP request line")
+    })?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts
+        .next()
+        .ok_or_else(|| HttpResponse::error(400, "Bad Request", "missing HTTP method"))?;
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| HttpResponse::error(400, "Bad Request", "missing HTTP target"))?;
+    let version = parts
+        .next()
+        .ok_or_else(|| HttpResponse::error(400, "Bad Request", "missing HTTP version"))?;
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(HttpResponse::error(
+            505,
+            "HTTP Version Not Supported",
+            format!("unsupported HTTP version: {version}"),
+        ));
+    }
+
+    let path = raw_target
+        .split('?')
+        .next()
+        .unwrap_or(raw_target)
+        .to_string();
+
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let (name, value) = line.split_once(':').ok_or_else(|| {
+            HttpResponse::error(400, "Bad Request", "malformed HTTP header line")
+        })?;
+        let name_lc = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        if name_lc == "transfer-encoding" {
+            return Err(HttpResponse::error(
+                411,
+                "Length Required",
+                "Transfer-Encoding is not supported; send explicit Content-Length",
+            ));
+        }
+        if name_lc == "content-length" {
+            let parsed = val.parse::<usize>().map_err(|_| {
+                HttpResponse::error(400, "Bad Request", "invalid Content-Length header")
+            })?;
+            if let Some(prev) = content_length {
+                if prev != parsed {
+                    return Err(HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        "conflicting Content-Length headers",
+                    ));
+                }
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    let expected_len = content_length.unwrap_or(0);
+    if expected_len > MAX_HTTP_BODY_BYTES {
+        return Err(HttpResponse::error(
+            413,
+            "Payload Too Large",
+            format!("request body exceeds maximum of {MAX_HTTP_BODY_BYTES} bytes"),
+        ));
+    }
+
+    if body_prefix.len() > expected_len && expected_len > 0 {
+        // Ignore trailing bytes beyond declared Content-Length (Connection: close).
+    }
+
+    let mut body = Vec::with_capacity(expected_len);
+    let take_prefix = body_prefix.len().min(expected_len);
+    body.extend_from_slice(&body_prefix[..take_prefix]);
+
+    while body.len() < expected_len {
+        let remaining = expected_len - body.len();
+        let to_read = remaining.min(chunk.len());
+        let n = reader.read(&mut chunk[..to_read]).await.map_err(|_| {
+            HttpResponse::error(400, "Bad Request", "failed to read HTTP request body")
+        })?;
+        if n == 0 {
+            return Err(HttpResponse::error(
+                400,
+                "Bad Request",
+                "unexpected EOF while reading HTTP request body",
+            ));
+        }
+        body.extend_from_slice(&chunk[..n]);
+    }
+
+    Ok((method.to_string(), path, body))
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn dispatch_http_request(state: &GuardState, method: &str, path: &str, body: &[u8]) -> HttpResponse {
+    match (method, path) {
+        ("GET", "/healthz") => {
+            HttpResponse::json(200, "OK", &serde_json::json!({ "status": "ok" }))
+        }
+        ("POST", "/v1/guard/shell") => {
+            let req: HttpGuardShellRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        format!("invalid shell guard JSON: {e}"),
+                    );
+                }
+            };
+            let res = state.check_shell(&req.command);
+            let reason = if res.allowed {
+                None
+            } else {
+                Some(format_denial_reason(
+                    &res.violations,
+                    "blocked by intermind-guard shell policy",
+                ))
+            };
+            HttpResponse::json(
+                200,
+                "OK",
+                &HttpGuardValidationResponse {
+                    allowed: res.allowed,
+                    reason,
+                    violations: res.violations.into_iter().map(Into::into).collect(),
+                    normalized_sql: None,
+                    limit_enforced: None,
+                    detected_binaries: res.detected_binaries,
+                },
+            )
+        }
+        ("POST", "/v1/guard/sql") => {
+            let req: HttpGuardSqlRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        format!("invalid sql guard JSON: {e}"),
+                    );
+                }
+            };
+            let res = state.check_sql(&req.sql, &req.dialect, req.readonly_only);
+            let reason = if res.allowed {
+                None
+            } else {
+                Some(format_denial_reason(
+                    &res.violations,
+                    "blocked by intermind-guard sql policy",
+                ))
+            };
+            HttpResponse::json(
+                200,
+                "OK",
+                &HttpGuardValidationResponse {
+                    allowed: res.allowed,
+                    reason,
+                    violations: res.violations.into_iter().map(Into::into).collect(),
+                    normalized_sql: Some(res.normalized_sql),
+                    limit_enforced: Some(res.limit_enforced),
+                    detected_binaries: Vec::new(),
+                },
+            )
+        }
+        ("POST", "/v1/guard/redact") => {
+            let req: HttpGuardRedactRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return HttpResponse::error(
+                        400,
+                        "Bad Request",
+                        format!("invalid redact guard JSON: {e}"),
+                    );
+                }
+            };
+            let res = state.redact(&req.text, &req.workspace_id);
+            HttpResponse::json(
+                200,
+                "OK",
+                &HttpGuardRedactResponse {
+                    redacted_text: res.redacted_text,
+                    contains_secrets: res.contains_secrets,
+                    entries: res.entries,
+                },
+            )
+        }
+        (_, "/healthz")
+        | (_, "/v1/guard/shell")
+        | (_, "/v1/guard/sql")
+        | (_, "/v1/guard/redact") => HttpResponse::error(
+            405,
+            "Method Not Allowed",
+            format!("method {method} not allowed for {path}"),
+        ),
+        _ => HttpResponse::error(404, "Not Found", format!("unknown route: {path}")),
+    }
+}
+
+async fn handle_http_stream<S>(mut stream: S, state: GuardState)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let resp = match tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_request(&mut stream)).await {
+        Ok(Ok((method, path, body))) => dispatch_http_request(&state, &method, &path, &body),
+        Ok(Err(err_resp)) => err_resp,
+        Err(_) => HttpResponse::error(408, "Request Timeout", "timed out reading HTTP request"),
+    };
+    let _ = tokio::time::timeout(HTTP_IO_TIMEOUT, resp.write_to(&mut stream)).await;
+    let _ = tokio::time::timeout(Duration::from_millis(200), stream.shutdown()).await;
+    // Drain bounded unread body bytes after early error responses (e.g. 413) so the kernel
+    // sends a clean FIN rather than RST before the client reads the HTTP error payload.
+    if resp.status_code >= 400 {
+        let mut sink = [0u8; 8192];
+        let mut drained = 0usize;
+        const MAX_DRAIN_BYTES: usize = 1024 * 1024;
+        let _ = tokio::time::timeout(Duration::from_millis(100), async {
+            while drained < MAX_DRAIN_BYTES {
+                match stream.read(&mut sink).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => drained += n,
+                }
+            }
+        })
+        .await;
+    }
+}
+
+async fn serve_http_tcp(
+    listener: TcpListener,
+    state: GuardState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            handle_http_stream(stream, st).await;
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("intermind-guard HTTP accept error: {e}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn serve_http_unix(
+    listener: tokio::net::UnixListener,
+    state: GuardState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    loop {
+        tokio::select! {
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                match accepted {
+                    Ok((stream, _peer)) => {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            handle_http_stream(stream, st).await;
+                        });
+                    }
+                    Err(e) => {
+                        eprintln!("intermind-guard HTTP UDS accept error: {e}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fail-closed server-side `readonly_only` enforcement: defaults to `true` even if
@@ -194,6 +742,10 @@ fn parse_env_bool(name: &str) -> bool {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr = env::var("INTERMIND_GUARD_ADDR").unwrap_or_else(|_| default_listen_addr());
+    let http_addr_env = env::var("INTERMIND_GUARD_HTTP_ADDR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let policy_path = env::var("INTERMIND_GUARD_POLICY")
         .unwrap_or_else(|_| "contracts/policies/guard-policy.yaml".to_string());
 
@@ -202,19 +754,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let env_hmac_key = env::var("INTERMIND_GUARD_HMAC_KEY").ok();
     let allow_ephemeral = parse_env_bool("INTERMIND_DEV_ALLOW_EPHEMERAL_KEY");
-    let hmac_key = resolve_hmac_key(env_hmac_key.as_deref(), allow_ephemeral)?;
+    let hmac_key = Arc::new(resolve_hmac_key(env_hmac_key.as_deref(), allow_ephemeral)?);
 
     let allow_non_readonly_sql = parse_env_bool("INTERMIND_GUARD_ALLOW_NON_READONLY_SQL");
     let biscuit_public_key = load_biscuit_pubkey();
 
-    let svc = GuardServiceImpl {
+    let state = GuardState {
         policy,
         hmac_key,
         biscuit_public_key,
         allow_non_readonly_sql,
     };
 
-    println!("intermind-guard listening on {addr}");
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Optional lightweight HTTP/1.1 JSON bridge for Go RemoteGuardClient.
+    let http_task = if let Some(raw_http_addr) = http_addr_env {
+        let parsed = parse_http_listen_addr(&raw_http_addr)?;
+        let http_state = state.clone();
+        let http_shutdown = shutdown_rx.clone();
+        println!("intermind-guard HTTP/JSON bridge listening on {raw_http_addr}");
+        match parsed {
+            HttpListenAddr::Tcp(sock_addr) => {
+                let listener = TcpListener::bind(sock_addr).await?;
+                Some(tokio::spawn(async move {
+                    let _ = serve_http_tcp(listener, http_state, http_shutdown).await;
+                }))
+            }
+            HttpListenAddr::Unix(uds_path) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    use std::path::Path;
+                    let path = Path::new(&uds_path);
+                    if let Some(parent) = path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    if path.exists() {
+                        std::fs::remove_file(path)?;
+                    }
+                    let listener = tokio::net::UnixListener::bind(path)?;
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                    let cleanup_path = path.to_path_buf();
+                    Some(tokio::spawn(async move {
+                        let _ = serve_http_unix(listener, http_state, http_shutdown).await;
+                        let _ = std::fs::remove_file(cleanup_path);
+                    }))
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(format!(
+                        "unix:// HTTP transport ('{uds_path}') is not supported on this platform; use tcp://host:port"
+                    )
+                    .into());
+                }
+            }
+        }
+    } else {
+        None
+    };
+
+    let svc = GuardServiceImpl { state };
+    let grpc_shutdown = async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(true);
+    };
+
+    println!("intermind-guard gRPC listening on {addr}");
 
     if let Some(uds_path) = addr.strip_prefix("unix://") {
         #[cfg(unix)]
@@ -236,7 +842,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let stream = UnixListenerStream::new(uds);
             Server::builder()
                 .add_service(GuardServiceServer::new(svc))
-                .serve_with_incoming_shutdown(stream, shutdown_signal())
+                .serve_with_incoming_shutdown(stream, grpc_shutdown)
                 .await?;
             let _ = std::fs::remove_file(path);
         }
@@ -251,13 +857,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let socket_addr: SocketAddr = tcp_addr.parse()?;
         Server::builder()
             .add_service(GuardServiceServer::new(svc))
-            .serve_with_shutdown(socket_addr, shutdown_signal())
+            .serve_with_shutdown(socket_addr, grpc_shutdown)
             .await?;
     } else {
         return Err(format!(
             "unsupported INTERMIND_GUARD_ADDR '{addr}'; expected unix:///path or tcp://host:port"
         )
         .into());
+    }
+
+    if let Some(task) = http_task {
+        let _ = task.await;
     }
 
     Ok(())
@@ -270,8 +880,47 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{Duration, Utc};
+    use chrono::{Duration as ChronoDuration, Utc};
     use intermind_guard::biscuit::{generate_keypair, mint_root_token};
+    use tokio::net::TcpStream;
+
+    fn test_state() -> GuardState {
+        GuardState {
+            policy: Arc::new(GuardPolicy::default()),
+            hmac_key: Arc::new(vec![1u8; 32]),
+            biscuit_public_key: None,
+            allow_non_readonly_sql: false,
+        }
+    }
+
+    async fn send_http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.expect("connect HTTP bridge");
+        let payload = body.unwrap_or("");
+        let req = format!(
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        stream.write_all(req.as_bytes()).await.expect("write request");
+        stream.flush().await.expect("flush request");
+
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.expect("read response");
+        let resp_str = String::from_utf8(raw).expect("utf8 response");
+        let (head, resp_body) = resp_str.split_once("\r\n\r\n").expect("split HTTP response");
+        let status_line = head.lines().next().expect("status line");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code token")
+            .parse()
+            .expect("numeric status code");
+        (code, resp_body.to_string())
+    }
 
     #[test]
     fn resolve_hmac_key_fails_closed_when_missing() {
@@ -305,10 +954,29 @@ mod tests {
         assert!(effective_readonly_only(true, true));
     }
 
+    #[test]
+    fn parse_http_listen_addr_supports_tcp_bare_and_unix() {
+        assert_eq!(
+            parse_http_listen_addr("127.0.0.1:50052").unwrap(),
+            HttpListenAddr::Tcp("127.0.0.1:50052".parse().unwrap())
+        );
+        assert_eq!(
+            parse_http_listen_addr("tcp://127.0.0.1:50052").unwrap(),
+            HttpListenAddr::Tcp("127.0.0.1:50052".parse().unwrap())
+        );
+        assert_eq!(
+            parse_http_listen_addr("unix:///tmp/intermind-guard-http.sock").unwrap(),
+            HttpListenAddr::Unix("/tmp/intermind-guard-http.sock".to_string())
+        );
+        assert!(parse_http_listen_addr("").is_err());
+        assert!(parse_http_listen_addr("unix://").is_err());
+        assert!(parse_http_listen_addr("http://127.0.0.1:50052").is_err());
+    }
+
     #[tokio::test]
     async fn grpc_verify_biscuit_ignores_client_supplied_past_time() {
         let kp = generate_keypair();
-        let expired_at = Utc::now() - Duration::minutes(5);
+        let expired_at = Utc::now() - ChronoDuration::minutes(5);
         let tok = mint_root_token(
             &kp,
             "ws_prod_01",
@@ -318,14 +986,11 @@ mod tests {
         )
         .expect("mint expired token");
 
-        let svc = GuardServiceImpl {
-            policy: Arc::new(GuardPolicy::default()),
-            hmac_key: vec![1u8; 32],
-            biscuit_public_key: Some(kp.public()),
-            allow_non_readonly_sql: false,
-        };
+        let mut state = test_state();
+        state.biscuit_public_key = Some(kp.public());
+        let svc = GuardServiceImpl { state };
 
-        let past_time = (expired_at - Duration::hours(1)).to_rfc3339();
+        let past_time = (expired_at - ChronoDuration::hours(1)).to_rfc3339();
         let resp = svc
             .verify_biscuit(Request::new(VerifyBiscuitRequest {
                 biscuit: Some(intermind_guard::proto::BiscuitHeader {
@@ -349,10 +1014,7 @@ mod tests {
     #[tokio::test]
     async fn grpc_validate_sql_enforces_readonly_even_when_caller_requests_false() {
         let svc = GuardServiceImpl {
-            policy: Arc::new(GuardPolicy::default()),
-            hmac_key: vec![1u8; 32],
-            biscuit_public_key: None,
-            allow_non_readonly_sql: false,
+            state: test_state(),
         };
 
         let resp = svc
@@ -367,5 +1029,119 @@ mod tests {
             .into_inner();
 
         assert!(!resp.allowed);
+    }
+
+    #[tokio::test]
+    async fn http_bridge_end_to_end_matches_go_remote_guard_client_contract() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP port");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http_tcp(listener, test_state(), shutdown_rx));
+
+        // 1. Health check
+        let (status, body) = send_http_request(addr, "GET", "/healthz", None).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("healthz json");
+        assert_eq!(v["status"], "ok");
+
+        // 2. Shell guard blocks arithmetic command substitution `((x = $(id)))`
+        let shell_block_req = serde_json::json!({
+            "command": "((x = $(id)))",
+            "workspace_id": "ws_prod_01"
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/shell", Some(&shell_block_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("shell block json");
+        assert_eq!(v["allowed"], false);
+        assert!(v["reason"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(v["violations"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // Shell guard allows safe diagnostic pipeline
+        let shell_ok_req = serde_json::json!({
+            "command": "ps aux 2>/dev/null | grep nginx"
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/shell", Some(&shell_ok_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("shell ok json");
+        assert_eq!(v["allowed"], true);
+
+        // 3. SQL guard blocks `SELECT pg_read_file('/etc/passwd')`
+        let sql_block_req = serde_json::json!({
+            "sql": "SELECT pg_read_file('/etc/passwd')",
+            "dialect": "generic",
+            "workspace_id": "ws_prod_01",
+            "readonly_only": true
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/sql", Some(&sql_block_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("sql block json");
+        assert_eq!(v["allowed"], false);
+        assert!(v["reason"].as_str().is_some_and(|s| !s.is_empty()));
+
+        // SQL guard enforces server-side readonly_only=true even when caller sends false
+        let sql_ddl_req = serde_json::json!({
+            "sql": "DROP TABLE users",
+            "dialect": "postgres",
+            "readonly_only": false
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/sql", Some(&sql_ddl_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("sql ddl json");
+        assert_eq!(v["allowed"], false);
+
+        // SQL guard allows safe SELECT and enforces LIMIT
+        let sql_ok_req = serde_json::json!({
+            "sql": "SELECT id FROM orders",
+            "dialect": "postgres",
+            "readonly_only": true
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/sql", Some(&sql_ok_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("sql ok json");
+        assert_eq!(v["allowed"], true);
+        assert_eq!(v["limit_enforced"], true);
+
+        // 4. Redact endpoint redacts `{"secret":"hunter2"}`
+        let redact_req = serde_json::json!({
+            "text": r#"{"secret":"hunter2"}"#,
+            "workspace_id": "ws_prod_01"
+        })
+        .to_string();
+        let (status, body) =
+            send_http_request(addr, "POST", "/v1/guard/redact", Some(&redact_req)).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("redact json");
+        assert_eq!(v["contains_secrets"], true);
+        let redacted = v["redacted_text"].as_str().expect("redacted_text string");
+        assert!(!redacted.contains("hunter2"), "secret leaked: {redacted}");
+        assert!(redacted.contains("<SECRET:"), "missing placeholder: {redacted}");
+
+        // 5. Enforces 256 KiB body limit
+        let huge = format!(r#"{{"text":"{}"}}"#, "a".repeat(MAX_HTTP_BODY_BYTES + 16));
+        let (status, _) = send_http_request(addr, "POST", "/v1/guard/redact", Some(&huge)).await;
+        assert_eq!(status, 413);
+
+        // 6. Error responses for unknown route / method / malformed JSON
+        let (status, _) = send_http_request(addr, "GET", "/nope", None).await;
+        assert_eq!(status, 404);
+        let (status, _) = send_http_request(addr, "GET", "/v1/guard/shell", None).await;
+        assert_eq!(status, 405);
+        let (status, _) = send_http_request(addr, "POST", "/v1/guard/shell", Some("{bad")).await;
+        assert_eq!(status, 400);
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
     }
 }

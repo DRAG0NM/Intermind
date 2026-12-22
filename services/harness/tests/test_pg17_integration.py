@@ -1,0 +1,277 @@
+"""Live PostgreSQL 17 integration tests for Intermind v1.2 harness.
+
+Auto-skips cleanly whenever ``INTERMIND_TEST_PG_URL`` is unset so normal offline
+``pytest`` runs remain fast and green.
+
+When ``INTERMIND_TEST_PG_URL`` IS set, executes real SQL against PG 17 verifying:
+1. ``PgBiTemporalRepository.upsert_fact`` + ``query_as_of`` (02:00Z -> 250, Now -> 100)
+2. Out-of-order stale write rejection (``new.valid_from < active.valid_from``)
+3. ``FORCE RLS`` cross-tenant isolation (``WS_A`` vs ``WS_B``)
+4. ``TemporalRollback`` preserving pre-rollback history via ``as_of_system_time``
+5. ``harness.sleep_consolidation_runs`` insert & RLS isolation
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+import pytest
+
+from app.memory.public import PgBiTemporalRepository, TemporalRollbackService
+
+_PG_URL = os.getenv("INTERMIND_TEST_PG_URL", "").strip()
+
+pytestmark = [
+    pytest.mark.skipif(
+        not _PG_URL,
+        reason="INTERMIND_TEST_PG_URL not set; skipping live PostgreSQL 17 integration tests.",
+    ),
+    pytest.mark.asyncio,
+]
+
+T_0000 = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)
+T_0200 = datetime(2026, 12, 22, 2, 0, 0, tzinfo=timezone.utc)
+T_0441 = datetime(2026, 12, 22, 4, 41, 0, tzinfo=timezone.utc)
+
+
+async def _open_repo() -> PgBiTemporalRepository:
+    repo = PgBiTemporalRepository(database_url=_PG_URL, min_size=1, max_size=4)
+    await repo.open()
+    return repo
+
+
+async def _maybe_set_non_superuser_role(cur) -> None:
+    """If connected as a superuser, drop to harness_role so FORCE RLS is strictly tested."""
+    await cur.execute("SELECT current_setting('is_superuser')")
+    is_su = (await cur.fetchone())[0]
+    if is_su == "on":
+        await cur.execute("SELECT 1 FROM pg_roles WHERE rolname = 'harness_role'")
+        if await cur.fetchone() is not None:
+            await cur.execute("SET LOCAL ROLE harness_role")
+
+
+async def test_pg17_upsert_fact_and_query_as_of() -> None:
+    ws_a = str(uuid4())
+    urn = f"urn:k8s:prod:checkout/deployment/checkout-api-{uuid4().hex[:8]}"
+    repo = await _open_repo()
+    try:
+        v1 = await repo.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"value": 250, "rev": "rev41"},
+            summary_text="checkout-api db.max_pool_size=250 (rev41)",
+            valid_from=T_0000,
+            provenance_hash=f"sha256:rev41_{uuid4().hex[:8]}",
+            evidence_refs=["ev_rev41"],
+        )
+        v2 = await repo.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"value": 100, "rev": "rev42"},
+            summary_text="checkout-api db.max_pool_size=100 (rev42)",
+            valid_from=T_0441,
+            provenance_hash=f"sha256:rev42_{uuid4().hex[:8]}",
+            evidence_refs=["ev_rev42"],
+        )
+        assert v1.id != v2.id
+
+        at_0200 = await repo.query_as_of(ws_a, urn, T_0200, fact_key="db.max_pool_size")
+        assert len(at_0200) == 1
+        assert at_0200[0].fact_value["value"] == 250
+        assert at_0200[0].valid_to == T_0441
+
+        now_utc = datetime.now(timezone.utc)
+        at_now = await repo.query_as_of(ws_a, urn, max(now_utc, T_0441), fact_key="db.max_pool_size")
+        assert len(at_now) == 1
+        assert at_now[0].fact_value["value"] == 100
+        assert at_now[0].valid_to is None
+    finally:
+        await repo.close()
+
+
+async def test_pg17_rejects_out_of_order_stale_write() -> None:
+    ws_a = str(uuid4())
+    urn = f"urn:k8s:prod:checkout/deployment/stale-{uuid4().hex[:8]}"
+    repo = await _open_repo()
+    try:
+        await repo.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"value": 100, "rev": "rev42"},
+            summary_text="active version at 04:41Z",
+            valid_from=T_0441,
+            provenance_hash=f"sha256:active_{uuid4().hex[:8]}",
+        )
+        with pytest.raises(ValueError, match="Out-of-order stale write rejected"):
+            await repo.upsert_fact(
+                workspace_id=ws_a,
+                entity_urn=urn,
+                fact_key="db.max_pool_size",
+                fact_value={"value": 250, "rev": "rev41"},
+                summary_text="stale write at 02:00Z",
+                valid_from=T_0200,
+                provenance_hash=f"sha256:stale_{uuid4().hex[:8]}",
+            )
+
+        active = await repo.get_active_facts(ws_a, urn)
+        assert len(active) == 1
+        assert active[0].fact_value["value"] == 100
+    finally:
+        await repo.close()
+
+
+async def test_pg17_force_rls_cross_tenant_isolation() -> None:
+    ws_a = str(uuid4())
+    ws_b = str(uuid4())
+    urn = f"urn:k8s:prod:shared/deployment/rls-probe-{uuid4().hex[:8]}"
+    repo = await _open_repo()
+    try:
+        await repo.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"value": 250},
+            summary_text="tenant A secret config",
+            valid_from=T_0000,
+            provenance_hash=f"sha256:wsa_{uuid4().hex[:8]}",
+        )
+        await repo.upsert_fact(
+            workspace_id=ws_b,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"value": 42},
+            summary_text="tenant B config",
+            valid_from=T_0000,
+            provenance_hash=f"sha256:wsb_{uuid4().hex[:8]}",
+        )
+
+        # Repository-level isolation
+        rows_a = await repo.get_active_facts(ws_a, urn)
+        rows_b = await repo.get_active_facts(ws_b, urn)
+        assert [r.fact_value["value"] for r in rows_a] == [250]
+        assert [r.fact_value["value"] for r in rows_b] == [42]
+
+        # Direct SQL FORCE RLS verification without workspace_id WHERE filter
+        pool = repo._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await _maybe_set_non_superuser_role(cur)
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_b}'")
+                    await cur.execute(
+                        "SELECT workspace_id::text, fact_value FROM harness.bi_temporal_facts WHERE entity_urn = %s",
+                        (urn,),
+                    )
+                    visible = await cur.fetchall()
+                    assert len(visible) == 1
+                    assert visible[0][0] == ws_b
+    finally:
+        await repo.close()
+
+
+async def test_pg17_temporal_rollback_preserves_pre_rollback_history() -> None:
+    ws_a = str(uuid4())
+    urn = f"urn:k8s:prod:checkout/deployment/rb-{uuid4().hex[:8]}"
+    poison_hash = f"sha256:poison_{uuid4().hex[:8]}"
+    repo = await _open_repo()
+    try:
+        pool = repo._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute("SELECT now()")
+                    db_now = (await cur.fetchone())[0]
+
+        recorded_at = db_now - timedelta(seconds=10)
+        as_of_before_rollback = db_now - timedelta(seconds=5)
+
+        await repo.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"value": 100},
+            summary_text="poisoned change",
+            valid_from=T_0441,
+            provenance_hash=poison_hash,
+            recorded_at=recorded_at,
+        )
+
+        rollback_svc = TemporalRollbackService()
+        affected = await rollback_svc.execute_rollback(
+            repo,
+            workspace_id=ws_a,
+            recorded_after=recorded_at - timedelta(seconds=1),
+            provenance_hashes=[poison_hash],
+        )
+        assert affected == 1
+
+        # Current view excludes invalidated fact.
+        current_view = await repo.query_as_of(ws_a, urn, T_0441, fact_key="db.max_pool_size")
+        assert current_view == []
+
+        # Historical system-time view BEFORE rollback preserves the original row.
+        pre_rb_view = await repo.query_as_of(
+            ws_a,
+            urn,
+            T_0441,
+            as_of_system_time=as_of_before_rollback,
+            fact_key="db.max_pool_size",
+        )
+        assert len(pre_rb_view) == 1
+        assert pre_rb_view[0].fact_value["value"] == 100
+        assert pre_rb_view[0].invalidated_at is None
+    finally:
+        await repo.close()
+
+
+async def test_pg17_sleep_consolidation_runs_insert_and_rls_isolation() -> None:
+    ws_a = str(uuid4())
+    ws_b = str(uuid4())
+    run_id_a = f"sleep_test_a_{uuid4().hex[:10]}"
+    run_id_b = f"sleep_test_b_{uuid4().hex[:10]}"
+    repo = await _open_repo()
+    try:
+        pool = repo._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await _maybe_set_non_superuser_role(cur)
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "INSERT INTO harness.sleep_consolidation_runs ("
+                        "  workspace_id, run_id, status, episodes_processed, facts_promoted, report_payload"
+                        ") VALUES (%s, %s, 'completed', 3, 2, %s::jsonb)",
+                        (ws_a, run_id_a, json.dumps({"ws": "a"})),
+                    )
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await _maybe_set_non_superuser_role(cur)
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_b}'")
+                    await cur.execute(
+                        "INSERT INTO harness.sleep_consolidation_runs ("
+                        "  workspace_id, run_id, status, episodes_processed, facts_promoted, report_payload"
+                        ") VALUES (%s, %s, 'dry_run', 1, 0, %s::jsonb)",
+                        (ws_b, run_id_b, json.dumps({"ws": "b"})),
+                    )
+
+        # Cross-tenant isolation: WS_A cannot see WS_B's sleep run.
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await _maybe_set_non_superuser_role(cur)
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "SELECT run_id FROM harness.sleep_consolidation_runs WHERE run_id = ANY(%s::text[])",
+                        ([run_id_a, run_id_b],),
+                    )
+                    visible_a = [row[0] for row in await cur.fetchall()]
+                    assert visible_a == [run_id_a]
+    finally:
+        await repo.close()

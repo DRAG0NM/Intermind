@@ -1,0 +1,18 @@
+{
+  "case_id": "heldout_dns_mesh_redis_cluster",
+  "root_cause_urn": "urn:k8s:prod:platform/deployment/coredns",
+  "root_cause_summary": "coredns rev12 lowered cache.ttl_sec (300->1), causing sidecar-gateway DNS/TLS timeouts that exhausted the Redis session-grid connection pool.",
+  "expected_edges": [
+    {
+      "from_urn": "urn:k8s:prod:platform/deployment/coredns",
+      "to_urn": "urn:mesh:prod:identity/proxy/sidecar-gateway",
+      "relation": "triggered_timeout_cascade"
+    },
+    {
+      "from_urn": "urn:mesh:prod:identity/proxy/sidecar-gateway",
+      "to_urn": "urn:redis:prod:identity/cluster/session-grid",
+      "relation": "exhausted_pool"
+    }
+  ],
+  "expected_refuted_ids": ["H2"]
+}

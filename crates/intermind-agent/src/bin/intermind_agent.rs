@@ -2,13 +2,20 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use intermind_agent::{
-    AdaptiveSampler, ControlHeartbeat, ControlHello, DictCodec, DiskWal, KeyValue,
-    SamplerThresholds, TunnelConfig, TunnelTransport, WalConfig, WireEnvelope,
+    AdaptiveSampler, ControlHeartbeat, ControlHello, DictCodec, DiskWal, EbpfProbeBackend,
+    KeyValue, ProcNetTcpFallbackProbe, SamplerThresholds, TopologyDiscoveryEmitter, TunnelConfig,
+    TunnelTransport, WalConfig, WireEnvelope,
 };
 use tracing::{error, info, warn};
+
+fn parse_env_bool(name: &str) -> bool {
+    std::env::var(name)
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
+        .unwrap_or(false)
+}
 
 #[derive(Debug)]
 struct AgentEnvConfig {
@@ -21,6 +28,9 @@ struct AgentEnvConfig {
     ca_cert_path: Option<PathBuf>,
     client_cert_path: Option<PathBuf>,
     client_key_path: Option<PathBuf>,
+    discovery_enabled: bool,
+    discovery_interval: Duration,
+    discovery_service_name: String,
 }
 
 impl AgentEnvConfig {
@@ -43,6 +53,17 @@ impl AgentEnvConfig {
         let ca_cert_path = std::env::var("INTERMIND_CA_CERT").ok().map(PathBuf::from);
         let client_cert_path = std::env::var("INTERMIND_CLIENT_CERT").ok().map(PathBuf::from);
         let client_key_path = std::env::var("INTERMIND_CLIENT_KEY").ok().map(PathBuf::from);
+        let discovery_enabled = parse_env_bool("INTERMIND_DISCOVERY_ENABLED");
+        let discovery_interval_secs = std::env::var("INTERMIND_DISCOVERY_INTERVAL_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(30);
+        let discovery_service_name = std::env::var("INTERMIND_DISCOVERY_SERVICE_NAME")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| agent_id.clone());
 
         Self {
             agent_id,
@@ -54,6 +75,9 @@ impl AgentEnvConfig {
             ca_cert_path,
             client_cert_path,
             client_key_path,
+            discovery_enabled,
+            discovery_interval: Duration::from_secs(discovery_interval_secs),
+            discovery_service_name,
         }
     }
 }
@@ -134,6 +158,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         value: "intermind.telemetry.delta.v1".to_string(),
     }];
 
+    let mut discovery_runtime: Option<(ProcNetTcpFallbackProbe, TopologyDiscoveryEmitter, Option<Instant>)> =
+        if cfg.discovery_enabled {
+            #[cfg(target_os = "linux")]
+            {
+                let probe = ProcNetTcpFallbackProbe::from_proc_dual_stack(&cfg.discovery_service_name);
+                let emitter = TopologyDiscoveryEmitter::new(&cfg.workspace_id, &cfg.agent_id);
+                info!(
+                    backend = probe.backend_name(),
+                    service = %cfg.discovery_service_name,
+                    interval_secs = cfg.discovery_interval.as_secs(),
+                    "enabled live dual-stack /proc/net/tcp{{,6}} topology discovery"
+                );
+                Some((probe, emitter, None))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                warn!(
+                    "INTERMIND_DISCOVERY_ENABLED=true, but /proc/net/tcp{{,6}} discovery is only available on Linux"
+                );
+                None
+            }
+        } else {
+            None
+        };
+
     loop {
         let sleep_dur = sampler.current_interval();
         tokio::select! {
@@ -211,6 +260,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     });
                     if let Err(err) = t.send_control(&hb).await {
                         warn!(error = %err, "control heartbeat failed");
+                    }
+                }
+
+                if let Some((probe, emitter, last_run)) = discovery_runtime.as_mut() {
+                    let due = last_run
+                        .map(|t| t.elapsed() >= cfg.discovery_interval)
+                        .unwrap_or(true);
+                    if due {
+                        *last_run = Some(Instant::now());
+                        match probe.collect_edges(now_ms) {
+                            Ok(edges) => {
+                                let discovered = emitter.ingest(edges);
+                                if !discovered.is_empty() {
+                                    for ev in &discovered {
+                                        if let Ok(json) = ev.to_json() {
+                                            info!(
+                                                event_type = %ev.event_type,
+                                                event_id = %ev.id,
+                                                dst_ip = %ev.data.dst_ip,
+                                                dst_port = ev.data.dst_port,
+                                                tracked_edges = emitter.tracked_edge_count(),
+                                                cloudevent_json = %json,
+                                                "topology dependency discovered"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "topology discovery snapshot failed");
+                            }
+                        }
                     }
                 }
             }

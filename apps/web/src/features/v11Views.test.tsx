@@ -18,6 +18,7 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     render(<AssetsView />);
 
     expect(screen.getByText('Client Preview · Demo')).toBeInTheDocument();
+    expect(screen.getByTestId('assets-source-badge')).toHaveTextContent(/Syncing inventory…|Demo Snapshot/);
     expect(screen.getAllByText(/quinn ↔ quic-go/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Yamux Fallback')).toBeInTheDocument();
     expect(screen.getByText('Discovered eBPF TCP Edges')).toBeInTheDocument();
@@ -34,6 +35,96 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     await user.click(screen.getByTestId('assets-tab-nginx'));
     expect(screen.getAllByText('9d left').length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText('Expiring Soon').length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('AssetsView consumes live K8s, database, and Nginx payloads and displays Live Control Plane badge', async () => {
+    const futureCert = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000).toISOString();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/k8s/deployments')) {
+        return new Response(
+          JSON.stringify({
+            deployments: [
+              {
+                id: 'dep-live-1',
+                name: 'billing-worker',
+                namespace: 'billing',
+                image: 'ghcr.io/intermind/billing:9.2',
+                replicas: 5,
+                available_replicas: 5,
+                revision: 9,
+                status: 'healthy',
+                rollout_history: [{ revision: 9 }],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/databases')) {
+        return new Response(
+          JSON.stringify({
+            instances: [
+              {
+                id: 'db-live-1',
+                name: 'billing-pg-live',
+                engine: 'postgres',
+                pool_max_conns: 120,
+                pool_active_conns: 36,
+                status: 'online',
+                metadata: { waiting: '1', replica_lag: '4 ms', pool_mode: 'transaction' },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/nginx/upstreams')) {
+        return new Response(
+          JSON.stringify({
+            upstreams: [
+              {
+                id: 'ngx-live-1',
+                name: 'edge-billing-live',
+                cluster: 'prod-us',
+                status: 'healthy',
+                version_tag: 'v3',
+                last_test_passed: true,
+                backends: [{ address: '10.0.0.1:8080', status: 'up' }],
+                vhosts: [
+                  {
+                    server_name: 'billing.prod.intermind.io',
+                    listen_port: 443,
+                    upstream_name: 'edge-billing-live',
+                    tls_enabled: true,
+                    cert_expires_at: futureCert,
+                  },
+                ],
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(<AssetsView />);
+
+    expect(await screen.findByText('Live Control Plane')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('assets-tab-k8s'));
+    expect(screen.getByText('billing-worker')).toBeInTheDocument();
+    expect(screen.getByText('ghcr.io/intermind/billing:9.2')).toBeInTheDocument();
+
+    await user.click(screen.getByTestId('assets-tab-databases'));
+    expect(screen.getByText('billing-pg-live')).toBeInTheDocument();
+    expect(screen.getAllByText('36/120').length).toBeGreaterThanOrEqual(1);
+
+    await user.click(screen.getByTestId('assets-tab-nginx'));
+    expect(screen.getByText('edge-billing-live')).toBeInTheDocument();
+    expect(screen.getByText('billing.prod.intermind.io')).toBeInTheDocument();
   });
 
   it('CapabilitiesView filters between All, Core MCP, L1 WASM, and L2 OCI/mTLS plugins', async () => {
@@ -146,9 +237,50 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     expect(result).toHaveTextContent('3 SOPs promoted');
   });
 
+  it('AuditView displays live /healthz runtime backend telemetry and /metrics status', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/healthz')) {
+        return new Response(
+          JSON.stringify({
+            status: 'ok',
+            service: 'intermind-harness',
+            version: '1.2.0',
+            offlineVcrDemo: false,
+            storageBackend: 'postgres',
+            natsWorkerActive: true,
+            llmProviderMode: 'openai_compatible',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/metrics')) {
+        return new Response('# HELP intermind_up 1\n', {
+          status: 200,
+          headers: { 'content-type': 'text/plain' },
+        });
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    render(<AuditView dataMode="live" />);
+
+    expect(await screen.findByText('Live Harness')).toBeInTheDocument();
+    expect(screen.getByTestId('telemetry-storage-backend')).toHaveTextContent('postgres');
+    expect(screen.getByTestId('telemetry-nats-worker')).toHaveTextContent('Active');
+    expect(screen.getByTestId('telemetry-llm-provider')).toHaveTextContent('openai_compatible');
+    expect(screen.getByTestId('telemetry-metrics-status')).toHaveTextContent('Online');
+  });
+
   it('AuditView shows explicit error banner when live sleep consolidation fails', async () => {
     const user = userEvent.setup();
-    vi.spyOn(globalThis, 'fetch').mockRejectedValueOnce(new Error('backend down'));
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes('/api/v1/memory/sleep/run')) {
+        throw new Error('backend down');
+      }
+      return new Response('{}', { status: 503 });
+    });
     render(<AuditView dataMode="live" />);
 
     await user.click(screen.getByTestId('sleep-consolidation-btn'));
@@ -159,8 +291,10 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
 
   it('renders honest zh-CN client preview translations', async () => {
     await i18n.changeLanguage('zh-CN');
+    vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
     render(<AssetsView />);
     expect(screen.getByText('前端预检（演示）')).toBeInTheDocument();
     expect(screen.getByText('主机与 eBPF 边')).toBeInTheDocument();
+    expect(await screen.findByText('演示快照')).toBeInTheDocument();
   });
 });

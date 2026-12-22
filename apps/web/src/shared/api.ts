@@ -34,6 +34,96 @@ export interface ApiRequestOptions {
   signal?: AbortSignal;
 }
 
+export interface HarnessHealthDto {
+  status: string;
+  service: string;
+  version: string;
+  offlineVcrDemo: boolean;
+  storageBackend: string;
+  natsWorkerActive: boolean;
+  llmProviderMode: string;
+}
+
+export interface K8sRolloutRevisionDto {
+  revision?: number;
+  image?: string;
+  replicas?: number;
+  reason?: string;
+  recorded_at?: string;
+}
+
+export interface K8sDeploymentDto {
+  id?: string;
+  workspace_id?: string;
+  urn?: string;
+  cluster?: string;
+  namespace?: string;
+  name?: string;
+  image?: string;
+  replicas?: number;
+  available_replicas?: number;
+  revision?: number;
+  status?: string;
+  labels?: Record<string, string>;
+  rollout_history?: K8sRolloutRevisionDto[];
+  version?: number;
+  version_tag?: string;
+  updated_at?: string;
+}
+
+export interface DatabaseInstanceDto {
+  id?: string;
+  workspace_id?: string;
+  urn?: string;
+  name?: string;
+  engine?: string;
+  host?: string;
+  port?: number;
+  database_name?: string;
+  credential_ref?: string;
+  pool_max_conns?: number;
+  pool_active_conns?: number;
+  pool_idle_conns?: number;
+  status?: string;
+  metadata?: Record<string, string>;
+  version?: number;
+  updated_at?: string;
+}
+
+export interface NginxBackendDto {
+  address?: string;
+  weight?: number;
+  status?: string;
+  active_conns?: number;
+  fail_count?: number;
+}
+
+export interface NginxVHostDto {
+  server_name?: string;
+  listen_port?: number;
+  upstream_name?: string;
+  tls_enabled?: boolean;
+  cert_subject?: string;
+  cert_expires_at?: string;
+}
+
+export interface NginxUpstreamDto {
+  id?: string;
+  workspace_id?: string;
+  urn?: string;
+  name?: string;
+  cluster?: string;
+  host_urn?: string;
+  backends?: NginxBackendDto[];
+  vhosts?: NginxVHostDto[];
+  config_hash?: string;
+  last_test_passed?: boolean;
+  status?: string;
+  version?: number;
+  version_tag?: string;
+  updated_at?: string;
+}
+
 export interface MemoryFactDto {
   id?: string;
   entityUrn?: string;
@@ -277,19 +367,88 @@ export function getHarnessStreamUrl(incidentId: string, override?: string): stri
 }
 
 export async function checkHarnessHealth(options: ApiRequestOptions = {}): Promise<boolean> {
-  if (isForceDemoMode(options.demoMode)) {
-    return false;
-  }
+  const result = await fetchHarnessHealth(options);
+  return result.source === 'live' && result.data.status === 'ok';
+}
+
+export function fetchHarnessHealth(
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<HarnessHealthDto>> {
   const url = `${getHarnessBaseUrl(options.harnessUrl)}/healthz`;
+  const offlineFallback: HarnessHealthDto = {
+    status: 'offline',
+    service: 'intermind-harness',
+    version: 'unknown',
+    offlineVcrDemo: true,
+    storageBackend: 'unavailable',
+    natsWorkerActive: false,
+    llmProviderMode: 'offline_demo',
+  };
+  return requestWithFallback(
+    async () => {
+      const payload = await fetchJsonWithTimeout<Partial<HarnessHealthDto>>(
+        url,
+        { method: 'GET' },
+        options,
+      );
+      if (!payload || typeof payload.status !== 'string') {
+        throw new Error('Malformed /healthz response from Harness API');
+      }
+      return {
+        status: payload.status,
+        service: typeof payload.service === 'string' ? payload.service : 'intermind-harness',
+        version: typeof payload.version === 'string' ? payload.version : 'unknown',
+        offlineVcrDemo: Boolean(payload.offlineVcrDemo),
+        storageBackend:
+          typeof payload.storageBackend === 'string' ? payload.storageBackend : 'unknown',
+        natsWorkerActive: Boolean(payload.natsWorkerActive),
+        llmProviderMode:
+          typeof payload.llmProviderMode === 'string' ? payload.llmProviderMode : 'unknown',
+      };
+    },
+    () => offlineFallback,
+    options,
+  );
+}
+
+export async function fetchMetricsStatus(
+  options: ApiRequestOptions = {},
+): Promise<'online' | 'offline'> {
+  if (isForceDemoMode(options.demoMode)) {
+    return 'offline';
+  }
+  const url = `${getHarnessBaseUrl(options.harnessUrl)}/metrics`;
+  const fetchImpl = options.fetchFn ?? globalThis.fetch;
+  if (typeof fetchImpl !== 'function') {
+    return 'offline';
+  }
+
+  const controller = new AbortController();
+  const timeoutMs = options.timeoutMs ?? 1500;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (options.signal) {
+    if (options.signal.aborted) {
+      clearTimeout(timer);
+      return 'offline';
+    }
+    options.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
   try {
-    const payload = await fetchJsonWithTimeout<{ status?: string }>(
-      url,
-      { method: 'GET' },
-      options,
-    );
-    return payload?.status === 'ok';
+    const response = await fetchImpl(url, {
+      method: 'GET',
+      headers: { Accept: 'text/plain' },
+      signal: controller.signal,
+    });
+    return response.ok ? 'online' : 'offline';
   } catch {
-    return false;
+    return 'offline';
+  } finally {
+    clearTimeout(timer);
+    if (options.signal) {
+      options.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -479,6 +638,56 @@ export function fetchEntityTimeline(
     () => fetchJsonWithTimeout<MemoryTimelineResponse>(url, { method: 'GET' }, options),
     () => defaultFallback,
     options,
+  );
+}
+
+export function fetchMemoryTimeline(
+  entityUrn: string,
+  asOfIso: string,
+  signal?: AbortSignal,
+  options: ApiRequestOptions = {},
+  fallback?: MemoryTimelineResponse,
+): Promise<ApiResult<MemoryTimelineResponse>> {
+  const search = new URLSearchParams();
+  search.set('entity', entityUrn);
+  if (asOfIso) search.set('as_of', asOfIso);
+  const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/memory/timeline?${search.toString()}`;
+
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
+
+  const defaultFallback: MemoryTimelineResponse = fallback ?? {
+    workspaceId: '01944000-0000-7000-8000-000000000001',
+    entityUrn,
+    asOf: asOfIso || null,
+    asOfSystemTime: null,
+    facts: [],
+    activeFacts: [],
+  };
+
+  return requestWithFallback(
+    async () => {
+      const payload = await fetchJsonWithTimeout<Partial<MemoryTimelineResponse>>(
+        url,
+        { method: 'GET' },
+        mergedOptions,
+      );
+      if (!payload || !Array.isArray(payload.facts)) {
+        throw new Error('Malformed memory timeline response from Harness API');
+      }
+      return {
+        workspaceId: payload.workspaceId ?? defaultFallback.workspaceId,
+        entityUrn: payload.entityUrn ?? entityUrn,
+        asOf: payload.asOf ?? (asOfIso || null),
+        asOfSystemTime: payload.asOfSystemTime ?? null,
+        facts: payload.facts,
+        activeFacts: Array.isArray(payload.activeFacts) ? payload.activeFacts : [],
+      };
+    },
+    () => defaultFallback,
+    mergedOptions,
   );
 }
 
@@ -742,6 +951,76 @@ export function fetchCapabilities(
       }
       // Never backfill an empty live array with static mock data.
       return payload.capabilities;
+    },
+    () => fallback,
+    options,
+  );
+}
+
+export function fetchK8sDeployments(
+  fallback: K8sDeploymentDto[],
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<K8sDeploymentDto[]>> {
+  const url = `${getControlPlaneBaseUrl(options.controlPlaneUrl)}/api/v1/k8s/deployments`;
+  return requestWithFallback(
+    async () => {
+      const payload = await fetchJsonWithTimeout<{ deployments?: K8sDeploymentDto[] }>(
+        url,
+        { method: 'GET' },
+        options,
+      );
+      if (!payload || !Array.isArray(payload.deployments)) {
+        throw new Error('Malformed k8s deployments response from Control Plane');
+      }
+      // Never backfill an empty live array with static mock data.
+      return payload.deployments;
+    },
+    () => fallback,
+    options,
+  );
+}
+
+export function fetchDatabases(
+  fallback: DatabaseInstanceDto[],
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<DatabaseInstanceDto[]>> {
+  const url = `${getControlPlaneBaseUrl(options.controlPlaneUrl)}/api/v1/databases`;
+  return requestWithFallback(
+    async () => {
+      const payload = await fetchJsonWithTimeout<{
+        instances?: DatabaseInstanceDto[];
+        databases?: DatabaseInstanceDto[];
+      }>(url, { method: 'GET' }, options);
+      if (payload && Array.isArray(payload.databases)) {
+        return payload.databases;
+      }
+      if (payload && Array.isArray(payload.instances)) {
+        return payload.instances;
+      }
+      throw new Error('Malformed databases response from Control Plane');
+    },
+    () => fallback,
+    options,
+  );
+}
+
+export function fetchNginxUpstreams(
+  fallback: NginxUpstreamDto[],
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<NginxUpstreamDto[]>> {
+  const url = `${getControlPlaneBaseUrl(options.controlPlaneUrl)}/api/v1/nginx/upstreams`;
+  return requestWithFallback(
+    async () => {
+      const payload = await fetchJsonWithTimeout<{ upstreams?: NginxUpstreamDto[] }>(
+        url,
+        { method: 'GET' },
+        options,
+      );
+      if (!payload || !Array.isArray(payload.upstreams)) {
+        throw new Error('Malformed nginx upstreams response from Control Plane');
+      }
+      // Never backfill an empty live array with static mock data.
+      return payload.upstreams;
     },
     () => fallback,
     options,

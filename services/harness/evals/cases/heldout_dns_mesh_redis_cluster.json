@@ -1,0 +1,71 @@
+{
+  "case_id": "heldout_dns_mesh_redis_cluster",
+  "workspace_id": "01944000-0000-7000-8000-000000000001",
+  "incident_id": "blind_inc_03",
+  "title": "Service mesh handshake timeouts and Redis session cluster saturation",
+  "severity": "p1",
+  "started_at": "2026-12-22T09:25:00Z",
+  "primary_urn": "urn:redis:prod:identity/cluster/session-grid",
+  "alert_codes": [
+    "COREDNS_CACHE_MISS",
+    "MESH_TLS_TIMEOUT",
+    "REDIS_POOL_EXHAUSTED"
+  ],
+  "telemetry": {
+    "metrics_summary": {
+      "coredns_cache_hit_ratio": 0.08,
+      "mesh_timeout_rate": 0.29,
+      "redis_active_conns_ratio": 0.96,
+      "redis_evictions_per_sec": 0.0
+    },
+    "active_alerts": [
+      {"code": "COREDNS_CACHE_MISS", "hit_ratio": 0.08},
+      {"code": "REDIS_POOL_EXHAUSTED", "ratio": 0.96}
+    ],
+    "recent_deploys": [
+      {
+        "service": "urn:k8s:prod:platform/deployment/coredns",
+        "rev": "rev12",
+        "diff": "cache.ttl_sec: 300 -> 1"
+      }
+    ],
+    "topology_neighbors": [
+      "urn:k8s:prod:platform/deployment/coredns",
+      "urn:mesh:prod:identity/proxy/sidecar-gateway"
+    ],
+    "topology_edges": [
+      {
+        "from_urn": "urn:k8s:prod:platform/deployment/coredns",
+        "to_urn": "urn:mesh:prod:identity/proxy/sidecar-gateway"
+      },
+      {
+        "from_urn": "urn:mesh:prod:identity/proxy/sidecar-gateway",
+        "to_urn": "urn:redis:prod:identity/cluster/session-grid"
+      }
+    ],
+    "raw_logs": "2026-12-22T09:25:01Z WARN coredns rev12 cache.ttl_sec=1 cache_hit_ratio=0.08\n2026-12-22T09:25:02Z ERROR sidecar-gateway DNS lookup timeout mesh_timeout_rate=0.29\n2026-12-22T09:25:04Z ERROR session-grid redis_active_conns_ratio=0.96 waiting connections queued"
+  },
+  "evidence_items": [
+    {
+      "evidenceId": "ev_obs_coredns_ttl",
+      "source": "k8s.get_deployment_diff",
+      "entityUrn": "urn:k8s:prod:platform/deployment/coredns",
+      "summary": "coredns rev12 reduced cache.ttl_sec 300->1; cache_hit_ratio=0.08 triggering lookup timeouts on urn:mesh:prod:identity/proxy/sidecar-gateway",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_mesh_timeout",
+      "source": "logs.query_top_errors",
+      "entityUrn": "urn:mesh:prod:identity/proxy/sidecar-gateway",
+      "summary": "sidecar-gateway observed mesh_timeout_rate=0.29 and connection retries against urn:redis:prod:identity/cluster/session-grid",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_redis_pool",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:redis:prod:identity/cluster/session-grid",
+      "summary": "session-grid redis_active_conns_ratio=0.96 pool saturated while evictions_per_sec=0.0",
+      "tainted": true
+    }
+  ]
+}

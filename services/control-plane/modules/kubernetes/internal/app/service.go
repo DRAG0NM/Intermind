@@ -83,9 +83,16 @@ type idempotencyEntry struct {
 	result      MutationResult
 }
 
+// ClusterDriver executes live Kubernetes deployment mutations when configured.
+type ClusterDriver interface {
+	ScaleDeployment(ctx context.Context, namespace, name string, replicas int32) error
+	RollbackDeployment(ctx context.Context, namespace, name string, targetRevision int64) error
+}
+
 // Service coordinates Kubernetes inventory and TNR-guarded remediation operations.
 type Service struct {
 	repo       DeploymentRepository
+	driver     ClusterDriver
 	opMu       sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
 	mu         sync.RWMutex
 	snapshots  map[string]domain.PreSnapshot
@@ -101,6 +108,13 @@ func NewService(repo DeploymentRepository) *Service {
 		snapshots:  make(map[string]domain.PreSnapshot),
 		idempotent: make(map[string]idempotencyEntry),
 	}
+}
+
+// WithClusterDriver attaches an optional live Kubernetes cluster driver.
+// When nil, mutations operate against the repository/simulator state only.
+func (s *Service) WithClusterDriver(driver ClusterDriver) *Service {
+	s.driver = driver
+	return s
 }
 
 func (s *Service) UpsertDeployment(ctx context.Context, in UpsertDeploymentInput) (domain.Deployment, error) {
@@ -337,6 +351,12 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 		}, nil
 	}
 
+	if s.driver != nil {
+		if err := s.driver.ScaleDeployment(ctx, dep.Namespace, dep.Name, in.TargetReplicas); err != nil {
+			return MutationResult{}, fmt.Errorf("live kubernetes scale deployment: %w", err)
+		}
+	}
+
 	now := time.Now().UTC()
 	dep.Replicas = in.TargetReplicas
 	dep.AvailableReplicas = in.TargetReplicas
@@ -418,6 +438,12 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 			Diff:        diff,
 			Deployment:  dep,
 		}, nil
+	}
+
+	if s.driver != nil {
+		if err := s.driver.RollbackDeployment(ctx, dep.Namespace, dep.Name, rev.Revision); err != nil {
+			return MutationResult{}, fmt.Errorf("live kubernetes rollback deployment: %w", err)
+		}
 	}
 
 	now := time.Now().UTC()

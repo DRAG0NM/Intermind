@@ -22,6 +22,8 @@ from typing import Any, Literal, Protocol, runtime_checkable
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.shared.metrics import metrics_registry
+
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _MAX_RETRY_AFTER_SEC = 5.0
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
@@ -312,6 +314,10 @@ class OpenAICompatibleLLMClient:
                 resolved_model = str(data.get("model") or self._model).strip() or self._model
                 content = _extract_choice_content(data)
                 elapsed_ms = (time.perf_counter() - started) * 1000.0
+                metrics_registry.record_llm_tokens(
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                )
                 return LLMCompletionResult(
                     content=content,
                     model=resolved_model,

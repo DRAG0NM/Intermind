@@ -2,13 +2,30 @@
 package kubernetes
 
 import (
+	"context"
+
 	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/adapter"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/app"
 	k8shttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/repo"
 	"gorm.io/gorm"
 )
+
+type kubeClusterDriver struct {
+	client *adapter.KubeRESTClient
+}
+
+func (d kubeClusterDriver) ScaleDeployment(ctx context.Context, namespace, name string, replicas int32) error {
+	_, err := d.client.ScaleDeployment(ctx, namespace, name, replicas)
+	return err
+}
+
+func (d kubeClusterDriver) RollbackDeployment(ctx context.Context, namespace, name string, targetRevision int64) error {
+	_, err := d.client.RollbackDeployment(ctx, namespace, name, targetRevision)
+	return err
+}
 
 type Module struct {
 	svc      *app.Service
@@ -27,6 +44,26 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 		handler:  k8shttp.NewHandler(svc),
 		registry: registry,
 	}
+}
+
+// WithClusterDriver attaches an optional live Kubernetes cluster driver.
+func (m *Module) WithClusterDriver(driver app.ClusterDriver) *Module {
+	m.svc.WithClusterDriver(driver)
+	return m
+}
+
+// ConfigureFromEnv attaches a live KubeRESTClient when KUBE_API_URL is set.
+// It returns (false, nil) when KUBE_API_URL is unset (simulator mode).
+func (m *Module) ConfigureFromEnv(getenv func(string) string) (bool, error) {
+	client, err := adapter.NewKubeRESTClientFromEnv(getenv)
+	if err != nil {
+		return false, err
+	}
+	if client == nil {
+		return false, nil
+	}
+	m.svc.WithClusterDriver(kubeClusterDriver{client: client})
+	return true, nil
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

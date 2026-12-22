@@ -121,7 +121,10 @@
     "rollbackDone": "浄化完了：派生ノード {{count}} 件に invalidated_at を設定",
     "rollbackError": "ロールバック失敗（状態未変更）: {{error}}",
     "cancel": "キャンセル",
-    "sopHits": "過去のヒット {{count}} 回"
+    "sopHits": "過去のヒット {{count}} 回",
+    "sourceLive": "ライブ API",
+    "sourceDemo": "デモスナップショット",
+    "querying": "時点クエリ中…"
   },
   "evals": {
     "title": "評価と HarnessCard",
@@ -224,7 +227,10 @@
     "colAlpn": "ALPN",
     "ttlDays": "残り {{days}} 日",
     "ttlExpiring": "期限間近",
-    "ttlValid": "有効"
+    "ttlValid": "有効",
+    "sourceLive": "ライブコントロールプレーン",
+    "sourceDemo": "デモスナップショット",
+    "sourceLoading": "インベントリ同期中…"
   },
   "capabilities": {
     "filterAll": "すべて",
@@ -306,6 +312,17 @@
     "sleepConsolidated": "統合 {{count}} 件",
     "sleepSops": "SOP 昇格 {{count}} 件",
     "sleepConflicts": "矛盾解消 {{count}} 件",
-    "sleepDuration": "{{ms}} ms"
+    "sleepDuration": "{{ms}} ms",
+    "telemetryTitle": "ランタイムテレメトリ",
+    "telemetrySourceLive": "ライブ Harness",
+    "telemetrySourceDemo": "オフライン / デモ",
+    "telemetryStorage": "ストレージバックエンド",
+    "telemetryNats": "NATS ワーカー",
+    "telemetryLlm": "LLM プロバイダーモード",
+    "telemetryMetrics": "Prometheus /metrics",
+    "telemetryActive": "稼働中",
+    "telemetryInactive": "停止中",
+    "telemetryOnline": "オンライン",
+    "telemetryOffline": "オフライン"
   }
 }

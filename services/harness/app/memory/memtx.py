@@ -26,6 +26,7 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.memory.models import BiTemporalFactDTO
+from app.shared.metrics import metrics_registry
 from app.shared.types import ErrorCode, MemTXZone, TaintLevel
 
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
@@ -199,6 +200,11 @@ class MemTXGate:
 
     def evaluate(self, fact: BiTemporalFactDTO) -> MemTXVerdict:
         """Return a 4-state MemTXVerdict for a candidate BiTemporalFactDTO write."""
+        verdict = self._evaluate_impl(fact)
+        metrics_registry.record_memtx_decision(decision=verdict.decision.value)
+        return verdict
+
+    def _evaluate_impl(self, fact: BiTemporalFactDTO) -> MemTXVerdict:
         texts: list[str] = [_normalize_for_inspection(fact.summary_text)]
         _collect_normalized_texts(fact.fact_value, texts)
         combined_text = "\n".join(texts)

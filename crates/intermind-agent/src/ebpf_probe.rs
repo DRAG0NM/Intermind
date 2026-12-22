@@ -1,13 +1,14 @@
-//! Experimental `/proc/net/tcp` parser and 32-byte ring-frame wire format decoder.
+//! Experimental `/proc/net/tcp` + `/proc/net/tcp6` parser and 32-byte ring-frame wire format decoder.
 //!
 //! NOTE: This crate does NOT ship a kernel-space eBPF / `aya` loader. It provides:
 //! - A userspace `/proc/net/tcp` parser for established IPv4 TCP socket discovery.
+//! - A userspace `/proc/net/tcp6` parser for established IPv6 (including IPv4-mapped `::ffff:a.b.c.d`) TCP socket discovery.
 //! - An experimental decoder for a fixed-size 32-byte little-endian ring-frame format.
 //! - A deduplicating emitter producing `intermind.topology.discovered.v1` CloudEvent 1.0 JSON
 //!   payloads conforming to `contracts/events/cloudevent.schema.json`.
 
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -15,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const DEFAULT_PROC_NET_TCP_PATH: &str = "/proc/net/tcp";
+pub const DEFAULT_PROC_NET_TCP6_PATH: &str = "/proc/net/tcp6";
 pub const CLOUD_EVENT_SPEC_VERSION: &str = "1.0";
 pub const TOPOLOGY_DISCOVERED_EVENT_TYPE: &str = "intermind.topology.discovered.v1";
 pub const RING_EVENT_SIZE: usize = 32;
@@ -67,10 +69,11 @@ pub trait EbpfProbeBackend {
     fn collect_edges(&self, observed_at_ms: u64) -> Result<Vec<DependencyEdge>, ProbeError>;
 }
 
-/// Linux `/proc/net/tcp` userspace socket-table probe (IPv4 established entries).
+/// Linux `/proc/net/tcp` (and optional `/proc/net/tcp6`) userspace socket-table probe.
 #[derive(Debug, Clone)]
 pub struct ProcNetTcpFallbackProbe {
     proc_path: PathBuf,
+    proc_path_v6: Option<PathBuf>,
     default_pid: u32,
     default_service: String,
 }
@@ -79,6 +82,7 @@ impl Default for ProcNetTcpFallbackProbe {
     fn default() -> Self {
         Self {
             proc_path: PathBuf::from(DEFAULT_PROC_NET_TCP_PATH),
+            proc_path_v6: None,
             default_pid: std::process::id(),
             default_service: "unknown-service".to_string(),
         }
@@ -93,9 +97,15 @@ impl ProcNetTcpFallbackProbe {
     ) -> Self {
         Self {
             proc_path: proc_path.into(),
+            proc_path_v6: None,
             default_pid,
             default_service: default_service.into(),
         }
+    }
+
+    pub fn with_ipv6_path(mut self, proc_path_v6: impl Into<PathBuf>) -> Self {
+        self.proc_path_v6 = Some(proc_path_v6.into());
+        self
     }
 
     pub fn from_proc(default_service: impl Into<String>) -> Self {
@@ -106,8 +116,16 @@ impl ProcNetTcpFallbackProbe {
         )
     }
 
+    pub fn from_proc_dual_stack(default_service: impl Into<String>) -> Self {
+        Self::from_proc(default_service).with_ipv6_path(DEFAULT_PROC_NET_TCP6_PATH)
+    }
+
     pub fn proc_path(&self) -> &Path {
         &self.proc_path
+    }
+
+    pub fn proc_path_v6(&self) -> Option<&Path> {
+        self.proc_path_v6.as_deref()
     }
 
     /// Decode a `/proc/net/tcp` IPv4 address:port token (e.g. `6401A8C0:1538` -> `(192.168.1.100, 5432)`).
@@ -129,6 +147,31 @@ impl ProcNetTcpFallbackProbe {
             .map_err(|e| ProbeError::Parse(format!("invalid port hex `{port_hex}`: {e}")))?;
         let octets = raw_ip.to_le_bytes();
         Ok((Ipv4Addr::from(octets), port))
+    }
+
+    /// Decode a `/proc/net/tcp6` IPv6 address:port token (32 hex digits + `:` + 4 hex digits).
+    ///
+    /// Linux prints `struct in6_addr` as four 32-bit host-endian words (little-endian on x86_64/arm64-le),
+    /// and ports in big-endian hex.
+    pub fn decode_hex_addr_v6(addr_port: &str) -> Result<(Ipv6Addr, u16), ProbeError> {
+        let (ip_hex, port_hex) = addr_port
+            .split_once(':')
+            .ok_or_else(|| ProbeError::Parse(format!("missing ':' in address `{addr_port}`")))?;
+        if ip_hex.len() != 32 {
+            return Err(ProbeError::Parse(format!(
+                "expected 32 hex digits for IPv6 address, got `{ip_hex}`"
+            )));
+        }
+        let mut octets = [0u8; 16];
+        for i in 0..4 {
+            let word_hex = &ip_hex[i * 8..(i + 1) * 8];
+            let word = u32::from_str_radix(word_hex, 16)
+                .map_err(|e| ProbeError::Parse(format!("invalid IPv6 hex `{word_hex}`: {e}")))?;
+            octets[i * 4..(i + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let port = u16::from_str_radix(port_hex, 16)
+            .map_err(|e| ProbeError::Parse(format!("invalid port hex `{port_hex}`: {e}")))?;
+        Ok((Ipv6Addr::from(octets), port))
     }
 
     /// Parse `/proc/net/tcp` contents into active established TCP dependency edges.
@@ -179,21 +222,98 @@ impl ProcNetTcpFallbackProbe {
         }
         Ok(edges)
     }
+
+    /// Parse `/proc/net/tcp6` contents into active established TCP dependency edges.
+    ///
+    /// IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) are normalized to canonical dotted-quad
+    /// IPv4 strings so dual-stack edges deduplicate cleanly with `/proc/net/tcp`.
+    pub fn parse_proc_net_tcp6(
+        content: &str,
+        src_pid: u32,
+        src_service: &str,
+        observed_at_ms: u64,
+    ) -> Result<Vec<DependencyEdge>, ProbeError> {
+        let mut edges = Vec::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("sl") {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split_whitespace().collect();
+            if cols.len() < 5 {
+                return Err(ProbeError::Parse(format!(
+                    "expected at least 5 columns, got {}: `{trimmed}`",
+                    cols.len()
+                )));
+            }
+
+            let state = cols[3];
+            if state != TCP_ESTABLISHED_STATE {
+                continue;
+            }
+
+            let (dst_ip6, dst_port) = Self::decode_hex_addr_v6(cols[2])?;
+            if dst_ip6.is_unspecified() && dst_port == 0 {
+                continue;
+            }
+
+            let dst_ip = match dst_ip6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => dst_ip6.to_string(),
+            };
+
+            let tx_queue_hex = cols[4].split(':').next().unwrap_or("0");
+            let tx_queue_bytes = u64::from_str_radix(tx_queue_hex, 16).map_err(|e| {
+                ProbeError::Parse(format!("invalid tx_queue hex `{tx_queue_hex}`: {e}"))
+            })?;
+
+            edges.push(DependencyEdge {
+                src_pid,
+                src_service: src_service.to_string(),
+                dst_ip,
+                dst_port,
+                protocol: "tcp".to_string(),
+                tx_queue_bytes,
+                observed_at_ms,
+            });
+        }
+        Ok(edges)
+    }
 }
 
 impl EbpfProbeBackend for ProcNetTcpFallbackProbe {
     fn backend_name(&self) -> &'static str {
-        "procfs_net_tcp"
+        if self.proc_path_v6.is_some() {
+            "procfs_net_tcp_dual_stack"
+        } else {
+            "procfs_net_tcp"
+        }
     }
 
     fn collect_edges(&self, observed_at_ms: u64) -> Result<Vec<DependencyEdge>, ProbeError> {
-        let content = std::fs::read_to_string(&self.proc_path)?;
-        Self::parse_proc_net_tcp(
-            &content,
+        let content_v4 = std::fs::read_to_string(&self.proc_path)?;
+        let mut edges = Self::parse_proc_net_tcp(
+            &content_v4,
             self.default_pid,
             &self.default_service,
             observed_at_ms,
-        )
+        )?;
+        if let Some(ref path_v6) = self.proc_path_v6 {
+            match std::fs::read_to_string(path_v6) {
+                Ok(content_v6) => {
+                    let mut v6_edges = Self::parse_proc_net_tcp6(
+                        &content_v6,
+                        self.default_pid,
+                        &self.default_service,
+                        observed_at_ms,
+                    )?;
+                    edges.append(&mut v6_edges);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(ProbeError::Io(err)),
+            }
+        }
+        Ok(edges)
     }
 }
 
@@ -446,6 +566,79 @@ mod tests {
         let err = ProcNetTcpFallbackProbe::decode_hex_addr_v4("ZZZZ:0050")
             .expect_err("invalid hex should fail");
         assert!(matches!(err, ProbeError::Parse(_)));
+    }
+
+    const SAMPLE_PROC_NET_TCP6: &str = "\
+  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A 00000000:00000000 00:00000000 00000000   100        0 11111 1 0000000000000000 100 0 0 10 0
+   1: 0000000000000000FFFF00000A00000A:C350 0000000000000000FFFF00006401A8C0:1538 01 00000100:00000000 02:00000001 00000000   100        0 22222 2 0000000000000000 20 4 30 10 -1
+   2: 00000000000000000000000001000000:C351 00000000000000000000000001000000:01BB 01 00000040:00000000 00:00000000 00000000   100        0 33333 1 0000000000000000 20 4 30 10 -1
+   3: B80D0120000000000000000002000000:C352 B80D0120000000000000000001000000:18EB 01 00000080:00000010 00:00000000 00000000   100        0 44444 1 0000000000000000 20 4 30 10 -1
+   4: 000080FE000000000000000001000000:C353 000080FE000000000000000001000000:1F90 06 00000000:00000000 03:00000000 00000000     0        0 0 3 0000000000000000
+";
+
+    #[test]
+    fn proc_net_tcp6_parses_ipv4_mapped_and_native_ipv6_edges() {
+        let edges = ProcNetTcpFallbackProbe::parse_proc_net_tcp6(
+            SAMPLE_PROC_NET_TCP6,
+            7777,
+            "payment-api",
+            1_700_000_005_000,
+        )
+        .expect("parse sample /proc/net/tcp6");
+
+        assert_eq!(edges.len(), 3);
+
+        // ::ffff:192.168.1.100:5432 normalized to dotted-quad IPv4
+        assert_eq!(edges[0].src_pid, 7777);
+        assert_eq!(edges[0].src_service, "payment-api");
+        assert_eq!(edges[0].dst_ip, "192.168.1.100");
+        assert_eq!(edges[0].dst_port, 5432);
+        assert_eq!(edges[0].tx_queue_bytes, 0x100);
+
+        // ::1:443 native IPv6 loopback
+        assert_eq!(edges[1].dst_ip, "::1");
+        assert_eq!(edges[1].dst_port, 443);
+        assert_eq!(edges[1].tx_queue_bytes, 0x40);
+
+        // 2001:db8::1:6379 native IPv6 global
+        assert_eq!(edges[2].dst_ip, "2001:db8::1");
+        assert_eq!(edges[2].dst_port, 6379);
+        assert_eq!(edges[2].tx_queue_bytes, 0x80);
+    }
+
+    #[test]
+    fn proc_net_tcp6_rejects_malformed_address() {
+        assert!(ProcNetTcpFallbackProbe::decode_hex_addr_v6("6401A8C0:1538").is_err());
+        assert!(ProcNetTcpFallbackProbe::decode_hex_addr_v6(
+            "ZZZZ0000000000000000000000000000:0050"
+        )
+        .is_err());
+        assert!(ProcNetTcpFallbackProbe::decode_hex_addr_v6(
+            "00000000000000000000000001000000"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn proc_net_tcp_dual_stack_collects_and_deduplicates_v4_and_v6_mapped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let p4 = dir.path().join("tcp");
+        let p6 = dir.path().join("tcp6");
+        std::fs::write(&p4, SAMPLE_PROC_NET_TCP).expect("write tcp");
+        std::fs::write(&p6, SAMPLE_PROC_NET_TCP6).expect("write tcp6");
+
+        let probe = ProcNetTcpFallbackProbe::new(&p4, 55, "gateway").with_ipv6_path(&p6);
+        assert_eq!(probe.backend_name(), "procfs_net_tcp_dual_stack");
+
+        let edges = probe.collect_edges(1_700_000_010_000).expect("dual-stack collect");
+        assert_eq!(edges.len(), 5);
+
+        let mut emitter = TopologyDiscoveryEmitter::new("ws-prod", "agent-dual");
+        let emitted = emitter.ingest(edges);
+        // 192.168.1.100:5432 appears in both tcp and tcp6 (::ffff:192.168.1.100:5432) -> deduplicated to 4 unique edges.
+        assert_eq!(emitted.len(), 4);
+        assert_eq!(emitter.tracked_edge_count(), 4);
     }
 
     #[test]

@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import time
 import weakref
 from collections.abc import Callable
 from typing import Any
 
 from pydantic_monty import AsyncMonty, MontyCrashedError, MontyError
 
+from app.shared.metrics import metrics_registry
 from app.shared.types import TaintedValue
 
 DEFAULT_POOL_CONCURRENCY = 4
@@ -136,6 +138,7 @@ async def run_codemode_sandbox(
     }
 
     pool = _get_loop_pool()
+    started = time.perf_counter()
     try:
         raw_summary = await pool.run(
             code=code,
@@ -144,6 +147,10 @@ async def run_codemode_sandbox(
             timeout_sec=timeout_sec,
         )
     except TimeoutError:
+        metrics_registry.record_monty_execution(
+            outcome="sandbox_timeout",
+            duration_seconds=time.perf_counter() - started,
+        )
         error_msg = f"sandbox execution timed out after {timeout_sec}s"
         return {
             "status": "sandbox_timeout",
@@ -156,6 +163,10 @@ async def run_codemode_sandbox(
             ),
         }
     except (MontyCrashedError, MontyError) as exc:
+        metrics_registry.record_monty_execution(
+            outcome="sandbox_crashed",
+            duration_seconds=time.perf_counter() - started,
+        )
         error_msg = str(exc)
         return {
             "status": "sandbox_crashed",
@@ -168,6 +179,10 @@ async def run_codemode_sandbox(
             ),
         }
 
+    metrics_registry.record_monty_execution(
+        outcome="ok",
+        duration_seconds=time.perf_counter() - started,
+    )
     # CaMeL taint invariant: telemetry summaries leaving the sandbox are ALWAYS tainted.
     return {
         "status": "ok",

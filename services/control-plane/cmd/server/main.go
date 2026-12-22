@@ -187,7 +187,16 @@ func main() {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 
-	var dbPinger func(context.Context) error
+	var (
+		dbPinger    func(context.Context) error
+		outboxStore kernel.OutboxStore = kernel.NewInMemoryOutboxStore()
+	)
+	trustDomain := os.Getenv("INTERMIND_TRUST_DOMAIN")
+	registry := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	dbMod := database.New(nil, registry)
+	k8sMod := kubernetes.New(nil, registry)
+	nginxMod := nginx.New(nil, registry)
+
 	if dsn := strings.TrimSpace(os.Getenv(kernel.DatabaseURLEnvVar)); dsn != "" {
 		pgPool, err := kernel.OpenPGPool(bgCtx, dsn)
 		if err != nil {
@@ -195,9 +204,27 @@ func main() {
 		}
 		defer pgPool.Close()
 		dbPinger = pgPool.Ping
-		log.Printf("postgresql pool connected via %s", kernel.DatabaseURLEnvVar)
+		outboxStore = kernel.NewPgOutboxStore(pgPool)
+		dbMod.WithPGPool(pgPool)
+		log.Printf("postgresql pool connected via %s (persistent outbox + read-only pg inspector enabled)", kernel.DatabaseURLEnvVar)
 	} else {
-		log.Printf("%s unset; running with in-memory repositories", kernel.DatabaseURLEnvVar)
+		log.Printf("%s unset; running with in-memory repositories, outbox, and db simulator", kernel.DatabaseURLEnvVar)
+	}
+
+	if liveK8s, err := k8sMod.ConfigureFromEnv(os.Getenv); err != nil {
+		log.Fatalf("configure kubernetes live driver: %v", err)
+	} else if liveK8s {
+		log.Printf("kubernetes live REST driver enabled (KUBE_API_URL)")
+	} else {
+		log.Printf("KUBE_API_URL unset; kubernetes module running in simulator mode")
+	}
+
+	if liveNginx, err := nginxMod.ConfigureFromEnv(os.Getenv); err != nil {
+		log.Fatalf("configure nginx live driver: %v", err)
+	} else if liveNginx {
+		log.Printf("nginx live config tester enabled (NGINX_BIN)")
+	} else {
+		log.Printf("NGINX_BIN unset; nginx module running in simulator mode")
 	}
 
 	host := os.Getenv("CONTROL_PLANE_HOST")
@@ -227,11 +254,7 @@ func main() {
 		log.Printf("NATS_URL unset; using in-memory event publisher")
 	}
 
-	outboxStore := kernel.NewInMemoryOutboxStore()
 	outboxRelay := kernel.NewOutboxRelay(outboxStore, publisher, 100, 500*time.Millisecond, 30*time.Second)
-
-	trustDomain := os.Getenv("INTERMIND_TRUST_DOMAIN")
-	registry := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
 
 	healthMod := health.New(nil, registry)
 	if dbPinger != nil {
@@ -246,7 +269,6 @@ func main() {
 	if err != nil {
 		log.Fatalf("init compliance module: %v", err)
 	}
-	dbMod := database.New(nil, registry)
 	consoleMod := console.New(nil, registry)
 	if guardClient != nil {
 		dbMod.WithGuard(guardClient)
@@ -262,9 +284,9 @@ func main() {
 		topology.New(nil, publisher, registry),
 		telemetry.New(nil, publisher, registry),
 		compMod,
-		kubernetes.New(nil, registry),
+		k8sMod,
 		dbMod,
-		nginx.New(nil, registry),
+		nginxMod,
 		consoleMod,
 		plugin.New(nil, registry),
 	}

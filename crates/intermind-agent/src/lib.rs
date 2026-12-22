@@ -11,8 +11,8 @@ pub use compression::{CompressionError, DictCodec, DictStats, DEFAULT_DICT_SIZE_
 pub use ebpf_probe::{
     AyaRingEvent, AyaRingEventDecoder, DependencyEdge, EbpfProbeBackend, ProbeError,
     ProcNetTcpFallbackProbe, TopologyDiscoveredEvent, TopologyDiscoveryEmitter,
-    CLOUD_EVENT_SPEC_VERSION, DEFAULT_PROC_NET_TCP_PATH, RING_EVENT_SIZE,
-    TOPOLOGY_DISCOVERED_EVENT_TYPE,
+    CLOUD_EVENT_SPEC_VERSION, DEFAULT_PROC_NET_TCP6_PATH, DEFAULT_PROC_NET_TCP_PATH,
+    RING_EVENT_SIZE, TOPOLOGY_DISCOVERED_EVENT_TYPE,
 };
 pub use probe::{AdaptiveSampler, HostMetrics, SamplerThresholds, SamplingMode};
 pub use protocol::{

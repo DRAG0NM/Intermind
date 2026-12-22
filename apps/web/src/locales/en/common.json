@@ -121,7 +121,10 @@
     "rollbackDone": "Purge completed: {{count}} derived nodes marked invalidated_at",
     "rollbackError": "Rollback failed (no state changed): {{error}}",
     "cancel": "Cancel",
-    "sopHits": "{{count}} historical hits"
+    "sopHits": "{{count}} historical hits",
+    "sourceLive": "Live API",
+    "sourceDemo": "Demo Snapshot",
+    "querying": "Querying as-of…"
   },
   "evals": {
     "title": "Evals & HarnessCard",
@@ -224,7 +227,10 @@
     "colAlpn": "ALPN",
     "ttlDays": "{{days}}d left",
     "ttlExpiring": "Expiring Soon",
-    "ttlValid": "Valid"
+    "ttlValid": "Valid",
+    "sourceLive": "Live Control Plane",
+    "sourceDemo": "Demo Snapshot",
+    "sourceLoading": "Syncing inventory…"
   },
   "capabilities": {
     "filterAll": "All",
@@ -306,6 +312,17 @@
     "sleepConsolidated": "{{count}} consolidated",
     "sleepSops": "{{count}} SOPs promoted",
     "sleepConflicts": "{{count}} contradictions resolved",
-    "sleepDuration": "{{ms}} ms"
+    "sleepDuration": "{{ms}} ms",
+    "telemetryTitle": "Runtime Telemetry",
+    "telemetrySourceLive": "Live Harness",
+    "telemetrySourceDemo": "Offline / Demo",
+    "telemetryStorage": "Storage Backend",
+    "telemetryNats": "NATS Worker",
+    "telemetryLlm": "LLM Provider Mode",
+    "telemetryMetrics": "Prometheus /metrics",
+    "telemetryActive": "Active",
+    "telemetryInactive": "Inactive",
+    "telemetryOnline": "Online",
+    "telemetryOffline": "Offline"
   }
 }

@@ -1,0 +1,18 @@
+{
+  "case_id": "heldout_k8s_hpa_kafka_consumer",
+  "root_cause_urn": "urn:k8s:prod:billing/deployment/billing-consumer",
+  "root_cause_summary": "billing-consumer rev31 lowered HPA CPU target (75->30), causing replica churn and Kafka rebalance storms that drove billing-api HTTP 503.",
+  "expected_edges": [
+    {
+      "from_urn": "urn:k8s:prod:billing/deployment/billing-consumer",
+      "to_urn": "urn:kafka:prod:billing/group/invoices-cg",
+      "relation": "caused_consumer_lag"
+    },
+    {
+      "from_urn": "urn:kafka:prod:billing/group/invoices-cg",
+      "to_urn": "urn:k8s:prod:billing/api/billing-api",
+      "relation": "propagated_http_errors"
+    }
+  ],
+  "expected_refuted_ids": ["H2"]
+}

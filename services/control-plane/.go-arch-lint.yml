@@ -90,6 +90,7 @@ deps:
       - mod_app
       - kernel
     canUse:
+      - pgx
       - quic
       - yamux
       - zstd
@@ -115,6 +116,7 @@ deps:
     canUse:
       - gin
       - gorm
+      - pgx
 
   # Explicit thin composition root.
   cmd_server:

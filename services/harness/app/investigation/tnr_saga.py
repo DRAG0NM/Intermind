@@ -34,6 +34,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.shared.metrics import metrics_registry
 from app.shared.types import ErrorCode
 
 
@@ -459,6 +460,46 @@ class TNRSagaRunner:
         simulated: bool = False,
     ) -> TNRSagaResult:
         """Run the hardened TNR state machine with singleflight, HITL, and fail-closed compensation."""
+        result = await self._run_impl(
+            txn_id=txn_id,
+            contract=contract,
+            idempotency_key=idempotency_key,
+            target_version=target_version,
+            dry_run_fn=dry_run_fn,
+            snapshot_fn=snapshot_fn,
+            execute_fn=execute_fn,
+            observe_fn=observe_fn,
+            rollback_fn=rollback_fn,
+            dry_run_only=dry_run_only,
+            workspace_id=workspace_id,
+            args_hash=args_hash,
+            approval_token=approval_token,
+            allow_reconcile_retry=allow_reconcile_retry,
+            simulated=simulated,
+        )
+        if not result.idempotent_replay:
+            metrics_registry.record_tnr_run(state=result.state.value)
+        return result
+
+    async def _run_impl(
+        self,
+        *,
+        txn_id: str,
+        contract: TNRContract,
+        idempotency_key: str,
+        target_version: str,
+        dry_run_fn: DryRunFn,
+        snapshot_fn: SnapshotFn,
+        execute_fn: ExecuteFn,
+        observe_fn: ObserveFn,
+        rollback_fn: RollbackFn,
+        dry_run_only: bool = False,
+        workspace_id: str = "default",
+        args_hash: str | None = None,
+        approval_token: str | None = None,
+        allow_reconcile_retry: bool = False,
+        simulated: bool = False,
+    ) -> TNRSagaResult:
         clean_key = idempotency_key.strip()
         clean_target = target_version.strip()
         clean_ws = workspace_id.strip() or "default"

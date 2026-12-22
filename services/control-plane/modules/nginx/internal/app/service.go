@@ -79,12 +79,24 @@ type idempotencyEntry struct {
 	result      ReloadResult
 }
 
+// ConfigTester validates nginx configuration snippets against a live nginx binary.
+type ConfigTester interface {
+	TestConfigSnippet(ctx context.Context, snippet string) (passed bool, message string, err error)
+}
+
+// TLSInspector probes live TLS endpoints for peer leaf certificate metadata.
+type TLSInspector interface {
+	InspectCertExpiry(ctx context.Context, upstreamURN, address, serverName string) (domain.CertExpiryInfo, error)
+}
+
 type Service struct {
-	repo       UpstreamRepository
-	opMu       sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
-	mu         sync.RWMutex
-	snapshots  map[string]domain.ConfigSnapshot
-	idempotent map[string]idempotencyEntry
+	repo         UpstreamRepository
+	configTester ConfigTester
+	tlsInspector TLSInspector
+	opMu         sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu           sync.RWMutex
+	snapshots    map[string]domain.ConfigSnapshot
+	idempotent   map[string]idempotencyEntry
 }
 
 func NewService(repo UpstreamRepository) *Service {
@@ -96,6 +108,18 @@ func NewService(repo UpstreamRepository) *Service {
 		snapshots:  make(map[string]domain.ConfigSnapshot),
 		idempotent: make(map[string]idempotencyEntry),
 	}
+}
+
+// WithConfigTester attaches an optional live nginx -t driver.
+func (s *Service) WithConfigTester(tester ConfigTester) *Service {
+	s.configTester = tester
+	return s
+}
+
+// WithTLSInspector attaches an optional live TLS certificate inspector.
+func (s *Service) WithTLSInspector(inspector TLSInspector) *Service {
+	s.tlsInspector = inspector
+	return s
 }
 
 func (s *Service) UpsertUpstream(ctx context.Context, in UpsertUpstreamInput) (domain.NginxUpstream, error) {
@@ -184,7 +208,20 @@ func (s *Service) TestConfig(ctx context.Context, ws contracts.WorkspaceID, urn 
 	if err != nil {
 		return ConfigTestResult{}, err
 	}
-	passed, msg := domain.ValidateConfigSyntax(snippet)
+	passed, msg := false, ""
+	simulated := true
+	if s.configTester != nil {
+		livePassed, liveMsg, err := s.configTester.TestConfigSnippet(ctx, snippet)
+		if err != nil {
+			return ConfigTestResult{}, fmt.Errorf("live nginx -t check: %w", err)
+		}
+		passed = livePassed
+		msg = liveMsg
+		simulated = false
+	} else {
+		passed, msg = domain.ValidateConfigSyntax(snippet)
+		msg = "[simulated] " + msg
+	}
 	hash := u.ConfigHash
 	if strings.TrimSpace(snippet) != "" {
 		sum := sha256.Sum256([]byte(snippet))
@@ -199,9 +236,9 @@ func (s *Service) TestConfig(ctx context.Context, ws contracts.WorkspaceID, urn 
 	return ConfigTestResult{
 		UpstreamURN: u.URN,
 		Passed:      passed,
-		Message:     "[simulated] " + msg,
+		Message:     msg,
 		ConfigHash:  hash,
-		Simulated:   true,
+		Simulated:   simulated,
 	}, nil
 }
 
@@ -254,10 +291,21 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 
 	testPassed := u.LastTestPassed
 	testMsg := "[simulated] nginx: using prior validated config"
+	simulated := true
 	if strings.TrimSpace(in.ConfigSnippet) != "" {
-		passed, msg := domain.ValidateConfigSyntax(in.ConfigSnippet)
-		testPassed = passed
-		testMsg = "[simulated] " + msg
+		if s.configTester != nil {
+			livePassed, liveMsg, err := s.configTester.TestConfigSnippet(ctx, in.ConfigSnippet)
+			if err != nil {
+				return ReloadResult{}, fmt.Errorf("live nginx -t check: %w", err)
+			}
+			testPassed = livePassed
+			testMsg = liveMsg
+			simulated = false
+		} else {
+			passed, msg := domain.ValidateConfigSyntax(in.ConfigSnippet)
+			testPassed = passed
+			testMsg = "[simulated] " + msg
+		}
 	}
 
 	var snap domain.ConfigSnapshot
@@ -287,7 +335,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 		return ReloadResult{
 			Status:      "dry_run_ok",
 			DryRun:      true,
-			Simulated:   true,
+			Simulated:   simulated,
 			TestPassed:  testPassed,
 			TestMessage: testMsg,
 			PreSnapshot: snap,
@@ -309,7 +357,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 	res := ReloadResult{
 		Status:      "ok",
 		DryRun:      false,
-		Simulated:   true,
+		Simulated:   simulated,
 		TestPassed:  true,
 		TestMessage: testMsg,
 		PreSnapshot: snap,

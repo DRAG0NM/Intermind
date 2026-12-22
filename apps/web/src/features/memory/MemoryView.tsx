@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -11,7 +11,13 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Badge, Button, Card } from '@/design-system';
-import { fetchEntityTimeline, postMemoryRollback, type ApiSource } from '@/shared';
+import {
+  fetchEntityTimeline,
+  fetchMemoryTimeline,
+  postMemoryRollback,
+  type ApiSource,
+  type MemoryFactDto,
+} from '@/shared';
 import {
   ASI06_ROLLBACK_CANDIDATES,
   BI_TEMPORAL_POINTS,
@@ -30,11 +36,61 @@ export interface MemoryViewProps {
 
 const DEFAULT_ENTITY_URN = 'urn:k8s:prod:checkout/deployment/checkout-api';
 
+function extractPoolSize(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  if (typeof value === 'object' && value !== null) {
+    const rec = value as Record<string, unknown>;
+    const candidate = rec.max_pool_size ?? rec.pool_size ?? rec.poolSize;
+    if (candidate !== undefined) {
+      const parsed = Number(candidate);
+      if (Number.isFinite(parsed)) return parsed;
+    }
+  }
+  return fallback;
+}
+
+function mapFactToBiTemporalPoint(
+  fact: MemoryFactDto,
+  idx: number,
+  fallbackPool: number,
+  isLast: boolean,
+): BiTemporalPoint {
+  const validFrom = fact.validFrom ?? fact.valid_from ?? '2026-12-22T04:39:00Z';
+  const validTo = fact.validTo ?? fact.valid_to ?? null;
+  return {
+    sliderIndex: idx,
+    validTime: validFrom,
+    label: validFrom.length >= 16 ? `${validFrom.slice(11, 16)}Z` : validFrom,
+    poolSize: extractPoolSize(fact.value, fallbackPool),
+    revision: `rev${40 + idx}`,
+    status: validTo === null || isLast ? 'active' : 'superseded',
+    validFrom,
+    validTo,
+    provenanceHash: fact.provenanceHash ?? fact.provenance_hash ?? 'sha256:live',
+    sourceType: fact.sourceType ?? fact.source_type ?? 'cp_topology_event',
+  };
+}
+
+function pickPoolFact(facts: MemoryFactDto[]): MemoryFactDto | undefined {
+  return (
+    facts.find((f) => (f.factKey ?? f.fact_key ?? '').includes('pool')) ??
+    facts[0]
+  );
+}
+
 export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryViewProps = {}) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<MemoryTab>('timeline');
   const [timelinePoints, setTimelinePoints] = useState<BiTemporalPoint[]>(BI_TEMPORAL_POINTS);
   const [sliderIdx, setSliderIdx] = useState(1); // default to 02:00Z pool=250 SUPERSEDED
+  const [timelineSource, setTimelineSource] = useState<ApiSource>(dataMode);
+  const [timelineQuerying, setTimelineQuerying] = useState(false);
+  const [liveHistorical, setLiveHistorical] = useState<BiTemporalPoint | null>(null);
+  const [liveCurrent, setLiveCurrent] = useState<BiTemporalPoint | null>(null);
   const [queue, setQueue] = useState<MemtxCandidate[]>(INITIAL_MEMTX_QUEUE);
   const [showRollback, setShowRollback] = useState(false);
   const [rollbackT0, setRollbackT0] = useState('2026-12-22T04:41:50Z');
@@ -46,6 +102,20 @@ export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryView
   );
   const [rollbackSubmitting, setRollbackSubmitting] = useState(false);
   const [selectedSopId, setSelectedSopId] = useState(SOP_DOCS[0].id);
+  const sliderAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      sliderAbortRef.current?.abort();
+      sliderAbortRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (dataMode === 'live') {
+      setTimelineSource('live');
+    }
+  }, [dataMode]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -53,32 +123,21 @@ export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryView
       signal: controller.signal,
     }).then((result) => {
       if (controller.signal.aborted) return;
+      setTimelineSource(result.source);
       onDataSourceChange?.(result.source);
       if (result.source === 'live' && result.data.facts.length > 0) {
-        const mapped: BiTemporalPoint[] = result.data.facts
-          .filter((fact) => (fact.factKey ?? fact.fact_key ?? '').includes('pool'))
-          .map((fact, idx, arr) => {
-            const validFrom = fact.validFrom ?? fact.valid_from ?? '2026-12-22T04:39:00Z';
-            const validTo = fact.validTo ?? fact.valid_to ?? null;
-            const numVal =
-              typeof fact.value === 'number'
-                ? fact.value
-                : typeof fact.value === 'object' && fact.value !== null && 'max_pool_size' in fact.value
-                  ? Number((fact.value as { max_pool_size: unknown }).max_pool_size)
-                  : BI_TEMPORAL_POINTS[Math.min(idx, BI_TEMPORAL_POINTS.length - 1)].poolSize;
-            return {
-              sliderIndex: idx,
-              validTime: validFrom,
-              label: `${validFrom.slice(11, 16)}Z`,
-              poolSize: Number.isFinite(numVal) ? numVal : 100,
-              revision: `rev${40 + idx}`,
-              status: validTo === null || idx === arr.length - 1 ? 'active' : 'superseded',
-              validFrom,
-              validTo,
-              provenanceHash: fact.provenanceHash ?? fact.provenance_hash ?? 'sha256:live',
-              sourceType: fact.sourceType ?? fact.source_type ?? 'cp_topology_event',
-            };
-          });
+        const poolFacts = result.data.facts.filter((fact) =>
+          (fact.factKey ?? fact.fact_key ?? '').includes('pool'),
+        );
+        const sourceFacts = poolFacts.length > 0 ? poolFacts : result.data.facts;
+        const mapped: BiTemporalPoint[] = sourceFacts.map((fact, idx, arr) =>
+          mapFactToBiTemporalPoint(
+            fact,
+            idx,
+            BI_TEMPORAL_POINTS[Math.min(idx, BI_TEMPORAL_POINTS.length - 1)].poolSize,
+            idx === arr.length - 1,
+          ),
+        );
         if (mapped.length >= 2) {
           setTimelinePoints(mapped);
           setSliderIdx(Math.max(0, mapped.length - 2));
@@ -88,8 +147,82 @@ export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryView
     return () => controller.abort();
   }, [onDataSourceChange]);
 
-  const historical = timelinePoints[Math.min(sliderIdx, timelinePoints.length - 1)];
-  const current = timelinePoints[timelinePoints.length - 1];
+  const handleSliderSelect = (nextIdx: number) => {
+    const clampedIdx = Math.max(0, Math.min(nextIdx, timelinePoints.length - 1));
+    setSliderIdx(clampedIdx);
+
+    const isConnected = dataMode === 'live' || timelineSource === 'live';
+    if (!isConnected) {
+      return;
+    }
+
+    sliderAbortRef.current?.abort();
+    const controller = new AbortController();
+    sliderAbortRef.current = controller;
+
+    const targetPoint = timelinePoints[clampedIdx];
+    setTimelineQuerying(true);
+
+    void fetchMemoryTimeline(
+      DEFAULT_ENTITY_URN,
+      targetPoint.validFrom,
+      controller.signal,
+    ).then((result) => {
+      if (controller.signal.aborted || sliderAbortRef.current !== controller) {
+        return;
+      }
+      sliderAbortRef.current = null;
+      setTimelineQuerying(false);
+
+      if (result.source === 'live') {
+        setTimelineSource('live');
+        onDataSourceChange?.('live');
+
+        const activeFact = pickPoolFact(result.data.activeFacts);
+        const fallbackHistoricalFact = pickPoolFact(result.data.facts);
+        const chosenHistorical = activeFact ?? fallbackHistoricalFact;
+        if (chosenHistorical) {
+          const validTo = chosenHistorical.validTo ?? chosenHistorical.valid_to ?? null;
+          setLiveHistorical(
+            mapFactToBiTemporalPoint(
+              chosenHistorical,
+              clampedIdx,
+              targetPoint.poolSize,
+              validTo === null,
+            ),
+          );
+        } else {
+          setLiveHistorical(null);
+        }
+
+        const openFacts = result.data.facts.filter(
+          (f) => (f.validTo ?? f.valid_to ?? null) === null,
+        );
+        const chosenCurrent = pickPoolFact(openFacts);
+        if (chosenCurrent) {
+          setLiveCurrent(
+            mapFactToBiTemporalPoint(
+              chosenCurrent,
+              timelinePoints.length - 1,
+              timelinePoints[timelinePoints.length - 1].poolSize,
+              true,
+            ),
+          );
+        } else {
+          setLiveCurrent(null);
+        }
+      } else {
+        setLiveHistorical(null);
+        setLiveCurrent(null);
+        setTimelineSource('demo');
+      }
+    });
+  };
+
+  const fallbackHistorical = timelinePoints[Math.min(sliderIdx, timelinePoints.length - 1)];
+  const fallbackCurrent = timelinePoints[timelinePoints.length - 1];
+  const historical = liveHistorical ?? fallbackHistorical;
+  const current = liveCurrent ?? fallbackCurrent;
   const selectedSop = SOP_DOCS.find((s) => s.id === selectedSopId) ?? SOP_DOCS[0];
 
   const handleConfirmRollback = async () => {
@@ -189,7 +322,19 @@ export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryView
                   {t('memory.asOfLabel')}
                 </span>
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {timelineQuerying && (
+                  <Badge tone="accent" mono data-testid="memory-timeline-querying">
+                    {t('memory.querying')}
+                  </Badge>
+                )}
+                <Badge
+                  tone={timelineSource === 'live' ? 'healthy' : 'warning'}
+                  mono
+                  data-testid="memory-timeline-source"
+                >
+                  {timelineSource === 'live' ? t('memory.sourceLive') : t('memory.sourceDemo')}
+                </Badge>
                 <Badge tone="neutral" mono>
                   {t('memory.entityLabel')}: checkout-api
                 </Badge>
@@ -206,8 +351,9 @@ export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryView
                 max={timelinePoints.length - 1}
                 step={1}
                 value={sliderIdx}
-                onChange={(e) => setSliderIdx(Number(e.target.value))}
+                onChange={(e) => handleSliderSelect(Number(e.target.value))}
                 aria-label={t('memory.asOfLabel')}
+                data-testid="memory-as-of-slider"
                 className="w-full accent-[var(--accent-primary)] cursor-pointer"
               />
               <div className="flex items-center justify-between text-[11px] font-mono text-[var(--text-secondary)]">
@@ -215,7 +361,7 @@ export function MemoryView({ dataMode = 'demo', onDataSourceChange }: MemoryView
                   <button
                     key={pt.validTime}
                     type="button"
-                    onClick={() => setSliderIdx(pt.sliderIndex)}
+                    onClick={() => handleSliderSelect(pt.sliderIndex)}
                     className={`cursor-pointer transition-colors ${
                       sliderIdx === pt.sliderIndex
                         ? 'text-[var(--text-primary)] font-semibold'

@@ -1,0 +1,79 @@
+{
+  "case_id": "heldout_cdn_ingress_pg_replica",
+  "workspace_id": "01944000-0000-7000-8000-000000000001",
+  "incident_id": "blind_inc_01",
+  "title": "Latency spike and 5xx errors on edge ingress after auth-service rollout",
+  "severity": "p0",
+  "started_at": "2026-12-22T09:15:00Z",
+  "primary_urn": "urn:cdn:prod:edge/ingress/global-ingress-01",
+  "alert_codes": [
+    "EDGE_HTTP_5XX",
+    "AUTH_RETRY_SURGE",
+    "PG_REPLICA_SATURATED"
+  ],
+  "telemetry": {
+    "metrics_summary": {
+      "edge_5xx_rate": 0.17,
+      "auth_retry_multiplier": 5.2,
+      "pg_active_conns_ratio": 0.97,
+      "pg_replica_lag_sec": 48.0,
+      "dns_nxdomain_rate": 0.0
+    },
+    "active_alerts": [
+      {"code": "EDGE_HTTP_5XX", "rate": 0.17},
+      {"code": "PG_REPLICA_SATURATED", "ratio": 0.97}
+    ],
+    "recent_deploys": [
+      {
+        "service": "urn:k8s:prod:auth/deployment/auth-service",
+        "rev": "rev19",
+        "diff": "db.retry_timeout_ms: 800 -> 150, db.max_retries: 1 -> 5"
+      }
+    ],
+    "topology_neighbors": [
+      "urn:k8s:prod:auth/deployment/auth-service",
+      "urn:pg:prod:auth/replica/auth-db-ro-01"
+    ],
+    "topology_edges": [
+      {
+        "from_urn": "urn:cdn:prod:edge/ingress/global-ingress-01",
+        "to_urn": "urn:k8s:prod:auth/deployment/auth-service"
+      },
+      {
+        "from_urn": "urn:k8s:prod:auth/deployment/auth-service",
+        "to_urn": "urn:pg:prod:auth/replica/auth-db-ro-01"
+      }
+    ],
+    "raw_logs": "2026-12-22T09:15:02Z ERROR global-ingress-01 upstream auth-service returned 502/503 rate=0.17\n2026-12-22T09:15:03Z WARN auth-service rev19 db.retry_timeout_ms=150 db.max_retries=5 retry storm active\n2026-12-22T09:15:04Z ERROR auth-db-ro-01 pg_active_conns_ratio=0.97 replica_lag_sec=48"
+  },
+  "evidence_items": [
+    {
+      "evidenceId": "ev_obs_cdn_auth",
+      "source": "logs.query_top_errors",
+      "entityUrn": "urn:cdn:prod:edge/ingress/global-ingress-01",
+      "summary": "global-ingress-01 observed HTTP 5xx rate=0.17 forwarding to upstream urn:k8s:prod:auth/deployment/auth-service",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_auth_rev19",
+      "source": "k8s.get_deployment_diff",
+      "entityUrn": "urn:k8s:prod:auth/deployment/auth-service",
+      "summary": "auth-service rev19 changed db.retry_timeout_ms 800->150 and db.max_retries 1->5; retry_multiplier=5.2 targeting urn:pg:prod:auth/replica/auth-db-ro-01",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_pg_ro",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:pg:prod:auth/replica/auth-db-ro-01",
+      "summary": "auth-db-ro-01 pg_active_conns_ratio=0.97 replica_lag_sec=48 following auth-service rev19 retry surge",
+      "tainted": true
+    },
+    {
+      "evidenceId": "ev_obs_dns_clean",
+      "source": "metrics.query_range",
+      "entityUrn": "urn:cdn:prod:edge/ingress/global-ingress-01",
+      "summary": "dns_nxdomain_rate=0.0 and external TLS certificates valid for 190 days",
+      "tainted": true
+    }
+  ]
+}

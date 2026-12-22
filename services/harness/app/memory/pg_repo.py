@@ -263,19 +263,29 @@ class PgBiTemporalRepository:
             (valid_from_utc, canonical_ws, entity_urn, fact_key, valid_from_utc),
         )
 
-        # 2. Insert new active fact version.
+        # 2. Insert new active fact version atomically rejecting out-of-order stale writes
+        #    (new.valid_from < active.valid_from) without extra round-trips.
         await cur.execute(
             f"INSERT INTO harness.bi_temporal_facts ("
             f"  workspace_id, entity_urn, fact_key, fact_value, summary_text, "
             f"  embedding, valid_from, valid_to, recorded_at, "
             f"  memtx_zone, taint_level, source_type, author_actor, "
             f"  provenance_hash, evidence_refs, confidence"
-            f") VALUES ("
+            f") SELECT "
             f"  %s, %s, %s, %s::jsonb, %s, "
             f"  %s::vector, %s, NULL, COALESCE(%s, now()), "
             f"  %s, %s, %s, %s, "
-            f"  %s, %s::jsonb, %s"
-            f") RETURNING {_FACT_COLUMNS}",
+            f"  %s, %s::jsonb, %s "
+            f"WHERE NOT EXISTS ("
+            f"  SELECT 1 FROM harness.bi_temporal_facts "
+            f"  WHERE workspace_id = %s "
+            f"    AND entity_urn = %s "
+            f"    AND fact_key = %s "
+            f"    AND valid_to IS NULL "
+            f"    AND invalidated_at IS NULL "
+            f"    AND valid_from > %s"
+            f") "
+            f"RETURNING {_FACT_COLUMNS}",
             (
                 canonical_ws,
                 entity_urn,
@@ -292,12 +302,57 @@ class PgBiTemporalRepository:
                 provenance_hash,
                 json.dumps(list(evidence_refs)),
                 confidence,
+                canonical_ws,
+                entity_urn,
+                fact_key,
+                valid_from_utc,
             ),
         )
         row = await cur.fetchone()
         if row is None:
-            raise RuntimeError("INSERT into harness.bi_temporal_facts returned no row")
+            raise ValueError(
+                f"Out-of-order stale write rejected for {entity_urn}/{fact_key}: "
+                f"new valid_from {valid_from_utc.isoformat()} < active valid_from"
+            )
         return _row_to_fact_dto(row)
+
+    async def upsert_fact(
+        self,
+        workspace_id: str,
+        entity_urn: str,
+        fact_key: str,
+        fact_value: dict[str, Any],
+        summary_text: str,
+        valid_from: datetime,
+        provenance_hash: str,
+        evidence_refs: Sequence[str] = (),
+        embedding: Sequence[float] | None = None,
+        *,
+        source_type: str = "cp_topology_event",
+        author_actor: str = "cp.topology",
+        memtx_zone: MemTXZone = MemTXZone.VERIFIED,
+        taint_level: TaintLevel = TaintLevel.CLEAN,
+        confidence: float = 1.0,
+        recorded_at: datetime | None = None,
+    ) -> BiTemporalFactDTO:
+        """Upsert a bi-temporal fact, closing the prior active version atomically."""
+        return await self.project_topology_entity_upserted(
+            workspace_id=workspace_id,
+            entity_urn=entity_urn,
+            fact_key=fact_key,
+            fact_value=fact_value,
+            summary_text=summary_text,
+            valid_from=valid_from,
+            provenance_hash=provenance_hash,
+            evidence_refs=evidence_refs,
+            embedding=embedding,
+            source_type=source_type,
+            author_actor=author_actor,
+            memtx_zone=memtx_zone,
+            taint_level=taint_level,
+            confidence=confidence,
+            recorded_at=recorded_at,
+        )
 
     async def project_topology_entity_upserted(
         self,
@@ -439,7 +494,16 @@ class PgBiTemporalRepository:
                         tuple(params),
                     )
                     rows = await cur.fetchall()
-                    return [_row_to_fact_dto(row) for row in rows]
+                    dtos = [_row_to_fact_dto(row) for row in rows]
+                    if as_of_system_time is not None:
+                        as_of_sys_utc = ensure_utc(as_of_system_time)
+                        dtos = [
+                            dto.model_copy(update={"invalidated_at": None})
+                            if dto.invalidated_at is not None and dto.invalidated_at > as_of_sys_utc
+                            else dto
+                            for dto in dtos
+                        ]
+                    return dtos
 
     async def get_timeline(
         self,
@@ -536,7 +600,16 @@ class PgBiTemporalRepository:
                         tuple(params),
                     )
                     rows = await cur.fetchall()
-                    return [_row_to_fact_dto(row) for row in rows]
+                    dtos = [_row_to_fact_dto(row) for row in rows]
+                    if as_of_system_time is not None:
+                        as_of_sys_utc = ensure_utc(as_of_system_time)
+                        dtos = [
+                            dto.model_copy(update={"invalidated_at": None})
+                            if dto.invalidated_at is not None and dto.invalidated_at > as_of_sys_utc
+                            else dto
+                            for dto in dtos
+                        ]
+                    return dtos
 
     async def search_similar(
         self,
@@ -610,9 +683,7 @@ class PgBiTemporalRepository:
                     else:
                         await cur.execute(
                             "UPDATE harness.bi_temporal_facts "
-                            "SET invalidated_at = now(), "
-                            "    memtx_zone = 'quarantined', "
-                            "    taint_level = 'blocked' "
+                            "SET invalidated_at = now() "
                             "WHERE workspace_id = %s "
                             "  AND recorded_at >= %s "
                             "  AND provenance_hash = ANY(%s::text[]) "
@@ -764,6 +835,44 @@ class InMemoryBiTemporalStore:
             self._embeddings[fact_id] = tuple(float(v) for v in embedding)
         self._bump_revision(ws_uuid)
         return new_fact
+
+    async def upsert_fact(
+        self,
+        workspace_id: str,
+        entity_urn: str,
+        fact_key: str,
+        fact_value: dict[str, Any],
+        summary_text: str,
+        valid_from: datetime,
+        provenance_hash: str,
+        evidence_refs: Sequence[str] = (),
+        embedding: Sequence[float] | None = None,
+        *,
+        source_type: str = "cp_topology_event",
+        author_actor: str = "cp.topology",
+        memtx_zone: MemTXZone = MemTXZone.VERIFIED,
+        taint_level: TaintLevel = TaintLevel.CLEAN,
+        confidence: float = 1.0,
+        recorded_at: datetime | None = None,
+    ) -> BiTemporalFactDTO:
+        """Upsert a bi-temporal fact, closing the prior active version atomically."""
+        return await self.project_topology_entity_upserted(
+            workspace_id=workspace_id,
+            entity_urn=entity_urn,
+            fact_key=fact_key,
+            fact_value=fact_value,
+            summary_text=summary_text,
+            valid_from=valid_from,
+            provenance_hash=provenance_hash,
+            evidence_refs=evidence_refs,
+            embedding=embedding,
+            source_type=source_type,
+            author_actor=author_actor,
+            memtx_zone=memtx_zone,
+            taint_level=taint_level,
+            confidence=confidence,
+            recorded_at=recorded_at,
+        )
 
     async def project_batch(
         self,
