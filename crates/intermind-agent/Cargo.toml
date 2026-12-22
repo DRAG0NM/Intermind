@@ -4,7 +4,7 @@ version = "1.0.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Intermind v1 edge telemetry agent (QUIC/TCP-Yamux mTLS tunnel, zstd 64KB dict compression, disk WAL, adaptive burst sampler)"
-license = "Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [lib]
 name = "intermind_agent"

@@ -29,7 +29,7 @@
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(9%2F9)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Tests" src="https://img.shields.io/badge/tests-174%20unit%20%2F%2020%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
-  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
 <br />
@@ -264,9 +264,9 @@ intermind/
 ├── .github/workflows/ci.yml    # 7-job CI pipeline across Rust, Go, Python, Chaos Lab, Web, and Compose
 ├── contracts/                  # Protobuf (buf), CloudEvents 1.0, MCP/TNR, AG-UI, WIT, guard-policy.yaml
 ├── crates/
-│   ├── intermind-guard/        # Rust (Apache-2.0): dual AST, HMAC redaction, Biscuit (PyO3 / gRPC / WASM)
-│   ├── intermind-plugin-host/  # Rust (Apache-2.0): pure-Rust wasmi L1 micro-plugin sandbox (fuel/memory/SHA-256)
-│   └── intermind-agent/        # Rust (Apache-2.0): QUIC/Yamux mTLS, 64KB zstd dict, segmented WAL, socket discovery
+│   ├── intermind-guard/        # Rust: dual AST, HMAC redaction, Biscuit (PyO3 / gRPC / WASM)
+│   ├── intermind-plugin-host/  # Rust: pure-Rust wasmi L1 micro-plugin sandbox (fuel/memory/SHA-256)
+│   └── intermind-agent/        # Rust: QUIC/Yamux mTLS, 64KB zstd dict, segmented WAL, socket discovery
 ├── services/
 │   ├── control-plane/          # Go (PG cp.*): 12 modules, signed bearer auth, adjacency topology, outbox relay, QUIC gateway
 │   └── harness/                # Python (PG harness.*): CaMeL, warm Monty pool, OpenAI-compatible LLM, bi-temporal memory, TNR
@@ -366,10 +366,10 @@ Intermind builds on work from the systems, security, and agent research communit
   version = {1.1.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
-  license = {MIT}
+  license = {PolyForm-Noncommercial-1.0.0}
 }
 ```
 
-This repository is released under the [MIT License](./LICENSE). The Rust crates under `crates/intermind-guard`, `crates/intermind-agent`, and `crates/intermind-plugin-host` are distributed under the [Apache-2.0 License](./LICENSE-APACHE) per their `Cargo.toml` manifests.
+This repository is licensed under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal, academic, research, educational, and other noncommercial uses are permitted; **commercial use is strictly prohibited** without a separate written commercial license from the author.
 
 <p align="center"><sub>Intermind · v1.1.0</sub></p>
