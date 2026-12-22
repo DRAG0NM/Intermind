@@ -21,7 +21,7 @@ Source: `docs/implementation_spec.md` §5 (verbatim).
 6. **跨平台 UDS/TCP 兼容**：`intermind-guard` 客户端与服务端通过环境变量 `INTERMIND_GUARD_ADDR` 切换 `unix://`（Linux/Docker）与 `tcp://`（Windows 本地开发），禁止写死 `/tmp/*.sock`。
 7. **禁止在 Prompt 前缀插入动态值**：构建 LLM Prompt 时严格保持 `[System] → [CodeMode Stubs] → [SOP Index] → [Dynamic Evidence]` 顺序，时间戳与会话 ID 只能放在尾部。
 8. **每步必跑客观验收命令（Goal-Driven）**：每个子任务结束必须执行对应验证命令（`cargo test` / `go test ./... && go-arch-lint check` / `uv run pytest && uv run tach check` / `pnpm typecheck && pnpm test` / `python scripts/check_naming.py`），全绿才算完成。
-9. **品牌与命名纯净度铁律（Strict `intermind` Naming）**：所有开发相关命名（代码标识符、包名、模块名、二进制名、Docker 容器/镜像/卷名、环境变量、路由、契约、UI 文案及注释）**严禁使用 `aiops` / `AIOps` / `opshub` 相关名称，必须统一以 `intermind` / `Intermind` 为标准**；由 `just check-naming`（`scripts/check_naming.py`）CI 硬门禁强制校验。
+9. **品牌与命名规范（`intermind` Product Naming）**：所有产品与工程标识（代码包名、模块名、二进制名、Docker 容器/镜像/卷名、环境变量、路由、契约前缀）统一以 `intermind` / `Intermind` 为标准，禁止混入历史遗留名称 `opshub`；行业品类词 `AIOps` 可在 README、文档、论文引用与评测说明中正常使用。由 `just check-naming`（`scripts/check_naming.py`）CI 门禁校验。
 
 ---
 

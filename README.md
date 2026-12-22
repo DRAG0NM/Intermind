@@ -2,13 +2,13 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/brand/intermind-logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/brand/intermind-logo-light.svg" />
-    <img alt="Intermind — Verifiable, Zero-Trust Infrastructure Operations Platform" src="./docs/brand/intermind-logo-light.svg" width="380" />
+    <img alt="Intermind — Zero-Trust AIOps &amp; Autonomous SRE Platform" src="./docs/brand/intermind-logo-light.svg" width="380" />
   </picture>
 </p>
 
-<h3 align="center">Verifiable causal investigation and zero-trust remediation for production infrastructure</h3>
+<h3 align="center">Zero-trust AIOps &amp; verifiable autonomous SRE platform for production infrastructure</h3>
 
-<p align="center">Taint-Tracked Sandbox &nbsp;·&nbsp; Bi-Temporal Memory &nbsp;·&nbsp; Rollback-Guarded Execution</p>
+<p align="center">Causal Root-Cause Analysis &nbsp;·&nbsp; Taint-Tracked Sandbox &nbsp;·&nbsp; Bi-Temporal Memory &nbsp;·&nbsp; Rollback-Guarded Remediation</p>
 
 <p align="center">
   <b>English</b> &nbsp;·&nbsp; <a href="./README.zh-CN.md">简体中文</a>
@@ -34,11 +34,11 @@
 
 <br />
 
-When autonomous incident responders fail in production, the cause is rarely model intelligence—it is missing system boundaries.
+**Intermind** is a zero-trust **AIOps** and autonomous incident-response platform for production infrastructure—turning raw alerts, logs, traces, and deployment diffs into hash-verified causal root-cause graphs and rollback-guarded remediation.
 
-An indirect prompt injection hidden in a pod log can pivot straight into a write tool. An overwrite-in-place vector store erases what `db.max_pool_size` actually was at `02:00Z` once a `04:41Z` rollout lands. And a root-cause guess without checked evidence hashes or a rollback contract is not something an on-call engineer can safely approve.
+When AIOps agents fail in production, the cause is rarely model intelligence—it is missing system boundaries. An indirect prompt injection hidden in a pod log can pivot straight into a write tool; an overwrite-in-place vector store erases what `db.max_pool_size` actually was at `02:00Z` once a `04:41Z` rollout lands; and a root-cause guess without checked evidence hashes or a rollback contract is not something an on-call engineer can safely approve.
 
-**Intermind** moves those guarantees out of the system prompt and into the runtime: dual AST and Biscuit verification in Rust, taint-tracked sandbox execution with any OpenAI-compatible model (OpenAI, DeepSeek, Qwen, vLLM, Ollama), role-isolated bi-temporal storage in PostgreSQL 17, and snapshot-backed rollback checks on every state change.
+Intermind moves those guarantees out of the system prompt and into the runtime: dual AST and Biscuit verification in Rust, taint-tracked sandbox execution with any OpenAI-compatible model (OpenAI, DeepSeek, Qwen, vLLM, Ollama), role-isolated bi-temporal storage in PostgreSQL 17, and snapshot-backed rollback checks on every state change.
 
 <p align="center">
   <img src="./docs/images/intermind_v1_investigate_dark.png" alt="Intermind Investigation Console in Carbon Dark mode showing causal topology, YAML deployment diff, evidence citations, and STRATUS TNR approval gate" width="100%" />
@@ -362,7 +362,7 @@ Intermind builds on work from the systems, security, and agent research communit
 
 ```bibtex
 @software{intermind_v1_2_2026,
-  title   = {Intermind: Verifiable Causal Investigation and Zero-Trust Infrastructure Operations},
+  title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
   version = {1.2.0},
   year    = {2026},

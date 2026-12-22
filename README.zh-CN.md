@@ -2,13 +2,13 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/brand/intermind-logo-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="./docs/brand/intermind-logo-light.svg" />
-    <img alt="Intermind — 可验证、零信任的基础设施自主运维与因果研判平台" src="./docs/brand/intermind-logo-light.svg" width="380" />
+    <img alt="Intermind — 零信任 AIOps 与可验证自主运维平台" src="./docs/brand/intermind-logo-light.svg" width="380" />
   </picture>
 </p>
 
 <h3 align="center">把安全边界、双时态记忆和回滚契约写进运行时，而不是写在提示词里</h3>
 
-<p align="center">污点隔离沙箱 &nbsp;·&nbsp; 双时态认知记忆 &nbsp;·&nbsp; 事务无回退执行</p>
+<p align="center">零信任 AIOps 平台 &nbsp;·&nbsp; 因果根因研判 &nbsp;·&nbsp; 双时态认知记忆 &nbsp;·&nbsp; 事务无回退修复</p>
 
 <p align="center">
   <a href="./README.md">English</a> &nbsp;·&nbsp; <b>简体中文</b>
@@ -34,11 +34,11 @@
 
 <br />
 
-把大模型直接接进生产排障，踩坑往往不是因为模型不够聪明，而是工程边界没立住。
+**Intermind** 是一套面向生产环境的**零信任 AIOps（智能运维）与自主故障研判平台**——将告警风暴、日志、链路和发版记录收敛为可核验的因果根因图谱与带回滚保护的修复动作。
 
-容器日志里混进一条间接提示词注入，就可能顺着工具调用改掉线上配置；凌晨 04:41Z 发版把连接池从 250 改到 100，普通向量库原地覆盖之后，白天复盘 02:00Z 的故障已经查不到当时真实的运行状态；至于只丢出一个根因服务名、既查不到证据哈希也没有回滚预案的结论，值班工程师根本不敢点执行。
+把大模型接进 AIOps 排障，踩坑往往不是因为模型不够聪明，而是工程边界没立住。容器日志里混进一条间接提示词注入，就可能顺着工具调用改掉线上配置；凌晨 04:41Z 发版把连接池从 250 改到 100，普通向量库原地覆盖之后，白天复盘 02:00Z 的故障已经查不到当时真实的运行状态；至于只丢出一个根因服务名、既查不到证据哈希也没有回滚预案的结论，值班工程师根本不敢点执行。
 
-**Intermind** 把这些约束移出 System Prompt，直接落到代码与数据库层：Rust 做双语法树、Biscuit 离线验签与纯 Rust Wasm 沙箱，Python 编排层对接任意 OpenAI 兼容模型（OpenAI、DeepSeek、Qwen、vLLM、Ollama）并运行污点隔离代码沙箱，PostgreSQL 17 按独立角色强制行级隔离，任何状态变更都绑定前置快照、幂等指纹与指标回滚校验。
+Intermind 把这些约束移出 System Prompt，直接落到代码与数据库层：Rust 做双语法树、Biscuit 离线验签与纯 Rust Wasm 沙箱，Python 编排层对接任意 OpenAI 兼容模型（OpenAI、DeepSeek、Qwen、vLLM、Ollama）并运行污点隔离代码沙箱，PostgreSQL 17 按独立角色强制行级隔离，任何状态变更都绑定前置快照、幂等指纹与指标回滚校验。
 
 <p align="center">
   <img src="./docs/images/intermind_v1_investigate_dark_zh.png" alt="Intermind 事故研判工作台（碳黑暗色）：因果拓扑、YAML 变更 Diff、根因引用核验与 TNR 审批门禁" width="100%" />
@@ -362,7 +362,7 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 
 ```bibtex
 @software{intermind_v1_2_2026,
-  title   = {Intermind: Verifiable Causal Investigation and Zero-Trust Infrastructure Operations},
+  title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
   version = {1.2.0},
   year    = {2026},

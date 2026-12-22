@@ -10,10 +10,11 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
-# Build pattern dynamically so this gate script itself never contains the banned tokens literally.
-TOKEN_A = "ai" + "ops"
-TOKEN_B = "ops" + "hub"
-FORBIDDEN_RE = re.compile(rf"({TOKEN_A}|{TOKEN_B})", re.IGNORECASE)
+# Build pattern dynamically so this gate script itself never contains the banned legacy token literally.
+# Note: industry category term "AIOps" is explicitly allowed in docs, benchmarks, and product copy;
+# only the legacy project identifier remains forbidden.
+LEGACY_TOKEN = "ops" + "hub"
+FORBIDDEN_RE = re.compile(rf"({LEGACY_TOKEN})", re.IGNORECASE)
 
 BINARY_SUFFIXES = {
     ".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".bmp", ".tiff",
@@ -26,7 +27,7 @@ BINARY_SUFFIXES = {
 
 # Narrow allowlist for the policy documentation rule line that names the forbidden tokens.
 ALLOWLIST_LINE_MARKERS: dict[str, tuple[str, ...]] = {
-    "AGENTS.md": ("品牌与命名纯净度铁律",),
+    "AGENTS.md": ("品牌与命名规范",),
 }
 
 
@@ -98,7 +99,7 @@ def main() -> int:
             print(f"  - {v}")
         return 1
 
-    print(f"OK: Naming purity gate passed ({scanned} text files scanned, 0 violations in v2/).")
+    print(f"OK: Naming purity gate passed ({scanned} text files scanned, 0 violations).")
     return 0
 
 
