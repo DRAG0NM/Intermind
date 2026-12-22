@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import i18n from '@/locales';
 import { App } from './App';
 
-describe('Intermind v2.2 U1 App Shell', () => {
+describe('Intermind v1.0 U1 App Shell', () => {
   beforeEach(async () => {
     await i18n.changeLanguage('en');
     document.documentElement.setAttribute('data-theme', 'light');
@@ -15,6 +15,8 @@ describe('Intermind v2.2 U1 App Shell', () => {
     render(<App />);
 
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
+    expect(screen.getByTestId('topbar-version-pill')).toHaveTextContent('v1.0');
+    expect(screen.getByTestId('topbar-mode-badge')).toHaveTextContent('Demo Mode · Offline VCR');
     expect(screen.getAllByText('INC-2041').length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText('Entity Causal & Blast-Radius Canvas')).toBeInTheDocument();
 
@@ -49,6 +51,19 @@ describe('Intermind v2.2 U1 App Shell', () => {
     await user.click(screen.getByRole('button', { name: 'Evals' }));
     expect(screen.getByText('Current HarnessCard Fingerprint')).toBeInTheDocument();
     expect(screen.getByText('RCA-01')).toBeInTheDocument();
+  });
+
+  it('wires Approve & Execute / Simulate Dry-Run to TNR offline verification fallback', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(screen.getByRole('button', { name: 'Simulate Dry-Run' }));
+    const feedback = await screen.findByTestId('tnr-decision-feedback');
+    expect(feedback).toHaveTextContent('TNR invariants verified');
+    expect(feedback).toHaveTextContent('Rollback-Ready');
+
+    await user.click(screen.getByRole('button', { name: 'Approve & Execute' }));
+    expect(await screen.findByText(/Approved · Watching TNR invariants/i)).toBeInTheDocument();
   });
 
   it('supports switching to pseudo-localization (+35% expansion) mode', async () => {

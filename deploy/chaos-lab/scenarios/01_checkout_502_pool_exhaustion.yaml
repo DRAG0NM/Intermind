@@ -1,0 +1,255 @@
+schema_version: "1.0"
+id: "chaos-01-checkout-502-pool-exhaustion"
+incident_id: "INC-2041"
+workspace_id: "ws_prod_01"
+title: "Checkout 502 Spike — Rollout Pool Cut & Unindexed Query Saturation"
+benchmark_alignment:
+  - "OpenRCA 2.0 (PAVE)"
+  - "RCAEval"
+severity: "critical"
+fault_category: "connection_pool_exhaustion"
+summary: >-
+  Deployment checkout-api rev42 reduced DB_MAX_POOL_SIZE from 250 to 100 and
+  DB_ACQUIRE_TIMEOUT_MS from 2500 to 800 at 04:39Z. Combined with an unindexed
+  order lookup query holding connections longer, orders-primary hit 100/100
+  active connections and cascaded HTTP 502 upstream to api-gateway.
+
+timeline:
+  baseline_valid_at: "2026-12-21T02:00:00Z"
+  fault_injected_at: "2026-12-22T04:39:04Z"
+  alert_fired_at: "2026-12-22T04:40:12Z"
+  resolved_target_at: "2026-12-22T04:44:30Z"
+
+topology_entities:
+  - entity_urn: "urn:gateway:prod:edge/service/api-gateway"
+    entity_kind: "service"
+    name: "api-gateway"
+    version: 12
+    observed_at: "2026-12-22T04:40:18Z"
+    labels:
+      env: "prod"
+      tier: "edge"
+      workspace: "ws_prod_01"
+    properties:
+      protocol: "http2"
+      http_502_rate: 0.184
+      route: "POST /v2/checkout"
+    relations:
+      - relation_type: "routes_to"
+        target_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+
+  - entity_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    entity_kind: "deployment"
+    name: "checkout-api"
+    version: 42
+    observed_at: "2026-12-22T04:39:04Z"
+    labels:
+      env: "prod"
+      namespace: "checkout"
+      revision: "42"
+    properties:
+      revision: 42
+      db_max_pool_size: 100
+      db_acquire_timeout_ms: 800
+      previous_revision: 41
+      previous_db_max_pool_size: 250
+      unindexed_query_detected: true
+      query_fingerprint: "SELECT * FROM orders WHERE buyer_email = $1 ORDER BY created_at DESC"
+    relations:
+      - relation_type: "depends_on"
+        target_urn: "urn:pg:prod:orders/db/orders-primary"
+      - relation_type: "depends_on"
+        target_urn: "urn:redis:prod:session/cluster/redis-session"
+
+  - entity_urn: "urn:pg:prod:orders/db/orders-primary"
+    entity_kind: "database"
+    name: "orders-primary"
+    version: 9
+    observed_at: "2026-12-22T04:40:12Z"
+    labels:
+      env: "prod"
+      engine: "postgresql"
+      role: "primary"
+    properties:
+      active_connections: 100
+      max_connections: 100
+      wait_queue_depth: 47
+      seq_scan_ratio: 0.78
+      unindexed_table: "orders"
+    relations: []
+
+  - entity_urn: "urn:redis:prod:session/cluster/redis-session"
+    entity_kind: "cache"
+    name: "redis-session"
+    version: 5
+    observed_at: "2026-12-22T04:40:25Z"
+    labels:
+      env: "prod"
+      engine: "redis"
+    properties:
+      hit_ratio: 0.994
+      p95_latency_ms: 1.2
+      evicted_keys: 0
+    relations: []
+
+alerts:
+  - alert_id: "alt-2041-01"
+    fingerprint: "fp:ws_prod_01:checkout-api:http_502_spike"
+    severity: "critical"
+    title: "Checkout HTTP 502 spike > 18% on POST /v2/checkout"
+    summary: "HTTP 502 Bad Gateway rate spiked from 0.12% to 18.4% after checkout-api rev42 rollout."
+    target_urn: "urn:gateway:prod:edge/service/api-gateway"
+    source_system: "envoy_access_log"
+    starts_at: "2026-12-22T04:40:18Z"
+    labels:
+      incident_id: "INC-2041"
+      service: "checkout-api"
+      env: "prod"
+    annotations:
+      sop_ref: "sop@v3#2.1"
+      evidence_id: "ev-91b7"
+
+  - alert_id: "alt-2041-02"
+    fingerprint: "fp:ws_prod_01:orders-primary:pg_pool_exhausted"
+    severity: "critical"
+    title: "PostgreSQL orders-primary active connections 100/100"
+    summary: "active_connections=100/100 (pool exhausted); wait_queue_depth=47; unindexed seq_scan pressure."
+    target_urn: "urn:pg:prod:orders/db/orders-primary"
+    source_system: "pg_stat_activity"
+    starts_at: "2026-12-22T04:40:12Z"
+    labels:
+      incident_id: "INC-2041"
+      database: "orders-primary"
+      env: "prod"
+    annotations:
+      sop_ref: "sop@v3#2.1"
+      evidence_id: "ev-91a2"
+
+bitemporal_snapshots:
+  - slider_index: 0
+    valid_time: "00:00Z"
+    label: "00:00Z · rev40"
+    pool_size: 200
+    revision: "rev40"
+    status: "superseded"
+    valid_from: "2026-12-20T00:00:00Z"
+    valid_to: "2026-12-21T01:59:59Z"
+    provenance_hash: "sha256:4a91f0c8d21b0040"
+    source_type: "cp_topology_event"
+  - slider_index: 1
+    valid_time: "02:00Z"
+    label: "02:00Z · rev41"
+    pool_size: 250
+    revision: "rev41"
+    status: "superseded"
+    valid_from: "2026-12-21T02:00:00Z"
+    valid_to: "2026-12-22T04:38:59Z"
+    provenance_hash: "sha256:7d02bc199e440041"
+    source_type: "cp_topology_event"
+  - slider_index: 2
+    valid_time: "04:41Z (Now)"
+    label: "Now · rev42"
+    pool_size: 100
+    revision: "rev42"
+    status: "active"
+    valid_from: "2026-12-22T04:39:00Z"
+    valid_to: null
+    provenance_hash: "sha256:91a2e7ff3c080042"
+    source_type: "k8s_audit_event"
+
+ground_truth_causal_chain:
+  - step: 1
+    from_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    to_urn: "urn:pg:prod:orders/db/orders-primary"
+    relation: "pool_config_cut_and_unindexed_query"
+    evidence_id: "ev-91b9"
+    sop_ref: "sop@v3#2.1"
+    pave_weight: 0.35
+    description: "Rollout rev42 reduced DB_MAX_POOL_SIZE from 250 to 100 while an unindexed buyer_email query held active connections longer."
+  - step: 2
+    from_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    to_urn: "urn:pg:prod:orders/db/orders-primary"
+    relation: "pool_exhausted"
+    evidence_id: "ev-91a2"
+    sop_ref: "sop@v3#2.1"
+    pave_weight: 0.40
+    description: "orders-primary reached 100/100 active connections with wait_queue_depth=47."
+  - step: 3
+    from_urn: "urn:gateway:prod:edge/service/api-gateway"
+    to_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    relation: "upstream_502"
+    evidence_id: "ev-91b7"
+    sop_ref: "sop@v3#2.1"
+    pave_weight: 0.25
+    description: "api-gateway returned HTTP 502 on 18.4% of POST /v2/checkout requests."
+
+falsified_hypotheses:
+  - id: "H2"
+    title: "Redis cluster eviction storm causing session misses"
+    evidence_id: "ev-91c4"
+    sop_ref: "sop@v3#4.2"
+    reason: "Hit ratio stable at 99.4%, p95=1.2ms, evicted_keys=0."
+  - id: "H3"
+    title: "Ingress TLS handshake timeout after cert rotation"
+    evidence_id: "ev-91d0"
+    sop_ref: null
+    reason: "TLS handshake error rate 0.00%; certificate valid for 64 days."
+
+tnr_contract:
+  capability: "k8s.rollout_rollback"
+  risk_level: "write"
+  requires_hitl: true
+  tnr:
+    requires_idempotency_key: true
+    requires_target_version: true
+    supports_dry_run: true
+    pre_snapshot_tool: "k8s.deployment_snapshot"
+    rollback_tool: "k8s.rollout_restore_snapshot"
+    default_observation_window_sec: 180
+    rollback_timeout_sec: 60
+    invariant_checks:
+      - metric: "http_5xx_rate"
+        op: "<"
+        threshold: 0.01
+      - metric: "pg_active_conns_ratio"
+        op: "<"
+        threshold: 0.80
+      - metric: "checkout_p95_latency_ms"
+        op: "<"
+        threshold: 350
+
+tnr_simulation:
+  txn_id: "tnr_01_inc2041"
+  idempotency_key: "idem_inc2041_rollback_v41"
+  target: "checkout-api:rev41"
+  target_version: 41
+  pre_snapshot:
+    snapshot_id: "snap_deploy_rev42_0439z"
+    captured_at: "2026-12-22T04:43:10Z"
+    state:
+      revision: 42
+      db_max_pool_size: 100
+      db_acquire_timeout_ms: 800
+      http_5xx_rate: 0.184
+      pg_active_conns_ratio: 1.00
+      checkout_p95_latency_ms: 1820
+  recover:
+    action_description: "Rollback checkout-api deployment from rev42 (pool=100) to rev41 (pool=250)."
+    post_metrics:
+      http_5xx_rate: 0.0014
+      pg_active_conns_ratio: 0.42
+      checkout_p95_latency_ms: 148
+    final_state:
+      revision: 41
+      db_max_pool_size: 250
+      db_acquire_timeout_ms: 2500
+      http_5xx_rate: 0.0014
+      pg_active_conns_ratio: 0.42
+      checkout_p95_latency_ms: 148
+  regression:
+    action_description: "Simulated risky partial scale patch triggers connection storm and worsens 5xx rate."
+    post_metrics:
+      http_5xx_rate: 0.274
+      pg_active_conns_ratio: 1.00
+      checkout_p95_latency_ms: 2940
+    reason: "Invariant violation detected during 180s observation window; auto-rollback restores pre_snapshot."

@@ -3,21 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import re
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 from uuid import UUID
 
+from app.incident.fingerprinter import compute_l1_exact_key
 from app.incident.models import IncidentDTO, PrefetchSnapshotDTO
 from app.shared.cloudevents import ensure_utc
-
-_VOLATILE_TOKENS = re.compile(
-    r"(\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"
-    r"|\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b"
-    r"|\b\d{10,13}\b)",
-    re.IGNORECASE,
-)
 
 _SEVERITY_MAP: dict[str, str] = {
     "critical": "p0",
@@ -29,11 +21,6 @@ _SEVERITY_MAP: dict[str, str] = {
     "p2": "p2",
     "p3": "p3",
 }
-
-
-def _normalize_token(value: str) -> str:
-    cleaned = _VOLATILE_TOKENS.sub("", value.strip().lower())
-    return re.sub(r"\s+", " ", cleaned).strip()
 
 
 def normalize_incident_severity(raw_severity: str) -> str:
@@ -64,12 +51,12 @@ class IncidentService:
         Same workspace, normalized entity URN, sorted alert set, and symptom key
         always produce the exact same fingerprint for alert storm deduplication.
         """
-        ws = str(workspace_id).strip().lower()
-        urn = _normalize_token(primary_urn)
-        codes = ",".join(sorted({_normalize_token(c) for c in alert_codes if c.strip()}))
-        symptom = _normalize_token(symptom_key)
-        canonical = f"v1|{ws}|{urn}|{codes}|{symptom}"
-        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]
+        return compute_l1_exact_key(
+            workspace_id=workspace_id,
+            primary_urn=primary_urn,
+            alert_codes=alert_codes,
+            symptom_key=symptom_key,
+        )
 
     def open_incident(
         self,

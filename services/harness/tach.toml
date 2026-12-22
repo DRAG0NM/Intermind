@@ -47,10 +47,23 @@ from = ["app.knowledge"]
 expose = [
     "SOPRepositoryPort",
     "CodeSkillDTO",
+    "InMemorySiteMindStore",
+    "NegativeLessonDTO",
+    "ProvenanceAnchorResult",
+    "SOPSectionDTO",
+    "build_default_sitemind_store",
+    "parse_sop_anchor",
     "public.SOPRepositoryPort",
     "public.CodeSkillDTO",
     "public.SkillKind",
     "public.SkillStatus",
+    "public.InMemorySiteMindStore",
+    "public.NegativeLessonDTO",
+    "public.ProvenanceAnchorResult",
+    "public.SOPSectionDTO",
+    "public.build_default_sitemind_store",
+    "public.extract_markdown_sections",
+    "public.parse_sop_anchor",
 ]
 
 [[modules]]
@@ -63,11 +76,35 @@ expose = [
     "IncidentService",
     "IncidentDTO",
     "PrefetchSnapshotDTO",
+    "PrefetchResult",
+    "SpeculativePrefetcher",
     "TelemetryAlertConsumer",
+    "ThreeLayerFingerprinter",
+    "FingerprintResult",
+    "CostCircuitBreaker",
+    "CircuitBreakerPolicy",
+    "CircuitBreakerDecision",
+    "ZeroLLMReport",
+    "ZeroLLMReportBuilder",
     "public.IncidentService",
     "public.IncidentDTO",
     "public.PrefetchSnapshotDTO",
+    "public.PrefetchResult",
+    "public.SpeculativePrefetcher",
     "public.TelemetryAlertConsumer",
+    "public.ThreeLayerFingerprinter",
+    "public.FingerprintResult",
+    "public.CostCircuitBreaker",
+    "public.CircuitBreakerPolicy",
+    "public.CircuitBreakerDecision",
+    "public.ZeroLLMReport",
+    "public.ZeroLLMReportBuilder",
+    "public.BudgetLevel",
+    "public.ExecutionMode",
+    "public.compute_l1_exact_key",
+    "public.cosine_similarity",
+    "public.embed_text_vector",
+    "public.normalize_template_l2",
 ]
 
 [[modules]]
@@ -75,5 +112,9 @@ path = "app.investigation"
 depends_on = ["app.shared", "app.gateway", "app.incident", "app.memory", "app.knowledge"]
 
 [[modules]]
+path = "evals"
+depends_on = ["app.shared", "app.gateway", "app.incident", "app.investigation", "app.memory", "app.knowledge"]
+
+[[modules]]
 path = "app.api"
-depends_on = ["app.shared", "app.incident", "app.investigation", "app.memory", "app.knowledge"]
+depends_on = ["app.shared", "app.incident", "app.investigation", "app.memory", "app.knowledge", "evals"]

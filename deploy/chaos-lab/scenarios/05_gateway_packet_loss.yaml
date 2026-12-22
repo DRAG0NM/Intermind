@@ -1,0 +1,162 @@
+schema_version: "1.0"
+id: "chaos-05-gateway-packet-loss"
+incident_id: "INC-2045"
+workspace_id: "ws_prod_01"
+title: "Synthetic Tunnel Packet Loss — QUIC Stream Isolation vs TCP HoL Failover"
+benchmark_alignment:
+  - "OpenRCA 2.0 (PAVE)"
+  - "RCAEval"
+severity: "warning"
+fault_category: "gateway_packet_loss"
+summary: >-
+  Synthetic 12% packet loss was injected on site-tunnel-sh-01. The legacy
+  TCP-Yamux fallback suffered head-of-line (HoL) blocking (p99=1840ms) while
+  QUIC stream isolation held non-lossy control streams at p99=112ms. Triggering
+  TNR route failover shifts traffic to healthy tunnel site-tunnel-sh-02.
+
+timeline:
+  baseline_valid_at: "2026-12-22T08:00:00Z"
+  fault_injected_at: "2026-12-22T08:03:00Z"
+  alert_fired_at: "2026-12-22T08:04:05Z"
+  resolved_target_at: "2026-12-22T08:06:30Z"
+
+topology_entities:
+  - entity_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-01"
+    entity_kind: "tunnel"
+    name: "site-tunnel-sh-01"
+    version: 4
+    observed_at: "2026-12-22T08:04:05Z"
+    labels:
+      env: "prod"
+      region: "cn-east-1"
+      transport: "quic_primary"
+    properties:
+      packet_loss_pct: 12.0
+      quic_control_stream_p99_ms: 112
+      tcp_yamux_hol_p99_ms: 1840
+      zstd_dict_compression_ratio: 2.8
+      active_route_weight: 100
+    relations:
+      - relation_type: "failover_pair"
+        target_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-02"
+
+  - entity_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-02"
+    entity_kind: "tunnel"
+    name: "site-tunnel-sh-02"
+    version: 4
+    observed_at: "2026-12-22T08:04:05Z"
+    labels:
+      env: "prod"
+      region: "cn-east-1"
+      transport: "quic_primary"
+    properties:
+      packet_loss_pct: 0.2
+      quic_control_stream_p99_ms: 28
+      tcp_yamux_hol_p99_ms: 42
+      zstd_dict_compression_ratio: 2.9
+      active_route_weight: 0
+    relations: []
+
+alerts:
+  - alert_id: "alt-2045-01"
+    fingerprint: "fp:ws_prod_01:site-tunnel-sh-01:packet_loss"
+    severity: "warning"
+    title: "Site tunnel packet loss 12% — TCP HoL p99=1840ms vs QUIC p99=112ms"
+    summary: "Synthetic loss degraded TCP-Yamux fallback streams; QUIC control stream stayed isolated."
+    target_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-01"
+    source_system: "intermind_agent_netprobe"
+    starts_at: "2026-12-22T08:04:05Z"
+    labels:
+      incident_id: "INC-2045"
+      tunnel: "site-tunnel-sh-01"
+    annotations:
+      sop_ref: "sop@v3#7.1"
+      evidence_id: "ev-2045-a"
+
+transport_contrast:
+  injected_packet_loss_pct: 12.0
+  quic_stream_isolation:
+    control_stream_p99_ms: 112
+    hol_blocking_detected: false
+    recovery_rtt_ms: 48
+  tcp_yamux_fallback:
+    control_stream_p99_ms: 1840
+    hol_blocking_detected: true
+    recovery_rtt_ms: 620
+
+ground_truth_causal_chain:
+  - step: 1
+    from_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-01"
+    to_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-01"
+    relation: "synthetic_packet_loss_12pct"
+    evidence_id: "ev-2045-a"
+    sop_ref: "sop@v3#7.1"
+    pave_weight: 0.50
+    description: "Packet loss climbed to 12% on uplink path for site-tunnel-sh-01."
+  - step: 2
+    from_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-01"
+    to_urn: "urn:gateway:prod:sh/tunnel/site-tunnel-sh-02"
+    relation: "tcp_hol_degradation_requires_failover"
+    evidence_id: "ev-2045-b"
+    sop_ref: "sop@v3#7.1"
+    pave_weight: 0.50
+    description: "TCP-Yamux HoL blocking reached p99=1840ms while QUIC isolated control stream at p99=112ms; failover to site-tunnel-sh-02 required."
+
+tnr_contract:
+  capability: "gateway.route_failover"
+  risk_level: "write"
+  requires_hitl: true
+  tnr:
+    requires_idempotency_key: true
+    requires_target_version: true
+    supports_dry_run: true
+    pre_snapshot_tool: "gateway.route_table_snapshot"
+    rollback_tool: "gateway.route_table_restore"
+    default_observation_window_sec: 120
+    rollback_timeout_sec: 30
+    invariant_checks:
+      - metric: "packet_loss_pct"
+        op: "<"
+        threshold: 2.0
+      - metric: "tunnel_p99_latency_ms"
+        op: "<"
+        threshold: 250
+      - metric: "telemetry_delivery_ratio"
+        op: ">="
+        threshold: 0.99
+
+tnr_simulation:
+  txn_id: "tnr_05_inc2045"
+  idempotency_key: "idem_inc2045_failover_sh02"
+  target: "site-tunnel-sh-02:weight=100"
+  target_version: 5
+  pre_snapshot:
+    snapshot_id: "snap_gw_route_v4_0804z"
+    captured_at: "2026-12-22T08:04:40Z"
+    state:
+      active_tunnel: "site-tunnel-sh-01"
+      route_weight_sh01: 100
+      route_weight_sh02: 0
+      packet_loss_pct: 12.0
+      tunnel_p99_latency_ms: 1840
+      telemetry_delivery_ratio: 0.88
+  recover:
+    action_description: "Shift active telemetry route weight 100% from site-tunnel-sh-01 to site-tunnel-sh-02 (QUIC)."
+    post_metrics:
+      packet_loss_pct: 0.2
+      tunnel_p99_latency_ms: 34
+      telemetry_delivery_ratio: 0.999
+    final_state:
+      active_tunnel: "site-tunnel-sh-02"
+      route_weight_sh01: 0
+      route_weight_sh02: 100
+      packet_loss_pct: 0.2
+      tunnel_p99_latency_ms: 34
+      telemetry_delivery_ratio: 0.999
+  regression:
+    action_description: "Simulated failover pointed to misconfigured MTU tunnel causing drop spike."
+    post_metrics:
+      packet_loss_pct: 28.5
+      tunnel_p99_latency_ms: 4200
+      telemetry_delivery_ratio: 0.61
+    reason: "Packet loss and telemetry delivery invariants failed; TNR restores snap_gw_route_v4_0804z."

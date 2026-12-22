@@ -22,6 +22,9 @@ class PrefetchSnapshotDTO(BaseModel):
     metrics_summary: dict[str, Any] = Field(default_factory=dict)
     recent_deploys: list[dict[str, Any]] = Field(default_factory=list)
     topology_neighbors: list[str] = Field(default_factory=list)
+    config_changes_15m: list[dict[str, Any]] = Field(default_factory=list)
+    top_error_signals: list[dict[str, Any]] = Field(default_factory=list)
+    prefetch_latency_ms: float = 0.0
     tainted: bool = True
 
 

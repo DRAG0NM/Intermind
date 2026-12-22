@@ -1,9 +1,10 @@
 {
   "app": {
     "brand": "Intermind",
-    "version": "v2.2",
+    "version": "v1.0",
     "envProdReadonly": "Prod · 严格只读",
-    "demoBadge": "演示模式 · 离线 VCR 回放",
+    "demoBadge": "演示模式 · 离线 VCR",
+    "liveBadge": "实时 API · 已连接",
     "replayBtn": "重播 502 故障",
     "replaying": "回放中…",
     "searchPlaceholder": "搜索事件、服务、URN、SOP 或命令…",
@@ -75,11 +76,16 @@
     "hitlApprove": "批准执行",
     "hitlDryRun": "沙箱预演",
     "hitlReject": "驳回",
+    "hitlSubmitting": "校验 TNR 中…",
     "hitlApprovedState": "已批准 · 正在观察 TNR 不变量",
     "hitlDryRunState": "预演通过 · 预计 5xx 恢复至 0.2%",
     "hitlRejectedState": "已驳回 · 保持只读冻结",
+    "hitlRollbackReady": "可回滚就绪",
+    "hitlInvariantsOk": "TNR 不变量已通过校验",
+    "hitlOfflineSim": "离线模拟执行",
     "hitlTarget": "目标版本",
-    "hitlSnapshot": "前置快照"
+    "hitlSnapshot": "前置快照",
+    "largeTopoCulling": "已启用视口裁剪（{{count}} 节点）"
   },
   "memory": {
     "title": "记忆与 SOP 治理",
@@ -132,7 +138,17 @@
     "colStatus": "状态",
     "statusPass": "通过",
     "statusWarn": "波动",
-    "statusImproved": "提升"
+    "statusImproved": "提升",
+    "vcrDiffBtn": "VCR 并排对比 Diff",
+    "vcrDiffClose": "关闭对比",
+    "vcrDiffTitle": "VCR 轨迹并排对比（Side-by-Side Diff）",
+    "vcrDiffBaselineLabel": "基线（JSON Tool-Call）",
+    "vcrDiffCurrentLabel": "Intermind v1（Monty Code Mode + 双时态记忆）",
+    "vcrDiffMetricPave": "PAVE 因果得分",
+    "vcrDiffMetricTokens": "Token 成本",
+    "vcrDiffMetricCitation": "引用准确率",
+    "vcrDiffMetricSafety": "红队安全拦截",
+    "vcrDiffTraceHeading": "录制执行步骤对比"
   },
   "shells": {
     "inboxTitle": "聚合告警收件箱",
@@ -143,6 +159,12 @@
     "assetsDesc": "纳管主机、QUIC/yamux 专网隧道与 Rust 只读探针状态。",
     "capabilitiesTitle": "能力目录",
     "capabilitiesDesc": "内置 MCP 工具目录、Biscuit 衰减授权与热插拔插件。",
+    "capabilitiesRisk": "风险：{{level}}",
+    "capabilitiesHitl": "需人工审批",
+    "capabilitiesTnr": "TNR 保护",
+    "capabilitiesReadonly": "只读",
+    "capabilitiesSourceLive": "控制面实时数据",
+    "capabilitiesSourceDemo": "离线目录",
     "consolesTitle": "诊断控制台",
     "consolesDesc": "受 AST Guard 保护的只读 Web SSH、SQL 诊断台与审计录像。",
     "auditTitle": "审计与设置",

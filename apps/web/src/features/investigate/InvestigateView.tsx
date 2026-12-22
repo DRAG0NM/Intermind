@@ -3,6 +3,7 @@ import { PanelLeftClose, PanelLeftOpen } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { InvestigationState, TnrInterruptPayload, ToolTraceStep } from '@/ag-ui';
 import { Badge, Card, Sparkline } from '@/design-system';
+import type { ApiSource, IncidentSummary } from '@/shared';
 import { CausalCanvas } from './CausalCanvas';
 import { EvidenceTable } from './EvidenceTable';
 import { HypothesisBoard } from './HypothesisBoard';
@@ -13,12 +14,14 @@ import { ACTIVE_INCIDENTS } from './data';
 type BottomTab = 'evidence' | 'hypothesis' | 'workflow';
 
 export interface InvestigateViewProps {
+  incidents?: IncidentSummary[];
   selectedIncidentId: string;
   onSelectIncident: (id: string) => void;
   state: InvestigationState;
   toolTrace: ToolTraceStep[];
   eventCount: number;
   interrupt: TnrInterruptPayload;
+  onDataSourceChange?: (source: ApiSource) => void;
 }
 
 const KPI_CARDS = [
@@ -53,12 +56,14 @@ const KPI_CARDS = [
 ];
 
 export function InvestigateView({
+  incidents = ACTIVE_INCIDENTS,
   selectedIncidentId,
   onSelectIncident,
   state,
   toolTrace,
   eventCount,
   interrupt,
+  onDataSourceChange,
 }: InvestigateViewProps) {
   const { t } = useTranslation();
   const [listCollapsed, setListCollapsed] = useState(false);
@@ -101,7 +106,7 @@ export function InvestigateView({
 
         {!listCollapsed && (
           <div className="flex-1 overflow-y-auto p-2 space-y-1.5">
-            {ACTIVE_INCIDENTS.map((inc) => {
+            {incidents.map((inc) => {
               const active = inc.id === selectedIncidentId;
               return (
                 <button
@@ -221,11 +226,13 @@ export function InvestigateView({
       {/* Right column: 380px AI Harness */}
       <div className="hidden lg:block w-[360px] xl:w-[380px] shrink-0 h-full overflow-hidden">
         <RightHarnessPanel
+          incidentId={selectedIncidentId}
           verdict={state.verdict}
           toolTrace={toolTrace}
           eventCount={eventCount}
           interrupt={interrupt}
           onSelectEvidence={handleSelectEvidence}
+          onDataSourceChange={onDataSourceChange}
         />
       </div>
     </div>

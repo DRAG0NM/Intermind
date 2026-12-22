@@ -3,27 +3,61 @@ import { CheckCircle2, Loader2, ShieldAlert, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { TnrInterruptPayload, ToolTraceStep, Verdict } from '@/ag-ui';
 import { Badge, Button, Card } from '@/design-system';
-import { formatPercent } from '@/shared';
+import {
+  formatPercent,
+  postInvestigationTnr,
+  type ApiSource,
+  type TnrActionMode,
+  type TnrActionResponse,
+} from '@/shared';
 
 export interface RightHarnessPanelProps {
+  incidentId?: string;
   verdict: Verdict | null | undefined;
   toolTrace: ToolTraceStep[];
   eventCount: number;
   interrupt: TnrInterruptPayload;
   onSelectEvidence: (id: string) => void;
+  onDataSourceChange?: (source: ApiSource) => void;
 }
 
 type HitlDecision = 'pending' | 'approved' | 'dry_run' | 'rejected';
 
 export function RightHarnessPanel({
+  incidentId = 'INC-2041',
   verdict,
   toolTrace,
   eventCount,
   interrupt,
   onSelectEvidence,
+  onDataSourceChange,
 }: RightHarnessPanelProps) {
   const { t, i18n } = useTranslation();
   const [decision, setDecision] = useState<HitlDecision>('pending');
+  const [submitting, setSubmitting] = useState(false);
+  const [tnrResult, setTnrResult] = useState<TnrActionResponse | null>(null);
+  const [tnrSource, setTnrSource] = useState<ApiSource>('demo');
+
+  const handleTnrAction = async (mode: TnrActionMode) => {
+    setSubmitting(true);
+    try {
+      const result = await postInvestigationTnr(incidentId, {
+        action: interrupt.action,
+        target: interrupt.target,
+        mode,
+        txnId: interrupt.txn_id,
+        idempotencyKey: interrupt.idempotency_key,
+        snapshotId: interrupt.snapshot_id,
+        observationWindowSec: interrupt.observation_window_sec,
+      });
+      setTnrResult(result.data);
+      setTnrSource(result.source);
+      setDecision(result.data.status);
+      onDataSourceChange?.(result.source);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   return (
     <aside className="flex flex-col h-full border-l border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">
@@ -138,7 +172,8 @@ export function RightHarnessPanel({
 
           {decision !== 'pending' && (
             <div
-              className={`rounded px-2 py-1 text-[11px] font-medium ${
+              data-testid="tnr-decision-feedback"
+              className={`rounded px-2 py-1.5 text-[11px] font-medium space-y-1 ${
                 decision === 'approved'
                   ? 'bg-[var(--status-healthy-soft)] text-[var(--status-healthy)]'
                   : decision === 'dry_run'
@@ -146,11 +181,32 @@ export function RightHarnessPanel({
                     : 'bg-[var(--status-critical-soft)] text-[var(--status-critical)]'
               }`}
             >
-              {decision === 'approved'
-                ? t('investigate.hitlApprovedState')
-                : decision === 'dry_run'
-                  ? t('investigate.hitlDryRunState')
-                  : t('investigate.hitlRejectedState')}
+              <div className="flex items-center justify-between gap-1.5">
+                <span>
+                  {decision === 'approved'
+                    ? t('investigate.hitlApprovedState')
+                    : decision === 'dry_run'
+                      ? t('investigate.hitlDryRunState')
+                      : t('investigate.hitlRejectedState')}
+                </span>
+                {tnrSource === 'demo' && (
+                  <Badge tone="warning" mono>
+                    {t('investigate.hitlOfflineSim')}
+                  </Badge>
+                )}
+              </div>
+              {tnrResult && tnrResult.invariants.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                  <Badge tone="healthy" mono>
+                    {t('investigate.hitlInvariantsOk')}
+                  </Badge>
+                  {tnrResult.rollbackReady && (
+                    <Badge tone="accent" mono>
+                      {t('investigate.hitlRollbackReady')}
+                    </Badge>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -159,22 +215,25 @@ export function RightHarnessPanel({
               variant="primary"
               size="sm"
               className="flex-1"
-              onClick={() => setDecision('approved')}
+              disabled={submitting}
+              onClick={() => void handleTnrAction('approve')}
             >
-              {t('investigate.hitlApprove')}
+              {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlApprove')}
             </Button>
             <Button
               variant="secondary"
               size="sm"
               className="flex-1"
-              onClick={() => setDecision('dry_run')}
+              disabled={submitting}
+              onClick={() => void handleTnrAction('dry_run')}
             >
               {t('investigate.hitlDryRun')}
             </Button>
             <Button
               variant="ghost"
               size="sm"
-              onClick={() => setDecision('rejected')}
+              disabled={submitting}
+              onClick={() => void handleTnrAction('reject')}
             >
               {t('investigate.hitlReject')}
             </Button>

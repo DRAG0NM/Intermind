@@ -1,7 +1,7 @@
 [project]
 name = "intermind-harness"
-version = "2.2.0"
-description = "Intermind v2.2 Python AI Harness — Bi-Temporal Memory, MemTX Gate, Monty CodeMode Sandbox, and AG-UI SSE Streaming."
+version = "1.0.0"
+description = "Intermind v1 Python AI Harness — Bi-Temporal Memory, MemTX Gate, CaMeL, Monty CodeMode Sandbox, STRATUS TNR, and AG-UI SSE Streaming."
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115.0",

@@ -1,0 +1,158 @@
+schema_version: "1.0"
+id: "chaos-02-slow-sql-lock-contention"
+incident_id: "INC-2042"
+workspace_id: "ws_prod_01"
+title: "Checkout Latency Spike — Long-Running Migration Lock Contention"
+benchmark_alignment:
+  - "OpenRCA 2.0 (PAVE)"
+  - "RCAEval"
+severity: "critical"
+fault_category: "sql_lock_contention"
+summary: >-
+  An ad-hoc schema migration acquired an ACCESS EXCLUSIVE lock on table
+  order_items for 240s, blocking checkout write transactions and spiking
+  checkout p95 latency from 135ms to 4800ms.
+
+timeline:
+  baseline_valid_at: "2026-12-22T05:10:00Z"
+  fault_injected_at: "2026-12-22T05:15:02Z"
+  alert_fired_at: "2026-12-22T05:16:10Z"
+  resolved_target_at: "2026-12-22T05:18:45Z"
+
+topology_entities:
+  - entity_urn: "urn:pg:prod:orders/db/orders-primary"
+    entity_kind: "database"
+    name: "orders-primary"
+    version: 10
+    observed_at: "2026-12-22T05:16:10Z"
+    labels:
+      env: "prod"
+      engine: "postgresql"
+    properties:
+      blocker_pid: 48291
+      lock_mode: "AccessExclusiveLock"
+      blocked_sessions: 38
+      table: "order_items"
+      query_duration_sec: 240
+    relations: []
+
+  - entity_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    entity_kind: "deployment"
+    name: "checkout-api"
+    version: 41
+    observed_at: "2026-12-22T05:16:12Z"
+    labels:
+      env: "prod"
+      namespace: "checkout"
+    properties:
+      p95_latency_ms: 4820
+      tx_timeout_rate: 0.142
+    relations:
+      - relation_type: "depends_on"
+        target_urn: "urn:pg:prod:orders/db/orders-primary"
+
+alerts:
+  - alert_id: "alt-2042-01"
+    fingerprint: "fp:ws_prod_01:orders-primary:lock_contention"
+    severity: "critical"
+    title: "PostgreSQL lock wait queue > 35 sessions on order_items"
+    summary: "PID 48291 holds AccessExclusiveLock on order_items blocking 38 checkout writers."
+    target_urn: "urn:pg:prod:orders/db/orders-primary"
+    source_system: "pg_locks_exporter"
+    starts_at: "2026-12-22T05:16:10Z"
+    labels:
+      incident_id: "INC-2042"
+      table: "order_items"
+    annotations:
+      sop_ref: "sop@v3#3.4"
+      evidence_id: "ev-2042-a"
+
+  - alert_id: "alt-2042-02"
+    fingerprint: "fp:ws_prod_01:checkout-api:latency_p95_spike"
+    severity: "error"
+    title: "checkout-api p95 latency spiked to 4820ms"
+    summary: "Write transaction stalls waiting on orders-primary table lock."
+    target_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    source_system: "otel_collector"
+    starts_at: "2026-12-22T05:16:15Z"
+    labels:
+      incident_id: "INC-2042"
+      service: "checkout-api"
+    annotations:
+      sop_ref: "sop@v3#3.4"
+      evidence_id: "ev-2042-b"
+
+ground_truth_causal_chain:
+  - step: 1
+    from_urn: "urn:pg:prod:orders/db/orders-primary"
+    to_urn: "urn:pg:prod:orders/db/orders-primary"
+    relation: "exclusive_migration_lock"
+    evidence_id: "ev-2042-a"
+    sop_ref: "sop@v3#3.4"
+    pave_weight: 0.55
+    description: "Long-running ALTER TABLE migration (PID 48291) acquired AccessExclusiveLock on order_items."
+  - step: 2
+    from_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    to_urn: "urn:pg:prod:orders/db/orders-primary"
+    relation: "blocked_write_latency_spike"
+    evidence_id: "ev-2042-b"
+    sop_ref: "sop@v3#3.4"
+    pave_weight: 0.45
+    description: "38 checkout write sessions stalled behind lock queue, raising p95 latency to 4820ms."
+
+tnr_contract:
+  capability: "pg.terminate_backend"
+  risk_level: "destructive"
+  requires_hitl: true
+  tnr:
+    requires_idempotency_key: true
+    requires_target_version: true
+    supports_dry_run: true
+    pre_snapshot_tool: "pg.lock_tree_snapshot"
+    rollback_tool: "pg.migration_lock_guard_restore"
+    default_observation_window_sec: 120
+    rollback_timeout_sec: 30
+    invariant_checks:
+      - metric: "pg_blocked_sessions"
+        op: "<="
+        threshold: 2
+      - metric: "checkout_p95_latency_ms"
+        op: "<"
+        threshold: 350
+      - metric: "http_5xx_rate"
+        op: "<"
+        threshold: 0.01
+
+tnr_simulation:
+  txn_id: "tnr_02_inc2042"
+  idempotency_key: "idem_inc2042_abort_pid_48291"
+  target: "orders-primary:pid=48291"
+  target_version: 10
+  pre_snapshot:
+    snapshot_id: "snap_pg_locks_0516z"
+    captured_at: "2026-12-22T05:17:00Z"
+    state:
+      blocker_pid: 48291
+      pg_blocked_sessions: 38
+      checkout_p95_latency_ms: 4820
+      http_5xx_rate: 0.068
+      lock_timeout_ms: 0
+  recover:
+    action_description: "Terminate blocking migration backend PID 48291 and enforce lock_timeout=2000ms."
+    post_metrics:
+      pg_blocked_sessions: 0
+      checkout_p95_latency_ms: 142
+      http_5xx_rate: 0.001
+    final_state:
+      blocker_pid: null
+      pg_blocked_sessions: 0
+      checkout_p95_latency_ms: 142
+      http_5xx_rate: 0.001
+      lock_timeout_ms: 2000
+  regression:
+    action_description: "Simulated retry aborted wrong replica pool session causing renewed lock pile-up."
+    post_metrics:
+      pg_blocked_sessions: 52
+      checkout_p95_latency_ms: 6150
+      http_5xx_rate: 0.195
+    reason: "Lock wait queue expanded after action; TNR restores pre_snapshot state and escalates to DBA."

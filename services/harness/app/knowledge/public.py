@@ -80,3 +80,28 @@ class SOPRepositoryPort(Protocol):
     ) -> CodeSkillDTO | None:
         """Fetch a specific version (or latest active) of a procedural skill."""
         ...
+
+
+from app.knowledge.sitemind import (  # noqa: E402
+    InMemorySiteMindStore,
+    NegativeLessonDTO,
+    ProvenanceAnchorResult,
+    SOPSectionDTO,
+    build_default_sitemind_store,
+    extract_markdown_sections,
+    parse_sop_anchor,
+)
+
+__all__ = [
+    "CodeSkillDTO",
+    "InMemorySiteMindStore",
+    "NegativeLessonDTO",
+    "ProvenanceAnchorResult",
+    "SOPRepositoryPort",
+    "SOPSectionDTO",
+    "SkillKind",
+    "SkillStatus",
+    "build_default_sitemind_store",
+    "extract_markdown_sections",
+    "parse_sop_anchor",
+]

@@ -10,6 +10,7 @@ export interface BadgeProps {
   mono?: boolean;
   onClick?: () => void;
   title?: string;
+  'data-testid'?: string;
 }
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
@@ -27,6 +28,7 @@ export function Badge({
   mono = false,
   onClick,
   title,
+  'data-testid': testId,
 }: BadgeProps) {
   const classes = cn(
     'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium leading-tight whitespace-nowrap shrink-0',
@@ -38,14 +40,14 @@ export function Badge({
 
   if (onClick) {
     return (
-      <button type="button" onClick={onClick} className={classes} title={title}>
+      <button type="button" onClick={onClick} className={classes} title={title} data-testid={testId}>
         {children}
       </button>
     );
   }
 
   return (
-    <span className={classes} title={title}>
+    <span className={classes} title={title} data-testid={testId}>
       {children}
     </span>
   );

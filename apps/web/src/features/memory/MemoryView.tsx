@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   Clock,
@@ -11,29 +11,102 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Badge, Button, Card } from '@/design-system';
+import { fetchEntityTimeline, postMemoryRollback, type ApiSource } from '@/shared';
 import {
   ASI06_ROLLBACK_CANDIDATES,
   BI_TEMPORAL_POINTS,
   INITIAL_MEMTX_QUEUE,
   SOP_DOCS,
+  type BiTemporalPoint,
   type MemtxCandidate,
 } from './data';
 
 type MemoryTab = 'timeline' | 'quarantine' | 'sop';
 
-export function MemoryView() {
+export interface MemoryViewProps {
+  onDataSourceChange?: (source: ApiSource) => void;
+}
+
+const DEFAULT_ENTITY_URN = 'urn:k8s:prod:checkout/deployment/checkout-api';
+
+export function MemoryView({ onDataSourceChange }: MemoryViewProps = {}) {
   const { t } = useTranslation();
   const [activeTab, setActiveTab] = useState<MemoryTab>('timeline');
+  const [timelinePoints, setTimelinePoints] = useState<BiTemporalPoint[]>(BI_TEMPORAL_POINTS);
   const [sliderIdx, setSliderIdx] = useState(1); // default to 02:00Z pool=250 SUPERSEDED
   const [queue, setQueue] = useState<MemtxCandidate[]>(INITIAL_MEMTX_QUEUE);
   const [showRollback, setShowRollback] = useState(false);
   const [rollbackT0, setRollbackT0] = useState('2026-12-22T04:41:50Z');
   const [rollbackDone, setRollbackDone] = useState(false);
+  const [rollbackAffectedCount, setRollbackAffectedCount] = useState(
+    ASI06_ROLLBACK_CANDIDATES.length,
+  );
+  const [rollbackSubmitting, setRollbackSubmitting] = useState(false);
   const [selectedSopId, setSelectedSopId] = useState(SOP_DOCS[0].id);
 
-  const historical = BI_TEMPORAL_POINTS[sliderIdx];
-  const current = BI_TEMPORAL_POINTS[BI_TEMPORAL_POINTS.length - 1];
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchEntityTimeline(DEFAULT_ENTITY_URN, { includeInvalidated: true }, undefined, {
+      signal: controller.signal,
+    }).then((result) => {
+      if (controller.signal.aborted) return;
+      onDataSourceChange?.(result.source);
+      if (result.source === 'live' && result.data.facts.length > 0) {
+        const mapped: BiTemporalPoint[] = result.data.facts
+          .filter((fact) => (fact.factKey ?? fact.fact_key ?? '').includes('pool'))
+          .map((fact, idx, arr) => {
+            const validFrom = fact.validFrom ?? fact.valid_from ?? '2026-12-22T04:39:00Z';
+            const validTo = fact.validTo ?? fact.valid_to ?? null;
+            const numVal =
+              typeof fact.value === 'number'
+                ? fact.value
+                : typeof fact.value === 'object' && fact.value !== null && 'max_pool_size' in fact.value
+                  ? Number((fact.value as { max_pool_size: unknown }).max_pool_size)
+                  : BI_TEMPORAL_POINTS[Math.min(idx, BI_TEMPORAL_POINTS.length - 1)].poolSize;
+            return {
+              sliderIndex: idx,
+              validTime: validFrom,
+              label: `${validFrom.slice(11, 16)}Z`,
+              poolSize: Number.isFinite(numVal) ? numVal : 100,
+              revision: `rev${40 + idx}`,
+              status: validTo === null || idx === arr.length - 1 ? 'active' : 'superseded',
+              validFrom,
+              validTo,
+              provenanceHash: fact.provenanceHash ?? fact.provenance_hash ?? 'sha256:live',
+              sourceType: fact.sourceType ?? fact.source_type ?? 'cp_topology_event',
+            };
+          });
+        if (mapped.length >= 2) {
+          setTimelinePoints(mapped);
+          setSliderIdx(Math.max(0, mapped.length - 2));
+        }
+      }
+    });
+    return () => controller.abort();
+  }, [onDataSourceChange]);
+
+  const historical = timelinePoints[Math.min(sliderIdx, timelinePoints.length - 1)];
+  const current = timelinePoints[timelinePoints.length - 1];
   const selectedSop = SOP_DOCS.find((s) => s.id === selectedSopId) ?? SOP_DOCS[0];
+
+  const handleConfirmRollback = async () => {
+    setRollbackSubmitting(true);
+    try {
+      const result = await postMemoryRollback(
+        {
+          sinceRecordedAt: rollbackT0,
+          provenanceHashes: ASI06_ROLLBACK_CANDIDATES.map((c) => c.hash),
+          dryRun: false,
+        },
+        ASI06_ROLLBACK_CANDIDATES.map((c) => c.id),
+      );
+      setRollbackAffectedCount(result.data.affectedCount);
+      setRollbackDone(true);
+      onDataSourceChange?.(result.source);
+    } finally {
+      setRollbackSubmitting(false);
+    }
+  };
 
   const updateCandidateStatus = (id: string, status: MemtxCandidate['status']) => {
     setQueue((prev) => prev.map((item) => (item.id === id ? { ...item, status } : item)));
@@ -119,7 +192,7 @@ export function MemoryView() {
               <input
                 type="range"
                 min={0}
-                max={BI_TEMPORAL_POINTS.length - 1}
+                max={timelinePoints.length - 1}
                 step={1}
                 value={sliderIdx}
                 onChange={(e) => setSliderIdx(Number(e.target.value))}
@@ -127,7 +200,7 @@ export function MemoryView() {
                 className="w-full accent-[var(--accent-primary)] cursor-pointer"
               />
               <div className="flex items-center justify-between text-[11px] font-mono text-[var(--text-secondary)]">
-                {BI_TEMPORAL_POINTS.map((pt) => (
+                {timelinePoints.map((pt) => (
                   <button
                     key={pt.validTime}
                     type="button"
@@ -261,7 +334,7 @@ export function MemoryView() {
 
               {rollbackDone && (
                 <div className="text-xs font-medium text-[var(--status-healthy)]">
-                  {t('memory.rollbackDone', { count: ASI06_ROLLBACK_CANDIDATES.length })}
+                  {t('memory.rollbackDone', { count: rollbackAffectedCount })}
                 </div>
               )}
 
@@ -269,8 +342,8 @@ export function MemoryView() {
                 <Button
                   variant="danger"
                   size="sm"
-                  onClick={() => setRollbackDone(true)}
-                  disabled={rollbackDone}
+                  onClick={() => void handleConfirmRollback()}
+                  disabled={rollbackDone || rollbackSubmitting}
                 >
                   {t('memory.rollbackConfirm')}
                 </Button>

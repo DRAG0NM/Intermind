@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Background,
   Controls,
@@ -11,6 +11,7 @@ import '@xyflow/react/dist/style.css';
 import { useTranslation } from 'react-i18next';
 import type { CausalEdge } from '@/ag-ui';
 import { Badge } from '@/design-system';
+import { computeLayoutAsync, type LayoutPositions } from './layoutWorker';
 
 export interface CausalCanvasProps {
   causalChain: CausalEdge[];
@@ -65,31 +66,87 @@ export function CausalCanvas({
   onSelectEvidence,
 }: CausalCanvasProps) {
   const { t } = useTranslation();
+  const [asyncPositions, setAsyncPositions] = useState<LayoutPositions>({});
+
+  const nodeDescriptors = useMemo(() => {
+    const map = new Map<
+      string,
+      { label: string; sub: string; status: 'critical' | 'warning' | 'healthy' }
+    >();
+    for (const [urn, meta] of Object.entries(NODE_POSITIONS)) {
+      map.set(urn, { label: meta.label, sub: meta.sub, status: meta.status });
+    }
+    for (const edge of causalChain) {
+      if (!map.has(edge.fromUrn)) {
+        const seg = edge.fromUrn.split('/').pop() || edge.fromUrn;
+        map.set(edge.fromUrn, {
+          label: seg,
+          sub: edge.relation,
+          status: edge.verified ? 'critical' : 'warning',
+        });
+      }
+      if (!map.has(edge.toUrn)) {
+        const seg = edge.toUrn.split('/').pop() || edge.toUrn;
+        map.set(edge.toUrn, {
+          label: seg,
+          sub: edge.relation,
+          status: edge.verified ? 'critical' : 'healthy',
+        });
+      }
+    }
+    return map;
+  }, [causalChain]);
+
+  const needsAsyncLayout = nodeDescriptors.size > Object.keys(NODE_POSITIONS).length;
+
+  useEffect(() => {
+    if (!needsAsyncLayout) return;
+    let cancelled = false;
+    const layoutNodes = [...nodeDescriptors.keys()].map((id) => ({ id }));
+    const layoutEdges = causalChain.map((e) => ({ source: e.fromUrn, target: e.toUrn }));
+    void computeLayoutAsync(layoutNodes, layoutEdges).then((res) => {
+      if (!cancelled) {
+        setAsyncPositions(res.positions);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsAsyncLayout, nodeDescriptors, causalChain]);
 
   const nodes: Node[] = useMemo(() => {
-    const entries = Object.entries(NODE_POSITIONS);
-    return entries.map(([urn, meta]) => ({
-      id: urn,
-      position: { x: meta.x, y: meta.y },
-      data: {
-        label: (
-          <div className="text-left leading-tight">
-            <div className="text-[11px] font-semibold text-[var(--text-primary)]">{meta.label}</div>
-            <div className="font-mono text-[10px] text-[var(--text-secondary)] mt-0.5">{meta.sub}</div>
-          </div>
-        ),
-      },
-      style: {
-        width: 158,
-        padding: '8px 10px',
-        borderRadius: '8px',
-        backgroundColor: 'var(--bg-surface)',
-        border: `1.5px solid ${statusBorderColor(meta.status)}`,
-        boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
-        opacity: mode === 'causal' && meta.status === 'healthy' ? 0.55 : 1,
-      },
-    }));
-  }, [mode]);
+    return [...nodeDescriptors.entries()].map(([urn, meta], idx) => {
+      const staticPos = NODE_POSITIONS[urn];
+      const computedPos = asyncPositions[urn];
+      const position = staticPos
+        ? { x: staticPos.x, y: staticPos.y }
+        : computedPos ?? { x: 40 + (idx % 4) * 210, y: 40 + Math.floor(idx / 4) * 90 };
+
+      return {
+        id: urn,
+        position,
+        data: {
+          label: (
+            <div className="text-left leading-tight">
+              <div className="text-[11px] font-semibold text-[var(--text-primary)]">{meta.label}</div>
+              <div className="font-mono text-[10px] text-[var(--text-secondary)] mt-0.5">{meta.sub}</div>
+            </div>
+          ),
+        },
+        style: {
+          width: 158,
+          padding: '8px 10px',
+          borderRadius: '8px',
+          backgroundColor: 'var(--bg-surface)',
+          border: `1.5px solid ${statusBorderColor(meta.status)}`,
+          boxShadow: '0 1px 2px rgba(0,0,0,0.06)',
+          opacity: mode === 'causal' && meta.status === 'healthy' ? 0.55 : 1,
+        },
+      };
+    });
+  }, [nodeDescriptors, asyncPositions, mode]);
+
+  const isLargeTopology = nodes.length > 100;
 
   const edges: Edge[] = useMemo(() => {
     const sourceEdges: CausalEdge[] =
@@ -155,6 +212,11 @@ export function CausalCanvas({
           <Badge tone="critical" mono>
             OpenRCA causal_chain[]
           </Badge>
+          {isLargeTopology && (
+            <Badge tone="accent" mono>
+              {t('investigate.largeTopoCulling', { count: nodes.length })}
+            </Badge>
+          )}
         </div>
         <div className="flex items-center gap-1 shrink-0">
           <button
@@ -187,7 +249,7 @@ export function CausalCanvas({
           nodes={nodes}
           edges={edges}
           fitView
-          onlyRenderVisibleElements
+          onlyRenderVisibleElements={isLargeTopology}
           proOptions={{ hideAttribution: true }}
           onEdgeClick={(_event, edge) => {
             const evId = (edge.data as { evidenceId?: string } | undefined)?.evidenceId;

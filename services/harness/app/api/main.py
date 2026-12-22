@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.incident.public import IncidentService, PrefetchSnapshotDTO
 from app.investigation.citation_verifier import CitationVerifier
+from app.investigation.tnr_saga import InvariantCheck, TNRContract, TNRSagaRunner
 from app.memory.public import (
     BiTemporalFactDTO,
     BiTemporalStorePort,
@@ -38,6 +39,7 @@ from app.memory.public import (
 )
 from app.shared.config import load_settings
 from app.shared.types import CausalEdge, ErrorCode, EvidenceRef
+from evals.run_suite import run_eval_suite
 
 _DEMO_WORKSPACE_ID = UUID("01944000-0000-7000-8000-000000000001")
 
@@ -51,6 +53,19 @@ class TemporalRollbackRequest(BaseModel):
     since_recorded_at: datetime = Field(alias="sinceRecordedAt")
     provenance_hashes: list[str] = Field(alias="provenanceHashes", min_length=1)
     dry_run: bool = Field(default=True, alias="dryRun")
+
+
+class TNRExecuteRequest(BaseModel):
+    """Request body for POST /api/v1/investigations/{incident_id}/tnr."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    dry_run: bool = Field(default=True, alias="dryRun")
+    capability: str = Field(default="k8s.rollout_rollback")
+    target_version: str = Field(default="checkout-api:rev41", alias="targetVersion")
+    idempotency_key: str | None = Field(default=None, alias="idempotencyKey")
+    simulate_degradation: bool = Field(default=False, alias="simulateDegradation")
+    simulate_rollback_failure: bool = Field(default=False, alias="simulateRollbackFailure")
 
 
 def _serialize_fact(fact: BiTemporalFactDTO) -> dict[str, object]:
@@ -204,25 +219,28 @@ def create_app(
     *,
     memory_store: BiTemporalStorePort | None = None,
     incident_service: IncidentService | None = None,
+    tnr_runner: TNRSagaRunner | None = None,
 ) -> FastAPI:
-    """Create and configure the Intermind v2.2 Harness FastAPI application."""
+    """Create and configure the Intermind v1 Harness FastAPI application."""
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
+    saga_runner: TNRSagaRunner = tnr_runner or TNRSagaRunner()
 
     fastapi_app = FastAPI(
-        title="Intermind v2.2 AI Harness",
-        version="2.2.0",
+        title="Intermind v1 Harness",
+        version="1.0.0",
     )
     fastapi_app.state.memory_store = store
     fastapi_app.state.incident_service = incidents
+    fastapi_app.state.tnr_runner = saga_runner
 
     @fastapi_app.get("/healthz")
     async def healthz() -> dict[str, object]:
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "2.2.0",
+            "version": "1.0.0",
             "offlineVcrDemo": settings.offline_vcr_demo,
         }
 
@@ -313,6 +331,70 @@ def create_app(
             "incidents": [inc.model_dump(mode="json") for inc in rows],
             "total": len(rows),
         }
+
+    @fastapi_app.get("/api/v1/evals/harness-card")
+    async def get_harness_card() -> dict[str, object]:
+        card, cases = await run_eval_suite()
+        return {
+            "harnessCard": card.model_dump(mode="json"),
+            "cases": [c.model_dump(mode="json") for c in cases],
+        }
+
+    @fastapi_app.post("/api/v1/investigations/{incident_id}/tnr")
+    async def execute_tnr_remediation(
+        incident_id: str,
+        body: TNRExecuteRequest,
+    ) -> dict[str, object]:
+        idem_key = (
+            body.idempotency_key
+            or f"idem_{incident_id}_{body.target_version}_{int(body.simulate_degradation)}_{int(body.simulate_rollback_failure)}"
+        )
+        contract = TNRContract(
+            capability=body.capability,
+            risk_level="write",
+            requires_hitl=True,
+            pre_snapshot_tool="k8s.snapshot_deployment",
+            rollback_tool="k8s.restore_snapshot",
+            observation_window_sec=180,
+            rollback_timeout_sec=10.0,
+            invariant_checks=[
+                InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0),
+                InvariantCheck(metric="error_rate_5xx", op="<", threshold=0.02),
+            ],
+        )
+
+        async def _dry_run(target_ver: str) -> dict[str, object]:
+            return {"ok": True, "summary": f"dry-run validated {target_ver}"}
+
+        async def _snapshot(target_ver: str) -> str:
+            return f"snap_{incident_id}_{target_ver.replace(':', '_')}"
+
+        async def _execute(key: str, target_ver: str) -> dict[str, object]:
+            return {"ok": True, "idempotency_key": key, "target_version": target_ver}
+
+        async def _observe() -> dict[str, float]:
+            if body.simulate_degradation:
+                return {"p99_latency_ms": 2850.0, "error_rate_5xx": 0.19}
+            return {"p99_latency_ms": 145.0, "error_rate_5xx": 0.002}
+
+        async def _rollback(snapshot_id: str) -> dict[str, object]:
+            if body.simulate_rollback_failure:
+                raise RuntimeError(f"failed to restore snapshot {snapshot_id}: control-plane timeout")
+            return {"ok": True, "restored_snapshot": snapshot_id}
+
+        result = await fastapi_app.state.tnr_runner.run(
+            txn_id=f"tnr_{incident_id}_01",
+            contract=contract,
+            idempotency_key=idem_key,
+            target_version=body.target_version,
+            dry_run_fn=_dry_run,
+            snapshot_fn=_snapshot,
+            execute_fn=_execute,
+            observe_fn=_observe,
+            rollback_fn=_rollback,
+            dry_run_only=body.dry_run,
+        )
+        return result.model_dump(mode="json")
 
     @fastapi_app.post("/api/v1/investigations/{incident_id}/stream")
     async def stream_investigation(

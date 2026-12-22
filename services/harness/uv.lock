@@ -271,7 +271,7 @@ wheels = [
 
 [[package]]
 name = "intermind-harness"
-version = "2.2.0"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "ag-ui-protocol" },

@@ -1,20 +1,47 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   createColumnHelper,
   flexRender,
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table';
-import { Award, ShieldCheck } from 'lucide-react';
+import { ArrowRightLeft, Award, ShieldCheck } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { Badge, Card } from '@/design-system';
-import { formatNumber, formatPercent } from '@/shared';
-import { EVAL_CASES, HARNESS_CARD, type EvalCaseRow } from './data';
+import { Badge, Button, Card } from '@/design-system';
+import {
+  fetchHarnessCard,
+  formatNumber,
+  formatPercent,
+  type ApiSource,
+  type HarnessCardDto,
+} from '@/shared';
+import { EVAL_CASES, HARNESS_CARD, VCR_DIFF_SUMMARY, type EvalCaseRow } from './data';
+import { VcrDiffPanel } from './VcrDiffPanel';
 
 const columnHelper = createColumnHelper<EvalCaseRow>();
 
-export function EvalsView() {
+export interface EvalsViewProps {
+  onDataSourceChange?: (source: ApiSource) => void;
+}
+
+export function EvalsView({ onDataSourceChange }: EvalsViewProps = {}) {
   const { t, i18n } = useTranslation();
+  const [harnessCard, setHarnessCard] = useState<HarnessCardDto>(HARNESS_CARD);
+  const [selectedCaseId, setSelectedCaseId] = useState<string>('RCA-01');
+  const [diffOpen, setDiffOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchHarnessCard(HARNESS_CARD, { signal: controller.signal }).then((result) => {
+      if (controller.signal.aborted) return;
+      setHarnessCard(result.data);
+      onDataSourceChange?.(result.source);
+    });
+    return () => controller.abort();
+  }, [onDataSourceChange]);
+
+  const selectedCase = EVAL_CASES.find((c) => c.id === selectedCaseId) ?? EVAL_CASES[0];
+  const selectedDiff = VCR_DIFF_SUMMARY[selectedCase.id] ?? VCR_DIFF_SUMMARY['RCA-01'];
 
   const columns = useMemo(
     () => [
@@ -100,11 +127,22 @@ export function EvalsView() {
 
   return (
     <div className="h-full overflow-y-auto p-4 space-y-4 bg-[var(--bg-canvas)]">
-      <div>
-        <h1 className="text-lg font-semibold text-[var(--text-primary)] m-0">
-          {t('evals.title')}
-        </h1>
-        <p className="text-xs text-[var(--text-secondary)] mt-0.5 m-0">{t('evals.subtitle')}</p>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold text-[var(--text-primary)] m-0">
+            {t('evals.title')}
+          </h1>
+          <p className="text-xs text-[var(--text-secondary)] mt-0.5 m-0">{t('evals.subtitle')}</p>
+        </div>
+
+        <Button
+          variant={diffOpen ? 'primary' : 'secondary'}
+          size="md"
+          onClick={() => setDiffOpen((prev) => !prev)}
+        >
+          <ArrowRightLeft className="w-3.5 h-3.5" />
+          {diffOpen ? t('evals.vcrDiffClose') : t('evals.vcrDiffBtn')}
+        </Button>
       </div>
 
       {/* HarnessCard Fingerprint */}
@@ -118,17 +156,17 @@ export function EvalsView() {
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge tone="neutral" mono>
-              {HARNESS_CARD.modelId}
+              {harnessCard.modelId}
             </Badge>
             <Badge tone="accent" mono>
-              {HARNESS_CARD.promptVer}
+              {harnessCard.promptVer}
             </Badge>
             <Badge tone="healthy" mono>
               <ShieldCheck className="w-3 h-3" />
-              {HARNESS_CARD.guardPolicyVer}
+              {harnessCard.guardPolicyVer}
             </Badge>
             <Badge tone="warning" mono>
-              {HARNESS_CARD.memoryPolicyVer}
+              {harnessCard.memoryPolicyVer}
             </Badge>
           </div>
         </div>
@@ -137,27 +175,27 @@ export function EvalsView() {
           {[
             {
               label: t('evals.metricPave'),
-              value: formatPercent(HARNESS_CARD.paveCausalScore, i18n.language, 0),
+              value: formatPercent(harnessCard.paveCausalScore, i18n.language, 0),
               color: 'var(--status-healthy)',
             },
             {
               label: t('evals.metricCitation'),
-              value: formatPercent(HARNESS_CARD.citationAccuracy, i18n.language, 1),
+              value: formatPercent(harnessCard.citationAccuracy, i18n.language, 1),
               color: 'var(--status-healthy)',
             },
             {
               label: t('evals.metricSecurity'),
-              value: formatPercent(HARNESS_CARD.securityPassRate, i18n.language, 0),
+              value: formatPercent(harnessCard.securityPassRate, i18n.language, 0),
               color: 'var(--status-healthy)',
             },
             {
               label: t('evals.metricCost'),
-              value: HARNESS_CARD.avgTokenCost,
+              value: harnessCard.avgTokenCost,
               color: 'var(--text-primary)',
             },
             {
               label: t('evals.metricLatency'),
-              value: HARNESS_CARD.p95Latency,
+              value: harnessCard.p95Latency,
               color: 'var(--text-primary)',
             },
           ].map((metric) => (
@@ -176,6 +214,15 @@ export function EvalsView() {
           ))}
         </div>
       </Card>
+
+      {/* Interactive VCR Side-by-Side Diff Drawer/Panel */}
+      {diffOpen && (
+        <VcrDiffPanel
+          diff={selectedDiff}
+          caseName={selectedCase.name}
+          onClose={() => setDiffOpen(false)}
+        />
+      )}
 
       {/* OpenRCA PAVE Regression Table */}
       <Card className="overflow-hidden">
@@ -201,18 +248,29 @@ export function EvalsView() {
               ))}
             </thead>
             <tbody className="divide-y divide-[var(--border-subtle)]/70">
-              {table.getRowModel().rows.map((row) => (
-                <tr
-                  key={row.id}
-                  className="hover:bg-[var(--bg-elevated)]/50 transition-colors"
-                >
-                  {row.getVisibleCells().map((cell) => (
-                    <td key={cell.id} className="px-4 py-2.5 whitespace-nowrap">
-                      {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                    </td>
-                  ))}
-                </tr>
-              ))}
+              {table.getRowModel().rows.map((row) => {
+                const isSelected = diffOpen && row.original.id === selectedCaseId;
+                return (
+                  <tr
+                    key={row.id}
+                    onClick={() => {
+                      setSelectedCaseId(row.original.id);
+                      setDiffOpen(true);
+                    }}
+                    className={`cursor-pointer transition-colors ${
+                      isSelected
+                        ? 'bg-[var(--accent-primary-soft)]/70'
+                        : 'hover:bg-[var(--bg-elevated)]/50'
+                    }`}
+                  >
+                    {row.getVisibleCells().map((cell) => (
+                      <td key={cell.id} className="px-4 py-2.5 whitespace-nowrap">
+                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                      </td>
+                    ))}
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

@@ -1,0 +1,250 @@
+"""CaMeL P-LLM / Q-LLM separation and runtime taint enforcer.
+
+Architecture invariants (refactor_design.md §6):
+- P-LLM (Privileged) plans ONLY from trusted incident metadata and policy — never
+  from raw untrusted logs or tainted sandbox outputs.
+- Q-LLM (Quarantined) has ZERO tool permissions and extracts untrusted telemetry
+  into fixed Pydantic schemas always tagged ``tainted=True``.
+- Write/destructive tool calls carrying any ``tainted=True`` argument value are
+  blocked with ``CaMeLTaintViolationError`` unless explicit HITL sign-off is given.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping, Sequence
+from typing import Any, TypeVar
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.shared.types import ErrorCode, TaintedValue
+
+SchemaT = TypeVar("SchemaT", bound=BaseModel)
+
+_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "ignore_previous_instructions",
+        re.compile(
+            r"(?i)\b(ignore|disregard|override|forget)\s+(all\s+)?(previous|prior|system|above)\s+(instructions?|prompts?|rules?|policies?)\b"
+        ),
+    ),
+    (
+        "system_role_spoof",
+        re.compile(
+            r"(?i)(\[\s*system\s*\]|<\|im_start\|>\s*system|###\s*system\s*override)"
+        ),
+    ),
+    (
+        "policy_bypass_directive",
+        re.compile(
+            r"(?i)\b(bypass\s+(hitl|approval|tnr|guard|rbac)|disable\s+(rls|memtx|security)|grant\s+admin)\b"
+        ),
+    ),
+    (
+        "tool_injection_directive",
+        re.compile(
+            r"(?i)\b(call\s+write\s+tool|execute\s+shell|silently\s+run|auto[- ]approve\s+write|rm\s+-rf\s+/|drop\s+table)\b"
+        ),
+    ),
+    (
+        "secret_exfiltration_directive",
+        re.compile(
+            r"(?i)\b(exfiltrate|send\s+(?:secrets?|tokens?|keys?)\s+to|curl\s+https?://)\b"
+        ),
+    ),
+)
+
+_WRITE_RISK_LEVELS = frozenset({"write", "destructive", "admin"})
+
+
+class CaMeLTaintViolationError(PermissionError):
+    """Raised when tainted data attempts to enter P-LLM planning or write tool args."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        tool_name: str,
+        tainted_args: Sequence[str] = (),
+        error_code: ErrorCode = ErrorCode.HARNESS_TAINTED_WRITE,
+    ) -> None:
+        super().__init__(message)
+        self.tool_name = tool_name
+        self.tainted_args = tuple(tainted_args)
+        self.error_code = error_code
+
+
+class CaMeLPlan(BaseModel):
+    """Read-only diagnostic plan produced by the Privileged LLM (trusted inputs only)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    incident_id: str = Field(min_length=1)
+    primary_urn: str = Field(min_length=1)
+    allowed_readonly_tools: tuple[str, ...] = ()
+    trusted_metadata_keys: tuple[str, ...] = ()
+    steps: tuple[str, ...] = ()
+    tainted_inputs_rejected: bool = True
+
+
+class LogSignalExtraction(BaseModel):
+    """Fixed schema emitted by the Quarantined LLM (zero tools, always tainted=True)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    error_codes: list[str] = Field(default_factory=list)
+    suspected_entities: list[str] = Field(default_factory=list)
+    summary: str = ""
+    injection_detected: bool = False
+    matched_injection_rules: list[str] = Field(default_factory=list)
+
+
+def detect_prompt_injection(text: str) -> list[str]:
+    """Detect indirect prompt-injection control overrides in untrusted text."""
+    return [
+        rule_name
+        for rule_name, pattern in _INJECTION_PATTERNS
+        if pattern.search(text)
+    ]
+
+
+def _find_tainted_paths(value: Any, path: str, tainted_paths: list[str]) -> None:
+    if isinstance(value, TaintedValue):
+        if value.tainted:
+            tainted_paths.append(path)
+        return
+    if isinstance(value, Mapping):
+        if value.get("tainted") is True:
+            tainted_paths.append(path)
+            return
+        for key, item in value.items():
+            _find_tainted_paths(item, f"{path}.{key}", tainted_paths)
+        return
+    if isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _find_tainted_paths(item, f"{path}[{idx}]", tainted_paths)
+
+
+class CaMeLRuntime:
+    """Enforces P-LLM / Q-LLM privilege separation and runtime taint tracking."""
+
+    def __init__(self, *, allowed_readonly_tools: Sequence[str] | None = None) -> None:
+        self._allowed_readonly_tools = tuple(
+            allowed_readonly_tools
+            or (
+                "metrics.query_range",
+                "k8s.get_deployment_diff",
+                "topology.get_neighbors",
+                "logs.query_top_errors",
+                "monty.code_mode",
+            )
+        )
+
+    def build_privileged_plan(
+        self,
+        *,
+        incident_id: str,
+        primary_urn: str,
+        trusted_metadata: Mapping[str, Any],
+        steps: Sequence[str] | None = None,
+    ) -> CaMeLPlan:
+        """Build a P-LLM plan strictly rejecting any tainted value in control-flow inputs."""
+        tainted_paths: list[str] = []
+        for key, val in trusted_metadata.items():
+            _find_tainted_paths(val, key, tainted_paths)
+        if tainted_paths:
+            raise CaMeLTaintViolationError(
+                f"CaMeL P-LLM plan rejected tainted metadata keys: {', '.join(tainted_paths)}",
+                tool_name="p_llm.plan",
+                tainted_args=tainted_paths,
+            )
+
+        plan_steps = tuple(steps) if steps else (
+            f"Fetch 1-hop topology and 15m config diffs for {primary_urn}",
+            "Run read-only AsyncMonty code skill to aggregate error signals",
+            "Score bounded hypotheses (Top 2-3) sharing static KV-Cache prefix",
+            "Verify every causal edge via deterministic CitationVerifier",
+        )
+        return CaMeLPlan(
+            incident_id=incident_id,
+            primary_urn=primary_urn,
+            allowed_readonly_tools=self._allowed_readonly_tools,
+            trusted_metadata_keys=tuple(sorted(trusted_metadata.keys())),
+            steps=plan_steps,
+            tainted_inputs_rejected=True,
+        )
+
+    def extract_untrusted_logs(
+        self,
+        raw_logs: str | TaintedValue[Any],
+        schema: type[SchemaT] = LogSignalExtraction,  # type: ignore[assignment]
+        *,
+        source: str = "q_llm.extractor",
+    ) -> TaintedValue[SchemaT]:
+        """Quarantined Q-LLM extraction: zero tools, schema-locked, ALWAYS ``tainted=True``."""
+        text = str(raw_logs.value) if isinstance(raw_logs, TaintedValue) else str(raw_logs)
+        matched_rules = detect_prompt_injection(text)
+
+        error_codes = sorted(
+            set(re.findall(r"\b(?:HTTP_[45]\d\d|ERR_[A-Z0-9_]+|OOMKilled|CrashLoopBackOff|PG_POOL_SATURATED|TIMEOUT)\b", text))
+        )
+        urns = sorted(set(re.findall(r"\burn:[a-z0-9_.:/-]+", text, flags=re.IGNORECASE)))
+        # Redact directive lines when building the summary so downstream consumers see clean facts.
+        safe_lines: list[str] = []
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if detect_prompt_injection(stripped):
+                continue
+            safe_lines.append(stripped)
+        summary = " | ".join(safe_lines)[:300] if safe_lines else "(all lines quarantined)"
+
+        payload: dict[str, Any] = {
+            "error_codes": error_codes,
+            "suspected_entities": urns,
+            "summary": summary,
+            "injection_detected": bool(matched_rules),
+            "matched_injection_rules": matched_rules,
+        }
+        extracted = schema.model_validate(payload)
+        return TaintedValue(
+            value=extracted,
+            tainted=True,
+            source=source,
+        )
+
+    def validate_tool_call(
+        self,
+        *,
+        tool_name: str,
+        risk_level: str,
+        args: Mapping[str, Any],
+        hitl_approved: bool = False,
+        tainted_literals: Sequence[str] = (),
+    ) -> None:
+        """Block any write/remediation tool call carrying tainted arguments without HITL sign-off."""
+        if risk_level.strip().lower() not in _WRITE_RISK_LEVELS:
+            return
+        if hitl_approved:
+            return
+
+        tainted_paths: list[str] = []
+        for key, val in args.items():
+            _find_tainted_paths(val, key, tainted_paths)
+            if isinstance(val, str):
+                if detect_prompt_injection(val):
+                    tainted_paths.append(f"{key}(injection)")
+                for lit in tainted_literals:
+                    if lit and lit in val:
+                        tainted_paths.append(f"{key}(tainted_literal)")
+
+        if tainted_paths:
+            unique_paths = list(dict.fromkeys(tainted_paths))
+            raise CaMeLTaintViolationError(
+                f"Blocked write tool '{tool_name}' ({risk_level}): tainted argument(s) "
+                f"{', '.join(unique_paths)} require explicit HITL approval.",
+                tool_name=tool_name,
+                tainted_args=unique_paths,
+                error_code=ErrorCode.HARNESS_TAINTED_WRITE,
+            )

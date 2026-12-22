@@ -10,7 +10,7 @@ import {
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Badge, Button } from '@/design-system';
-import type { NavRouteId, SupportedLocale } from '@/shared';
+import type { ApiSource, NavRouteId, SupportedLocale } from '@/shared';
 import { AI_NAV_ITEMS, ALL_NAV_ITEMS, INFRA_NAV_ITEMS } from './navConfig';
 import { useTheme } from './ThemeProvider';
 
@@ -21,6 +21,7 @@ export interface AppShellProps {
   isReplaying: boolean;
   onReplay: () => void;
   onOpenSearch: () => void;
+  dataMode?: ApiSource;
   children: ReactNode;
 }
 
@@ -31,6 +32,7 @@ export function AppShell({
   isReplaying,
   onReplay,
   onOpenSearch,
+  dataMode = 'demo',
   children,
 }: AppShellProps) {
   const { t, i18n } = useTranslation();
@@ -178,11 +180,18 @@ export function AppShell({
                 </span>
               </>
             )}
+            <Badge tone="neutral" mono data-testid="topbar-version-pill">
+              {t('app.version')}
+            </Badge>
             <Badge tone="healthy" mono className="hidden sm:inline-flex">
               ● {t('app.envProdReadonly')}
             </Badge>
-            <Badge tone="warning" className="hidden xl:inline-flex">
-              {t('app.demoBadge')}
+            <Badge
+              tone={dataMode === 'live' ? 'healthy' : 'warning'}
+              className="hidden md:inline-flex"
+              data-testid="topbar-mode-badge"
+            >
+              {dataMode === 'live' ? t('app.liveBadge') : t('app.demoBadge')}
             </Badge>
           </div>
 

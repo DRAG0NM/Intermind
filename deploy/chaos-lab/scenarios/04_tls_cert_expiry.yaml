@@ -1,0 +1,142 @@
+schema_version: "1.0"
+id: "chaos-04-tls-cert-expiry"
+incident_id: "INC-2044"
+workspace_id: "ws_prod_01"
+title: "Edge 503 Handshake Failures — SPIFFE/TLS Leaf Certificate Near Expiry"
+benchmark_alignment:
+  - "OpenRCA 2.0 (PAVE)"
+  - "RCAEval"
+severity: "critical"
+fault_category: "tls_cert_expiry"
+summary: >-
+  The edge SPIFFE/TLS leaf certificate for spiffe://intermind.local/ns/ws_prod_01/sa/edge-gateway
+  entered its critical expiry window with a stalled rotation daemon, causing
+  mTLS verification rejections and HTTP 503 handshake failures.
+
+timeline:
+  baseline_valid_at: "2026-12-22T07:00:00Z"
+  fault_injected_at: "2026-12-22T07:05:00Z"
+  alert_fired_at: "2026-12-22T07:06:15Z"
+  resolved_target_at: "2026-12-22T07:08:30Z"
+
+topology_entities:
+  - entity_urn: "urn:pki:prod:edge/svid/edge-gateway"
+    entity_kind: "certificate"
+    name: "edge-gateway-svid"
+    version: 7
+    observed_at: "2026-12-22T07:06:15Z"
+    labels:
+      env: "prod"
+      spiffe_trust_domain: "intermind.local"
+    properties:
+      spiffe_id: "spiffe://intermind.local/ns/ws_prod_01/sa/edge-gateway"
+      seconds_until_expiry: 180
+      rotation_daemon_healthy: false
+      serial: "0x7f19c8e20007"
+    relations:
+      - relation_type: "secures"
+        target_urn: "urn:gateway:prod:edge/service/api-gateway"
+
+  - entity_urn: "urn:gateway:prod:edge/service/api-gateway"
+    entity_kind: "service"
+    name: "api-gateway"
+    version: 13
+    observed_at: "2026-12-22T07:06:16Z"
+    labels:
+      env: "prod"
+      tier: "edge"
+    properties:
+      tls_handshake_error_rate: 0.215
+      http_503_rate: 0.192
+    relations: []
+
+alerts:
+  - alert_id: "alt-2044-01"
+    fingerprint: "fp:ws_prod_01:edge-gateway-svid:expiry_imminent"
+    severity: "critical"
+    title: "SPIFFE/TLS leaf cert expires in 180s; rotation stalled"
+    summary: "Peer mTLS verifiers rejecting connections from edge-gateway leaf cert serial 0x7f19c8e20007."
+    target_urn: "urn:pki:prod:edge/svid/edge-gateway"
+    source_system: "pki_svid_watcher"
+    starts_at: "2026-12-22T07:06:15Z"
+    labels:
+      incident_id: "INC-2044"
+      spiffe_sa: "edge-gateway"
+    annotations:
+      sop_ref: "sop@v3#6.2"
+      evidence_id: "ev-2044-a"
+
+ground_truth_causal_chain:
+  - step: 1
+    from_urn: "urn:pki:prod:edge/svid/edge-gateway"
+    to_urn: "urn:gateway:prod:edge/service/api-gateway"
+    relation: "svid_cert_expiry_stalled_rotation"
+    evidence_id: "ev-2044-a"
+    sop_ref: "sop@v3#6.2"
+    pave_weight: 0.60
+    description: "Leaf certificate TTL dropped to 180s with rotation daemon stopped."
+  - step: 2
+    from_urn: "urn:gateway:prod:edge/service/api-gateway"
+    to_urn: "urn:pki:prod:edge/svid/edge-gateway"
+    relation: "mtls_503_handshake_failure"
+    evidence_id: "ev-2044-b"
+    sop_ref: "sop@v3#6.2"
+    pave_weight: 0.40
+    description: "Strict mTLS handshake failures rose to 21.5%, returning HTTP 503 on 19.2% of edge requests."
+
+tnr_contract:
+  capability: "pki.svid_renew"
+  risk_level: "write"
+  requires_hitl: true
+  tnr:
+    requires_idempotency_key: true
+    requires_target_version: true
+    supports_dry_run: true
+    pre_snapshot_tool: "pki.cert_bundle_snapshot"
+    rollback_tool: "pki.cert_bundle_restore"
+    default_observation_window_sec: 120
+    rollback_timeout_sec: 30
+    invariant_checks:
+      - metric: "cert_remaining_hours"
+        op: ">="
+        threshold: 24
+      - metric: "tls_handshake_error_rate"
+        op: "<"
+        threshold: 0.005
+      - metric: "http_503_rate"
+        op: "<"
+        threshold: 0.01
+
+tnr_simulation:
+  txn_id: "tnr_04_inc2044"
+  idempotency_key: "idem_inc2044_renew_svid_v8"
+  target: "edge-gateway-svid:v8"
+  target_version: 8
+  pre_snapshot:
+    snapshot_id: "snap_svid_v7_0706z"
+    captured_at: "2026-12-22T07:06:45Z"
+    state:
+      cert_version: 7
+      serial: "0x7f19c8e20007"
+      cert_remaining_hours: 0.05
+      tls_handshake_error_rate: 0.215
+      http_503_rate: 0.192
+  recover:
+    action_description: "Issue and hot-reload SPIFFE SVID v8 (72h TTL) with dual-CA trust bundle."
+    post_metrics:
+      cert_remaining_hours: 72.0
+      tls_handshake_error_rate: 0.0002
+      http_503_rate: 0.0005
+    final_state:
+      cert_version: 8
+      serial: "0x7f19c8e20008"
+      cert_remaining_hours: 72.0
+      tls_handshake_error_rate: 0.0002
+      http_503_rate: 0.0005
+  regression:
+    action_description: "Simulated renewal signed by untrusted intermediate CA causes total mTLS rejection."
+    post_metrics:
+      cert_remaining_hours: 72.0
+      tls_handshake_error_rate: 0.94
+      http_503_rate: 0.92
+    reason: "Handshake error invariant failed catastrophically; TNR rolls back to previous CA bundle."

@@ -18,7 +18,7 @@ import { InboxView } from '@/features/inbox';
 import { ACTIVE_INCIDENTS, InvestigateView } from '@/features/investigate';
 import { MemoryView } from '@/features/memory';
 import { WorkflowsView } from '@/features/workflows';
-import type { NavRouteId } from '@/shared';
+import { fetchIncidents, type ApiSource, type IncidentSummary, type NavRouteId } from '@/shared';
 import { AppShell } from './AppShell';
 import { CommandPalette } from './CommandPalette';
 import { ThemeProvider } from './ThemeProvider';
@@ -36,6 +36,8 @@ function IntermindWorkspace() {
   const [activeRoute, setActiveRoute] = useState<NavRouteId>('investigate');
   const [selectedIncidentId, setSelectedIncidentId] = useState('INC-2041');
   const [searchOpen, setSearchOpen] = useState(false);
+  const [incidents, setIncidents] = useState<IncidentSummary[]>(ACTIVE_INCIDENTS);
+  const [dataMode, setDataMode] = useState<ApiSource>('demo');
 
   const [investigationState, setInvestigationState] = useState<InvestigationState>(
     INC_2041_INITIAL_STATE,
@@ -74,6 +76,22 @@ function IntermindWorkspace() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
+  useEffect(() => {
+    const controller = new AbortController();
+    void fetchIncidents(ACTIVE_INCIDENTS, { signal: controller.signal }).then((result) => {
+      if (controller.signal.aborted) return;
+      setIncidents(result.data);
+      setDataMode(result.source);
+    });
+    return () => controller.abort();
+  }, []);
+
+  const handleDataSource = useCallback((source: ApiSource) => {
+    if (source === 'live') {
+      setDataMode('live');
+    }
+  }, []);
+
   const handleReplay = useCallback(() => {
     const client = clientRef.current;
     if (!client) return;
@@ -90,18 +108,20 @@ function IntermindWorkspace() {
       case 'investigate':
         return (
           <InvestigateView
+            incidents={incidents}
             selectedIncidentId={selectedIncidentId}
             onSelectIncident={setSelectedIncidentId}
             state={investigationState}
             toolTrace={toolTrace}
             eventCount={eventCount}
             interrupt={interrupt}
+            onDataSourceChange={handleDataSource}
           />
         );
       case 'memory':
-        return <MemoryView />;
+        return <MemoryView onDataSourceChange={handleDataSource} />;
       case 'evals':
-        return <EvalsView />;
+        return <EvalsView onDataSourceChange={handleDataSource} />;
       case 'inbox':
         return <InboxView />;
       case 'workflows':
@@ -109,7 +129,7 @@ function IntermindWorkspace() {
       case 'assets':
         return <AssetsView />;
       case 'capabilities':
-        return <CapabilitiesView />;
+        return <CapabilitiesView onDataSourceChange={handleDataSource} />;
       case 'consoles':
         return <ConsolesView />;
       case 'audit':
@@ -126,6 +146,7 @@ function IntermindWorkspace() {
         isReplaying={isReplaying}
         onReplay={handleReplay}
         onOpenSearch={() => setSearchOpen(true)}
+        dataMode={dataMode}
       >
         {renderContent()}
       </AppShell>
@@ -133,7 +154,7 @@ function IntermindWorkspace() {
       <CommandPalette
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
-        incidents={ACTIVE_INCIDENTS}
+        incidents={incidents}
         onNavigate={setActiveRoute}
         onSelectIncident={setSelectedIncidentId}
       />

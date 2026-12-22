@@ -1,0 +1,147 @@
+schema_version: "1.0"
+id: "chaos-03-k8s-oom-crashloop"
+incident_id: "INC-2043"
+workspace_id: "ws_prod_01"
+title: "Kubernetes OOMKilled CrashLoopBackOff — Pricing Worker Memory Leak"
+benchmark_alignment:
+  - "OpenRCA 2.0 (PAVE)"
+  - "RCAEval"
+severity: "critical"
+fault_category: "oom_crashloop"
+summary: >-
+  Release pricing-worker:v3.8.0 introduced an unbounded in-memory promotion
+  cache that grew RSS past the 1Gi container limit, triggering cgroup OOMKilled
+  (exit code 137) and CrashLoopBackOff across 3/4 replicas.
+
+timeline:
+  baseline_valid_at: "2026-12-22T06:00:00Z"
+  fault_injected_at: "2026-12-22T06:12:00Z"
+  alert_fired_at: "2026-12-22T06:18:22Z"
+  resolved_target_at: "2026-12-22T06:22:00Z"
+
+topology_entities:
+  - entity_urn: "urn:k8s:prod:pricing/deployment/pricing-worker"
+    entity_kind: "deployment"
+    name: "pricing-worker"
+    version: 18
+    observed_at: "2026-12-22T06:18:22Z"
+    labels:
+      env: "prod"
+      namespace: "pricing"
+      image_tag: "v3.8.0"
+    properties:
+      memory_limit_mi: 1024
+      peak_rss_mi: 1028
+      oom_kills_15m: 9
+      ready_replicas: 1
+      desired_replicas: 4
+      last_exit_code: 137
+    relations:
+      - relation_type: "consumes"
+        target_urn: "urn:nats:prod:events/stream/catalog-updates"
+
+  - entity_urn: "urn:nats:prod:events/stream/catalog-updates"
+    entity_kind: "stream"
+    name: "catalog-updates"
+    version: 3
+    observed_at: "2026-12-22T06:18:24Z"
+    labels:
+      env: "prod"
+    properties:
+      consumer_lag: 14820
+      ack_pending: 640
+    relations: []
+
+alerts:
+  - alert_id: "alt-2043-01"
+    fingerprint: "fp:ws_prod_01:pricing-worker:oom_crashloop"
+    severity: "critical"
+    title: "pricing-worker pods OOMKilled (CrashLoopBackOff 3/4)"
+    summary: "Container exit code 137 after RSS crossed 1024Mi limit; 9 restarts in 15m."
+    target_urn: "urn:k8s:prod:pricing/deployment/pricing-worker"
+    source_system: "kube_state_metrics"
+    starts_at: "2026-12-22T06:18:22Z"
+    labels:
+      incident_id: "INC-2043"
+      namespace: "pricing"
+      reason: "OOMKilled"
+    annotations:
+      sop_ref: "sop@v3#5.1"
+      evidence_id: "ev-2043-a"
+
+ground_truth_causal_chain:
+  - step: 1
+    from_urn: "urn:k8s:prod:pricing/deployment/pricing-worker"
+    to_urn: "urn:k8s:prod:pricing/deployment/pricing-worker"
+    relation: "unbounded_cache_memory_leak"
+    evidence_id: "ev-2043-a"
+    sop_ref: "sop@v3#5.1"
+    pave_weight: 0.45
+    description: "pricing-worker v3.8.0 leaked promotion cache entries until RSS hit 1028Mi / 1024Mi limit."
+  - step: 2
+    from_urn: "urn:k8s:prod:pricing/deployment/pricing-worker"
+    to_urn: "urn:nats:prod:events/stream/catalog-updates"
+    relation: "crashloop_consumer_lag"
+    evidence_id: "ev-2043-b"
+    sop_ref: "sop@v3#5.1"
+    pave_weight: 0.55
+    description: "3/4 pods entered CrashLoopBackOff (exit 137), causing catalog-updates lag to rise to 14820."
+
+tnr_contract:
+  capability: "k8s.rollout_rollback"
+  risk_level: "write"
+  requires_hitl: true
+  tnr:
+    requires_idempotency_key: true
+    requires_target_version: true
+    supports_dry_run: true
+    pre_snapshot_tool: "k8s.deployment_snapshot"
+    rollback_tool: "k8s.rollout_restore_snapshot"
+    default_observation_window_sec: 180
+    rollback_timeout_sec: 60
+    invariant_checks:
+      - metric: "ready_replicas_ratio"
+        op: ">="
+        threshold: 0.95
+      - metric: "memory_utilization_ratio"
+        op: "<"
+        threshold: 0.80
+      - metric: "oom_kills_5m"
+        op: "=="
+        threshold: 0
+
+tnr_simulation:
+  txn_id: "tnr_03_inc2043"
+  idempotency_key: "idem_inc2043_rollback_rev17"
+  target: "pricing-worker:rev17"
+  target_version: 17
+  pre_snapshot:
+    snapshot_id: "snap_pricing_rev18_0618z"
+    captured_at: "2026-12-22T06:19:10Z"
+    state:
+      revision: 18
+      image_tag: "v3.8.0"
+      memory_limit_mi: 1024
+      ready_replicas_ratio: 0.25
+      memory_utilization_ratio: 1.00
+      oom_kills_5m: 4
+  recover:
+    action_description: "Rollback pricing-worker to rev17 (v3.7.4) with bounded cache and 1536Mi headroom."
+    post_metrics:
+      ready_replicas_ratio: 1.00
+      memory_utilization_ratio: 0.54
+      oom_kills_5m: 0
+    final_state:
+      revision: 17
+      image_tag: "v3.7.4"
+      memory_limit_mi: 1536
+      ready_replicas_ratio: 1.00
+      memory_utilization_ratio: 0.54
+      oom_kills_5m: 0
+  regression:
+    action_description: "Simulated memory limit cut to 768Mi accelerates OOM crash loop across all replicas."
+    post_metrics:
+      ready_replicas_ratio: 0.0
+      memory_utilization_ratio: 1.00
+      oom_kills_5m: 8
+    reason: "All invariants breached; TNR triggers automatic rollback to snap_pricing_rev18_0618z."
