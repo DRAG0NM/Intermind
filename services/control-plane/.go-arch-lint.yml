@@ -1,0 +1,100 @@
+version: 3
+workdir: .
+
+allow:
+  depOnAnyVendor: false
+
+excludeFiles:
+  - "^.*_test\\.go$"
+
+vendors:
+  gin:
+    in: github.com/gin-gonic/gin
+  gorm:
+    in: gorm.io/gorm
+  pgx:
+    in: github.com/jackc/pgx/v5
+  nats:
+    in: github.com/nats-io/nats.go
+  sonic:
+    in: github.com/bytedance/sonic
+
+components:
+  contracts:
+    in: pkg/contracts/**
+  kernel:
+    in: kernel/**
+  mod_domain:
+    in: modules/*/internal/domain/**
+  mod_app:
+    in: modules/*/internal/app/**
+  mod_repo:
+    in: modules/*/internal/repo/**
+  mod_http:
+    in: modules/*/internal/http/**
+  mod_entry:
+    in: modules/*
+  cmd_server:
+    in: cmd/server/**
+
+commonComponents:
+  - contracts
+
+deps:
+  # contracts is a zero-dependency commonComponent (no project or vendor imports allowed).
+
+  # Thin technical microkernel (Gin transport middleware adapter only).
+  kernel:
+    mayDependOn:
+      - contracts
+    canUse:
+      - gin
+
+  # 领域层绝对纯净：禁止依赖任何 ORM / HTTP 框架
+  mod_domain:
+    mayDependOn:
+      - contracts
+    canUse: []
+
+  mod_app:
+    mayDependOn:
+      - mod_domain
+      - kernel
+    canUse: []
+
+  mod_repo:
+    mayDependOn:
+      - mod_domain
+      - kernel
+    canUse:
+      - gorm
+      - pgx
+
+  mod_http:
+    mayDependOn:
+      - mod_app
+      - mod_domain
+      - kernel
+    canUse:
+      - gin
+      - sonic
+
+  # Module public entry wires internal layers without leaking them outward.
+  mod_entry:
+    mayDependOn:
+      - mod_domain
+      - mod_app
+      - mod_repo
+      - mod_http
+      - kernel
+    canUse:
+      - gin
+      - gorm
+
+  # Explicit thin composition root.
+  cmd_server:
+    mayDependOn:
+      - kernel
+      - mod_entry
+    canUse:
+      - gin

@@ -1,0 +1,422 @@
+import { useState } from 'react';
+import {
+  CheckCircle2,
+  Clock,
+  FileText,
+  History,
+  ShieldAlert,
+  ShieldBan,
+  Undo2,
+  XCircle,
+} from 'lucide-react';
+import { useTranslation } from 'react-i18next';
+import { Badge, Button, Card } from '@/design-system';
+import {
+  ASI06_ROLLBACK_CANDIDATES,
+  BI_TEMPORAL_POINTS,
+  INITIAL_MEMTX_QUEUE,
+  SOP_DOCS,
+  type MemtxCandidate,
+} from './data';
+
+type MemoryTab = 'timeline' | 'quarantine' | 'sop';
+
+export function MemoryView() {
+  const { t } = useTranslation();
+  const [activeTab, setActiveTab] = useState<MemoryTab>('timeline');
+  const [sliderIdx, setSliderIdx] = useState(1); // default to 02:00Z pool=250 SUPERSEDED
+  const [queue, setQueue] = useState<MemtxCandidate[]>(INITIAL_MEMTX_QUEUE);
+  const [showRollback, setShowRollback] = useState(false);
+  const [rollbackT0, setRollbackT0] = useState('2026-12-22T04:41:50Z');
+  const [rollbackDone, setRollbackDone] = useState(false);
+  const [selectedSopId, setSelectedSopId] = useState(SOP_DOCS[0].id);
+
+  const historical = BI_TEMPORAL_POINTS[sliderIdx];
+  const current = BI_TEMPORAL_POINTS[BI_TEMPORAL_POINTS.length - 1];
+  const selectedSop = SOP_DOCS.find((s) => s.id === selectedSopId) ?? SOP_DOCS[0];
+
+  const updateCandidateStatus = (id: string, status: MemtxCandidate['status']) => {
+    setQueue((prev) => prev.map((item) => (item.id === id ? { ...item, status } : item)));
+  };
+
+  return (
+    <div className="h-full overflow-y-auto p-4 space-y-4 bg-[var(--bg-canvas)]">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-semibold text-[var(--text-primary)] m-0">
+            {t('memory.title')}
+          </h1>
+          <p className="text-xs text-[var(--text-secondary)] mt-0.5 m-0">
+            {t('memory.subtitle')}
+          </p>
+        </div>
+
+        <Button
+          variant="danger"
+          size="md"
+          onClick={() => {
+            setActiveTab('quarantine');
+            setShowRollback(true);
+            setRollbackDone(false);
+          }}
+        >
+          <Undo2 className="w-3.5 h-3.5" />
+          {t('memory.rollbackBtn')}
+        </Button>
+      </div>
+
+      {/* Tabs */}
+      <div className="flex items-center gap-1 border-b border-[var(--border-subtle)] overflow-x-auto">
+        {(
+          [
+            { id: 'timeline', label: t('memory.tabTimeline'), icon: History },
+            { id: 'quarantine', label: t('memory.tabQuarantine'), icon: ShieldAlert },
+            { id: 'sop', label: t('memory.tabSop'), icon: FileText },
+          ] as const
+        ).map(({ id, label, icon: Icon }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                active
+                  ? 'border-[var(--accent-primary)] text-[var(--text-primary)]'
+                  : 'border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]'
+              }`}
+            >
+              <Icon className="w-3.5 h-3.5" />
+              {label}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Tab 1: Bi-Temporal Time-Travel Slider */}
+      {activeTab === 'timeline' && (
+        <div className="space-y-4">
+          <Card className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-[var(--accent-primary)]" />
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  {t('memory.asOfLabel')}
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <Badge tone="neutral" mono>
+                  {t('memory.entityLabel')}: checkout-api
+                </Badge>
+                <Badge tone="accent" mono>
+                  {t('memory.systemTimeLabel', { time: '2026-12-22T04:44Z' })}
+                </Badge>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <input
+                type="range"
+                min={0}
+                max={BI_TEMPORAL_POINTS.length - 1}
+                step={1}
+                value={sliderIdx}
+                onChange={(e) => setSliderIdx(Number(e.target.value))}
+                aria-label={t('memory.asOfLabel')}
+                className="w-full accent-[var(--accent-primary)] cursor-pointer"
+              />
+              <div className="flex items-center justify-between text-[11px] font-mono text-[var(--text-secondary)]">
+                {BI_TEMPORAL_POINTS.map((pt) => (
+                  <button
+                    key={pt.validTime}
+                    type="button"
+                    onClick={() => setSliderIdx(pt.sliderIndex)}
+                    className={`cursor-pointer transition-colors ${
+                      sliderIdx === pt.sliderIndex
+                        ? 'text-[var(--text-primary)] font-semibold'
+                        : 'hover:text-[var(--text-primary)]'
+                    }`}
+                  >
+                    {pt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </Card>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* Historical snapshot */}
+            <Card className="p-4 space-y-3 border-[var(--status-warning)]/50">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  {t('memory.historicalTitle')}
+                </span>
+                <Badge tone={historical.status === 'active' ? 'healthy' : 'warning'} mono>
+                  {historical.status === 'active'
+                    ? t('memory.statusActive')
+                    : t('memory.statusSuperseded')}
+                </Badge>
+              </div>
+
+              <div className="rounded-md bg-[var(--bg-elevated)] p-3 flex items-baseline justify-between">
+                <span className="text-xs text-[var(--text-secondary)]">
+                  {t('memory.factPoolSize')}
+                </span>
+                <span className="font-mono text-2xl font-bold text-[var(--text-primary)] tabular-nums">
+                  pool={historical.poolSize}
+                </span>
+              </div>
+
+              <div className="space-y-1 text-[11px] font-mono text-[var(--text-secondary)]">
+                <div>valid_from: {historical.validFrom}</div>
+                <div>valid_to: {historical.validTo ?? 'NULL'}</div>
+                <div>
+                  {t('memory.provenanceLabel')}: {historical.provenanceHash}
+                </div>
+              </div>
+            </Card>
+
+            {/* Current active truth */}
+            <Card className="p-4 space-y-3 border-[var(--status-healthy)]/60">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  {t('memory.currentTitle')}
+                </span>
+                <Badge tone="healthy" mono>
+                  {t('memory.statusActive')}
+                </Badge>
+              </div>
+
+              <div className="rounded-md bg-[var(--status-healthy-soft)] p-3 flex items-baseline justify-between">
+                <span className="text-xs text-[var(--text-primary)]">
+                  {t('memory.factPoolSize')}
+                </span>
+                <span className="font-mono text-2xl font-bold text-[var(--status-healthy)] tabular-nums">
+                  pool={current.poolSize}
+                </span>
+              </div>
+
+              <div className="space-y-1 text-[11px] font-mono text-[var(--text-secondary)]">
+                <div>valid_from: {current.validFrom}</div>
+                <div>valid_to: NULL</div>
+                <div>
+                  {t('memory.provenanceLabel')}: {current.provenanceHash}
+                </div>
+              </div>
+            </Card>
+          </div>
+        </div>
+      )}
+
+      {/* Tab 2: MemTX Quarantine Queue + ASI06 Rollback */}
+      {activeTab === 'quarantine' && (
+        <div className="space-y-4">
+          {showRollback && (
+            <Card className="p-4 space-y-3 border-[var(--status-critical)]/60 bg-[var(--status-critical-soft)]/30">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Undo2 className="w-4 h-4 text-[var(--status-critical)]" />
+                  <span className="text-xs font-semibold text-[var(--text-primary)]">
+                    {t('memory.rollbackTitle')}
+                  </span>
+                </div>
+                <Badge tone="critical" mono>
+                  {t('memory.rollbackPreviewCount', {
+                    count: ASI06_ROLLBACK_CANDIDATES.length,
+                  })}
+                </Badge>
+              </div>
+
+              <p className="text-xs text-[var(--text-secondary)] m-0">
+                {t('memory.rollbackDesc')}
+              </p>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="text-[11px] font-medium text-[var(--text-secondary)]">
+                  {t('memory.rollbackT0Label')}
+                </label>
+                <input
+                  type="text"
+                  value={rollbackT0}
+                  onChange={(e) => setRollbackT0(e.target.value)}
+                  className="h-7 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-mono text-xs text-[var(--text-primary)]"
+                />
+              </div>
+
+              <div className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] divide-y divide-[var(--border-subtle)]">
+                {ASI06_ROLLBACK_CANDIDATES.map((node) => (
+                  <div
+                    key={node.id}
+                    className="flex flex-wrap items-center justify-between gap-2 px-3 py-1.5 text-xs font-mono"
+                  >
+                    <span className="text-[var(--status-critical)]">- {node.id}</span>
+                    <span className="text-[var(--text-primary)]">
+                      {node.entity}.{node.key}
+                    </span>
+                    <span className="text-[var(--text-secondary)]">{node.hash}</span>
+                  </div>
+                ))}
+              </div>
+
+              {rollbackDone && (
+                <div className="text-xs font-medium text-[var(--status-healthy)]">
+                  {t('memory.rollbackDone', { count: ASI06_ROLLBACK_CANDIDATES.length })}
+                </div>
+              )}
+
+              <div className="flex items-center gap-2">
+                <Button
+                  variant="danger"
+                  size="sm"
+                  onClick={() => setRollbackDone(true)}
+                  disabled={rollbackDone}
+                >
+                  {t('memory.rollbackConfirm')}
+                </Button>
+                <Button variant="secondary" size="sm" onClick={() => setShowRollback(false)}>
+                  {t('memory.cancel')}
+                </Button>
+              </div>
+            </Card>
+          )}
+
+          <div className="text-xs font-semibold text-[var(--text-secondary)]">
+            {t('memory.quarantineTitle')}
+          </div>
+
+          <div className="space-y-2.5">
+            {queue.map((item) => {
+              const isBlocked = item.status === 'blocked';
+              const tone =
+                item.status === 'verified'
+                  ? 'healthy'
+                  : item.status === 'blocked'
+                    ? 'critical'
+                    : item.status === 'rejected'
+                      ? 'neutral'
+                      : 'warning';
+              const label =
+                item.status === 'verified'
+                  ? t('memory.statusVerified')
+                  : item.status === 'blocked'
+                    ? t('memory.statusBlocked')
+                    : item.status === 'rejected'
+                      ? t('memory.statusRejected')
+                      : t('memory.statusQuarantined');
+
+              return (
+                <Card
+                  key={item.id}
+                  className={`p-3.5 space-y-2 ${
+                    isBlocked ? 'border-[var(--status-critical)]/60' : ''
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {isBlocked && (
+                        <ShieldBan className="w-4 h-4 text-[var(--status-critical)] shrink-0" />
+                      )}
+                      <span className="font-mono text-xs font-semibold">{item.id}</span>
+                      <Badge tone={tone} mono>
+                        {label}
+                      </Badge>
+                      <Badge tone="neutral" mono>
+                        {item.sourceType}
+                      </Badge>
+                    </div>
+                    <span className="font-mono text-[10px] text-[var(--text-secondary)]">
+                      {item.provenanceHash}
+                    </span>
+                  </div>
+
+                  <p className="text-xs text-[var(--text-primary)] m-0 leading-relaxed">
+                    {item.summary}
+                  </p>
+                  <p className="text-[11px] text-[var(--text-secondary)] m-0">{item.memtxNote}</p>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                    <div className="flex items-center gap-1">
+                      {item.evidenceRefs.map((ref) => (
+                        <Badge key={ref} tone="accent" mono>
+                          {ref}
+                        </Badge>
+                      ))}
+                    </div>
+
+                    {item.status === 'quarantined' && (
+                      <div className="flex items-center gap-1.5">
+                        <Button
+                          variant="primary"
+                          size="xs"
+                          onClick={() => updateCandidateStatus(item.id, 'verified')}
+                        >
+                          <CheckCircle2 className="w-3 h-3" />
+                          {t('memory.verifyPin')}
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="xs"
+                          onClick={() => updateCandidateStatus(item.id, 'rejected')}
+                        >
+                          <XCircle className="w-3 h-3" />
+                          {t('memory.reject')}
+                        </Button>
+                      </div>
+                    )}
+                  </div>
+                </Card>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Tab 3: SiteMind SOP */}
+      {activeTab === 'sop' && (
+        <div className="grid grid-cols-1 md:grid-cols-[260px_1fr] gap-4">
+          <Card className="p-2 space-y-1">
+            {SOP_DOCS.map((doc) => (
+              <button
+                key={doc.id}
+                type="button"
+                onClick={() => setSelectedSopId(doc.id)}
+                className={`w-full text-left rounded-md px-2.5 py-2 transition-colors cursor-pointer ${
+                  selectedSop.id === doc.id
+                    ? 'bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
+                    : 'hover:bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                }`}
+              >
+                <div className="font-mono text-[11px] font-medium truncate">{doc.path}</div>
+                <div className="flex items-center justify-between mt-1 text-[10px]">
+                  <Badge tone="warning" mono>
+                    {doc.version}
+                  </Badge>
+                  <span>{t('memory.sopHits', { count: doc.hits })}</span>
+                </div>
+              </button>
+            ))}
+          </Card>
+
+          <Card className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+                {selectedSop.path}
+              </span>
+              <div className="flex items-center gap-1.5">
+                {selectedSop.incidents.map((inc) => (
+                  <Badge key={inc} tone="accent" mono>
+                    {inc}
+                  </Badge>
+                ))}
+              </div>
+            </div>
+            <pre className="m-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap text-[var(--text-primary)]">
+              {selectedSop.body}
+            </pre>
+          </Card>
+        </div>
+      )}
+    </div>
+  );
+}

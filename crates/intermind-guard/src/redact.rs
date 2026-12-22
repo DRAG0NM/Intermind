@@ -1,0 +1,312 @@
+use std::collections::HashSet;
+
+use aho_corasick::AhoCorasick;
+use hmac::{Hmac, Mac};
+use regex::Regex;
+use sha2::Sha256;
+
+use crate::policy::RedactionPolicy;
+use crate::{RedactionEntry, RedactionResult};
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// Fast prefix markers checked via Aho-Corasick before regex/entropy classification.
+const SECRET_PREFIX_MARKERS: &[&str] = &[
+    "AKIA",
+    "ASIA",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "glpat-",
+    "sk-",
+    "xoxb-",
+    "xoxp-",
+    "xoxa-",
+    "xoxr-",
+    "xoxs-",
+    "AIza",
+    "-----BEGIN ",
+    "Bearer ",
+    "bearer ",
+];
+
+#[derive(Debug, Clone)]
+struct MatchSpan {
+    start: usize,
+    end: usize,
+    category: &'static str,
+}
+
+/// Deterministic session-scoped secret scanner and HMAC-SHA256 pseudonymizer.
+pub struct Redactor {
+    policy: RedactionPolicy,
+    session_key: Vec<u8>,
+    marker_ac: AhoCorasick,
+    known_secrets_ac: Option<AhoCorasick>,
+    pattern_regexes: Vec<(Regex, usize)>,
+}
+
+impl Redactor {
+    pub fn new(session_key: Vec<u8>, policy: RedactionPolicy) -> Self {
+        Self::with_known_secrets(session_key, policy, &[])
+    }
+
+    pub fn with_known_secrets(
+        session_key: Vec<u8>,
+        policy: RedactionPolicy,
+        known_secrets: &[&str],
+    ) -> Self {
+        let marker_ac = AhoCorasick::new(SECRET_PREFIX_MARKERS)
+            .expect("static secret prefix markers are valid");
+
+        let non_empty_secrets: Vec<&str> = known_secrets
+            .iter()
+            .copied()
+            .filter(|s| !s.is_empty())
+            .collect();
+        let known_secrets_ac = if non_empty_secrets.is_empty() {
+            None
+        } else {
+            AhoCorasick::new(non_empty_secrets).ok()
+        };
+
+        // Tuple is (regex, capture_group_index_to_redact).
+        let pattern_regexes = vec![
+            (
+                Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")
+                    .expect("valid PEM regex"),
+                0,
+            ),
+            (
+                Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").expect("valid AWS key regex"),
+                0,
+            ),
+            (
+                Regex::new(r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|sk-[A-Za-z0-9\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{30,})\b")
+                    .expect("valid API token regex"),
+                0,
+            ),
+            (
+                Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9\-._~+/]+=*)").expect("valid Bearer regex"),
+                1,
+            ),
+            (
+                Regex::new(r"(?i)(?:postgres(?:ql)?|mysql|redis|mongodb(?:\+srv)?)://[^:\s/]+:([^@\s/]+)@")
+                    .expect("valid DSN regex"),
+                1,
+            ),
+            (
+                Regex::new(r#"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)\s*[:=]\s*["']?([^\s"',;]{6,})["']?"#)
+                    .expect("valid KV secret regex"),
+                1,
+            ),
+        ];
+
+        Self {
+            policy,
+            session_key,
+            marker_ac,
+            known_secrets_ac,
+            pattern_regexes,
+        }
+    }
+
+    pub fn redact(&self, text: &str) -> RedactionResult {
+        if text.is_empty() {
+            return RedactionResult {
+                redacted_text: String::new(),
+                entries: Vec::new(),
+                contains_secrets: false,
+            };
+        }
+
+        let mut spans: Vec<MatchSpan> = Vec::new();
+
+        // 1. Exact known session secrets via Aho-Corasick.
+        if let Some(ac) = &self.known_secrets_ac {
+            for m in ac.find_iter(text) {
+                spans.push(MatchSpan {
+                    start: m.start(),
+                    end: m.end(),
+                    category: "hmac_secret",
+                });
+            }
+        }
+
+        // 2. Policy pattern scan (gated by Aho-Corasick marker check + full regex pass).
+        let _has_prefix_marker = self.marker_ac.is_match(text);
+        for (regex, group_idx) in &self.pattern_regexes {
+            for caps in regex.captures_iter(text) {
+                if let Some(m) = caps.get(*group_idx) {
+                    let matched = m.as_str();
+                    if self.is_already_placeholder(matched) {
+                        continue;
+                    }
+                    spans.push(MatchSpan {
+                        start: m.start(),
+                        end: m.end(),
+                        category: "policy_pattern",
+                    });
+                }
+            }
+        }
+
+        // 3. High-entropy token scanner.
+        self.scan_high_entropy_tokens(text, &mut spans);
+
+        if spans.is_empty() {
+            return RedactionResult {
+                redacted_text: text.to_string(),
+                entries: Vec::new(),
+                contains_secrets: false,
+            };
+        }
+
+        let merged = merge_spans(spans);
+        let mut out = String::with_capacity(text.len());
+        let mut entries: Vec<RedactionEntry> = Vec::new();
+        let mut seen_placeholders: HashSet<String> = HashSet::new();
+        let mut cursor = 0usize;
+
+        for span in merged {
+            if span.start < cursor {
+                continue;
+            }
+            out.push_str(&text[cursor..span.start]);
+            let secret = &text[span.start..span.end];
+            let placeholder = self.pseudonymize(secret);
+            out.push_str(&placeholder);
+            if seen_placeholders.insert(placeholder.clone()) {
+                entries.push(RedactionEntry {
+                    placeholder,
+                    category: span.category.to_string(),
+                });
+            }
+            cursor = span.end;
+        }
+        out.push_str(&text[cursor..]);
+
+        RedactionResult {
+            redacted_text: out,
+            contains_secrets: !entries.is_empty(),
+            entries,
+        }
+    }
+
+    fn scan_high_entropy_tokens(&self, text: &str, spans: &mut Vec<MatchSpan>) {
+        let min_len = self.policy.min_secret_length;
+        let threshold = self.policy.shannon_entropy_threshold;
+
+        let mut token_start: Option<usize> = None;
+        for (idx, ch) in text.char_indices() {
+            let is_token_char = ch.is_ascii_alphanumeric()
+                || matches!(ch, '+' | '/' | '=' | '_' | '-' | '.');
+            if is_token_char {
+                if token_start.is_none() {
+                    token_start = Some(idx);
+                }
+            } else if let Some(start) = token_start.take() {
+                let token = &text[start..idx];
+                if self.is_high_entropy_secret(token, min_len, threshold) {
+                    spans.push(MatchSpan {
+                        start,
+                        end: idx,
+                        category: "high_entropy",
+                    });
+                }
+            }
+        }
+        if let Some(start) = token_start {
+            let token = &text[start..];
+            if self.is_high_entropy_secret(token, min_len, threshold) {
+                spans.push(MatchSpan {
+                    start,
+                    end: text.len(),
+                    category: "high_entropy",
+                });
+            }
+        }
+    }
+
+    fn is_high_entropy_secret(&self, token: &str, min_len: usize, threshold: f64) -> bool {
+        if token.len() < min_len || self.is_already_placeholder(token) {
+            return false;
+        }
+        // Require mixed character classes so plain English identifiers aren't falsely flagged.
+        let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+        let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+        let has_digit = token.bytes().any(|b| b.is_ascii_digit());
+        let class_count = (has_upper as u8) + (has_lower as u8) + (has_digit as u8);
+        if class_count < 2 {
+            return false;
+        }
+        shannon_entropy(token) >= threshold
+    }
+
+    fn is_already_placeholder(&self, s: &str) -> bool {
+        s.starts_with(&self.policy.hmac_token_prefix)
+            && s.ends_with(&self.policy.hmac_token_suffix)
+    }
+
+    /// Compute deterministic session-scoped HMAC-SHA256 tag: `<SECRET:8hex>`.
+    pub fn pseudonymize(&self, secret: &str) -> String {
+        let mut mac =
+            HmacSha256::new_from_slice(&self.session_key).expect("HMAC accepts any key length");
+        mac.update(secret.as_bytes());
+        let digest = mac.finalize().into_bytes();
+        let short_hex = hex::encode(&digest[..4]);
+        format!(
+            "{}{}{}",
+            self.policy.hmac_token_prefix, short_hex, self.policy.hmac_token_suffix
+        )
+    }
+}
+
+/// Convenience helper for one-shot redaction with a session HMAC key.
+pub fn redact_text(text: &str, session_key: &[u8], policy: &RedactionPolicy) -> RedactionResult {
+    Redactor::new(session_key.to_vec(), policy.clone()).redact(text)
+}
+
+/// Calculate Shannon entropy (bits per symbol) of a string.
+pub fn shannon_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut counts = [0usize; 256];
+    let bytes = s.as_bytes();
+    for &b in bytes {
+        counts[b as usize] += 1;
+    }
+    let len = bytes.len() as f64;
+    let mut entropy = 0.0f64;
+    for &count in &counts {
+        if count > 0 {
+            let p = (count as f64) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+fn merge_spans(mut spans: Vec<MatchSpan>) -> Vec<MatchSpan> {
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut merged: Vec<MatchSpan> = Vec::with_capacity(spans.len());
+    for span in spans {
+        if let Some(last) = merged.last_mut() {
+            if span.start < last.end {
+                // Keep the longer/earlier match; prioritize exact hmac_secret category.
+                if span.category == "hmac_secret" {
+                    last.category = "hmac_secret";
+                }
+                if span.end > last.end {
+                    last.end = span.end;
+                }
+                continue;
+            }
+        }
+        merged.push(span);
+    }
+    merged
+}

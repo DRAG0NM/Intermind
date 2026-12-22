@@ -63,8 +63,8 @@ RUN ARCH_NAME=$([ "${TARGETARCH}" = "arm64" ] && echo "aarch64" || echo "x86_64"
 # just command runner
 RUN curl --proto '=https' --tlsv1.2 -sSf https://just.systems/install.sh | bash -s -- --to /usr/local/bin
 
-# go-arch-lint
-RUN go install github.com/fe3dback/go-arch-lint@latest
+# go-arch-lint (v1.13.0 is Go 1.24 compatible)
+RUN go install github.com/fe3dback/go-arch-lint@v1.13.0
 
 # Ensure non-root vscode user can write to Go/Cargo caches
 RUN chown -R vscode:vscode /go /usr/local/cargo /usr/local/rustup

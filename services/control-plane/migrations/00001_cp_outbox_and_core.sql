@@ -1,0 +1,43 @@
+-- +goose Up
+CREATE SCHEMA IF NOT EXISTS cp;
+
+-- Core workspace registry with forced tenant RLS.
+CREATE TABLE IF NOT EXISTS cp.workspaces (
+    id          UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug        TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+ALTER TABLE cp.workspaces ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cp.workspaces FORCE ROW LEVEL SECURITY;
+CREATE POLICY workspaces_ws_isolation ON cp.workspaces
+    USING (id = current_setting('app.current_workspace_id', true)::uuid)
+    WITH CHECK (id = current_setting('app.current_workspace_id', true)::uuid);
+
+-- Append-only time-partitioned outbox table (implementation_spec.md §2.2).
+CREATE TABLE cp.outbox_events (
+    id              UUID NOT NULL DEFAULT gen_random_uuid(),
+    workspace_id    UUID NOT NULL,
+    event_type      TEXT NOT NULL,            -- e.g. 'topology.entity.upserted.v1'
+    subject         TEXT NOT NULL,            -- NATS subject: intermind.v1.<ws>.topology.entity_upserted
+    aggregate_urn   TEXT NOT NULL,
+    payload         JSONB NOT NULL,
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (created_at, id)
+) PARTITION BY RANGE (created_at);
+
+-- Default catch-all partition; background maintenance pre-creates daily partitions
+-- and drops partitions older than 7 days to eliminate VACUUM bloat.
+CREATE TABLE cp.outbox_events_default PARTITION OF cp.outbox_events DEFAULT;
+CREATE INDEX idx_cp_outbox_created ON cp.outbox_events (created_at, workspace_id);
+
+ALTER TABLE cp.outbox_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE cp.outbox_events FORCE ROW LEVEL SECURITY;
+CREATE POLICY outbox_events_ws_isolation ON cp.outbox_events
+    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
+    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+
+-- +goose Down
+DROP TABLE IF EXISTS cp.outbox_events;
+DROP TABLE IF EXISTS cp.workspaces;

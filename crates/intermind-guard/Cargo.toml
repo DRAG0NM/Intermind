@@ -1,0 +1,54 @@
+[package]
+name = "intermind-guard"
+version = "0.1.0"
+edition = "2021"
+description = "Intermind v2.2 pure-Rust security micro-engine (Shell AST, SQL AST, HMAC Redaction, Biscuit Auth)"
+license = "Apache-2.0"
+
+[lib]
+name = "intermind_guard"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "guard-server"
+path = "src/bin/guard_server.rs"
+required-features = ["grpc"]
+
+[features]
+default = ["grpc"]
+grpc = ["dep:tonic", "dep:prost", "dep:tokio", "dep:tokio-stream"]
+python = ["dep:pyo3"]
+wasm = ["dep:wasm-bindgen"]
+
+[dependencies]
+# Core pure-Rust WASM-safe dependencies
+brush-parser = "0.2"
+sqlparser = "0.53"
+biscuit-auth = "5"
+aho-corasick = "1.1"
+regex = "1.11"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+
+# Optional gRPC server feature (Unix UDS + cross-platform TCP)
+tonic = { version = "0.12", optional = true }
+prost = { version = "0.13", optional = true }
+tokio = { version = "1", optional = true, features = ["rt-multi-thread", "macros", "net", "signal"] }
+tokio-stream = { version = "0.1", optional = true, features = ["net"] }
+
+# Optional Python bindings (maturin / PyO3)
+pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }
+
+# Optional WASM bindings (wasm-pack / browser)
+wasm-bindgen = { version = "0.2", optional = true }
+
+[build-dependencies]
+tonic-build = "0.12"
+protoc-bin-vendored = "3"

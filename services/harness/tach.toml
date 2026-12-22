@@ -1,0 +1,69 @@
+forbid_circular_dependencies = true
+source_roots = ["."]
+
+[[modules]]
+path = "app.shared"
+depends_on = []
+utility = true
+
+[[modules]]
+path = "app.gateway"
+depends_on = ["app.shared"]
+
+[[modules]]
+path = "app.memory"
+depends_on = ["app.shared"]
+
+[[interfaces]]
+from = ["app.memory"]
+expose = [
+    "MemoryRetrieverPort",
+    "MemTXGate",
+    "BiTemporalFactDTO",
+    "TemporalRollbackService",
+    "public.MemoryRetrieverPort",
+    "public.MemTXGate",
+    "public.BiTemporalFactDTO",
+    "public.TemporalRollbackService",
+    "public.MemTXDecision",
+    "public.MemTXVerdict",
+    "public.RollbackPlan",
+]
+
+[[modules]]
+path = "app.knowledge"
+depends_on = ["app.shared"]
+
+[[interfaces]]
+from = ["app.knowledge"]
+expose = [
+    "SOPRepositoryPort",
+    "CodeSkillDTO",
+    "public.SOPRepositoryPort",
+    "public.CodeSkillDTO",
+    "public.SkillKind",
+    "public.SkillStatus",
+]
+
+[[modules]]
+path = "app.incident"
+depends_on = ["app.shared"]
+
+[[interfaces]]
+from = ["app.incident"]
+expose = [
+    "IncidentService",
+    "IncidentDTO",
+    "PrefetchSnapshotDTO",
+    "public.IncidentService",
+    "public.IncidentDTO",
+    "public.PrefetchSnapshotDTO",
+]
+
+[[modules]]
+path = "app.investigation"
+depends_on = ["app.shared", "app.gateway", "app.incident", "app.memory", "app.knowledge"]
+
+[[modules]]
+path = "app.api"
+depends_on = ["app.shared", "app.incident", "app.investigation", "app.memory", "app.knowledge"]
