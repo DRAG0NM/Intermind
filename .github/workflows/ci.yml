@@ -52,6 +52,9 @@ jobs:
       - name: Validate dev compose profile
         run: docker compose -f deploy/compose/docker-compose.yml --profile dev config --quiet
 
+      - name: Validate full compose profile
+        run: docker compose -f deploy/compose/docker-compose.yml --profile full config --quiet
+
   rust-workspace:
     name: Rust Workspace (1.85)
     runs-on: ubuntu-latest
@@ -187,3 +190,129 @@ jobs:
 
       - name: Build production bundle
         run: pnpm build
+
+  live-pg17-integration:
+    name: Live PostgreSQL 17 Integration (Go + Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: intermind
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d intermind"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: services/control-plane/go.sum
+
+      - name: Set up uv with Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+          enable-cache: true
+          cache-dependency-glob: services/harness/uv.lock
+
+      - name: Ensure PostgreSQL client (psql) is installed
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+
+      - name: Initialize PG 17 schemas, least-privilege roles & PgBouncer auth_query (M2-16)
+        env:
+          PGPASSWORD: ci_postgres_password
+          CP_ROLE_PASSWORD: ci_cp_password
+          HARNESS_ROLE_PASSWORD: ci_harness_password
+          SLEEP_ROLE_PASSWORD: ci_sleep_password
+          PGBOUNCER_DB_PASSWORD: ci_pgbouncer_password
+        run: |
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d intermind \
+            -f deploy/compose/init/00_init_schemas_roles.sql
+
+          # Verify pgbouncer_role can execute pgbouncer.get_auth() for app roles only
+          PGPASSWORD=ci_pgbouncer_password psql -v ON_ERROR_STOP=1 -At \
+            -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
+            -c "SELECT count(*) FROM pgbouncer.get_auth('cp_role')" | grep -qx '1'
+          PGPASSWORD=ci_pgbouncer_password psql -v ON_ERROR_STOP=1 -At \
+            -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
+            -c "SELECT count(*) FROM pgbouncer.get_auth('postgres')" | grep -qx '0'
+
+      - name: Apply all 8 Go cp.* migrations as cp_role and verify FORCE RLS
+        env:
+          PGPASSWORD: ci_cp_password
+        run: |
+          set -euo pipefail
+          count=0
+          for f in services/control-plane/migrations/0000*.sql; do
+            echo "Applying Go migration: $f"
+            awk '/^-- \+goose Down/{exit} {print}' "$f" | \
+              psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U cp_role -d intermind
+            count=$((count + 1))
+          done
+          test "$count" -eq 8
+
+          # Verify every table and partition in cp schema has ENABLE + FORCE RLS
+          missing_rls=$(PGPASSWORD=ci_postgres_password psql -v ON_ERROR_STOP=1 -At \
+            -h 127.0.0.1 -p 5432 -U postgres -d intermind \
+            -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'cp' AND c.relkind IN ('r', 'p') AND (NOT c.relrowsecurity OR NOT c.relforcerowsecurity);")
+          echo "cp.* tables missing FORCE RLS: ${missing_rls}"
+          test "$missing_rls" -eq 0
+
+          cp_tables=$(PGPASSWORD=ci_postgres_password psql -v ON_ERROR_STOP=1 -At \
+            -h 127.0.0.1 -p 5432 -U postgres -d intermind \
+            -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'cp' AND c.relkind IN ('r', 'p');")
+          echo "Total cp.* tables/partitions with FORCE RLS: ${cp_tables}"
+          test "$cp_tables" -ge 18
+
+      - name: Run Go live PG 17 integration tests as cp_role (0 skipped)
+        working-directory: services/control-plane
+        env:
+          INTERMIND_TEST_CP_PG_URL: postgresql://cp_role:ci_cp_password@127.0.0.1:5432/intermind?sslmode=disable
+        run: |
+          set -euo pipefail
+          go test -v -race -count=1 ./modules/topology/internal/repo -run TestPGXLive | tee /tmp/go_pg17.log
+          if grep -q -- "--- SKIP:" /tmp/go_pg17.log; then
+            echo "ERROR: Go live PG 17 integration tests unexpectedly skipped!"
+            exit 1
+          fi
+          grep -q -- "--- PASS: TestPGXLive" /tmp/go_pg17.log
+
+      - name: Install Python harness dependencies
+        working-directory: services/harness
+        run: uv sync --frozen --dev
+
+      - name: Apply all 4 Python Alembic migrations (0001..0004) as harness_role
+        working-directory: services/harness
+        env:
+          INTERMIND_HARNESS_DATABASE_URL: postgresql+psycopg://harness_role:ci_harness_password@127.0.0.1:5432/intermind
+        run: |
+          set -euo pipefail
+          uv run alembic upgrade head
+          uv run alembic current | grep -q "0004_tnr_ledger_and_incidents"
+
+      - name: Run Python live PG 17 integration tests as harness_role (0 skipped)
+        working-directory: services/harness
+        env:
+          INTERMIND_TEST_PG_URL: postgresql://harness_role:ci_harness_password@127.0.0.1:5432/intermind
+        run: |
+          set -euo pipefail
+          uv run pytest -v -rs tests/test_pg17_integration.py | tee /tmp/py_pg17.log
+          if grep -Eq "[0-9]+ skipped" /tmp/py_pg17.log; then
+            echo "ERROR: Python live PG 17 integration tests unexpectedly skipped!"
+            exit 1
+          fi

@@ -7,13 +7,22 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
+)
+
+const (
+	// DefaultMaxSnapshots caps stored pre-reload snapshots to prevent unbounded memory growth.
+	DefaultMaxSnapshots = 2048
+	// DefaultMaxIdempotencyEntries caps stored idempotency entries to prevent unbounded memory growth.
+	DefaultMaxIdempotencyEntries = 2048
 )
 
 var (
@@ -103,7 +112,11 @@ type Service struct {
 	tlsInspector   TLSInspector
 	opMu           sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
 	mu             sync.RWMutex
+	maxSnapshots   int
+	maxIdempotent  int
+	snapshotOrder  []string
 	snapshots      map[string]domain.ConfigSnapshot
+	idemOrder      []string
 	idempotent     map[string]idempotencyEntry
 }
 
@@ -112,10 +125,25 @@ func NewService(repo UpstreamRepository) *Service {
 		repo = newMemoryRepo()
 	}
 	return &Service{
-		repo:       repo,
-		snapshots:  make(map[string]domain.ConfigSnapshot),
-		idempotent: make(map[string]idempotencyEntry),
+		repo:          repo,
+		maxSnapshots:  DefaultMaxSnapshots,
+		maxIdempotent: DefaultMaxIdempotencyEntries,
+		snapshots:     make(map[string]domain.ConfigSnapshot),
+		idempotent:    make(map[string]idempotencyEntry),
 	}
+}
+
+// WithCapacityLimits overrides bounded in-memory snapshot and idempotency map capacities.
+func (s *Service) WithCapacityLimits(maxSnapshots, maxIdempotent int) *Service {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxSnapshots > 0 {
+		s.maxSnapshots = maxSnapshots
+	}
+	if maxIdempotent > 0 {
+		s.maxIdempotent = maxIdempotent
+	}
+	return s
 }
 
 // WithConfigTester attaches an optional live nginx -t driver.
@@ -206,6 +234,23 @@ func (s *Service) InspectCertificates(ctx context.Context, ws contracts.Workspac
 	certs := make([]domain.CertExpiryInfo, 0)
 	for _, u := range upstreams {
 		for _, vh := range u.VHosts {
+			if !vh.TLSEnabled {
+				continue
+			}
+			if s.tlsInspector != nil && strings.TrimSpace(vh.ServerName) != "" {
+				addr := vh.ServerName
+				if _, _, err := net.SplitHostPort(addr); err != nil {
+					port := vh.ListenPort
+					if port <= 0 {
+						port = 443
+					}
+					addr = net.JoinHostPort(vh.ServerName, strconv.Itoa(port))
+				}
+				if liveInfo, err := s.tlsInspector.InspectCertExpiry(ctx, u.URN, addr, vh.ServerName); err == nil {
+					certs = append(certs, liveInfo)
+					continue
+				}
+			}
 			if info, ok := domain.ComputeCertExpiry(u.URN, vh, now); ok {
 				certs = append(certs, info)
 			}
@@ -271,8 +316,22 @@ func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, 
 		return domain.ConfigSnapshot{}, err
 	}
 	snap := u.Snapshot("nginx-snap-"+id, time.Now().UTC())
+	key := snapKey(ws, snap.SnapshotID)
 	s.mu.Lock()
-	s.snapshots[snapKey(ws, snap.SnapshotID)] = snap
+	limit := s.maxSnapshots
+	if limit <= 0 {
+		limit = DefaultMaxSnapshots
+	}
+	if _, exists := s.snapshots[key]; !exists {
+		for len(s.snapshots) >= limit && len(s.snapshotOrder) > 0 {
+			oldest := s.snapshotOrder[0]
+			s.snapshotOrder[0] = ""
+			s.snapshotOrder = s.snapshotOrder[1:]
+			delete(s.snapshots, oldest)
+		}
+		s.snapshotOrder = append(s.snapshotOrder, key)
+	}
+	s.snapshots[key] = snap
 	s.mu.Unlock()
 	return snap, nil
 }
@@ -400,6 +459,19 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 		Upstream:        u,
 	}
 	s.mu.Lock()
+	idemLimit := s.maxIdempotent
+	if idemLimit <= 0 {
+		idemLimit = DefaultMaxIdempotencyEntries
+	}
+	if _, exists := s.idempotent[idemKey]; !exists {
+		for len(s.idempotent) >= idemLimit && len(s.idemOrder) > 0 {
+			oldest := s.idemOrder[0]
+			s.idemOrder[0] = ""
+			s.idemOrder = s.idemOrder[1:]
+			delete(s.idempotent, oldest)
+		}
+		s.idemOrder = append(s.idemOrder, idemKey)
+	}
 	s.idempotent[idemKey] = idempotencyEntry{fingerprint: fp, result: res}
 	s.mu.Unlock()
 	return res, nil

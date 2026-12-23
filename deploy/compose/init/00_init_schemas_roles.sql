@@ -59,7 +59,33 @@ GRANT USAGE, CREATE ON SCHEMA cp TO cp_role;
 GRANT USAGE, CREATE ON SCHEMA harness TO harness_role;
 GRANT USAGE ON SCHEMA harness TO sleep_worker_role;
 
--- 5. PgBouncer Transaction Pooling rule:
+-- 5. Least-privilege PgBouncer auth_query function (M2-16):
+--    pgbouncer_role NEVER receives access to cp.* or harness.* data tables.
+--    Instead, a SECURITY DEFINER function owned by postgres exposes SCRAM-SHA-256
+--    verifiers ONLY for the three non-superuser application service roles.
+CREATE SCHEMA IF NOT EXISTS pgbouncer;
+REVOKE ALL ON SCHEMA pgbouncer FROM PUBLIC;
+GRANT USAGE ON SCHEMA pgbouncer TO pgbouncer_role;
+
+CREATE OR REPLACE FUNCTION pgbouncer.get_auth(p_usename TEXT)
+RETURNS TABLE (username TEXT, password TEXT)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = pg_catalog, pg_temp
+AS $$
+    SELECT rolname::text, rolpassword::text
+    FROM pg_catalog.pg_authid
+    WHERE rolname = p_usename
+      AND rolcanlogin
+      AND NOT rolsuper
+      AND NOT rolbypassrls
+      AND rolname IN ('cp_role', 'harness_role', 'sleep_worker_role');
+$$;
+
+REVOKE ALL ON FUNCTION pgbouncer.get_auth(TEXT) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION pgbouncer.get_auth(TEXT) TO pgbouncer_role;
+
+-- 6. PgBouncer Transaction Pooling rule:
 --    Never use session-level SET. Always execute SET LOCAL inside an explicit transaction:
 --    BEGIN;
 --    SET LOCAL app.current_workspace_id = '01944...';

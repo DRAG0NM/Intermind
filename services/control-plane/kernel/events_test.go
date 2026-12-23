@@ -1,0 +1,146 @@
+package kernel_test
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
+)
+
+func TestCloudEventHMACSignAndVerify(t *testing.T) {
+	secret := []byte("event-signing-secret-32-bytes!!!")
+	ws := contracts.WorkspaceID("ws_prod_01")
+	subj, err := kernel.BuildSubject(ws, "topology", "entity_upserted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	evt, err := kernel.NewCloudEvent(ws, "urn:intermind:control-plane:topology", "topology.entity.upserted.v1", subj, map[string]any{
+		"z_key": 2,
+		"a_key": "hello",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsigned event fails verification.
+	if kernel.VerifyCloudEventSignature(evt, secret) {
+		t.Fatal("expected unsigned event to fail verification")
+	}
+
+	kernel.SignCloudEvent(&evt, secret)
+	sig := evt.Extensions[kernel.CloudEventSignatureExtension]
+	if sig == "" {
+		t.Fatalf("expected %q extension to be set", kernel.CloudEventSignatureExtension)
+	}
+	if !kernel.VerifyCloudEventSignature(evt, secret) {
+		t.Fatal("expected signed CloudEvent to verify")
+	}
+
+	// Wrong secret rejected.
+	if kernel.VerifyCloudEventSignature(evt, []byte("wrong-secret")) {
+		t.Fatal("expected wrong secret to fail verification")
+	}
+
+	// Tampered workspace_id rejected.
+	tamperedWS := evt
+	tamperedWS.WorkspaceID = "ws_evil_99"
+	if kernel.VerifyCloudEventSignature(tamperedWS, secret) {
+		t.Fatal("expected tampered workspace_id to fail verification")
+	}
+
+	// Tampered data rejected.
+	tamperedData := evt
+	tamperedData.Data = map[string]any{"z_key": 999, "a_key": "hello"}
+	if kernel.VerifyCloudEventSignature(tamperedData, secret) {
+		t.Fatal("expected tampered data payload to fail verification")
+	}
+
+	// JSON round-trip preserves signature verification.
+	raw, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded kernel.CloudEvent
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !kernel.VerifyCloudEventSignature(decoded, secret) {
+		t.Fatal("expected JSON round-tripped CloudEvent to verify")
+	}
+}
+
+func TestOutboxRelayAutoSignsWhenSecretConfigured(t *testing.T) {
+	ctx := context.Background()
+	secret := []byte("relay-hmac-signing-secret-key")
+	store := kernel.NewInMemoryOutboxStore()
+	pub := kernel.NewInMemoryEventPublisher()
+
+	evt, err := kernel.NewCloudEvent(
+		"ws_prod_01",
+		"urn:intermind:cp:telemetry",
+		"telemetry.alert.observed.v1",
+		"intermind.v1.ws_prod_01.telemetry.alert_observed",
+		map[string]any{"severity": "critical"},
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := json.Marshal(evt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Append(ctx, kernel.OutboxRecord{
+		ID:           evt.ID,
+		WorkspaceID:  evt.WorkspaceID,
+		EventType:    evt.Type,
+		Subject:      evt.Subject,
+		AggregateURN: "urn:host:prod/node/web-1",
+		Payload:      payload,
+		CreatedAt:    evt.Time,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	relay := kernel.NewOutboxRelay(store, pub, 10, time.Second, 5*time.Second).WithSigningSecret(secret)
+	stats, err := relay.DispatchBatch(ctx)
+	if err != nil || stats.Published != 1 {
+		t.Fatalf("DispatchBatch failed: stats=%+v err=%v", stats, err)
+	}
+
+	published := pub.Events()
+	if len(published) != 1 {
+		t.Fatalf("expected 1 published event, got %d", len(published))
+	}
+	if !kernel.VerifyCloudEventSignature(published[0], secret) {
+		t.Fatalf("expected relayed event to carry valid im_event_sig, got extensions=%+v", published[0].Extensions)
+	}
+}
+
+func TestInMemoryEventPublisherBoundedEviction(t *testing.T) {
+	pub := kernel.NewBoundedInMemoryEventPublisher(3)
+	ws := contracts.WorkspaceID("ws_bound_01")
+	subj, _ := kernel.BuildSubject(ws, "telemetry", "alert_observed")
+
+	ids := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		evt, err := kernel.NewCloudEvent(ws, "urn:intermind:cp:telemetry", "telemetry.alert.observed.v1", subj, map[string]any{"idx": i})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, evt.ID)
+		if err := pub.Publish(context.Background(), evt); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	got := pub.Events()
+	if len(got) != 3 {
+		t.Fatalf("expected bounded buffer size 3, got %d", len(got))
+	}
+	if got[0].ID != ids[2] || got[1].ID != ids[3] || got[2].ID != ids[4] {
+		t.Fatalf("expected oldest 2 events to be evicted, got IDs [%s, %s, %s]", got[0].ID, got[1].ID, got[2].ID)
+	}
+}

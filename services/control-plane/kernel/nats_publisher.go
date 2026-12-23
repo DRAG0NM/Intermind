@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 
@@ -14,6 +15,9 @@ import (
 const (
 	// DefaultJetStreamName is the canonical NATS JetStream stream for control-plane events.
 	DefaultJetStreamName = "INTERMIND_EVENTS"
+
+	// DefaultMaxInMemoryEvents caps the InMemoryEventPublisher ring buffer to prevent OOM.
+	DefaultMaxInMemoryEvents = 4096
 )
 
 // ValidateCloudEvent checks required CloudEvents 1.0 fields and subject prefix.
@@ -48,9 +52,10 @@ func ValidateCloudEvent(evt CloudEvent) error {
 // NATSJetStreamPublisher publishes CloudEvents 1.0 JSON envelopes to NATS JetStream
 // on subject intermind.v1.<workspace_id>.<domain>.<event_name>.
 type NATSJetStreamPublisher struct {
-	conn *nats.Conn
-	js   nats.JetStreamContext
-	own  bool
+	conn          *nats.Conn
+	js            nats.JetStreamContext
+	own           bool
+	signingSecret []byte
 }
 
 // NewNATSJetStreamPublisher connects to url, acquires a JetStream context, and ensures
@@ -81,10 +86,27 @@ func NewNATSJetStreamPublisherFromConn(conn *nats.Conn) (*NATSJetStreamPublisher
 	if err != nil {
 		return nil, fmt.Errorf("acquire jetstream context: %w", err)
 	}
+	var signingSecret []byte
+	if raw := strings.TrimSpace(os.Getenv(EventSigningSecretEnvVar)); raw != "" {
+		signingSecret = []byte(raw)
+	}
 	return &NATSJetStreamPublisher{
-		conn: conn,
-		js:   js,
+		conn:          conn,
+		js:            js,
+		signingSecret: signingSecret,
 	}, nil
+}
+
+// WithSigningSecret configures the HMAC-SHA256 secret used to sign published CloudEvents.
+func (p *NATSJetStreamPublisher) WithSigningSecret(secret []byte) *NATSJetStreamPublisher {
+	if len(secret) > 0 {
+		cp := make([]byte, len(secret))
+		copy(cp, secret)
+		p.signingSecret = cp
+	} else {
+		p.signingSecret = nil
+	}
+	return p
 }
 
 // EnsureStream creates the JetStream stream if it does not already exist.
@@ -108,11 +130,14 @@ func (p *NATSJetStreamPublisher) EnsureStream(streamName string) error {
 	return nil
 }
 
-// Publish validates, marshals, and publishes a CloudEvent to NATS JetStream with
-// Nats-Msg-Id deduplication.
+// Publish validates, optionally signs, marshals, and publishes a CloudEvent to NATS
+// JetStream with Nats-Msg-Id deduplication.
 func (p *NATSJetStreamPublisher) Publish(ctx context.Context, evt CloudEvent) error {
 	if err := ValidateCloudEvent(evt); err != nil {
 		return err
+	}
+	if len(p.signingSecret) > 0 {
+		SignCloudEvent(&evt, p.signingSecret)
 	}
 	payload, err := json.Marshal(evt)
 	if err != nil {
@@ -127,6 +152,9 @@ func (p *NATSJetStreamPublisher) Publish(ctx context.Context, evt CloudEvent) er
 	msg.Header.Set("ce-source", evt.Source)
 	msg.Header.Set("ce-id", evt.ID)
 	msg.Header.Set("Content-Type", CloudEventContentJSON)
+	if sig := evt.Extensions[CloudEventSignatureExtension]; sig != "" {
+		msg.Header.Set("ce-im-event-sig", sig)
+	}
 
 	if _, err := p.js.PublishMsg(msg, nats.Context(ctx)); err != nil {
 		return fmt.Errorf("jetstream publish %q: %w", evt.Subject, err)
@@ -141,25 +169,87 @@ func (p *NATSJetStreamPublisher) Close() {
 	}
 }
 
-// InMemoryEventPublisher is a thread-safe EventPublisher used in unit tests and
+// InMemoryEventPublisher is a bounded thread-safe EventPublisher used in unit tests and
 // local runs without a live NATS JetStream broker.
 type InMemoryEventPublisher struct {
-	mu     sync.RWMutex
-	events []CloudEvent
+	mu            sync.RWMutex
+	maxEvents     int
+	signingSecret []byte
+	events        []CloudEvent
 }
 
-// NewInMemoryEventPublisher creates an empty InMemoryEventPublisher.
+// NewInMemoryEventPublisher creates an empty bounded InMemoryEventPublisher.
 func NewInMemoryEventPublisher() *InMemoryEventPublisher {
-	return &InMemoryEventPublisher{}
+	return NewBoundedInMemoryEventPublisher(DefaultMaxInMemoryEvents)
 }
 
-// Publish validates and records the CloudEvent in memory.
+// NewBoundedInMemoryEventPublisher creates an InMemoryEventPublisher capped at maxEvents
+// with oldest-entry eviction.
+func NewBoundedInMemoryEventPublisher(maxEvents int) *InMemoryEventPublisher {
+	if maxEvents <= 0 {
+		maxEvents = DefaultMaxInMemoryEvents
+	}
+	return &InMemoryEventPublisher{maxEvents: maxEvents}
+}
+
+// WithMaxEvents overrides the buffer capacity with oldest-entry eviction.
+func (p *InMemoryEventPublisher) WithMaxEvents(maxEvents int) *InMemoryEventPublisher {
+	if maxEvents <= 0 {
+		return p
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.maxEvents = maxEvents
+	if len(p.events) > maxEvents {
+		drop := len(p.events) - maxEvents
+		copy(p.events, p.events[drop:])
+		var zero CloudEvent
+		for i := maxEvents; i < len(p.events); i++ {
+			p.events[i] = zero
+		}
+		p.events = p.events[:maxEvents]
+	}
+	return p
+}
+
+// WithSigningSecret configures optional HMAC-SHA256 signing on in-memory publishes.
+func (p *InMemoryEventPublisher) WithSigningSecret(secret []byte) *InMemoryEventPublisher {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(secret) > 0 {
+		cp := make([]byte, len(secret))
+		copy(cp, secret)
+		p.signingSecret = cp
+	} else {
+		p.signingSecret = nil
+	}
+	return p
+}
+
+// Publish validates and records the CloudEvent in memory, evicting the oldest entry
+// if the buffer is at capacity.
 func (p *InMemoryEventPublisher) Publish(_ context.Context, evt CloudEvent) error {
 	if err := ValidateCloudEvent(evt); err != nil {
 		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if len(p.signingSecret) > 0 {
+		SignCloudEvent(&evt, p.signingSecret)
+	}
+	limit := p.maxEvents
+	if limit <= 0 {
+		limit = DefaultMaxInMemoryEvents
+	}
+	if len(p.events) >= limit {
+		drop := len(p.events) - limit + 1
+		copy(p.events, p.events[drop:])
+		var zero CloudEvent
+		for i := len(p.events) - drop; i < len(p.events); i++ {
+			p.events[i] = zero
+		}
+		p.events = p.events[:len(p.events)-drop]
+	}
 	p.events = append(p.events, evt)
 	return nil
 }

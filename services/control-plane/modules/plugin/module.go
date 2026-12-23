@@ -2,6 +2,8 @@
 package plugin
 
 import (
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/plugin/internal/app"
@@ -21,12 +23,24 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 	if db != nil {
 		r = repo.NewRepository(db)
 	}
-	svc := app.NewService(r, nil)
+	svc := app.NewService(r, app.NewHTTPHealthChecker(3*time.Second))
 	return &Module{
 		svc:      svc,
 		handler:  pluginhttp.NewHandler(svc),
 		registry: registry,
 	}
+}
+
+// WithHealthChecker overrides the plugin health checker (e.g. for custom timeouts or tests).
+func (m *Module) WithHealthChecker(checker app.HealthChecker) *Module {
+	m.svc.WithHealthChecker(checker)
+	return m
+}
+
+// WithHTTPHealthChecker configures an SSRF-hardened HTTPHealthChecker with the given timeout.
+func (m *Module) WithHTTPHealthChecker(timeout time.Duration) *Module {
+	m.svc.WithHealthChecker(app.NewHTTPHealthChecker(timeout))
+	return m
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

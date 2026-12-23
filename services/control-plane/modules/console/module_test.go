@@ -134,3 +134,82 @@ func TestConsoleGuardBlocksDangerousShellAndSQL(t *testing.T) {
 		t.Fatalf("expected valid hash chain, got %+v err=%v", verify, err)
 	}
 }
+
+func TestConsoleKeyedHMACChainRejectsTamperingAndTruncation(t *testing.T) {
+	ctx := context.Background()
+	key := []byte("console-hmac-chain-secret-32byte")
+	svc := app.NewService(nil).WithChainKey(key)
+
+	sess, err := svc.CreateSession(ctx, app.CreateSessionInput{
+		WorkspaceID: "ws_hmac_01",
+		TargetURN:   "urn:host:prod/node/web-01",
+		ActorID:     "alice",
+		Kind:        domain.KindSSHReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ExecuteCommand(ctx, "ws_hmac_01", sess.ID, "ps aux"); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := svc.GetSession(ctx, "ws_hmac_01", sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, reason := loaded.VerifyKeyedTranscriptChain(key); !ok {
+		t.Fatalf("expected keyed HMAC chain to verify, got %q", reason)
+	}
+
+	// Wrong secret fails verification.
+	if ok, _ := loaded.VerifyKeyedTranscriptChain([]byte("wrong-hmac-secret")); ok {
+		t.Fatal("expected verification to fail with wrong HMAC key")
+	}
+
+	// Tampered content fails verification.
+	tampered := loaded
+	tampered.Entries = append([]domain.TranscriptEntry(nil), loaded.Entries...)
+	tampered.Entries[0].Content = "rm -rf /"
+	if ok, _ := tampered.VerifyKeyedTranscriptChain(key); ok {
+		t.Fatal("expected tampered entry content to fail keyed HMAC verification")
+	}
+
+	// Truncating entries and recomputing unkeyed SHA-256 chain fails keyed HMAC verification.
+	forged := loaded
+	forged.Entries = nil
+	forged.TranscriptHash = domain.GenesisHash(forged.ID, forged.WorkspaceID, forged.TargetURN, forged.Kind)
+	forged.AppendEntry("input", "ps aux", time.Now().UTC())
+	if ok, _ := forged.VerifyKeyedTranscriptChain(key); ok {
+		t.Fatal("expected attacker-recomputed unkeyed SHA-256 chain to fail keyed HMAC verification")
+	}
+}
+
+func TestConsoleBoundedInMemorySessionsEvictsOldest(t *testing.T) {
+	ctx := context.Background()
+	svc := app.NewService(nil).WithMaxInMemorySessions(3)
+	ids := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		s, err := svc.CreateSession(ctx, app.CreateSessionInput{
+			WorkspaceID: "ws_bound_console",
+			TargetURN:   "urn:host:prod/node/web-01",
+			ActorID:     "alice",
+			Kind:        domain.KindSSHReadOnly,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, s.ID)
+	}
+	list, err := svc.ListSessions(ctx, "ws_bound_console")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("expected bounded in-memory session count 3, got %d", len(list))
+	}
+	if _, err := svc.GetSession(ctx, "ws_bound_console", ids[0]); !errors.Is(err, app.ErrSessionNotFound) {
+		t.Fatalf("expected oldest session %q to be evicted, got err=%v", ids[0], err)
+	}
+	if _, err := svc.GetSession(ctx, "ws_bound_console", ids[4]); err != nil {
+		t.Fatalf("expected newest session %q to remain, got err=%v", ids[4], err)
+	}
+}

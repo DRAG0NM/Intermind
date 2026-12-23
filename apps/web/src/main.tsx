@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import '@/locales';
 import '@/design-system/tokens.css';
 import { App } from '@/app/App';
+import { ErrorBoundary } from '@/app/ErrorBoundary';
 
 const rootEl = document.getElementById('root');
 if (!rootEl) {
@@ -11,7 +12,9 @@ if (!rootEl) {
 
 createRoot(rootEl).render(
   <StrictMode>
-    <App />
+    <ErrorBoundary scope="app" testId="root-error-boundary">
+      <App />
+    </ErrorBoundary>
   </StrictMode>,
 );
 

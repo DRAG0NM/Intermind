@@ -5,14 +5,30 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
+
+const (
+	// ComplianceHMACKeyEnvVar provides the persistent HMAC/evidence signing key.
+	ComplianceHMACKeyEnvVar = "INTERMIND_COMPLIANCE_HMAC_KEY"
+	// IntermindEnvVar controls fail-closed production checks.
+	IntermindEnvVar = "INTERMIND_ENV"
+	// DefaultMaxBufferedAudits caps in-memory audit logs to prevent OOM.
+	DefaultMaxBufferedAudits = 4096
+)
+
+// ErrComplianceKeyRequired is returned in production when INTERMIND_COMPLIANCE_HMAC_KEY is unset.
+var ErrComplianceKeyRequired = errors.New("INTERMIND_COMPLIANCE_HMAC_KEY is required when INTERMIND_ENV=production")
 
 type ComplianceRepository interface {
 	AppendAudit(ctx context.Context, entry domain.AuditEntry) error
@@ -22,23 +38,69 @@ type ComplianceRepository interface {
 }
 
 type Service struct {
-	repo    ComplianceRepository
-	pubKey  ed25519.PublicKey
-	privKey ed25519.PrivateKey
+	repo      ComplianceRepository
+	pubKey    ed25519.PublicKey
+	privKey   ed25519.PrivateKey
+	hmacKey   []byte
+	ephemeral bool
 }
 
 func NewService(repo ComplianceRepository) (*Service, error) {
+	return NewServiceWithEnv(repo, os.Getenv)
+}
+
+// NewServiceWithEnv initializes compliance signing keys from INTERMIND_COMPLIANCE_HMAC_KEY.
+// In INTERMIND_ENV=production, a missing key fails closed. In dev/test, an ephemeral
+// 32-byte key is generated when unset.
+func NewServiceWithEnv(repo ComplianceRepository, getenv func(string) string) (*Service, error) {
 	if repo == nil {
 		repo = newMemoryRepo()
 	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
-		return nil, fmt.Errorf("generate compliance signing key: %w", err)
+	if getenv == nil {
+		getenv = func(string) string { return "" }
 	}
-	return &Service{repo: repo, pubKey: pub, privKey: priv}, nil
+	rawKey := strings.TrimSpace(getenv(ComplianceHMACKeyEnvVar))
+	env := strings.ToLower(strings.TrimSpace(getenv(IntermindEnvVar)))
+	if rawKey == "" && env == "production" {
+		return nil, ErrComplianceKeyRequired
+	}
+
+	var (
+		hmacKey   []byte
+		ephemeral bool
+		priv      ed25519.PrivateKey
+		pub       ed25519.PublicKey
+	)
+	if rawKey != "" {
+		hmacKey = []byte(rawKey)
+		// Derive deterministic persistent Ed25519 keypair from the configured secret so
+		// evidence bundles remain verifiable across control-plane restarts.
+		seed := sha256.Sum256(append([]byte("intermind-compliance-ed25519-v1:"), hmacKey...))
+		priv = ed25519.NewKeyFromSeed(seed[:])
+		pub = priv.Public().(ed25519.PublicKey)
+	} else {
+		hmacKey = make([]byte, 32)
+		if _, err := rand.Read(hmacKey); err != nil {
+			return nil, fmt.Errorf("generate ephemeral compliance hmac key: %w", err)
+		}
+		var err error
+		pub, priv, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("generate compliance signing key: %w", err)
+		}
+		ephemeral = true
+	}
+	return &Service{
+		repo:      repo,
+		pubKey:    pub,
+		privKey:   priv,
+		hmacKey:   hmacKey,
+		ephemeral: ephemeral,
+	}, nil
 }
 
 func (s *Service) PublicKey() ed25519.PublicKey { return s.pubKey }
+func (s *Service) IsEphemeralKey() bool         { return s.ephemeral }
 
 func (s *Service) AppendAudit(ctx context.Context, ws contracts.WorkspaceID, actorID, action, resourceURN, decision string, details map[string]any) (domain.AuditEntry, error) {
 	id, err := newUUID()
@@ -104,28 +166,53 @@ func (s *Service) BuildSignedEvidenceBundle(ctx context.Context, ws contracts.Wo
 	if err != nil {
 		return domain.EvidenceBundle{}, err
 	}
-	_, _ = s.AppendAudit(ctx, ws, createdBy, "compliance.export_evidence_bundle", "urn:evidence:"+bundleID, "allow", map[string]any{
+	if len(s.hmacKey) > 0 {
+		bundle.HMACSignatureHex = domain.ComputeBundleHMAC(bundle, s.hmacKey)
+	}
+	if _, err := s.AppendAudit(ctx, ws, createdBy, "compliance.export_evidence_bundle", "urn:evidence:"+bundleID, "allow", map[string]any{
 		"manifest_hash": bundle.ManifestHash,
 		"file_count":    len(bundle.Files),
-	})
+	}); err != nil {
+		return domain.EvidenceBundle{}, fmt.Errorf("persist evidence bundle audit log: %w", err)
+	}
 	return bundle, nil
 }
 
 func (s *Service) VerifyEvidenceBundle(bundle domain.EvidenceBundle) error {
-	return domain.VerifyEvidenceBundle(bundle, s.pubKey)
+	if err := domain.VerifyEvidenceBundle(bundle, s.pubKey); err != nil {
+		return err
+	}
+	if len(s.hmacKey) > 0 && !domain.VerifyBundleHMAC(bundle, s.hmacKey) {
+		return fmt.Errorf("%w: hmac-sha256 signature verification failed", domain.ErrEvidenceTampered)
+	}
+	return nil
 }
 
 type memoryRepo struct {
-	mu     sync.RWMutex
-	audits []domain.AuditEntry
-	holds  []domain.LegalHold
+	mu        sync.RWMutex
+	maxAudits int
+	audits    []domain.AuditEntry
+	holds     []domain.LegalHold
 }
 
-func newMemoryRepo() *memoryRepo { return &memoryRepo{} }
+func newMemoryRepo() *memoryRepo { return &memoryRepo{maxAudits: DefaultMaxBufferedAudits} }
 
 func (m *memoryRepo) AppendAudit(_ context.Context, entry domain.AuditEntry) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	limit := m.maxAudits
+	if limit <= 0 {
+		limit = DefaultMaxBufferedAudits
+	}
+	if len(m.audits) >= limit {
+		drop := len(m.audits) - limit + 1
+		copy(m.audits, m.audits[drop:])
+		var zero domain.AuditEntry
+		for i := len(m.audits) - drop; i < len(m.audits); i++ {
+			m.audits[i] = zero
+		}
+		m.audits = m.audits[:len(m.audits)-drop]
+	}
 	m.audits = append(m.audits, entry)
 	return nil
 }

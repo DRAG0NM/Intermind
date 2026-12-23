@@ -4,6 +4,7 @@ package domain
 
 import (
 	"crypto/ed25519"
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -174,14 +175,38 @@ type EvidenceFile struct {
 
 // EvidenceBundle is an immutable Ed25519-signed forensic evidence archive.
 type EvidenceBundle struct {
-	BundleID     string                `json:"bundle_id"`
-	WorkspaceID  contracts.WorkspaceID `json:"workspace_id"`
-	CreatedAt    time.Time             `json:"created_at"`
-	CreatedBy    string                `json:"created_by"`
-	Files        []EvidenceFile        `json:"files"`
-	ManifestHash string                `json:"manifest_hash"`
-	SignatureB64 string                `json:"signature_b64"`
-	PublicKeyB64 string                `json:"public_key_b64"`
+	BundleID         string                `json:"bundle_id"`
+	WorkspaceID      contracts.WorkspaceID `json:"workspace_id"`
+	CreatedAt        time.Time             `json:"created_at"`
+	CreatedBy        string                `json:"created_by"`
+	Files            []EvidenceFile        `json:"files"`
+	ManifestHash     string                `json:"manifest_hash"`
+	SignatureB64     string                `json:"signature_b64"`
+	PublicKeyB64     string                `json:"public_key_b64"`
+	HMACSignatureHex string                `json:"hmac_signature_hex,omitempty"`
+}
+
+// ComputeBundleHMAC computes a keyed HMAC-SHA256 over the canonical evidence bundle manifest.
+func ComputeBundleHMAC(bundle EvidenceBundle, key []byte) string {
+	if len(key) == 0 {
+		return ""
+	}
+	sorted := make([]EvidenceFile, len(bundle.Files))
+	copy(sorted, bundle.Files)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Path < sorted[j].Path })
+	manifestBytes := canonicalManifestBytes(bundle.BundleID, bundle.WorkspaceID, bundle.CreatedBy, bundle.CreatedAt.UTC(), sorted)
+	mac := hmac.New(sha256.New, key)
+	mac.Write(manifestBytes)
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyBundleHMAC verifies bundle.HMACSignatureHex against key in constant time.
+func VerifyBundleHMAC(bundle EvidenceBundle, key []byte) bool {
+	if len(key) == 0 || strings.TrimSpace(bundle.HMACSignatureHex) == "" {
+		return false
+	}
+	expected := ComputeBundleHMAC(bundle, key)
+	return hmac.Equal([]byte(strings.TrimSpace(bundle.HMACSignatureHex)), []byte(expected))
 }
 
 // BuildEvidenceBundle hashes every file with SHA-256, builds a deterministic

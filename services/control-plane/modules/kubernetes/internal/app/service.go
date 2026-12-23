@@ -17,6 +17,13 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
+const (
+	// DefaultMaxSnapshots caps in-memory PreSnapshots to prevent OOM (M2-09).
+	DefaultMaxSnapshots = 2048
+	// DefaultMaxIdempotencyEntries caps in-memory idempotency cache entries to prevent OOM (M2-09).
+	DefaultMaxIdempotencyEntries = 2048
+)
+
 // Re-export domain sentinel errors for callers of app.
 var (
 	ErrDeploymentNotFound  = domain.ErrDeploymentNotFound
@@ -106,12 +113,16 @@ type ClusterDriver interface {
 
 // Service coordinates Kubernetes inventory and TNR-guarded remediation operations.
 type Service struct {
-	repo       DeploymentRepository
-	driver     ClusterDriver
-	opMu       sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
-	mu         sync.RWMutex
-	snapshots  map[string]domain.PreSnapshot
-	idempotent map[string]idempotencyEntry
+	repo          DeploymentRepository
+	driver        ClusterDriver
+	opMu          sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu            sync.RWMutex
+	maxSnapshots  int
+	maxIdempotent int
+	snapshotOrder []string
+	snapshots     map[string]domain.PreSnapshot
+	idemOrder     []string
+	idempotent    map[string]idempotencyEntry
 }
 
 func NewService(repo DeploymentRepository) *Service {
@@ -119,10 +130,59 @@ func NewService(repo DeploymentRepository) *Service {
 		repo = newMemoryRepo()
 	}
 	return &Service{
-		repo:       repo,
-		snapshots:  make(map[string]domain.PreSnapshot),
-		idempotent: make(map[string]idempotencyEntry),
+		repo:          repo,
+		maxSnapshots:  DefaultMaxSnapshots,
+		maxIdempotent: DefaultMaxIdempotencyEntries,
+		snapshots:     make(map[string]domain.PreSnapshot),
+		idempotent:    make(map[string]idempotencyEntry),
 	}
+}
+
+// WithCapacityLimits overrides bounded snapshot and idempotency map capacities.
+func (s *Service) WithCapacityLimits(maxSnapshots, maxIdempotent int) *Service {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxSnapshots > 0 {
+		s.maxSnapshots = maxSnapshots
+	}
+	if maxIdempotent > 0 {
+		s.maxIdempotent = maxIdempotent
+	}
+	return s
+}
+
+func (s *Service) storeSnapshotLocked(key string, snap domain.PreSnapshot) {
+	limit := s.maxSnapshots
+	if limit <= 0 {
+		limit = DefaultMaxSnapshots
+	}
+	if _, exists := s.snapshots[key]; !exists {
+		for len(s.snapshots) >= limit && len(s.snapshotOrder) > 0 {
+			oldest := s.snapshotOrder[0]
+			s.snapshotOrder[0] = ""
+			s.snapshotOrder = s.snapshotOrder[1:]
+			delete(s.snapshots, oldest)
+		}
+		s.snapshotOrder = append(s.snapshotOrder, key)
+	}
+	s.snapshots[key] = snap
+}
+
+func (s *Service) storeIdempotentLocked(key string, entry idempotencyEntry) {
+	limit := s.maxIdempotent
+	if limit <= 0 {
+		limit = DefaultMaxIdempotencyEntries
+	}
+	if _, exists := s.idempotent[key]; !exists {
+		for len(s.idempotent) >= limit && len(s.idemOrder) > 0 {
+			oldest := s.idemOrder[0]
+			s.idemOrder[0] = ""
+			s.idemOrder = s.idemOrder[1:]
+			delete(s.idempotent, oldest)
+		}
+		s.idemOrder = append(s.idemOrder, key)
+	}
+	s.idempotent[key] = entry
 }
 
 // WithClusterDriver attaches an optional live Kubernetes cluster driver.
@@ -306,7 +366,7 @@ func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, 
 	}
 	snap := dep.Snapshot("snap-"+id, time.Now().UTC())
 	s.mu.Lock()
-	s.snapshots[snapKey(ws, snap.SnapshotID)] = snap
+	s.storeSnapshotLocked(snapKey(ws, snap.SnapshotID), snap)
 	s.mu.Unlock()
 	return snap, nil
 }
@@ -424,7 +484,7 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 		Deployment:  dep,
 	}
 	s.mu.Lock()
-	s.idempotent[idemKey] = idempotencyEntry{fingerprint: fp, result: res}
+	s.storeIdempotentLocked(idemKey, idempotencyEntry{fingerprint: fp, result: res})
 	s.mu.Unlock()
 	return res, nil
 }
@@ -524,7 +584,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 		Deployment:  dep,
 	}
 	s.mu.Lock()
-	s.idempotent[idemKey] = idempotencyEntry{fingerprint: fp, result: res}
+	s.storeIdempotentLocked(idemKey, idempotencyEntry{fingerprint: fp, result: res})
 	s.mu.Unlock()
 	return res, nil
 }

@@ -36,6 +36,17 @@ func (m *Module) WithGuard(guard kernel.GuardClient) *Module {
 	return m
 }
 
+// WithChainKey sets the HMAC-SHA256 secret used for console transcript chain integrity.
+func (m *Module) WithChainKey(key []byte) *Module {
+	m.svc.WithChainKey(key)
+	return m
+}
+
+// ConfigureChainKeyFromEnv loads INTERMIND_CONSOLE_CHAIN_KEY (fail-closed in production).
+func (m *Module) ConfigureChainKeyFromEnv(getenv func(string) string) error {
+	return m.svc.ConfigureChainKeyFromEnv(getenv)
+}
+
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
 	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
 	writeGuard := kernel.RequireRoles("operator", "admin")

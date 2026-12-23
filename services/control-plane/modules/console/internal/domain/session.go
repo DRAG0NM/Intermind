@@ -1,8 +1,9 @@
 // Package domain holds pure entities, AST-inspired pre-execution guards, and
-// SHA-256 immutable transcript hashing for read-only diagnostic console sessions.
+// keyed HMAC-SHA256 immutable transcript hashing for read-only diagnostic console sessions.
 package domain
 
 import (
+	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -88,6 +89,21 @@ func ComputeEntryHash(prevHash string, seq int64, ts time.Time, direction, conte
 	payload := fmt.Sprintf("%s|%d|%s|%s|%s", prevHash, seq, ts.UTC().Format(time.RFC3339Nano), direction, content)
 	sum := sha256.Sum256([]byte(payload))
 	return hex.EncodeToString(sum[:])
+}
+
+// KeyedGenesisHash computes the keyed HMAC-SHA256 genesis anchor for a console session (M2-07).
+func KeyedGenesisHash(key []byte, id string, ws contracts.WorkspaceID, targetURN string, kind SessionKind) string {
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(fmt.Sprintf("intermind-console-v2|%s|%s|%s|%s", id, ws, targetURN, kind)))
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+// ComputeKeyedEntryHash computes a keyed HMAC-SHA256 chain link for a transcript entry (M2-07).
+func ComputeKeyedEntryHash(key []byte, prevHash string, seq int64, ts time.Time, direction, content string) string {
+	payload := fmt.Sprintf("%s|%d|%s|%s|%s", prevHash, seq, ts.UTC().Format(time.RFC3339Nano), direction, content)
+	mac := hmac.New(sha256.New, key)
+	mac.Write([]byte(payload))
+	return hex.EncodeToString(mac.Sum(nil))
 }
 
 func NewConsoleSession(
@@ -179,6 +195,59 @@ func (s *ConsoleSession) AppendEntry(direction, content string, now time.Time) T
 	s.Entries = append(s.Entries, entry)
 	s.TranscriptHash = entryHash
 	return entry
+}
+
+// AppendKeyedEntry appends an entry chained via keyed HMAC-SHA256 so an attacker
+// without the server secret cannot truncate or recompute the transcript chain.
+func (s *ConsoleSession) AppendKeyedEntry(key []byte, direction, content string, now time.Time) TranscriptEntry {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	seq := int64(len(s.Entries) + 1)
+	prev := s.TranscriptHash
+	if prev == "" {
+		prev = KeyedGenesisHash(key, s.ID, s.WorkspaceID, s.TargetURN, s.Kind)
+	}
+	entryHash := ComputeKeyedEntryHash(key, prev, seq, now, direction, content)
+	entry := TranscriptEntry{
+		Seq:       seq,
+		Timestamp: now.UTC(),
+		Direction: direction,
+		Content:   content,
+		PrevHash:  prev,
+		EntryHash: entryHash,
+	}
+	s.Entries = append(s.Entries, entry)
+	s.TranscriptHash = entryHash
+	return entry
+}
+
+// VerifyKeyedTranscriptChain recomputes and validates the entire keyed HMAC-SHA256
+// chain from genesis to head in constant time, rejecting truncated, tampered, or
+// unkeyed/forged entries.
+func (s ConsoleSession) VerifyKeyedTranscriptChain(key []byte) (bool, string) {
+	if len(key) == 0 {
+		return false, "console transcript HMAC key is required"
+	}
+	expectedPrev := KeyedGenesisHash(key, s.ID, s.WorkspaceID, s.TargetURN, s.Kind)
+	for i, entry := range s.Entries {
+		expectedSeq := int64(i + 1)
+		if entry.Seq != expectedSeq {
+			return false, fmt.Sprintf("non-contiguous sequence number at index %d: got %d, want %d", i, entry.Seq, expectedSeq)
+		}
+		if !hmac.Equal([]byte(entry.PrevHash), []byte(expectedPrev)) {
+			return false, fmt.Sprintf("broken prev_hash link at seq %d", entry.Seq)
+		}
+		computed := ComputeKeyedEntryHash(key, entry.PrevHash, entry.Seq, entry.Timestamp, entry.Direction, entry.Content)
+		if !hmac.Equal([]byte(entry.EntryHash), []byte(computed)) {
+			return false, fmt.Sprintf("entry_hash mismatch at seq %d", entry.Seq)
+		}
+		expectedPrev = entry.EntryHash
+	}
+	if !hmac.Equal([]byte(s.TranscriptHash), []byte(expectedPrev)) {
+		return false, "session transcript_hash does not match keyed HMAC chain head"
+	}
+	return true, "ok"
 }
 
 // VerifyTranscriptChain recomputes the full SHA-256 hash chain from genesis to head.

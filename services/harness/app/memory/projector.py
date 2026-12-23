@@ -54,14 +54,18 @@ class TopologyEntityProjector:
     async def handle_raw_event(
         self,
         raw_payload: str | bytes | dict[str, Any],
+        *,
+        source_verified: bool | None = None,
     ) -> list[BiTemporalFactDTO]:
         """Validate a raw CloudEvent 1.0 JSON payload and project it into L3."""
         event = parse_cloudevent(raw_payload, TopologyEntityUpsertedEvent)
-        return await self.handle_event(event)
+        return await self.handle_event(event, source_verified=source_verified)
 
     async def handle_event(
         self,
         event: TopologyEntityUpsertedEvent,
+        *,
+        source_verified: bool | None = None,
     ) -> list[BiTemporalFactDTO]:
         """Project a validated TopologyEntityUpsertedEvent atomically with event-id dedup."""
         canonical_ws = _validate_workspace_id(event.workspaceid)
@@ -88,8 +92,10 @@ class TopologyEntityProjector:
         if event.subject:
             evidence_refs.append(event.subject)
 
-        # Derive taint from provenance source allowlist (never blindly trusting caller DTOs).
+        # Derive taint from provenance source allowlist and optional cryptographic signature check (H2-14).
         is_trusted_source = event.source.strip() in self._trusted_sources
+        if source_verified is False:
+            is_trusted_source = False
         derived_zone = MemTXZone.VERIFIED if is_trusted_source else MemTXZone.QUARANTINED
         derived_taint = TaintLevel.CLEAN if is_trusted_source else TaintLevel.TAINTED
         derived_confidence = 1.0 if is_trusted_source else 0.5

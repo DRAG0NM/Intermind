@@ -791,6 +791,80 @@ class PgBiTemporalRepository:
         )
         return len(affected)
 
+    async def record_sleep_run(
+        self,
+        report: Any,
+        *,
+        status: str | None = None,
+        error_message: str | None = None,
+    ) -> UUID:
+        """Persist a completed sleep consolidation run row into ``harness.sleep_consolidation_runs`` (M2-05)."""
+        effective_status = status or ("dry_run" if getattr(report, "dry_run", False) else "completed")
+        if hasattr(report, "model_dump"):
+            report_payload = report.model_dump(mode="json")
+        elif isinstance(report, dict):
+            report_payload = dict(report)
+        else:
+            report_payload = {"run_id": str(getattr(report, "run_id", ""))}
+
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    canonical_ws = await self._set_local_workspace(
+                        cur, str(getattr(report, "workspace_id"))
+                    )
+                    await cur.execute(
+                        "INSERT INTO harness.sleep_consolidation_runs ("
+                        "  workspace_id, run_id, db_role, status, "
+                        "  episodes_processed, facts_promoted, facts_redacted, "
+                        "  facts_quarantined, facts_blocked, skills_promoted, "
+                        "  negative_lessons_recorded, report_payload, "
+                        "  started_at, completed_at, error_message"
+                        ") VALUES ("
+                        "  %s, %s, %s, %s, "
+                        "  %s, %s, %s, "
+                        "  %s, %s, %s, "
+                        "  %s, %s::jsonb, "
+                        "  %s, %s, %s"
+                        ") ON CONFLICT (run_id) DO UPDATE SET "
+                        "  status = EXCLUDED.status, "
+                        "  episodes_processed = EXCLUDED.episodes_processed, "
+                        "  facts_promoted = EXCLUDED.facts_promoted, "
+                        "  facts_redacted = EXCLUDED.facts_redacted, "
+                        "  facts_quarantined = EXCLUDED.facts_quarantined, "
+                        "  facts_blocked = EXCLUDED.facts_blocked, "
+                        "  skills_promoted = EXCLUDED.skills_promoted, "
+                        "  negative_lessons_recorded = EXCLUDED.negative_lessons_recorded, "
+                        "  report_payload = EXCLUDED.report_payload, "
+                        "  completed_at = EXCLUDED.completed_at, "
+                        "  error_message = EXCLUDED.error_message "
+                        "RETURNING id",
+                        (
+                            canonical_ws,
+                            str(getattr(report, "run_id")),
+                            str(getattr(report, "db_role", "sleep_worker_role")),
+                            effective_status,
+                            int(getattr(report, "episodes_processed", 0)),
+                            int(getattr(report, "facts_promoted", 0)),
+                            int(getattr(report, "facts_redacted", 0)),
+                            int(getattr(report, "facts_quarantined", 0)),
+                            int(getattr(report, "facts_blocked", 0)),
+                            int(getattr(report, "skills_promoted", 0)),
+                            int(getattr(report, "negative_lessons_recorded", 0)),
+                            json.dumps(report_payload),
+                            ensure_utc(getattr(report, "started_at")),
+                            ensure_utc(getattr(report, "completed_at")),
+                            error_message,
+                        ),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        raise RuntimeError(
+                            f"Failed to persist sleep consolidation run '{getattr(report, 'run_id', '')}'"
+                        )
+                    return row[0] if isinstance(row[0], UUID) else UUID(str(row[0]))
+
 
 @dataclass
 class _SystemVersion:

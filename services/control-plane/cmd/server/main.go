@@ -88,6 +88,53 @@ func buildGuardClientFromEnv(getenv func(string) string) (kernel.GuardClient, er
 	return kernel.NewRemoteGuardClient(addr), nil
 }
 
+// ValidateProductionConfig enforces fail-closed production boot requirements (M2-09).
+// When INTERMIND_ENV=production, DATABASE_URL, an auth signing secret
+// (INTERMIND_AUTH_SECRET or CONTROL_PLANE_AUTH_SECRET), and INTERMIND_COMPLIANCE_HMAC_KEY
+// MUST all be configured.
+func ValidateProductionConfig(getenv func(string) string) error {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	if !strings.EqualFold(strings.TrimSpace(getenv(kernel.IntermindEnvVar)), "production") {
+		return nil
+	}
+	var missing []string
+	dsn := strings.TrimSpace(getenv(kernel.DatabaseURLEnvVar))
+	if dsn == "" {
+		missing = append(missing, kernel.DatabaseURLEnvVar)
+	} else if err := kernel.ValidateDatabaseURL(dsn); err != nil {
+		return fmt.Errorf("production config invalid %s: %w", kernel.DatabaseURLEnvVar, err)
+	}
+	authSecret := strings.TrimSpace(getenv(kernel.IntermindAuthSecretEnvVar))
+	if authSecret == "" {
+		authSecret = strings.TrimSpace(getenv(kernel.AuthSecretEnvVar))
+	}
+	if authSecret == "" {
+		missing = append(missing, kernel.IntermindAuthSecretEnvVar)
+	}
+	if strings.TrimSpace(getenv(compliance.ComplianceHMACKeyEnvVar)) == "" {
+		missing = append(missing, compliance.ComplianceHMACKeyEnvVar)
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("production boot refused: missing required environment variables: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func isLiveTLSInspectorEnabled(getenv func(string) string) bool {
+	if getenv == nil {
+		return false
+	}
+	raw := strings.ToLower(strings.TrimSpace(getenv(nginx.EnvEnableLiveTLSInspector)))
+	switch raw {
+	case "", "false", "0", "no", "off":
+		return false
+	default:
+		return true
+	}
+}
+
 func startGatewayListeners(
 	ctx context.Context,
 	pkiMod *pki.Module,
@@ -163,6 +210,10 @@ func startGatewayListeners(
 }
 
 func main() {
+	if err := ValidateProductionConfig(os.Getenv); err != nil {
+		log.Fatalf("%v", err)
+	}
+
 	authSecret, ephemeral, err := kernel.ResolveAuthSecretFromEnv(os.Getenv)
 	if err != nil {
 		log.Fatalf("auth configuration failed: %v", err)
@@ -187,6 +238,12 @@ func main() {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 
+	var eventSigningSecret []byte
+	if rawSig := strings.TrimSpace(os.Getenv(kernel.EventSigningSecretEnvVar)); rawSig != "" {
+		eventSigningSecret = []byte(rawSig)
+		log.Printf("CloudEvent HMAC-SHA256 envelope signing enabled (%s)", kernel.EventSigningSecretEnvVar)
+	}
+
 	var publisher kernel.EventPublisher
 	if natsURL := os.Getenv("NATS_URL"); natsURL != "" {
 		jsPub, err := kernel.NewNATSJetStreamPublisher(natsURL)
@@ -194,13 +251,20 @@ func main() {
 			log.Fatalf("connect NATS JetStream: %v", err)
 		}
 		defer jsPub.Close()
+		if len(eventSigningSecret) > 0 {
+			jsPub.WithSigningSecret(eventSigningSecret)
+		}
 		if err := jsPub.EnsureStream(kernel.DefaultJetStreamName); err != nil {
 			log.Fatalf("ensure JetStream stream: %v", err)
 		}
 		publisher = jsPub
 		log.Printf("NATS JetStream publisher connected: %s", natsURL)
 	} else {
-		publisher = kernel.NewInMemoryEventPublisher()
+		memPub := kernel.NewInMemoryEventPublisher()
+		if len(eventSigningSecret) > 0 {
+			memPub.WithSigningSecret(eventSigningSecret)
+		}
+		publisher = memPub
 		log.Printf("NATS_URL unset; using in-memory event publisher")
 	}
 
@@ -251,6 +315,11 @@ func main() {
 		log.Printf("NGINX_BIN unset; nginx module running in simulator mode")
 	}
 
+	if isLiveTLSInspectorEnabled(os.Getenv) {
+		nginxMod.WithTLSInspector(nginx.NewLiveTLSInspector(5*time.Second, nil))
+		log.Printf("nginx live TLS certificate inspector enabled (%s)", nginx.EnvEnableLiveTLSInspector)
+	}
+
 	host := os.Getenv("CONTROL_PLANE_HOST")
 	if host == "" {
 		host = "127.0.0.1"
@@ -262,6 +331,9 @@ func main() {
 	listenAddr := net.JoinHostPort(host, port)
 
 	outboxRelay := kernel.NewOutboxRelay(outboxStore, publisher, 100, 500*time.Millisecond, 30*time.Second)
+	if len(eventSigningSecret) > 0 {
+		outboxRelay.WithSigningSecret(eventSigningSecret)
+	}
 
 	healthMod := health.New(nil, registry)
 	if dbPinger != nil {
@@ -277,10 +349,14 @@ func main() {
 		log.Fatalf("init compliance module: %v", err)
 	}
 	consoleMod := console.New(nil, registry)
+	if err := consoleMod.ConfigureChainKeyFromEnv(os.Getenv); err != nil {
+		log.Fatalf("configure console HMAC chain key: %v", err)
+	}
 	if guardClient != nil {
 		dbMod.WithGuard(guardClient)
 		consoleMod.WithGuard(guardClient)
 	}
+	pluginMod := plugin.New(nil, registry).WithHTTPHealthChecker(5 * time.Second)
 
 	modules := []sliceModule{
 		healthMod,
@@ -295,7 +371,7 @@ func main() {
 		dbMod,
 		nginxMod,
 		consoleMod,
-		plugin.New(nil, registry),
+		pluginMod,
 	}
 
 	router := gin.New()

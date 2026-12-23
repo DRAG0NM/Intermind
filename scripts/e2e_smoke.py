@@ -2,17 +2,26 @@
 """Full-stack live container E2E smoke verifier for Intermind.
 
 Pure Python stdlib checker validating the running web console and harness API
-end-to-end:
+end-to-end (plus optional live Go control-plane and Rust guard-server checks
+when `--control-plane-url` / `--guard-url` are supplied for `--profile full`):
   1. Web `/` returns HTTP 200 HTML with required security headers.
   2. Web `/manifest.webmanifest` returns HTTP 200 with `application/manifest+json`.
-  3. Harness `/healthz` returns HTTP 200 JSON with `status: "ok"`.
-  4. Harness `/metrics` returns HTTP 200 Prometheus text containing `intermind_http_requests_total`.
-  5. Harness `/api/v1/evals/harness-card` returns HTTP 200 JSON with `ETag`, and
+  3. Web `/healthz` proxies same-origin Nginx -> Harness health check.
+  4. Harness `/healthz` returns HTTP 200 JSON with `status: "ok"`.
+  5. Harness `/metrics` returns HTTP 200 Prometheus text containing `intermind_http_requests_total`.
+  6. Harness `/api/v1/evals/harness-card` returns HTTP 200 JSON with `ETag`, and
      conditional `If-None-Match` returns HTTP 304.
-  6. Harness `/api/v1/memory/timeline?entity=urn:k8s:prod:checkout/deployment/checkout-api`
+  7. Harness `/api/v1/evals/chaos-benchmark` returns HTTP 200 JSON with `ETag` + HTTP 304.
+  8. Harness `/api/v1/guard/status` returns HTTP 200 JSON with guard mode.
+  9. Harness `/api/v1/memory/timeline?entity=urn:k8s:prod:checkout/deployment/checkout-api`
      returns HTTP 200 JSON.
-  7. Harness `POST /api/v1/investigations/INC-2041/stream` streams valid
+ 10. Harness `POST /api/v1/investigations/INC-2041/stream` streams valid
      `text/event-stream` AG-UI frames including `RUN_STARTED` and `RUN_FINISHED`.
+ 11. Unauthenticated TNR write fails closed with HTTP 401.
+ 12. (Optional `--guard-url`) Live `guard-server /healthz` returns HTTP 200 `status: "ok"`
+     and Harness `/api/v1/guard/status` reports `rust_bridge_connected == True`.
+ 13. (Optional `--control-plane-url`) Live `control-plane /healthz` responds live,
+     and unauthenticated `GET /api/v1/topology/regions/leases` fails closed with HTTP 401.
 """
 
 from __future__ import annotations
@@ -288,9 +297,87 @@ def _check_write_auth_negative_401(harness_url: str, timeout: float) -> str:
     return "HTTP 401 verified (unauthenticated TNR write rejected fail-closed)"
 
 
+def _check_guard_server_healthz(guard_url: str, timeout: float) -> str:
+    url = f"{guard_url}/healthz"
+    status, _, body = _http_request(
+        url,
+        headers={"Accept": "application/json"},
+        timeout=timeout,
+    )
+    if status != 200:
+        raise AssertionError(f"GET {url} expected HTTP 200, got {status}")
+    parsed = json.loads(body.decode("utf-8"))
+    if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+        raise AssertionError(f"GET {url} expected status='ok', got {parsed!r}")
+    return "HTTP 200 live Rust guard-server status=ok"
+
+
+def _check_harness_rust_bridge_connected(harness_url: str, timeout: float) -> str:
+    url = f"{harness_url}/api/v1/guard/status"
+    status, _, body = _http_request(
+        url,
+        headers={"Accept": "application/json"},
+        timeout=timeout,
+    )
+    if status != 200:
+        raise AssertionError(f"GET {url} expected HTTP 200, got {status}")
+    parsed = json.loads(body.decode("utf-8"))
+    if not isinstance(parsed, dict) or parsed.get("rust_bridge_connected") is not True:
+        raise AssertionError(
+            f"GET {url} expected rust_bridge_connected=True in full stack, got {parsed!r}"
+        )
+    if "live_reachable" in parsed and parsed.get("live_reachable") is not True:
+        raise AssertionError(
+            f"GET {url} expected live_reachable=True in full stack, got {parsed!r}"
+        )
+    return (
+        f"HTTP 200 JSON (rust_bridge_connected=True, live_reachable={parsed.get('live_reachable')!r}, "
+        f"mode={parsed.get('mode')!r})"
+    )
+
+
+def _check_control_plane_healthz(
+    control_plane_url: str,
+    timeout: float,
+    auth_token: str | None = None,
+) -> str:
+    url = f"{control_plane_url}/healthz"
+    headers = {"Accept": "application/json"}
+    if auth_token:
+        headers["Authorization"] = f"Bearer {auth_token}"
+    status, _, body = _http_request(url, headers=headers, timeout=timeout)
+    parsed = json.loads(body.decode("utf-8")) if body else {}
+    if status == 200:
+        if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+            raise AssertionError(f"GET {url} expected status='ok', got {parsed!r}")
+        return f"HTTP 200 live Go control-plane status=ok component={parsed.get('component')!r}"
+    if (
+        status == 401
+        and not auth_token
+        and isinstance(parsed, dict)
+        and parsed.get("error_code") == "UNAUTHORIZED"
+    ):
+        return "HTTP 401 live Go control-plane /healthz responded fail-closed (auth middleware active)"
+    raise AssertionError(f"GET {url} expected HTTP 200 (or fail-closed 401 when unauthenticated), got {status}: {parsed!r}")
+
+
+def _check_control_plane_auth_negative_401(control_plane_url: str, timeout: float) -> str:
+    url = f"{control_plane_url}/api/v1/topology/regions/leases"
+    status, _, _ = _http_request(
+        url,
+        headers={"Accept": "application/json"},
+        timeout=timeout,
+    )
+    if status != 401:
+        raise AssertionError(
+            f"Unauthenticated GET {url} MUST fail closed with HTTP 401, got {status}"
+        )
+    return "HTTP 401 verified (unauthenticated control-plane topology leases rejected fail-closed)"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Verify running Intermind web and harness containers end-to-end."
+        description="Verify running Intermind web, harness, control-plane, and guard containers end-to-end."
     )
     parser.add_argument(
         "--web-url",
@@ -301,6 +388,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--harness-url",
         default=DEFAULT_HARNESS_URL,
         help=f"Base URL for the Python harness API (default: {DEFAULT_HARNESS_URL})",
+    )
+    parser.add_argument(
+        "--control-plane-url",
+        default=None,
+        help="Optional base URL for the Go control-plane API (enables --profile full control-plane checks)",
+    )
+    parser.add_argument(
+        "--guard-url",
+        default=None,
+        help="Optional base URL for the Rust guard-server HTTP bridge (enables --profile full guard checks)",
+    )
+    parser.add_argument(
+        "--auth-token",
+        default=None,
+        help="Optional HMAC bearer token for authenticated control-plane /healthz probe",
     )
     parser.add_argument(
         "--timeout",
@@ -315,6 +417,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     web_url = args.web_url.rstrip("/")
     harness_url = args.harness_url.rstrip("/")
+    control_plane_url = args.control_plane_url.rstrip("/") if args.control_plane_url else None
+    guard_url = args.guard_url.rstrip("/") if args.guard_url else None
+    auth_token = args.auth_token.strip() if args.auth_token else None
     timeout = args.timeout
 
     checks: list[tuple[str, Callable[[], str]]] = [
@@ -330,6 +435,29 @@ def main(argv: list[str] | None = None) -> int:
         ("harness.ag_ui_stream", lambda: _check_ag_ui_stream(harness_url, timeout)),
         ("harness.write_auth_negative_401", lambda: _check_write_auth_negative_401(harness_url, timeout)),
     ]
+
+    if guard_url:
+        checks.append(("guard.healthz", lambda: _check_guard_server_healthz(guard_url, timeout)))
+        checks.append(
+            (
+                "harness.rust_bridge_connected",
+                lambda: _check_harness_rust_bridge_connected(harness_url, timeout),
+            )
+        )
+
+    if control_plane_url:
+        checks.append(
+            (
+                "control_plane.healthz",
+                lambda: _check_control_plane_healthz(control_plane_url, timeout, auth_token=auth_token),
+            )
+        )
+        checks.append(
+            (
+                "control_plane.auth_negative_401",
+                lambda: _check_control_plane_auth_negative_401(control_plane_url, timeout),
+            )
+        )
 
     failures = 0
     for name, fn in checks:

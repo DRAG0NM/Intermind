@@ -31,6 +31,14 @@ class HarnessSettings:
     auth_secret: str = ""
     hitl_approval_secret: str = ""
     eval_signing_secret: str = ""
+    metrics_token: str = ""
+    event_signing_secret: str = ""
+    event_signing_strict: bool = False
+    nats_token: str = ""
+    nats_user: str = ""
+    nats_password: str = ""
+    nats_tls_enabled: bool = False
+    disable_monty_warmup: bool = False
     max_request_body_bytes: int = DEFAULT_MAX_REQUEST_BODY_BYTES
     database_url_configured: bool = False
     nats_url_configured: bool = False
@@ -77,6 +85,16 @@ def load_settings() -> HarnessSettings:
         auth_secret=os.getenv("INTERMIND_AUTH_SECRET", "").strip(),
         hitl_approval_secret=os.getenv("INTERMIND_HITL_APPROVAL_SECRET", "").strip(),
         eval_signing_secret=os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip(),
+        metrics_token=os.getenv("INTERMIND_METRICS_TOKEN", "").strip(),
+        event_signing_secret=os.getenv("INTERMIND_EVENT_SIGNING_SECRET", "").strip(),
+        event_signing_strict=os.getenv("INTERMIND_EVENT_SIGNING_STRICT", "").strip().lower()
+        in _TRUTHY,
+        nats_token=os.getenv("NATS_TOKEN", "").strip(),
+        nats_user=os.getenv("NATS_USER", "").strip(),
+        nats_password=os.getenv("NATS_PASSWORD", "").strip(),
+        nats_tls_enabled=os.getenv("NATS_TLS_ENABLED", "").strip().lower() in _TRUTHY,
+        disable_monty_warmup=os.getenv("INTERMIND_DISABLE_MONTY_WARMUP", "").strip().lower()
+        in _TRUTHY,
         max_request_body_bytes=int(
             os.getenv("INTERMIND_MAX_REQUEST_BODY_BYTES", str(DEFAULT_MAX_REQUEST_BODY_BYTES))
         ),

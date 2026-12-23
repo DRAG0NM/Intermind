@@ -557,6 +557,7 @@ class TNRSagaRunner:
         self,
         *,
         hitl_registry: HITLApprovalRegistry | None = None,
+        pg_ledger_store: Any | None = None,
         observation_samples: int = 1,
         poll_interval_sec: float = 0.0,
         max_poll_interval_sec: float = DEFAULT_MAX_POLL_INTERVAL_SEC,
@@ -575,6 +576,7 @@ class TNRSagaRunner:
         if ledger_ttl_sec <= 0.0:
             raise ValueError("ledger_ttl_sec must be > 0.0")
         self._hitl_registry = hitl_registry or HITLApprovalRegistry()
+        self._pg_ledger_store = pg_ledger_store
         self._observation_samples = observation_samples
         self._poll_interval_sec = poll_interval_sec
         self._max_poll_interval_sec = max_poll_interval_sec
@@ -587,6 +589,30 @@ class TNRSagaRunner:
     @property
     def hitl_registry(self) -> HITLApprovalRegistry:
         return self._hitl_registry
+
+    @property
+    def pg_ledger_store(self) -> Any | None:
+        return self._pg_ledger_store
+
+    def set_pg_ledger_store(self, store: Any | None) -> None:
+        """Attach or detach a PostgreSQL-backed TNR ledger/proposal store."""
+        self._pg_ledger_store = store
+
+    async def _persist_ledger_result(
+        self,
+        ledger_key: tuple[str, str],
+        fingerprint: str,
+        result: TNRSagaResult,
+        *,
+        has_pg_claim: bool = False,
+    ) -> None:
+        self._store_ledger(ledger_key, fingerprint, result)
+        if has_pg_claim and self._pg_ledger_store is not None:
+            await self._pg_ledger_store.complete_entry(
+                workspace_id=ledger_key[0],
+                idempotency_key=ledger_key[1],
+                result=result,
+            )
 
     def _evict_ledger(self, now: float | None = None) -> None:
         current = time.monotonic() if now is None else now
@@ -734,152 +760,219 @@ class TNRSagaRunner:
         # Singleflight lock per (workspace_id, idempotency_key) prevents concurrent double execution.
         async with self._get_key_lock(ledger_key):
             self._evict_ledger()
+            pg_claimed = False
+            execution_started = False
+
             if not dry_run_only:
-                existing = self._ledger.get(ledger_key)
-                if existing is not None:
-                    if existing.fingerprint != fingerprint:
-                        raise IdempotencyConflictError(
-                            f"Idempotency key '{clean_key}' already bound to a different request payload"
+                if self._pg_ledger_store is not None:
+                    claim = await self._pg_ledger_store.claim_or_load(
+                        workspace_id=clean_ws,
+                        idempotency_key=clean_key,
+                        request_fingerprint=fingerprint,
+                        txn_id=txn_id,
+                        simulated=simulated,
+                        allow_reconcile_retry=allow_reconcile_retry,
+                    )
+                    if not claim.acquired:
+                        if claim.existing_result is None:
+                            raise RuntimeError(
+                                f"TNR ledger entry '{clean_key}' exists without a completed result"
+                            )
+                        self._store_ledger(
+                            ledger_key,
+                            claim.existing_fingerprint,
+                            claim.existing_result,
                         )
+                        return claim.existing_result.model_copy(
+                            update={"idempotent_replay": True}
+                        )
+                    pg_claimed = True
                     if (
-                        existing.result.state == TNRState.COMPENSATION_FAILED
-                        and allow_reconcile_retry
-                        and existing.result.snapshot_id
+                        claim.reconcile_retry
+                        and claim.existing_result is not None
+                        and claim.existing_result.snapshot_id
                     ):
-                        # Explicit reconciliation retry: compensate preserved snapshot without re-executing.
-                        reconcile_steps = list(existing.result.steps)
+                        reconcile_steps = list(claim.existing_result.steps)
                         reconcile_steps.append(
                             TNRSagaStep(
                                 phase="reconcile_retry",
                                 status="ok",
-                                detail=f"Retrying compensation for snapshot {existing.result.snapshot_id}",
+                                detail=f"Retrying compensation for snapshot {claim.existing_result.snapshot_id}",
                             )
                         )
                         return await self._compensate(
                             ledger_key=ledger_key,
                             fingerprint=fingerprint,
-                            txn_id=existing.result.txn_id,
+                            txn_id=claim.existing_result.txn_id,
                             workspace_id=clean_ws,
                             contract=contract,
                             idempotency_key=clean_key,
                             target_version=clean_target,
-                            snapshot_id=existing.result.snapshot_id,
-                            invariant_results=existing.result.invariant_results,
+                            snapshot_id=claim.existing_result.snapshot_id,
+                            invariant_results=claim.existing_result.invariant_results,
                             steps=reconcile_steps,
                             rollback_fn=rollback_fn,
                             trigger_reason="Reconciliation retry after COMPENSATION_FAILED",
-                            approved_by=existing.result.approved_by,
+                            approved_by=claim.existing_result.approved_by,
                             simulated=simulated,
+                            has_pg_claim=True,
                         )
-                    return existing.result.model_copy(update={"idempotent_replay": True})
+                else:
+                    existing = self._ledger.get(ledger_key)
+                    if existing is not None:
+                        if existing.fingerprint != fingerprint:
+                            raise IdempotencyConflictError(
+                                f"Idempotency key '{clean_key}' already bound to a different request payload"
+                            )
+                        if (
+                            existing.result.state == TNRState.COMPENSATION_FAILED
+                            and allow_reconcile_retry
+                            and existing.result.snapshot_id
+                        ):
+                            # Explicit reconciliation retry: compensate preserved snapshot without re-executing.
+                            reconcile_steps = list(existing.result.steps)
+                            reconcile_steps.append(
+                                TNRSagaStep(
+                                    phase="reconcile_retry",
+                                    status="ok",
+                                    detail=f"Retrying compensation for snapshot {existing.result.snapshot_id}",
+                                )
+                            )
+                            return await self._compensate(
+                                ledger_key=ledger_key,
+                                fingerprint=fingerprint,
+                                txn_id=existing.result.txn_id,
+                                workspace_id=clean_ws,
+                                contract=contract,
+                                idempotency_key=clean_key,
+                                target_version=clean_target,
+                                snapshot_id=existing.result.snapshot_id,
+                                invariant_results=existing.result.invariant_results,
+                                steps=reconcile_steps,
+                                rollback_fn=rollback_fn,
+                                trigger_reason="Reconciliation retry after COMPENSATION_FAILED",
+                                approved_by=existing.result.approved_by,
+                                simulated=simulated,
+                                has_pg_claim=False,
+                            )
+                        return existing.result.model_copy(update={"idempotent_replay": True})
 
             steps: list[TNRSagaStep] = []
             approved_by: str | None = None
 
-            # Enforce server-side single-use HITL approval token before any non-dry-run mutation.
-            if not dry_run_only and contract.requires_hitl:
-                approved_by = await self._hitl_registry.verify_and_consume(
-                    approval_token,
-                    txn_id=txn_id,
-                    workspace_id=clean_ws,
-                    capability=contract.capability,
-                    target_version=clean_target,
-                    args_hash=effective_args_hash,
-                )
+            try:
+                # Enforce server-side single-use HITL approval token before any non-dry-run mutation.
+                if not dry_run_only and contract.requires_hitl:
+                    approved_by = await self._hitl_registry.verify_and_consume(
+                        approval_token,
+                        txn_id=txn_id,
+                        workspace_id=clean_ws,
+                        capability=contract.capability,
+                        target_version=clean_target,
+                        args_hash=effective_args_hash,
+                    )
+                    steps.append(
+                        TNRSagaStep(
+                            phase="hitl_approval",
+                            status="ok",
+                            detail=f"Single-use HITL token verified (approved_by={approved_by})",
+                        )
+                    )
+
+                # 1. Dry-run validation.
+                try:
+                    dry_res = await dry_run_fn(clean_target)
+                except Exception as exc:
+                    steps.append(TNRSagaStep(phase="dry_run", status="failed", detail=str(exc)))
+                    return TNRSagaResult(
+                        txn_id=txn_id,
+                        workspace_id=clean_ws,
+                        capability=contract.capability,
+                        idempotency_key=clean_key,
+                        target_version=clean_target,
+                        state=TNRState.FAILED_CONTRACT,
+                        dry_run_only=dry_run_only,
+                        approved_by=approved_by,
+                        error_code=ErrorCode.TNR_CONTRACT_VIOLATION,
+                        reason=f"dry_run failed: {exc}",
+                        steps=steps,
+                        simulated=simulated,
+                    )
+
+                if dry_res.get("ok") is False:
+                    detail = str(dry_res.get("reason", "dry_run rejected"))
+                    steps.append(TNRSagaStep(phase="dry_run", status="failed", detail=detail))
+                    return TNRSagaResult(
+                        txn_id=txn_id,
+                        workspace_id=clean_ws,
+                        capability=contract.capability,
+                        idempotency_key=clean_key,
+                        target_version=clean_target,
+                        state=TNRState.FAILED_CONTRACT,
+                        dry_run_only=dry_run_only,
+                        approved_by=approved_by,
+                        error_code=ErrorCode.TNR_CONTRACT_VIOLATION,
+                        reason=detail,
+                        steps=steps,
+                        simulated=simulated,
+                    )
+
                 steps.append(
                     TNRSagaStep(
-                        phase="hitl_approval",
+                        phase="dry_run",
                         status="ok",
-                        detail=f"Single-use HITL token verified (approved_by={approved_by})",
+                        detail=str(dry_res.get("summary", f"validated target {clean_target}")),
                     )
                 )
-
-            # 1. Dry-run validation.
-            try:
-                dry_res = await dry_run_fn(clean_target)
-            except Exception as exc:
-                steps.append(TNRSagaStep(phase="dry_run", status="failed", detail=str(exc)))
-                return TNRSagaResult(
-                    txn_id=txn_id,
-                    workspace_id=clean_ws,
-                    capability=contract.capability,
-                    idempotency_key=clean_key,
-                    target_version=clean_target,
-                    state=TNRState.FAILED_CONTRACT,
-                    dry_run_only=dry_run_only,
-                    approved_by=approved_by,
-                    error_code=ErrorCode.TNR_CONTRACT_VIOLATION,
-                    reason=f"dry_run failed: {exc}",
-                    steps=steps,
-                    simulated=simulated,
-                )
-
-            if dry_res.get("ok") is False:
-                detail = str(dry_res.get("reason", "dry_run rejected"))
-                steps.append(TNRSagaStep(phase="dry_run", status="failed", detail=detail))
-                return TNRSagaResult(
-                    txn_id=txn_id,
-                    workspace_id=clean_ws,
-                    capability=contract.capability,
-                    idempotency_key=clean_key,
-                    target_version=clean_target,
-                    state=TNRState.FAILED_CONTRACT,
-                    dry_run_only=dry_run_only,
-                    approved_by=approved_by,
-                    error_code=ErrorCode.TNR_CONTRACT_VIOLATION,
-                    reason=detail,
-                    steps=steps,
-                    simulated=simulated,
-                )
-
-            steps.append(
-                TNRSagaStep(
-                    phase="dry_run",
-                    status="ok",
-                    detail=str(dry_res.get("summary", f"validated target {clean_target}")),
-                )
-            )
-            if dry_run_only:
-                return TNRSagaResult(
-                    txn_id=txn_id,
-                    workspace_id=clean_ws,
-                    capability=contract.capability,
-                    idempotency_key=clean_key,
-                    target_version=clean_target,
-                    state=TNRState.DRY_RUN_OK,
-                    dry_run_only=True,
-                    steps=steps,
-                    reason="Dry-run passed; no mutation executed.",
-                    simulated=simulated,
-                )
-
-            # 2. Pre-execution snapshot (structured error handling).
-            try:
-                snapshot_id = await snapshot_fn(clean_target)
-                if not snapshot_id or not str(snapshot_id).strip():
-                    raise RuntimeError("snapshot_fn returned empty snapshot_id")
-                steps.append(
-                    TNRSagaStep(
-                        phase="pre_snapshot",
-                        status="ok",
-                        detail=f"captured snapshot {snapshot_id} via {contract.pre_snapshot_tool}",
+                if dry_run_only:
+                    return TNRSagaResult(
+                        txn_id=txn_id,
+                        workspace_id=clean_ws,
+                        capability=contract.capability,
+                        idempotency_key=clean_key,
+                        target_version=clean_target,
+                        state=TNRState.DRY_RUN_OK,
+                        dry_run_only=True,
+                        steps=steps,
+                        reason="Dry-run passed; no mutation executed.",
+                        simulated=simulated,
                     )
-                )
-            except Exception as exc:
-                steps.append(TNRSagaStep(phase="pre_snapshot", status="failed", detail=str(exc)))
-                return TNRSagaResult(
-                    txn_id=txn_id,
-                    workspace_id=clean_ws,
-                    capability=contract.capability,
-                    idempotency_key=clean_key,
-                    target_version=clean_target,
-                    state=TNRState.FAILED_CONTRACT,
-                    approved_by=approved_by,
-                    error_code=ErrorCode.TNR_CONTRACT_VIOLATION,
-                    reason=f"pre_snapshot failed: {exc}",
-                    steps=steps,
-                    simulated=simulated,
-                )
+
+                # 2. Pre-execution snapshot (structured error handling).
+                try:
+                    snapshot_id = await snapshot_fn(clean_target)
+                    if not snapshot_id or not str(snapshot_id).strip():
+                        raise RuntimeError("snapshot_fn returned empty snapshot_id")
+                    steps.append(
+                        TNRSagaStep(
+                            phase="pre_snapshot",
+                            status="ok",
+                            detail=f"captured snapshot {snapshot_id} via {contract.pre_snapshot_tool}",
+                        )
+                    )
+                except Exception as exc:
+                    steps.append(TNRSagaStep(phase="pre_snapshot", status="failed", detail=str(exc)))
+                    return TNRSagaResult(
+                        txn_id=txn_id,
+                        workspace_id=clean_ws,
+                        capability=contract.capability,
+                        idempotency_key=clean_key,
+                        target_version=clean_target,
+                        state=TNRState.FAILED_CONTRACT,
+                        approved_by=approved_by,
+                        error_code=ErrorCode.TNR_CONTRACT_VIOLATION,
+                        reason=f"pre_snapshot failed: {exc}",
+                        steps=steps,
+                        simulated=simulated,
+                    )
+
+                execution_started = True
+            finally:
+                if pg_claimed and not execution_started and self._pg_ledger_store is not None:
+                    await self._pg_ledger_store.release_unexecuted_claim(
+                        workspace_id=clean_ws,
+                        idempotency_key=clean_key,
+                    )
 
             # 3. Execute idempotent mutation.
             try:
@@ -910,6 +1003,7 @@ class TNRSagaRunner:
                     trigger_reason=f"Execution failed: {exc}",
                     approved_by=approved_by,
                     simulated=simulated,
+                    has_pg_claim=pg_claimed,
                 )
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -996,6 +1090,7 @@ class TNRSagaRunner:
                     trigger_reason=trigger,
                     approved_by=approved_by,
                     simulated=simulated,
+                    has_pg_claim=pg_claimed,
                 )
                 if isinstance(observe_error, asyncio.CancelledError):
                     raise observe_error
@@ -1027,7 +1122,12 @@ class TNRSagaRunner:
                     reason="Remediation succeeded and all post-change invariants passed.",
                     simulated=simulated,
                 )
-                self._store_ledger(ledger_key, fingerprint, result)
+                await self._persist_ledger_result(
+                    ledger_key,
+                    fingerprint,
+                    result,
+                    has_pg_claim=pg_claimed,
+                )
                 return result
 
             # 5. Invariant degraded -> auto rollback (or CompensationFailed escalation).
@@ -1048,6 +1148,7 @@ class TNRSagaRunner:
                 trigger_reason=trigger,
                 approved_by=approved_by,
                 simulated=simulated,
+                has_pg_claim=pg_claimed,
             )
 
     async def _compensate(
@@ -1067,6 +1168,7 @@ class TNRSagaRunner:
         trigger_reason: str,
         approved_by: str | None,
         simulated: bool,
+        has_pg_claim: bool = False,
     ) -> TNRSagaResult:
         try:
             rb_res = await asyncio.wait_for(
@@ -1130,10 +1232,20 @@ class TNRSagaRunner:
                 reason=f"{trigger_reason}; rollback failed ({type(rb_exc).__name__}: {rb_exc}); escalated to human.",
                 simulated=simulated,
             )
-            self._store_ledger(ledger_key, fingerprint, result)
+            await self._persist_ledger_result(
+                ledger_key,
+                fingerprint,
+                result,
+                has_pg_claim=has_pg_claim,
+            )
             if isinstance(rb_exc, asyncio.CancelledError):
                 raise
             return result
 
-        self._store_ledger(ledger_key, fingerprint, result)
+        await self._persist_ledger_result(
+            ledger_key,
+            fingerprint,
+            result,
+            has_pg_claim=has_pg_claim,
+        )
         return result

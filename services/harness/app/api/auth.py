@@ -320,7 +320,7 @@ class BodySizeLimitMiddleware:
             try:
                 return next(chunk_iter)
             except StopIteration:
-                return {"type": "http.disconnect"}
+                return await receive()
 
         await self._app(scope, _replay_receive, send)
 

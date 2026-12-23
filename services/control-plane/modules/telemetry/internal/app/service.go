@@ -18,6 +18,11 @@ import (
 const (
 	EventSourceTelemetry   = "urn:intermind:control-plane:telemetry"
 	EventTypeAlertObserved = "telemetry.alert.observed.v1"
+
+	// DefaultMaxBufferedAlerts caps the in-memory telemetry alert buffer to prevent OOM (M2-09).
+	DefaultMaxBufferedAlerts = 4096
+	// DefaultMaxBufferedOutbox caps the in-memory telemetry outbox buffer to prevent OOM (M2-09).
+	DefaultMaxBufferedOutbox = 4096
 )
 
 // AlertQuery aliases domain.AlertQuery for callers of app.
@@ -50,9 +55,17 @@ type Service struct {
 
 func NewService(repo AlertRepository, publisher kernel.EventPublisher) *Service {
 	if repo == nil {
-		repo = newMemoryRepo()
+		repo = newMemoryRepo(DefaultMaxBufferedAlerts, DefaultMaxBufferedOutbox)
 	}
 	return &Service{repo: repo, publisher: publisher}
+}
+
+// WithMaxBufferedAlerts overrides the bounded in-memory telemetry buffer capacity.
+func (s *Service) WithMaxBufferedAlerts(maxAlerts int) *Service {
+	if mr, ok := s.repo.(*memoryRepo); ok && maxAlerts > 0 {
+		mr.setMaxAlerts(maxAlerts)
+	}
+	return s
 }
 
 func (s *Service) IngestAlert(ctx context.Context, in IngestAlertInput) (domain.AlertObservation, error) {
@@ -144,17 +157,72 @@ func (s *Service) QueryAlerts(ctx context.Context, q AlertQuery) ([]domain.Alert
 }
 
 type memoryRepo struct {
-	mu     sync.RWMutex
-	alerts []domain.AlertObservation
-	outbox []kernel.OutboxRecord
+	mu        sync.RWMutex
+	maxAlerts int
+	maxOutbox int
+	alerts    []domain.AlertObservation
+	outbox    []kernel.OutboxRecord
 }
 
-func newMemoryRepo() *memoryRepo { return &memoryRepo{} }
+func newMemoryRepo(maxAlerts, maxOutbox int) *memoryRepo {
+	if maxAlerts <= 0 {
+		maxAlerts = DefaultMaxBufferedAlerts
+	}
+	if maxOutbox <= 0 {
+		maxOutbox = DefaultMaxBufferedOutbox
+	}
+	return &memoryRepo{maxAlerts: maxAlerts, maxOutbox: maxOutbox}
+}
+
+func (m *memoryRepo) setMaxAlerts(maxAlerts int) {
+	if maxAlerts <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxAlerts = maxAlerts
+	if len(m.alerts) > maxAlerts {
+		drop := len(m.alerts) - maxAlerts
+		copy(m.alerts, m.alerts[drop:])
+		var zero domain.AlertObservation
+		for i := maxAlerts; i < len(m.alerts); i++ {
+			m.alerts[i] = zero
+		}
+		m.alerts = m.alerts[:maxAlerts]
+	}
+}
 
 func (m *memoryRepo) SaveWithOutbox(_ context.Context, alert domain.AlertObservation, rec kernel.OutboxRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	alertLimit := m.maxAlerts
+	if alertLimit <= 0 {
+		alertLimit = DefaultMaxBufferedAlerts
+	}
+	if len(m.alerts) >= alertLimit {
+		drop := len(m.alerts) - alertLimit + 1
+		copy(m.alerts, m.alerts[drop:])
+		var zero domain.AlertObservation
+		for i := len(m.alerts) - drop; i < len(m.alerts); i++ {
+			m.alerts[i] = zero
+		}
+		m.alerts = m.alerts[:len(m.alerts)-drop]
+	}
 	m.alerts = append(m.alerts, alert)
+
+	outboxLimit := m.maxOutbox
+	if outboxLimit <= 0 {
+		outboxLimit = DefaultMaxBufferedOutbox
+	}
+	if len(m.outbox) >= outboxLimit {
+		drop := len(m.outbox) - outboxLimit + 1
+		copy(m.outbox, m.outbox[drop:])
+		var zeroRec kernel.OutboxRecord
+		for i := len(m.outbox) - drop; i < len(m.outbox); i++ {
+			m.outbox[i] = zeroRec
+		}
+		m.outbox = m.outbox[:len(m.outbox)-drop]
+	}
 	m.outbox = append(m.outbox, rec)
 	return nil
 }

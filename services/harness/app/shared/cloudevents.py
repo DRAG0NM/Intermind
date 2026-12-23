@@ -48,6 +48,7 @@ class CloudEventEnvelope(BaseModel):
     datacontenttype: Literal["application/json"]
     workspaceid: str = Field(min_length=1)
     traceparent: str | None = None
+    im_event_sig: str | None = None
     data: dict[str, Any]
 
     @field_validator("time")

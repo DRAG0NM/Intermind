@@ -1,0 +1,39 @@
+# Intermind v1.5 — Multi-Stage Non-Root Rust intermind-guard Server Image
+# Build context: v2/ (repository root)
+
+FROM rust:1.85-bookworm AS builder
+
+WORKDIR /workspace
+
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY contracts ./contracts
+
+RUN cargo build --release --locked -p intermind-guard --bin guard-server
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --system --gid 10001 intermind \
+    && useradd --system --uid 10001 --gid intermind --home-dir /nonexistent --shell /usr/sbin/nologin intermind
+
+WORKDIR /app
+
+COPY --from=builder --chown=intermind:intermind /workspace/target/release/guard-server /usr/local/bin/guard-server
+COPY --from=builder --chown=intermind:intermind /workspace/contracts/policies/guard-policy.yaml /app/contracts/policies/guard-policy.yaml
+
+ENV INTERMIND_GUARD_ADDR=tcp://0.0.0.0:50051 \
+    INTERMIND_GUARD_HTTP_ADDR=0.0.0.0:50052 \
+    INTERMIND_GUARD_POLICY=/app/contracts/policies/guard-policy.yaml \
+    INTERMIND_GUARD_POLICY_PATH=/app/contracts/policies/guard-policy.yaml
+
+USER intermind
+
+EXPOSE 50051 50052
+
+HEALTHCHECK --interval=5s --timeout=3s --start-period=5s --retries=10 \
+    CMD ["curl", "-fsS", "http://127.0.0.1:50052/healthz"]
+
+ENTRYPOINT ["/usr/local/bin/guard-server"]

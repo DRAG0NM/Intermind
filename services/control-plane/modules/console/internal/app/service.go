@@ -5,8 +5,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"os"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,10 +18,18 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
+const (
+	// ConsoleChainKeyEnvVar configures the HMAC-SHA256 secret for console transcript chains (M2-07).
+	ConsoleChainKeyEnvVar = "INTERMIND_CONSOLE_CHAIN_KEY"
+	// DefaultMaxInMemorySessions caps the in-memory console session store to prevent OOM (M2-09).
+	DefaultMaxInMemorySessions = 2048
+)
+
 var (
 	ErrSessionNotFound = domain.ErrSessionNotFound
 	ErrSessionClosed   = domain.ErrSessionClosed
 	ErrCommandBlocked  = domain.ErrCommandBlocked
+	ErrChainKeyMissing = errors.New("INTERMIND_CONSOLE_CHAIN_KEY is required when INTERMIND_ENV=production")
 )
 
 type SessionRepository interface {
@@ -52,15 +63,91 @@ type VerifyResult struct {
 }
 
 type Service struct {
-	repo  SessionRepository
-	guard kernel.GuardClient
+	repo     SessionRepository
+	guard    kernel.GuardClient
+	chainKey []byte
 }
 
 func NewService(repo SessionRepository) *Service {
 	if repo == nil {
-		repo = newMemoryRepo()
+		repo = newMemoryRepo(DefaultMaxInMemorySessions)
 	}
-	return &Service{repo: repo}
+	key := resolveDefaultChainKey(os.Getenv)
+	return &Service{repo: repo, chainKey: key}
+}
+
+// NewServiceWithEnv creates a console Service whose HMAC chain key is loaded from
+// INTERMIND_CONSOLE_CHAIN_KEY (failing closed in INTERMIND_ENV=production when unset).
+func NewServiceWithEnv(repo SessionRepository, getenv func(string) string) (*Service, error) {
+	if repo == nil {
+		repo = newMemoryRepo(DefaultMaxInMemorySessions)
+	}
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	key, err := resolveChainKeyStrict(getenv)
+	if err != nil {
+		return nil, err
+	}
+	return &Service{repo: repo, chainKey: key}, nil
+}
+
+// WithChainKey sets the HMAC-SHA256 secret used to sign and verify transcript chains.
+func (s *Service) WithChainKey(key []byte) *Service {
+	if len(key) > 0 {
+		cp := make([]byte, len(key))
+		copy(cp, key)
+		s.chainKey = cp
+	}
+	return s
+}
+
+// ConfigureChainKeyFromEnv loads INTERMIND_CONSOLE_CHAIN_KEY (fail-closed in production).
+func (s *Service) ConfigureChainKeyFromEnv(getenv func(string) string) error {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	key, err := resolveChainKeyStrict(getenv)
+	if err != nil {
+		return err
+	}
+	s.chainKey = key
+	return nil
+}
+
+// WithMaxInMemorySessions overrides the bounded session limit when using the in-memory repository.
+func (s *Service) WithMaxInMemorySessions(maxSessions int) *Service {
+	if mr, ok := s.repo.(*memoryRepo); ok && maxSessions > 0 {
+		mr.setMaxSessions(maxSessions)
+	}
+	return s
+}
+
+func resolveChainKeyStrict(getenv func(string) string) ([]byte, error) {
+	if raw := strings.TrimSpace(getenv(ConsoleChainKeyEnvVar)); raw != "" {
+		return []byte(raw), nil
+	}
+	if strings.EqualFold(strings.TrimSpace(getenv(kernel.IntermindEnvVar)), "production") {
+		return nil, ErrChainKeyMissing
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return nil, fmt.Errorf("generate ephemeral console chain key: %w", err)
+	}
+	return buf, nil
+}
+
+func resolveDefaultChainKey(getenv func(string) string) []byte {
+	if getenv != nil {
+		if raw := strings.TrimSpace(getenv(ConsoleChainKeyEnvVar)); raw != "" {
+			return []byte(raw)
+		}
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return []byte("intermind-ephemeral-console-fallback")
+	}
+	return buf
 }
 
 // WithGuard attaches an optional out-of-process intermind-guard client.
@@ -75,6 +162,7 @@ func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (dom
 	if err != nil {
 		return domain.ConsoleSession{}, err
 	}
+	genesisHash := domain.KeyedGenesisHash(s.chainKey, id, in.WorkspaceID, in.TargetURN, in.Kind)
 	sess, err := domain.NewConsoleSession(
 		id,
 		in.WorkspaceID,
@@ -84,7 +172,7 @@ func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (dom
 		domain.StatusActive,
 		true,
 		nil,
-		"",
+		genesisHash,
 		0,
 		time.Now().UTC(),
 		nil,
@@ -158,7 +246,7 @@ func (s *Service) ExecuteCommand(ctx context.Context, ws contracts.WorkspaceID, 
 	now := time.Now().UTC()
 	if !decision.Allowed {
 		sess.BlockedAttempts++
-		sess.AppendEntry("blocked", fmt.Sprintf("%s [reason=%s]", command, decision.Reason), now)
+		sess.AppendKeyedEntry(s.chainKey, "blocked", fmt.Sprintf("%s [reason=%s]", command, decision.Reason), now)
 		if err := s.repo.Save(ctx, sess); err != nil {
 			return ExecResult{}, err
 		}
@@ -170,9 +258,9 @@ func (s *Service) ExecuteCommand(ctx context.Context, ws contracts.WorkspaceID, 
 		}, fmt.Errorf("%w: %s", ErrCommandBlocked, decision.Reason)
 	}
 
-	sess.AppendEntry("input", command, now)
+	sess.AppendKeyedEntry(s.chainKey, "input", command, now)
 	output := fmt.Sprintf("[simulated:readonly:%s] ok target=%s", sess.Kind, sess.TargetURN)
-	sess.AppendEntry("output", output, now.Add(time.Millisecond))
+	sess.AppendKeyedEntry(s.chainKey, "output", output, now.Add(time.Millisecond))
 	if err := s.repo.Save(ctx, sess); err != nil {
 		return ExecResult{}, err
 	}
@@ -205,7 +293,7 @@ func (s *Service) VerifySessionIntegrity(ctx context.Context, ws contracts.Works
 	if err != nil {
 		return VerifyResult{}, err
 	}
-	valid, reason := sess.VerifyTranscriptChain()
+	valid, reason := sess.VerifyKeyedTranscriptChain(s.chainKey)
 	return VerifyResult{
 		SessionID:      sess.ID,
 		Valid:          valid,
@@ -215,13 +303,58 @@ func (s *Service) VerifySessionIntegrity(ctx context.Context, ws contracts.Works
 	}, nil
 }
 
-type memoryRepo struct {
-	mu    sync.RWMutex
-	items map[contracts.WorkspaceID]map[string]domain.ConsoleSession
+type sessionOrderKey struct {
+	ws contracts.WorkspaceID
+	id string
 }
 
-func newMemoryRepo() *memoryRepo {
-	return &memoryRepo{items: make(map[contracts.WorkspaceID]map[string]domain.ConsoleSession)}
+type memoryRepo struct {
+	mu          sync.RWMutex
+	maxSessions int
+	totalCount  int
+	order       []sessionOrderKey
+	items       map[contracts.WorkspaceID]map[string]domain.ConsoleSession
+}
+
+func newMemoryRepo(maxSessions int) *memoryRepo {
+	if maxSessions <= 0 {
+		maxSessions = DefaultMaxInMemorySessions
+	}
+	return &memoryRepo{
+		maxSessions: maxSessions,
+		items:       make(map[contracts.WorkspaceID]map[string]domain.ConsoleSession),
+	}
+}
+
+func (m *memoryRepo) setMaxSessions(maxSessions int) {
+	if maxSessions <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxSessions = maxSessions
+	m.evictExcessLocked()
+}
+
+func (m *memoryRepo) evictExcessLocked() {
+	limit := m.maxSessions
+	if limit <= 0 {
+		limit = DefaultMaxInMemorySessions
+	}
+	for m.totalCount > limit && len(m.order) > 0 {
+		oldest := m.order[0]
+		m.order[0] = sessionOrderKey{}
+		m.order = m.order[1:]
+		if wsMap, ok := m.items[oldest.ws]; ok {
+			if _, exists := wsMap[oldest.id]; exists {
+				delete(wsMap, oldest.id)
+				m.totalCount--
+				if len(wsMap) == 0 {
+					delete(m.items, oldest.ws)
+				}
+			}
+		}
+	}
 }
 
 func (m *memoryRepo) Save(_ context.Context, s domain.ConsoleSession) error {
@@ -232,7 +365,12 @@ func (m *memoryRepo) Save(_ context.Context, s domain.ConsoleSession) error {
 		wsMap = make(map[string]domain.ConsoleSession)
 		m.items[s.WorkspaceID] = wsMap
 	}
+	if _, exists := wsMap[s.ID]; !exists {
+		m.order = append(m.order, sessionOrderKey{ws: s.WorkspaceID, id: s.ID})
+		m.totalCount++
+	}
 	wsMap[s.ID] = s
+	m.evictExcessLocked()
 	return nil
 }
 

@@ -5,11 +5,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
+
+// DefaultMaxInMemoryOutbox caps the InMemoryOutboxStore to prevent unbounded memory growth.
+const DefaultMaxInMemoryOutbox = 4096
 
 // ErrOutboxClaimLost is returned when MarkPublished or MarkFailed cannot update
 // the expected row because its claim lease expired or it was already published.
@@ -58,12 +63,13 @@ type RelayStats struct {
 // OutboxRelay drains unpublished outbox records and delivers them idempotently
 // to an EventPublisher with exponential retry backoff.
 type OutboxRelay struct {
-	store       OutboxStore
-	publisher   EventPublisher
-	batchSize   int
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
-	nowFn       func() time.Time
+	store         OutboxStore
+	publisher     EventPublisher
+	batchSize     int
+	baseBackoff   time.Duration
+	maxBackoff    time.Duration
+	nowFn         func() time.Time
+	signingSecret []byte
 }
 
 // NewOutboxRelay constructs an OutboxRelay with sensible defaults.
@@ -77,14 +83,31 @@ func NewOutboxRelay(store OutboxStore, publisher EventPublisher, batchSize int, 
 	if maxBackoff <= 0 {
 		maxBackoff = 30 * time.Second
 	}
-	return &OutboxRelay{
-		store:       store,
-		publisher:   publisher,
-		batchSize:   batchSize,
-		baseBackoff: baseBackoff,
-		maxBackoff:  maxBackoff,
-		nowFn:       func() time.Time { return time.Now().UTC() },
+	var signingSecret []byte
+	if raw := strings.TrimSpace(os.Getenv(EventSigningSecretEnvVar)); raw != "" {
+		signingSecret = []byte(raw)
 	}
+	return &OutboxRelay{
+		store:         store,
+		publisher:     publisher,
+		batchSize:     batchSize,
+		baseBackoff:   baseBackoff,
+		maxBackoff:    maxBackoff,
+		nowFn:         func() time.Time { return time.Now().UTC() },
+		signingSecret: signingSecret,
+	}
+}
+
+// WithSigningSecret configures the HMAC-SHA256 secret used to sign relayed CloudEvents.
+func (r *OutboxRelay) WithSigningSecret(secret []byte) *OutboxRelay {
+	if len(secret) > 0 {
+		cp := make([]byte, len(secret))
+		copy(cp, secret)
+		r.signingSecret = cp
+	} else {
+		r.signingSecret = nil
+	}
+	return r
 }
 
 // WithClock overrides the relay clock (useful for deterministic retry tests).
@@ -151,6 +174,9 @@ func (r *OutboxRelay) DispatchBatch(ctx context.Context) (RelayStats, error) {
 			stats.Failed++
 			continue
 		}
+		if len(r.signingSecret) > 0 {
+			SignCloudEvent(&evt, r.signingSecret)
+		}
 		if err := r.publisher.Publish(ctx, evt); err != nil {
 			attempts := rec.Attempts
 			if attempts <= 0 {
@@ -208,19 +234,21 @@ func decodeOutboxEvent(rec OutboxRecord) (CloudEvent, error) {
 	return evt, nil
 }
 
-// InMemoryOutboxStore is a thread-safe OutboxStore for unit tests and local operation
+// InMemoryOutboxStore is a bounded thread-safe OutboxStore for unit tests and local operation
 // with two-phase claim leases preventing concurrent relay double-publish.
 type InMemoryOutboxStore struct {
 	mu            sync.Mutex
+	maxRecords    int
 	order         []string
 	records       map[string]OutboxRecord
 	leaseDuration time.Duration
 	claimSeq      uint64
 }
 
-// NewInMemoryOutboxStore creates an empty InMemoryOutboxStore.
+// NewInMemoryOutboxStore creates an empty bounded InMemoryOutboxStore.
 func NewInMemoryOutboxStore() *InMemoryOutboxStore {
 	return &InMemoryOutboxStore{
+		maxRecords:    DefaultMaxInMemoryOutbox,
 		records:       make(map[string]OutboxRecord),
 		leaseDuration: 30 * time.Second,
 	}
@@ -244,6 +272,24 @@ func (s *InMemoryOutboxStore) Append(_ context.Context, record OutboxRecord) err
 	defer s.mu.Unlock()
 	if _, exists := s.records[record.ID]; exists {
 		return nil // idempotent append
+	}
+	limit := s.maxRecords
+	if limit <= 0 {
+		limit = DefaultMaxInMemoryOutbox
+	}
+	for len(s.records) >= limit && len(s.order) > 0 {
+		evictIdx := 0
+		for i, id := range s.order {
+			if rec, ok := s.records[id]; ok && rec.PublishedAt != nil {
+				evictIdx = i
+				break
+			}
+		}
+		evictID := s.order[evictIdx]
+		delete(s.records, evictID)
+		copy(s.order[evictIdx:], s.order[evictIdx+1:])
+		s.order[len(s.order)-1] = ""
+		s.order = s.order[:len(s.order)-1]
 	}
 	cp := record
 	cp.Payload = append(json.RawMessage(nil), record.Payload...)

@@ -34,12 +34,26 @@ def normalize_incident_severity(raw_severity: str) -> str:
 class IncidentService:
     """Creates and correlates incident episodes with Singleflight alert deduplication."""
 
-    def __init__(self, *, dedup_window: timedelta = timedelta(minutes=15)) -> None:
+    def __init__(
+        self,
+        *,
+        dedup_window: timedelta = timedelta(minutes=15),
+        pg_repo: Any | None = None,
+    ) -> None:
         self._dedup_window = dedup_window
+        self._pg_repo = pg_repo
         self._lock = asyncio.Lock()
         self._incidents_by_id: dict[str, IncidentDTO] = {}
         self._active_by_fingerprint: dict[str, tuple[str, datetime]] = {}
         self._inflight: dict[str, asyncio.Future[IncidentDTO]] = {}
+
+    @property
+    def pg_repo(self) -> Any | None:
+        return self._pg_repo
+
+    def set_pg_repo(self, pg_repo: Any | None) -> None:
+        """Attach or detach a PostgreSQL incident repository."""
+        self._pg_repo = pg_repo
 
     def compute_fingerprint(
         self,
@@ -199,6 +213,8 @@ class IncidentService:
                     incident.incident_id,
                     started_utc,
                 )
+            if self._pg_repo is not None:
+                await self._pg_repo.upsert_incident(incident)
             leader_future.set_result(incident)
             return incident
         except BaseException as exc:

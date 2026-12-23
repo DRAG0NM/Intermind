@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"io"
 	"net"
 	"sync/atomic"
 	"time"
@@ -17,6 +18,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/domain"
 	gwhttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway/internal/repo"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"gorm.io/gorm"
 )
 
@@ -100,7 +102,7 @@ func (m *Module) StartQUIC(ctx context.Context, addr string, serverCert tls.Cert
 	}()
 	go func() {
 		for {
-			conn, _, err := srv.AcceptOne(ctx)
+			conn, peer, err := srv.AcceptOne(ctx)
 			if err != nil {
 				if managed.stopped.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					return
@@ -110,9 +112,15 @@ func (m *Module) StartQUIC(ctx context.Context, addr string, serverCert tls.Cert
 				}
 				continue
 			}
+			closer := adapter.WrapQUICCloser(conn, "tunnel revoked")
+			m.svc.RegisterActiveConn(peer.WorkspaceID, peer.AgentID, closer)
 			go func() {
-				<-ctx.Done()
-				_ = conn.CloseWithError(0, "server shutdown")
+				select {
+				case <-ctx.Done():
+					_ = conn.CloseWithError(0, "server shutdown")
+				case <-conn.Context().Done():
+				}
+				m.svc.UnregisterActiveConn(peer.WorkspaceID, peer.AgentID, closer)
 			}()
 		}
 	}()
@@ -133,7 +141,7 @@ func (m *Module) StartYamux(ctx context.Context, addr string, serverCert tls.Cer
 	}()
 	go func() {
 		for {
-			sess, _, err := srv.AcceptOne()
+			sess, peer, err := srv.AcceptOne()
 			if err != nil {
 				if managed.stopped.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					return
@@ -143,13 +151,33 @@ func (m *Module) StartYamux(ctx context.Context, addr string, serverCert tls.Cer
 				}
 				continue
 			}
+			m.svc.RegisterActiveConn(peer.WorkspaceID, peer.AgentID, sess)
 			go func() {
-				<-ctx.Done()
-				_ = sess.Close()
+				select {
+				case <-ctx.Done():
+					_ = sess.Close()
+				case <-sess.CloseChan():
+				}
+				m.svc.UnregisterActiveConn(peer.WorkspaceID, peer.AgentID, sess)
 			}()
 		}
 	}()
 	return managed, nil
+}
+
+// RegisterActiveConn registers an active tunnel connection closer for immediate revocation.
+func (m *Module) RegisterActiveConn(ws contracts.WorkspaceID, agentID string, closer io.Closer) {
+	m.svc.RegisterActiveConn(ws, agentID, closer)
+}
+
+// UnregisterActiveConn unregisters a previously tracked tunnel connection closer.
+func (m *Module) UnregisterActiveConn(ws contracts.WorkspaceID, agentID string, closer io.Closer) {
+	m.svc.UnregisterActiveConn(ws, agentID, closer)
+}
+
+// RevokeAgent revokes all tunnels and immediately closes active connections for (ws, agentID).
+func (m *Module) RevokeAgent(ctx context.Context, ws contracts.WorkspaceID, agentID string) (int, error) {
+	return m.svc.RevokeAgent(ctx, ws, agentID)
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

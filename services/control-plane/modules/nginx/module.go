@@ -2,6 +2,9 @@
 package nginx
 
 import (
+	"crypto/x509"
+	"time"
+
 	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/adapter"
@@ -10,6 +13,9 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/repo"
 	"gorm.io/gorm"
 )
+
+// EnvEnableLiveTLSInspector enables live TLS certificate inspection on nginx upstreams.
+const EnvEnableLiveTLSInspector = "INTERMIND_ENABLE_LIVE_TLS_INSPECTOR"
 
 type Module struct {
 	svc      *app.Service
@@ -46,6 +52,11 @@ func (m *Module) WithConfigReloader(reloader app.ConfigReloader) *Module {
 func (m *Module) WithTLSInspector(inspector app.TLSInspector) *Module {
 	m.svc.WithTLSInspector(inspector)
 	return m
+}
+
+// NewLiveTLSInspector builds a live TLS certificate inspector backed by crypto/tls.
+func NewLiveTLSInspector(timeout time.Duration, rootCAs *x509.CertPool) app.TLSInspector {
+	return adapter.NewLiveTLSInspector(timeout, rootCAs)
 }
 
 // ConfigureFromEnv attaches a live NginxConfigTester when NGINX_BIN is set.

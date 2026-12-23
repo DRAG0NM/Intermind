@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"sort"
 	"strings"
@@ -50,6 +51,14 @@ func NewService(repo PluginRepository, checker HealthChecker) *Service {
 		checker = defaultHealthChecker{}
 	}
 	return &Service{repo: repo, checker: checker}
+}
+
+// WithHealthChecker replaces the active HealthChecker.
+func (s *Service) WithHealthChecker(checker HealthChecker) *Service {
+	if checker != nil {
+		s.checker = checker
+	}
+	return s
 }
 
 func (s *Service) RegisterPlugin(ctx context.Context, ws contracts.WorkspaceID, manifest domain.PluginManifest) (domain.PluginRegistration, error) {
@@ -247,6 +256,48 @@ func (c *HTTPHealthChecker) resolveAndValidateHost(ctx context.Context, host str
 	return ips, nil
 }
 
+// blockedSSRFPrefixes covers all non-public IPv4 & IPv6 CIDR ranges (M2-08).
+var blockedSSRFPrefixes = mustParsePrefixes([]string{
+	// IPv4 non-public ranges
+	"0.0.0.0/8",       // "This network" (RFC 1122)
+	"10.0.0.0/8",      // Private-use (RFC 1918)
+	"100.64.0.0/10",   // Shared Address Space / CGNAT (RFC 6598)
+	"127.0.0.0/8",     // Loopback (RFC 1122)
+	"169.254.0.0/16",  // Link-local / Cloud IMDS (RFC 3927)
+	"172.16.0.0/12",   // Private-use (RFC 1918)
+	"192.0.0.0/24",    // IETF Protocol Assignments (RFC 6890)
+	"192.0.2.0/24",    // TEST-NET-1 (RFC 5737)
+	"192.168.0.0/16",  // Private-use (RFC 1918)
+	"198.18.0.0/15",   // Benchmarking (RFC 2544)
+	"198.51.100.0/24", // TEST-NET-2 (RFC 5737)
+	"203.0.113.0/24",  // TEST-NET-3 (RFC 5737)
+	"224.0.0.0/4",     // Multicast (RFC 5771)
+	"240.0.0.0/4",     // Reserved / Broadcast (RFC 1112)
+	// IPv6 non-public ranges
+	"::/128",          // Unspecified
+	"::1/128",         // Loopback
+	"64:ff9b::/96",    // IPv4/IPv6 Translation (RFC 6052)
+	"100::/64",        // Discard-Only (RFC 6666)
+	"2001:db8::/32",   // Documentation (RFC 3849)
+	"fc00::/7",        // Unique Local Address (RFC 4193)
+	"fe80::/10",       // Link-local unicast (RFC 4291)
+	"ff00::/8",        // Multicast (RFC 4291)
+})
+
+func mustParsePrefixes(cidrs []string) []netip.Prefix {
+	out := make([]netip.Prefix, 0, len(cidrs))
+	for _, c := range cidrs {
+		out = append(out, netip.MustParsePrefix(c))
+	}
+	return out
+}
+
+// IsBlockedSSRFIP reports whether ip falls within any non-public IPv4, IPv6,
+// or IPv4-mapped IPv6 CIDR range.
+func IsBlockedSSRFIP(ip net.IP) bool {
+	return isBlockedSSRFIP(ip)
+}
+
 func isBlockedSSRFIP(ip net.IP) bool {
 	if ip == nil {
 		return true
@@ -254,29 +305,15 @@ func isBlockedSSRFIP(ip net.IP) bool {
 	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast() {
 		return true
 	}
-	if v4 := ip.To4(); v4 != nil {
-		// Explicitly guard RFC1918, loopback, link-local, CGNAT, and 0.0.0.0/8.
-		if v4[0] == 0 || v4[0] == 10 || v4[0] == 127 {
-			return true
-		}
-		if v4[0] == 172 && v4[1] >= 16 && v4[1] <= 31 {
-			return true
-		}
-		if v4[0] == 192 && v4[1] == 168 {
-			return true
-		}
-		if v4[0] == 169 && v4[1] == 254 {
-			return true
-		}
-	} else if len(ip) == net.IPv6len {
-		// Explicitly guard ::1, fc00::/7 (ULA), and fe80::/10 (link-local).
-		if ip.Equal(net.IPv6loopback) {
-			return true
-		}
-		if ip[0]&0xfe == 0xfc {
-			return true
-		}
-		if ip[0] == 0xfe && ip[1]&0xc0 == 0x80 {
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return true
+	}
+	// Unmap IPv4-mapped IPv6 addresses (e.g. ::ffff:100.64.0.1, ::ffff:127.0.0.1)
+	// so they are always checked against the IPv4 CIDR blocklist as well.
+	unmapped := addr.Unmap()
+	for _, prefix := range blockedSSRFPrefixes {
+		if prefix.Contains(addr) || prefix.Contains(unmapped) {
 			return true
 		}
 	}

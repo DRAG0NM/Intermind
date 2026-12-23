@@ -16,6 +16,7 @@ Responsibilities:
 from __future__ import annotations
 
 import hashlib
+import inspect
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -139,12 +140,14 @@ class SleepConsolidationWorker:
         db_role: str = "sleep_worker_role",
         on_skill_promoted: Callable[[PromotedSkillCandidate], None] | None = None,
         on_negative_lesson: Callable[[ConsolidatedNegativeLesson], None] | None = None,
+        on_run_completed: Callable[[SleepConsolidationReport], Any] | None = None,
     ) -> None:
         self._store = store
         self._memtx_gate = memtx_gate or MemTXGate()
         self._db_role = db_role
         self._on_skill_promoted = on_skill_promoted
         self._on_negative_lesson = on_negative_lesson
+        self._on_run_completed = on_run_completed
 
     @property
     def db_role(self) -> str:
@@ -484,7 +487,7 @@ class SleepConsolidationWorker:
                     self._on_negative_lesson(lesson)
 
         completed_at = datetime.now(tz=timezone.utc)
-        return SleepConsolidationReport(
+        report = SleepConsolidationReport(
             run_id=effective_run_id,
             workspace_id=canonical_ws,
             db_role=self._db_role,
@@ -502,6 +505,17 @@ class SleepConsolidationWorker:
             negative_lessons=negative_lessons,
             fact_audit=fact_audit,
         )
+        if self._on_run_completed is not None:
+            callback_result = self._on_run_completed(report)
+            if inspect.isawaitable(callback_result):
+                await callback_result
+        else:
+            record_fn = getattr(self._store, "record_sleep_run", None)
+            if callable(record_fn):
+                record_res = record_fn(report)
+                if inspect.isawaitable(record_res):
+                    await record_res
+        return report
 
 
 def build_demo_sleep_episodes(workspace_id: UUID) -> list[SleepEpisodeInput]:

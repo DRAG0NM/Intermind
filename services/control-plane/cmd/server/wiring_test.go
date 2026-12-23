@@ -12,6 +12,7 @@ import (
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/database"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway"
@@ -20,6 +21,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/pki"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/plugin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology"
 	"github.com/gin-gonic/gin"
 )
@@ -339,5 +341,87 @@ func TestStartGatewayListenersLifecycle(t *testing.T) {
 		if err := ln.Close(); err != nil {
 			t.Fatalf("close listener failed: %v", err)
 		}
+	}
+}
+
+func TestValidateProductionConfigFailClosed(t *testing.T) {
+	// Non-production allows missing env vars.
+	if err := ValidateProductionConfig(func(string) string { return "" }); err != nil {
+		t.Fatalf("expected non-production config to pass, got %v", err)
+	}
+
+	makeEnv := func(m map[string]string) func(string) string {
+		return func(k string) string { return m[k] }
+	}
+
+	// Production missing all required keys -> refused.
+	if err := ValidateProductionConfig(makeEnv(map[string]string{
+		kernel.IntermindEnvVar: "production",
+	})); err == nil {
+		t.Fatal("expected production config without required keys to fail")
+	}
+
+	// Production missing DATABASE_URL -> refused.
+	if err := ValidateProductionConfig(makeEnv(map[string]string{
+		kernel.IntermindEnvVar:             "production",
+		kernel.IntermindAuthSecretEnvVar:   "prod-auth-secret",
+		compliance.ComplianceHMACKeyEnvVar: "prod-compliance-key",
+	})); err == nil {
+		t.Fatal("expected production config missing DATABASE_URL to fail")
+	}
+
+	// Production missing auth secret -> refused.
+	if err := ValidateProductionConfig(makeEnv(map[string]string{
+		kernel.IntermindEnvVar:             "production",
+		kernel.DatabaseURLEnvVar:           "postgres://user:pass@127.0.0.1:5432/intermind",
+		compliance.ComplianceHMACKeyEnvVar: "prod-compliance-key",
+	})); err == nil {
+		t.Fatal("expected production config missing INTERMIND_AUTH_SECRET to fail")
+	}
+
+	// Production missing INTERMIND_COMPLIANCE_HMAC_KEY -> refused.
+	if err := ValidateProductionConfig(makeEnv(map[string]string{
+		kernel.IntermindEnvVar:           "production",
+		kernel.DatabaseURLEnvVar:         "postgres://user:pass@127.0.0.1:5432/intermind",
+		kernel.IntermindAuthSecretEnvVar: "prod-auth-secret",
+	})); err == nil {
+		t.Fatal("expected production config missing INTERMIND_COMPLIANCE_HMAC_KEY to fail")
+	}
+
+	// Production with all required keys passes.
+	if err := ValidateProductionConfig(makeEnv(map[string]string{
+		kernel.IntermindEnvVar:             "production",
+		kernel.DatabaseURLEnvVar:           "postgres://user:pass@127.0.0.1:5432/intermind",
+		kernel.IntermindAuthSecretEnvVar:   "prod-auth-secret",
+		compliance.ComplianceHMACKeyEnvVar: "prod-compliance-key",
+	})); err != nil {
+		t.Fatalf("expected valid production config to pass, got %v", err)
+	}
+}
+
+func TestLiveTLSInspectorAndPluginHTTPHealthCheckerWiring(t *testing.T) {
+	if isLiveTLSInspectorEnabled(func(string) string { return "" }) {
+		t.Fatal("expected live TLS inspector disabled when env unset")
+	}
+	if isLiveTLSInspectorEnabled(func(string) string { return "false" }) {
+		t.Fatal("expected live TLS inspector disabled when env=false")
+	}
+	if !isLiveTLSInspectorEnabled(func(k string) string {
+		if k == nginx.EnvEnableLiveTLSInspector {
+			return "true"
+		}
+		return ""
+	}) {
+		t.Fatal("expected live TLS inspector enabled when env=true")
+	}
+
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	nginxMod := nginx.New(nil, reg).WithTLSInspector(nginx.NewLiveTLSInspector(3*time.Second, nil))
+	if nginxMod == nil {
+		t.Fatal("expected nginx module with live TLS inspector")
+	}
+	pluginMod := plugin.New(nil, reg).WithHTTPHealthChecker(3 * time.Second)
+	if pluginMod == nil {
+		t.Fatal("expected plugin module with HTTPHealthChecker")
 	}
 }

@@ -19,6 +19,7 @@ from app.incident.fingerprinter import (
     normalize_template_l2,
 )
 from app.incident.models import IncidentDTO, PrefetchSnapshotDTO
+from app.incident.pg_repo import PgIncidentRepository
 from app.incident.prefetch import PrefetchResult, SpeculativePrefetcher
 from app.incident.service import IncidentService
 
@@ -31,6 +32,7 @@ __all__ = [
     "FingerprintResult",
     "IncidentDTO",
     "IncidentService",
+    "PgIncidentRepository",
     "PrefetchResult",
     "PrefetchSnapshotDTO",
     "SpeculativePrefetcher",

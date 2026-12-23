@@ -2,6 +2,8 @@
 package compliance
 
 import (
+	"os"
+
 	"github.com/gin-gonic/gin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/app"
@@ -10,6 +12,9 @@ import (
 	"gorm.io/gorm"
 )
 
+// ComplianceHMACKeyEnvVar re-exports the env var name for composition root validation.
+const ComplianceHMACKeyEnvVar = app.ComplianceHMACKeyEnvVar
+
 type Module struct {
 	svc      *app.Service
 	handler  *comphttp.Handler
@@ -17,11 +22,15 @@ type Module struct {
 }
 
 func New(db *gorm.DB, registry *kernel.CapabilityRegistry) (*Module, error) {
+	return NewWithEnv(db, registry, os.Getenv)
+}
+
+func NewWithEnv(db *gorm.DB, registry *kernel.CapabilityRegistry, getenv func(string) string) (*Module, error) {
 	var r app.ComplianceRepository
 	if db != nil {
 		r = repo.NewRepository(db)
 	}
-	svc, err := app.NewService(r)
+	svc, err := app.NewServiceWithEnv(r, getenv)
 	if err != nil {
 		return nil, err
 	}

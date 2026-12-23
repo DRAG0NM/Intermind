@@ -153,6 +153,7 @@ from = ["app.incident"]
 expose = [
     "IncidentService",
     "IncidentDTO",
+    "PgIncidentRepository",
     "PrefetchSnapshotDTO",
     "PrefetchResult",
     "SpeculativePrefetcher",
@@ -166,6 +167,7 @@ expose = [
     "ZeroLLMReportBuilder",
     "public.IncidentService",
     "public.IncidentDTO",
+    "public.PgIncidentRepository",
     "public.PrefetchSnapshotDTO",
     "public.PrefetchResult",
     "public.SpeculativePrefetcher",

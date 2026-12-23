@@ -13,14 +13,30 @@ When ``INTERMIND_TEST_PG_URL`` IS set, executes real SQL against PG 17 verifying
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 
-from app.memory.public import PgBiTemporalRepository, TemporalRollbackService
+from app.incident.public import IncidentService, PgIncidentRepository
+from app.investigation.public import (
+    IdempotencyConflictError,
+    InvariantCheck,
+    PgTNRLedgerStore,
+    TNRContract,
+    TNRSagaRunner,
+    TNRState,
+    compute_args_hash,
+)
+from app.memory.public import (
+    PgBiTemporalRepository,
+    SleepConsolidationWorker,
+    TemporalRollbackService,
+    build_demo_sleep_episodes,
+)
 
 _PG_URL = os.getenv("INTERMIND_TEST_PG_URL", "").strip()
 
@@ -378,5 +394,249 @@ async def test_pg17_concurrent_upserts_produce_single_active_row() -> None:
         assert len(active) == 1
         assert active[0].valid_to is None
         assert active[0].invalidated_at is None
+    finally:
+        await repo.close()
+
+
+async def test_pg17_two_tnr_runners_never_double_execute() -> None:
+    """H2-10: Two separate TNRSagaRunner instances sharing PG 17 never double-execute."""
+    ws_a = str(uuid4())
+    idem_key = f"idem_multi_worker_{uuid4().hex[:10]}"
+    store_1 = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-1",
+        min_size=1,
+        max_size=4,
+    )
+    store_2 = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-2",
+        min_size=1,
+        max_size=4,
+    )
+    await store_1.open()
+    await store_2.open()
+    try:
+        runner_1 = TNRSagaRunner(pg_ledger_store=store_1)
+        runner_2 = TNRSagaRunner(pg_ledger_store=store_2)
+
+        contract = TNRContract(
+            capability="k8s.rollout_rollback",
+            risk_level="write",
+            requires_hitl=False,
+            pre_snapshot_tool="k8s.snapshot_deployment",
+            rollback_tool="k8s.restore_snapshot",
+            observation_window_sec=10,
+            rollback_timeout_sec=5.0,
+            invariant_checks=[InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0)],
+        )
+
+        execute_calls = 0
+
+        async def _dry_run(v: str) -> dict[str, object]:
+            return {"ok": True, "summary": f"validated {v}"}
+
+        async def _snapshot(v: str) -> str:
+            return f"snap_{v}"
+
+        async def _execute(k: str, v: str) -> dict[str, object]:
+            nonlocal execute_calls
+            execute_calls += 1
+            await asyncio.sleep(0.08)
+            return {"ok": True, "key": k, "target": v}
+
+        async def _observe() -> dict[str, float]:
+            return {"p99_latency_ms": 110.0}
+
+        async def _rollback(snap: str) -> dict[str, object]:
+            return {"ok": True, "restored": snap}
+
+        args_hash = compute_args_hash({"namespace": "checkout"})
+        r1, r2 = await asyncio.gather(
+            runner_1.run(
+                txn_id="tnr_mw_1",
+                workspace_id=ws_a,
+                contract=contract,
+                idempotency_key=idem_key,
+                target_version="checkout-api:rev41",
+                args_hash=args_hash,
+                dry_run_fn=_dry_run,
+                snapshot_fn=_snapshot,
+                execute_fn=_execute,
+                observe_fn=_observe,
+                rollback_fn=_rollback,
+                simulated=False,
+            ),
+            runner_2.run(
+                txn_id="tnr_mw_2",
+                workspace_id=ws_a,
+                contract=contract,
+                idempotency_key=idem_key,
+                target_version="checkout-api:rev41",
+                args_hash=args_hash,
+                dry_run_fn=_dry_run,
+                snapshot_fn=_snapshot,
+                execute_fn=_execute,
+                observe_fn=_observe,
+                rollback_fn=_rollback,
+                simulated=False,
+            ),
+        )
+
+        assert execute_calls == 1
+        assert r1.state == TNRState.SUCCEEDED
+        assert r2.state == TNRState.SUCCEEDED
+        assert {r1.idempotent_replay, r2.idempotent_replay} == {False, True}
+
+        # Replay on runner_2 with a DIFFERENT target_version / payload MUST raise 409 conflict!
+        with pytest.raises(IdempotencyConflictError):
+            await runner_2.run(
+                txn_id="tnr_mw_conflict",
+                workspace_id=ws_a,
+                contract=contract,
+                idempotency_key=idem_key,
+                target_version="checkout-api:rev99",
+                args_hash=args_hash,
+                dry_run_fn=_dry_run,
+                snapshot_fn=_snapshot,
+                execute_fn=_execute,
+                observe_fn=_observe,
+                rollback_fn=_rollback,
+                simulated=False,
+            )
+        assert execute_calls == 1
+    finally:
+        await store_1.close()
+        await store_2.close()
+
+
+async def test_pg17_incidents_and_tnr_proposals_rls_isolation() -> None:
+    """H2-23 & H2-10: FORCE RLS isolates harness.incidents and harness.tnr_proposals across workspaces."""
+    ws_a = str(uuid4())
+    ws_b = str(uuid4())
+    inc_id_a = f"inc_rls_a_{uuid4().hex[:8]}"
+    inc_id_b = f"inc_rls_b_{uuid4().hex[:8]}"
+    prop_id_a = f"prop_rls_a_{uuid4().hex[:8]}"
+    prop_id_b = f"prop_rls_b_{uuid4().hex[:8]}"
+
+    inc_repo = PgIncidentRepository(database_url=_PG_URL, min_size=1, max_size=4)
+    tnr_store = PgTNRLedgerStore(database_url=_PG_URL, min_size=1, max_size=4)
+    await inc_repo.open()
+    await tnr_store.open()
+    try:
+        inc_svc = IncidentService()
+        inc_a = inc_svc.open_incident(
+            incident_id=inc_id_a,
+            workspace_id=UUID(ws_a),
+            primary_urn="urn:k8s:prod:checkout/deployment/checkout-api",
+            title="Tenant A checkout outage",
+            severity="p1",
+            started_at=T_0441,
+        )
+        inc_b = inc_svc.open_incident(
+            incident_id=inc_id_b,
+            workspace_id=UUID(ws_b),
+            primary_urn="urn:k8s:prod:billing/deployment/billing-api",
+            title="Tenant B billing latency",
+            severity="p2",
+            started_at=T_0441,
+        )
+        await inc_repo.upsert_incident(inc_a)
+        await inc_repo.upsert_incident(inc_b)
+
+        # Repository-level isolation for incidents.
+        assert await inc_repo.get_incident(ws_a, inc_id_a) is not None
+        assert await inc_repo.get_incident(ws_a, inc_id_b) is None
+        assert [i.incident_id for i in await inc_repo.list_incidents(ws_a)] == [inc_id_a]
+        assert [i.incident_id for i in await inc_repo.list_incidents(ws_b)] == [inc_id_b]
+
+        # Persist proposals for both tenants.
+        await tnr_store.create_proposal(
+            workspace_id=ws_a,
+            proposal_id=prop_id_a,
+            incident_id=inc_id_a,
+            txn_id="tnr_a_1",
+            requested_by="alice",
+            capability="k8s.rollout_rollback",
+            target_urn=inc_a.primary_urn,
+            target_version="checkout-api:rev41",
+            args_hash=compute_args_hash(),
+        )
+        await tnr_store.create_proposal(
+            workspace_id=ws_b,
+            proposal_id=prop_id_b,
+            incident_id=inc_id_b,
+            txn_id="tnr_b_1",
+            requested_by="carol",
+            capability="k8s.rollout_rollback",
+            target_urn=inc_b.primary_urn,
+            target_version="billing-api:rev11",
+            args_hash=compute_args_hash(),
+        )
+        approved = await tnr_store.mark_approved(
+            workspace_id=ws_a,
+            proposal_id=prop_id_a,
+            approved_by="bob",
+        )
+        assert approved is not None
+        assert approved.status == "approved"
+        assert approved.approved_by == "bob"
+
+        # Repository-level isolation for proposals.
+        assert await tnr_store.get_proposal(workspace_id=ws_a, proposal_id=prop_id_a) is not None
+        assert await tnr_store.get_proposal(workspace_id=ws_a, proposal_id=prop_id_b) is None
+
+        # Direct SQL FORCE RLS check WITHOUT workspace_id WHERE clause.
+        pool = inc_repo._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await _maybe_set_non_superuser_role(cur)
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_b}'")
+                    await cur.execute(
+                        "SELECT incident_id FROM harness.incidents WHERE incident_id = ANY(%s::text[])",
+                        ([inc_id_a, inc_id_b],),
+                    )
+                    assert [r[0] for r in await cur.fetchall()] == [inc_id_b]
+
+                    await cur.execute(
+                        "SELECT proposal_id FROM harness.tnr_proposals WHERE proposal_id = ANY(%s::text[])",
+                        ([prop_id_a, prop_id_b],),
+                    )
+                    assert [r[0] for r in await cur.fetchall()] == [prop_id_b]
+    finally:
+        await inc_repo.close()
+        await tnr_store.close()
+
+
+async def test_pg17_sleep_worker_records_sleep_run_row() -> None:
+    """M2-05: SleepConsolidationWorker persists completed run row into harness.sleep_consolidation_runs."""
+    ws_a = str(uuid4())
+    repo = await _open_repo()
+    try:
+        worker = SleepConsolidationWorker(store=repo)
+        report = await worker.consolidate(
+            ws_a,
+            build_demo_sleep_episodes(UUID(ws_a)),
+            min_recurrence=1,
+            untrusted_input=False,
+        )
+        pool = repo._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await _maybe_set_non_superuser_role(cur)
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "SELECT run_id, status, episodes_processed, facts_blocked "
+                        "FROM harness.sleep_consolidation_runs WHERE run_id = %s",
+                        (report.run_id,),
+                    )
+                    row = await cur.fetchone()
+                    assert row is not None
+                    assert row[0] == report.run_id
+                    assert row[1] == "completed"
+                    assert row[2] == 3
+                    assert row[3] == 1
     finally:
         await repo.close()

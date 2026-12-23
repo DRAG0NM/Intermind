@@ -251,3 +251,98 @@ func TestKubernetesSimulatedFlagAndTargetInventoryVerification(t *testing.T) {
 		t.Fatalf("unexpected live rollback outcome: res=%+v drv=%+v err=%v", rbRes, drv, err)
 	}
 }
+
+func TestKubernetesBoundedSnapshotsAndIdempotencyEviction(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_k8s_bound")
+	svc := app.NewService(nil).WithCapacityLimits(2, 2)
+	dep := seedDeployment(t, svc, ws, "urn:k8s:prod/checkout/deployment/api", 2)
+
+	snap1, err := svc.CreateSnapshot(ctx, ws, dep.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateSnapshot(ctx, ws, dep.URN); err != nil {
+		t.Fatal(err)
+	}
+	snap3, err := svc.CreateSnapshot(ctx, ws, dep.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Oldest snapshot (snap1) must have been evicted when cap=2.
+	if _, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            dep.URN,
+		TargetReplicas: 3,
+		IdempotencyKey: "k-evicted-snap",
+		TargetVersion:  dep.VersionTag(),
+		PreSnapshotID:  snap1.SnapshotID,
+	}); !errors.Is(err, app.ErrSnapshotInvalid) {
+		t.Fatalf("expected ErrSnapshotInvalid for evicted snapshot, got %v", err)
+	}
+
+	// Newest snapshot (snap3) still succeeds.
+	res1, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            dep.URN,
+		TargetReplicas: 3,
+		IdempotencyKey: "k-idem-1",
+		TargetVersion:  dep.VersionTag(),
+		PreSnapshotID:  snap3.SnapshotID,
+	})
+	if err != nil || res1.Deployment.Replicas != 3 {
+		t.Fatalf("expected scale with newest snapshot to succeed, res=%+v err=%v", res1, err)
+	}
+
+	// Perform 2 more scales so idempotency cache (cap=2) evicts k-idem-1.
+	var lastCur domain.Deployment
+	var lastSnap domain.PreSnapshot
+	for i, target := range []int32{4, 5} {
+		cur, err := svc.GetDeployment(ctx, ws, dep.URN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sn, err := svc.CreateSnapshot(ctx, ws, dep.URN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+			WorkspaceID:    ws,
+			URN:            dep.URN,
+			TargetReplicas: target,
+			IdempotencyKey: fmt.Sprintf("k-idem-%d", i+2),
+			TargetVersion:  cur.VersionTag(),
+			PreSnapshotID:  sn.SnapshotID,
+		}); err != nil {
+			t.Fatalf("scale %d failed: %v", i+2, err)
+		}
+		lastCur = cur
+		lastSnap = sn
+	}
+
+	// Reusing the most recent key k-idem-3 still replays from the bounded cache.
+	replayRes, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            dep.URN,
+		TargetReplicas: 5,
+		IdempotencyKey: "k-idem-3",
+		TargetVersion:  lastCur.VersionTag(),
+		PreSnapshotID:  lastSnap.SnapshotID,
+	})
+	if err != nil || !replayRes.Replayed {
+		t.Fatalf("expected k-idem-3 to replay from bounded cache, res=%+v err=%v", replayRes, err)
+	}
+
+	// Reusing evicted key k-idem-1 no longer replays (proceeds to snapshot/version validation).
+	if _, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            dep.URN,
+		TargetReplicas: 3,
+		IdempotencyKey: "k-idem-1",
+		TargetVersion:  dep.VersionTag(),
+		PreSnapshotID:  snap3.SnapshotID,
+	}); !errors.Is(err, app.ErrSnapshotInvalid) {
+		t.Fatalf("expected ErrSnapshotInvalid (no replay) after idempotency eviction, got %v", err)
+	}
+}

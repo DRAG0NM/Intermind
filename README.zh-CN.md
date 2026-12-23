@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.4.0" src="https://img.shields.io/badge/release-v1.4.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.5.0" src="https://img.shields.io/badge/release-v1.5.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-265%20tests%20%2F%2026%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-278%20tests%20%2F%2028%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -224,10 +224,10 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 
 以下数据均在 Docker Linux/amd64 环境下实测，并由 `.github/workflows/ci.yml` 持续校验：
 
-| 指标 | `v1.4.0` 实测 | 门禁 / 目标 | 验证入口 |
+| 指标 | `v1.5.0` 实测 | 门禁 / 目标 | 验证入口 |
 | :--- | :---: | :---: | :--- |
 | **`wasmi` L1 Wasm 冷启动与 3-op WIT ABI** | **`68.7 µs`** 中位（`p95 161 µs`，`wasmi 0.41.3`） | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
-| **`AsyncMonty` 预热沙箱池** | **`0.51 ms`** 中位（`p95 1.32 ms`） | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
+| **`AsyncMonty` 预热沙箱池** | **`0.51 ms`** 中位（`p95 1.32 ms`，启动预热） | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
 | **`Biscuit` 衰减令牌验签与 HTTP 桥接** | **`~146 µs`** 中位（`p95 234 µs`） | 离线 Ed25519 | `cargo test -p intermind-guard --release` |
 | **边缘 `zstd` 64 KB 字典压缩** | **`4.98×`**（压缩 `2.73 µs`） | `≥ 2.0×` | `cargo test -p intermind-agent` |
 | **分段 WAL（3k × 300 B / 256 KiB）** | **`7.74 ms`** Release（独占 `.wal.lock`） | O(1) 淘汰 | `cargo test -p intermind-agent --release` |
@@ -236,20 +236,21 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 | **Go 联邦拓扑 1 跳查询（10k 节点）** | **`< 10 ms`**（上限 `≤ 8` 跳 / `≤ 500` 节点） | `< 50 ms` | `go test -race ./modules/topology/...` |
 | **前端入口包体积** | **`262 kB`**（gzip `72.0 kB`） | `< 500 kB` | `cd apps/web && pnpm build` |
 | **OpenRCA (`PAVE`)、盲测与混沌基准** | **`22 / 22`**（VCR `12/12`、盲测 `5/5`、混沌 `5/5`、红队 `3/3`） | `≥ 0.85` / `3/3` | `evals.run_suite` / `blind_runner` / `chaos_benchmark` |
-| **全栈 Docker Compose 实机冒烟** | **`11 / 11` 全部通过** | 非 root + `401` 门禁 | `python3 scripts/e2e_smoke.py` |
+| **全栈 Docker Compose 实机冒烟** | **`11 / 11` Demo + 7 服务 `--profile full`** | 非 root + `cap_drop` | `python3 scripts/e2e_smoke.py` |
 
 <details>
-<summary>查看 7 项自动化 CI 校验（定义于 <code>.github/workflows/ci.yml</code>）</summary>
+<summary>查看 8 项自动化 CI 校验（定义于 <code>.github/workflows/ci.yml</code>）</summary>
 
-| 校验项 | 工具 | `v1.4.0` 结果 |
+| 校验项 | 工具 | `v1.5.0` 结果 |
 | :--- | :--- | :--- |
 | **1. 命名与契约** | `scripts/check_naming.py` + `buf lint` | 全仓 0 违规；Protobuf 契约通过 |
-| **2. Rust 工作区** | `cargo test --workspace`（Rust 1.85） | **90 通过**（`guard` 37 含 `$[x]`/SQL 全 AST/Bearer 鉴权、`plugin-host` 19 升级 `wasmi 0.41.3`、`agent` 34 含 Ed25519 eBPF 校验与 WAL 锁） |
-| **3. Go 控制面** | `go test -race ./...` + `go-arch-lint` | **26 个测试包通过**（`-race`，含全路由 RBAC、固定模板 DB 探测、租约切换与 Outbox 认领租约）；`OK` |
-| **4. Python 研判、真机 PG17 与 Rust Guard** | `tach` + `pytest` + `evals` + 真机联动 | 全模块通过；**103 实机全通过**（94 离线 + 7 真机 PG17 + 2 实时 Rust Guard）；`5/5` 零泄露混沌基准 |
-| **5. 混沌靶场** | `pytest deploy/chaos-lab` | **19 通过**（5 场景恢复 + 恶化自动回滚双路径） |
-| **6. 前端与 6 语种** | `typecheck` + `vitest` + `depcruise` + `build` | **53 通过**；90 模块 0 违规；静态 `import.meta.env` 内联；入口 `262 kB` |
-| **7. Compose、PG 17 RLS 与全栈 E2E** | `docker compose` + PG 17 + `scripts/e2e_smoke.py` | `11/11` 非 root 容器实机冒烟通过；8 Go + 3 Alembic 迁移与 `FORCE RLS` 实测生效 |
+| **2. Compose 校验** | `docker compose config`（`demo` / `dev` / `full`） | 3 套 Profile 全通过（7 服务全栈非 root 编排） |
+| **3. Rust 工作区** | `cargo test --workspace`（Rust 1.85） | **90 通过**（`guard` 37、`plugin-host` 19 升级 `wasmi 0.41.3`、`agent` 34） |
+| **4. Go 控制面** | `go test -race ./...` + `go-arch-lint` | **28 个测试包通过**（`-race`，含 Gateway 断流、完整 SSRF CIDR、HMAC 会话链与 CloudEvent 签名）；`OK` |
+| **5. Python 研判、真机 PG17 与 Rust Guard** | `tach` + `pytest` + `evals` + 真机联动 | 全模块通过；**115 实机全通过**（103 离线 + 10 真机 PG17 + 2 实时 Rust Guard）；`5/5` 零泄露混沌基准 |
+| **6. 混沌靶场** | `pytest deploy/chaos-lab` | **19 通过**（5 场景恢复 + 恶化自动回滚双路径） |
+| **7. 前端与 6 语种** | `typecheck` + `vitest` + `depcruise` + `build` | **54 通过**（含 `ErrorBoundary`）；91 模块 0 违规；入口 `262 kB` |
+| **8. 真机 PG 17 集成（CI 内置）** | `pgvector/pgvector:pg17` 服务容器 | `pgbouncer.get_auth`、8 Go + 4 Alembic 迁移、`FORCE RLS`、Go PGX 与 Python 10/10 实机测试 |
 
 </details>
 
@@ -289,8 +290,9 @@ intermind/
 - **`v1.1.0`：** 扩展 Go 基础设施模块（`kubernetes`、`database`、`nginx`、`console`、`plugin`）、纯 Rust `wasmi` L1 插件宿主、L2 FinOps 参考插件、可插拔 `HippoRAG` / `A-MEM` 检索器、`SleepConsolidationWorker`、OpenAI 兼容多模型与实时 AG-UI SSE 链路、7 任务 GitHub Actions CI，以及全仓安全与性能加固。
 - **`v1.2.0`：** 落地持久化 PostgreSQL `FOR UPDATE SKIP LOCKED` Outbox Relay（`00005`）、原生 Go 驱动（`KubeRESTClient`、实时 `LiveTLSInspector` + `nginx -t`、只读事务 `PGReadOnlyInspector`）、Rust `guard-server` HTTP/JSON 桥接、`wasmi` 线性内存 JSON ABI（`json_alert_normalizer`）、双栈 IPv4/IPv6 拓扑发现、Prometheus `/metrics`、盲测 Held-Out 评测、真机 PG 17 集成测试套件，以及前端实时双时态滑块与多域资产 API 联动。
 - **`v1.3.0`：** 落地多集群联邦拓扑与跨集群爆炸半径扩散（`00006_cp_federated_clusters.sql` + 真机 PGX 持久化仓储）、Rust `guard-server` Biscuit 在线验签接口与 Python 异步 HTTP/UDS `RustGuardClient`、3 操作完整 WIT 线性内存 Wasm 插件契约、Linux `aya` eBPF 内核能力探针、5 场景跨集群盲测 Held-Out 评测，以及前端多集群联邦纳管视图。
-- **`v1.4.0`（当前版本）：** 落地多地域 Active-Active 租约与单调 Epoch Fencing 故障切换（`00007_cp_region_leases.sql`）、RLS 安全的两阶段 PG Outbox 认领租约（`00008_cp_outbox_relay_lease.sql`）、Go 全路由 RBAC 与固定模板数据库探测隔离、Ed25519 签名 eBPF CO-RE 字节码校验、Rust Shell/SQL 全 AST 深度加固 + `wasmi 0.41.3`（解决 `CVE-2025-66627`）+ 强制插件签名策略 + WAL 独占锁、真机 PG 17 只追加双时态版本与唯一活跃约束（`0003`）+ 双人分离 TNR 审批 + 零答案泄露 5 场景多智能体混沌基准，以及前端 Bearer 会话鉴权、静态 Vite 环境变量内联与 11/11 全栈实机冒烟。
-- **`v1.5`（下一阶段）：** 全栈实机 Compose 编排（`control-plane` + `guard-server` + `harness` + `web` + PG 17 + NATS）、PostgreSQL 持久化 TNR 账本与事故存储，以及带真机服务容器的 CI 集成门禁。
+- **`v1.4.0`：** 落地多地域 Active-Active 租约与单调 Epoch Fencing 故障切换（`00007`）、RLS 安全的两阶段 PG Outbox 认领租约（`00008`）、Go 全路由 RBAC 与固定模板数据库探测隔离、Ed25519 签名 eBPF CO-RE 字节码校验、Rust Shell/SQL 全 AST 加固 + `wasmi 0.41.3`（解决 `CVE-2025-66627`）+ WAL 独占锁、真机 PG 17 只追加双时态版本（`0003`）+ 双人分离 TNR 审批 + 零答案泄露混沌基准，以及前端 Bearer 会话鉴权与静态 Vite 环境变量内联。
+- **`v1.5.0`（当前版本）：** 落地跨 Worker PostgreSQL 17 持久化 TNR 账本 / 提案 / 事故表（`0004` + `FORCE RLS`）、真渐进式 AG-UI SSE 流式推送、NATS 鉴权与 HMAC CloudEvent 验签、Go Gateway 吊销即断流 + 完整私有 CIDR SSRF 防护 + Console HMAC 会话链 + 有界内存与生产 fail-closed 校验、7 服务四语言非 root `--profile full` Docker Compose（含 `Dockerfile.control-plane`、`Dockerfile.guard`、`nginx.full.conf`、`pgbouncer.get_auth`、`cap_drop: [ALL]`）、CI 内置真机 PG 17 集成任务、React `ErrorBoundary`、全仓统一 `1.5.0` 版本元数据与 [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md)。
+- **`v1.6`（下一阶段 · 完全体收官）：** 真实 TNR 执行器与观测回读闭环（K8s/Nginx/PG）、Go 剩余核心模块 PG 持久化、依赖供应链升级与 SBOM 审计 CI，以及四语言全栈实机一键回归验收。
 
 ---
 
@@ -364,16 +366,16 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 ## 引用与许可协议
 
 ```bibtex
-@software{intermind_v1_4_2026,
+@software{intermind_v1_5_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.4.0},
+  version = {1.5.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
 }
 ```
 
-本仓库全部代码采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（`PolyForm-Noncommercial-1.0.0`，非商业源码可用许可）：允许个人学习、学术研究、教学及非商业用途免费使用与修改，**禁止任何形式的商业用途**；如需商业授权，请联系作者另行获取书面许可。
+本仓库全部代码采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（`PolyForm-Noncommercial-1.0.0`，非商业源码可用许可）：允许个人学习、学术研究、教学及非商业用途免费使用与修改，**禁止任何形式的商业用途**；如需商业授权，请联系作者另行获取书面许可。第三方依赖许可证与声明详见 [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md)。
 
-<p align="center"><sub>Intermind · v1.4.0</sub></p>
+<p align="center"><sub>Intermind · v1.5.0</sub></p>

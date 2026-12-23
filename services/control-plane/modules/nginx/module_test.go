@@ -12,6 +12,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/app"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"github.com/gin-gonic/gin"
 )
@@ -158,5 +159,71 @@ func TestNginxRejectsClientLastTestPassedAndForgedSnapshot(t *testing.T) {
 		PreSnapshotID:  snapA.SnapshotID,
 	}); !errors.Is(err, app.ErrIdempotencyConflict) {
 		t.Fatalf("expected ErrIdempotencyConflict, got %v", err)
+	}
+}
+
+type stubTLSInspector struct {
+	calls int
+}
+
+func (s *stubTLSInspector) InspectCertExpiry(_ context.Context, upstreamURN, _, serverName string) (domain.CertExpiryInfo, error) {
+	s.calls++
+	return domain.CertExpiryInfo{
+		UpstreamURN:   upstreamURN,
+		ServerName:    serverName,
+		CertSubject:   "CN=" + serverName,
+		ExpiresAt:     time.Now().UTC().Add(45 * 24 * time.Hour),
+		DaysRemaining: 45,
+		State:         "ok",
+	}, nil
+}
+
+func TestNginxBoundedSnapshotsAndLiveTLSInspector(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_nginx_bound")
+	insp := &stubTLSInspector{}
+	svc := app.NewService(nil).WithCapacityLimits(2, 2).WithTLSInspector(insp)
+
+	u, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
+		WorkspaceID: ws,
+		URN:         "urn:nginx:prod/upstream/tls",
+		Name:        "tls-edge",
+		VHosts: []domain.VHost{
+			{ServerName: "edge.example.com", ListenPort: 443, TLSEnabled: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Live TLS inspector is invoked for TLS vhosts.
+	certs, err := svc.InspectCertificates(ctx, ws, time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if insp.calls != 1 || len(certs) != 1 || certs[0].CertSubject != "CN=edge.example.com" {
+		t.Fatalf("expected live TLS inspector result, calls=%d certs=%+v", insp.calls, certs)
+	}
+
+	// Creating 3 snapshots with cap=2 evicts snapshot #1.
+	snap1, err := svc.CreateSnapshot(ctx, ws, u.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateSnapshot(ctx, ws, u.URN); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateSnapshot(ctx, ws, u.URN); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReloadConfig(ctx, app.ReloadInput{
+		WorkspaceID:    ws,
+		URN:            u.URN,
+		ConfigSnippet:  "upstream tls-edge { server 10.0.0.1:8080; }",
+		IdempotencyKey: "evicted-snap-test",
+		TargetVersion:  u.VersionTag(),
+		PreSnapshotID:  snap1.SnapshotID,
+	}); !errors.Is(err, app.ErrSnapshotInvalid) {
+		t.Fatalf("expected evicted oldest snapshot to fail with ErrSnapshotInvalid, got %v", err)
 	}
 }

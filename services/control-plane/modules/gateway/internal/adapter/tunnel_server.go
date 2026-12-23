@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -146,6 +147,29 @@ func (s *QUICTunnelServer) Close() error {
 	}
 	s.closed = true
 	return s.listener.Close()
+}
+
+type quicConnCloser struct {
+	conn   quic.Connection
+	reason string
+}
+
+func (q *quicConnCloser) Close() error {
+	if q == nil || q.conn == nil {
+		return nil
+	}
+	return q.conn.CloseWithError(0x04, q.reason)
+}
+
+// WrapQUICCloser adapts a quic.Connection into an io.Closer for immediate revocation.
+func WrapQUICCloser(conn quic.Connection, reason string) io.Closer {
+	if conn == nil {
+		return nil
+	}
+	if reason == "" {
+		reason = "tunnel revoked"
+	}
+	return &quicConnCloser{conn: conn, reason: reason}
 }
 
 // YamuxTunnelServer is the TCP/TLS 1.3 + Yamux fallback server for UDP-blocked networks.

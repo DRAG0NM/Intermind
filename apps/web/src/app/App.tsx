@@ -1,4 +1,4 @@
-import { Component, Suspense, lazy, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   INC_2041_INITIAL_STATE,
@@ -23,6 +23,7 @@ import {
 } from '@/shared';
 import { AppShell, type ConnectionBadgeStatus } from './AppShell';
 import { CommandPalette } from './CommandPalette';
+import { ErrorBoundary } from './ErrorBoundary';
 import { ThemeProvider } from './ThemeProvider';
 
 const InboxView = lazy(() =>
@@ -58,48 +59,6 @@ const DEFAULT_INTERRUPT: TnrInterruptPayload = {
   snapshot_id: 'snap_deploy_rev42_0439z',
   observation_window_sec: 180,
 };
-
-interface ErrorBoundaryState {
-  hasError: boolean;
-  errorMessage: string;
-}
-
-class WorkspaceErrorBoundary extends Component<{ children: ReactNode }, ErrorBoundaryState> {
-  state: ErrorBoundaryState = { hasError: false, errorMessage: '' };
-
-  static getDerivedStateFromError(error: Error): ErrorBoundaryState {
-    return { hasError: true, errorMessage: error?.message || 'Unexpected workspace error' };
-  }
-
-  componentDidCatch(error: Error, info: ErrorInfo): void {
-    console.error('[Intermind Workspace ErrorBoundary]', error, info.componentStack);
-  }
-
-  render() {
-    if (this.state.hasError) {
-      return (
-        <div
-          role="alert"
-          data-testid="workspace-error-boundary"
-          className="flex flex-col items-center justify-center h-full p-6 text-center gap-3 bg-[var(--bg-canvas)] text-[var(--text-primary)]"
-        >
-          <h2 className="text-base font-semibold m-0">Workspace view failed to render</h2>
-          <p className="text-xs text-[var(--text-secondary)] max-w-md m-0 font-mono">
-            {this.state.errorMessage}
-          </p>
-          <button
-            type="button"
-            onClick={() => this.setState({ hasError: false, errorMessage: '' })}
-            className="h-8 px-3 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs font-medium hover:bg-[var(--bg-elevated)] cursor-pointer"
-          >
-            Retry view
-          </button>
-        </div>
-      );
-    }
-    return this.props.children;
-  }
-}
 
 function ViewLoadingFallback() {
   return (
@@ -374,9 +333,13 @@ function IntermindWorkspace() {
         dataMode={dataMode}
         connectionStatus={connectionStatus}
       >
-        <WorkspaceErrorBoundary>
+        <ErrorBoundary
+          scope="workspace"
+          resetKey={activeRoute}
+          testId="workspace-error-boundary"
+        >
           <Suspense fallback={<ViewLoadingFallback />}>{renderContent()}</Suspense>
-        </WorkspaceErrorBoundary>
+        </ErrorBoundary>
       </AppShell>
 
       <CommandPalette

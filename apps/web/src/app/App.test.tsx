@@ -5,6 +5,7 @@ import { EventType } from '@/ag-ui';
 import i18n from '@/locales';
 import { clearAuthSession, getAuthHeaders } from '@/shared';
 import { App } from './App';
+import { ErrorBoundary } from './ErrorBoundary';
 
 describe('Intermind v1.1 App Shell', () => {
   beforeEach(async () => {
@@ -280,5 +281,43 @@ describe('Intermind v1.1 App Shell', () => {
 
     expect(screen.getByTestId('auth-session-trigger')).toHaveTextContent('Demo Read-Only');
     expect(getAuthHeaders()).toEqual({});
+  });
+
+  it('catches throwing child components in ErrorBoundary and renders safe recovery UI', async () => {
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const user = userEvent.setup();
+
+    let shouldThrow = true;
+    function ThrowingChild() {
+      if (shouldThrow) {
+        throw new Error('Synthetic crash with secret internal stack token 0xDEADBEEF');
+      }
+      return <div data-testid="recovered-child">Recovered workspace content</div>;
+    }
+
+    try {
+      render(
+        <ErrorBoundary scope="workspace" testId="test-error-boundary">
+          <ThrowingChild />
+        </ErrorBoundary>,
+      );
+
+      const alert = screen.getByRole('alert');
+      expect(alert).toBeInTheDocument();
+      expect(alert).toHaveAttribute('data-testid', 'test-error-boundary');
+      expect(alert).toHaveTextContent('Workspace view failed to render');
+      expect(alert).not.toHaveTextContent('0xDEADBEEF');
+      expect(alert).not.toHaveTextContent('Synthetic crash');
+      expect(screen.getByRole('button', { name: 'Reset View' })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Reload' })).toBeInTheDocument();
+
+      shouldThrow = false;
+      await user.click(screen.getByRole('button', { name: 'Reset View' }));
+      expect(screen.getByTestId('recovered-child')).toHaveTextContent(
+        'Recovered workspace content',
+      );
+    } finally {
+      consoleErrorSpy.mockRestore();
+    }
   });
 });

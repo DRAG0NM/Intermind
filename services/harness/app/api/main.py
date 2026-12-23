@@ -18,7 +18,9 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import secrets
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -70,6 +72,7 @@ from app.gateway.public import GuardEnforcementRouter
 from app.incident.public import (
     IncidentDTO,
     IncidentService,
+    PgIncidentRepository,
     PrefetchSnapshotDTO,
     TelemetryAlertConsumer,
 )
@@ -83,6 +86,7 @@ from app.investigation.public import (
     InvariantCheck,
     InvestigationOrchestrator,
     LLMProviderPort,
+    PgTNRLedgerStore,
     SelfApprovalForbiddenError,
     TNRContract,
     TNRSagaResult,
@@ -91,6 +95,8 @@ from app.investigation.public import (
     build_llm_provider,
     compute_args_hash,
     compute_evidence_provenance_hash,
+    shutdown_codemode_pool,
+    warm_codemode_pool,
 )
 from app.memory.public import (
     BiTemporalFactDTO,
@@ -462,23 +468,43 @@ async def _run_default_tnr_saga(
     )
 
 
-async def _build_live_investigation_events(
+async def _stream_live_investigation_events(
     *,
     incident_id: str,
     body: RunAgentInput,
     workspace_id: str,
     app_state: Any,
     monty_code: str | None = None,
-) -> list[tuple[int, BaseEvent]]:
-    """Execute the real InvestigationOrchestrator pipeline and build AG-UI SSE events.
+) -> AsyncIterator[tuple[int, BaseEvent]]:
+    """Progressively execute the InvestigationOrchestrator pipeline and yield AG-UI SSE events.
 
-    Runs PASTE prefetch, CostCircuitBreaker, CaMeL P/Q split, bi-temporal memory
-    recall (``MemoryRetrieverPort``), warm ``AsyncMonty`` sandbox, KV-Cache prompt
-    prefix lock, configured ``LLMProviderPort``, and deterministic ``CitationVerifier``.
+    Yields ``RUN_STARTED`` (id=1) and ``STEP_STARTED`` (id=2) IMMEDIATELY before
+    awaiting orchestrator/LLM/Monty execution, then streams ``STATE_DELTA``,
+    ``STEP_FINISHED``, ``CUSTOM`` (TNR interrupt), and ``RUN_FINISHED`` frames.
     """
+    yield (
+        1,
+        RunStartedEvent(
+            type=EventType.RUN_STARTED,
+            thread_id=body.thread_id,
+            run_id=body.run_id,
+        ),
+    )
+    yield (
+        2,
+        StepStartedEvent(
+            type=EventType.STEP_STARTED,
+            step_name="investigate.orchestrate",
+        ),
+    )
+
     ws_uuid = UUID(workspace_id)
     now_utc = datetime.now(timezone.utc)
     existing_incident: IncidentDTO | None = app_state.incident_service.get_incident(incident_id)
+    if existing_incident is None and getattr(app_state, "incident_pg_repo", None) is not None:
+        existing_incident = await app_state.incident_pg_repo.get_incident(workspace_id, incident_id)
+        if existing_incident is not None:
+            app_state.incident_service.register_incident(existing_incident)
     user_prompt = ""
     for msg in reversed(body.messages or ()):
         content = getattr(msg, "content", None)
@@ -660,61 +686,65 @@ async def _build_live_investigation_events(
     )
 
     is_simulated = outcome.provider_mode != "openai_compatible"
+    yield (
+        3,
+        StateDeltaEvent(
+            type=EventType.STATE_DELTA,
+            delta=delta_ops,
+        ),
+    )
+    yield (
+        4,
+        StepFinishedEvent(
+            type=EventType.STEP_FINISHED,
+            step_name="investigate.orchestrate",
+        ),
+    )
+    yield (
+        5,
+        CustomEvent(
+            type=EventType.CUSTOM,
+            name="intermind.tnr_interrupt",
+            value={
+                "txn_id": f"tnr_{incident_id}_01",
+                "action": "k8s.rollout_rollback",
+                "target": "checkout-api:rev41",
+                "idempotency_key": f"idem_{incident.fingerprint[:16]}",
+                "snapshot_id": outcome.prefetch.snapshot_id,
+                "observation_window_sec": 180,
+                "provider_mode": outcome.provider_mode,
+                "simulated": is_simulated,
+            },
+        ),
+    )
+    yield (
+        6,
+        RunFinishedEvent(
+            type=EventType.RUN_FINISHED,
+            thread_id=body.thread_id,
+            run_id=body.run_id,
+        ),
+    )
+
+
+async def _build_live_investigation_events(
+    *,
+    incident_id: str,
+    body: RunAgentInput,
+    workspace_id: str,
+    app_state: Any,
+    monty_code: str | None = None,
+) -> list[tuple[int, BaseEvent]]:
+    """Collect the progressive live investigation AG-UI event sequence."""
     return [
-        (
-            1,
-            RunStartedEvent(
-                type=EventType.RUN_STARTED,
-                thread_id=body.thread_id,
-                run_id=body.run_id,
-            ),
-        ),
-        (
-            2,
-            StepStartedEvent(
-                type=EventType.STEP_STARTED,
-                step_name="investigate.orchestrate",
-            ),
-        ),
-        (
-            3,
-            StateDeltaEvent(
-                type=EventType.STATE_DELTA,
-                delta=delta_ops,
-            ),
-        ),
-        (
-            4,
-            StepFinishedEvent(
-                type=EventType.STEP_FINISHED,
-                step_name="investigate.orchestrate",
-            ),
-        ),
-        (
-            5,
-            CustomEvent(
-                type=EventType.CUSTOM,
-                name="intermind.tnr_interrupt",
-                value={
-                    "txn_id": f"tnr_{incident_id}_01",
-                    "action": "k8s.rollout_rollback",
-                    "target": "checkout-api:rev41",
-                    "idempotency_key": f"idem_{incident.fingerprint[:16]}",
-                    "snapshot_id": outcome.prefetch.snapshot_id,
-                    "observation_window_sec": 180,
-                    "provider_mode": outcome.provider_mode,
-                    "simulated": is_simulated,
-                },
-            ),
-        ),
-        (
-            6,
-            RunFinishedEvent(
-                type=EventType.RUN_FINISHED,
-                thread_id=body.thread_id,
-                run_id=body.run_id,
-            ),
-        ),
+        item
+        async for item in _stream_live_investigation_events(
+            incident_id=incident_id,
+            body=body,
+            workspace_id=workspace_id,
+            app_state=app_state,
+            monty_code=monty_code,
+        )
     ]
 
 
@@ -728,16 +758,19 @@ def create_app(
     auth_secret: str | None = None,
     hitl_secret: str | None = None,
     eval_signing_secret: str | None = None,
+    metrics_token: str | None = None,
     offline_vcr_demo: bool | None = None,
     max_request_body_bytes: int | None = None,
     llm_client: LLMProviderPort | None = None,
     orchestrator: InvestigationOrchestrator | None = None,
     pg_repo_factory: Callable[[str], Any] | None = None,
+    pg_tnr_store_factory: Callable[[str], Any] | None = None,
+    pg_incident_repo_factory: Callable[[str], Any] | None = None,
     events_worker_factory: Callable[..., Any] | None = None,
     metrics: IntermindMetricsRegistry | None = None,
     guard_router: GuardEnforcementRouter | None = None,
 ) -> FastAPI:
-    """Create and configure the hardened Intermind v1 Harness FastAPI application."""
+    """Create and configure the hardened Intermind v1.5 Harness FastAPI application."""
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
@@ -758,6 +791,9 @@ def create_app(
         eval_signing_secret
         if eval_signing_secret is not None
         else (settings.eval_signing_secret or secrets.token_hex(32))
+    )
+    effective_metrics_token: str | None = (
+        metrics_token.strip() if metrics_token is not None else (settings.metrics_token or None)
     )
     effective_demo = (
         offline_vcr_demo if offline_vcr_demo is not None else settings.offline_vcr_demo
@@ -782,8 +818,24 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
         managed_pg_repo: Any | None = None
+        managed_tnr_pg_store: Any | None = None
+        managed_incident_pg_repo: Any | None = None
+        owns_tnr_pg_store = False
+        owns_incident_pg_repo = False
         worker: Any | None = None
         worker_task: asyncio.Task[None] | None = None
+        monty_warmed = False
+
+        if not settings.disable_monty_warmup:
+            try:
+                await warm_codemode_pool()
+                monty_warmed = True
+                app_instance.state.monty_pool_warm = True
+            except Exception:
+                logger.warning(
+                    "AsyncMonty warmup failed during lifespan startup; will lazily retry on demand",
+                    exc_info=True,
+                )
 
         if memory_store is None and settings.database_url_configured:
             if pg_repo_factory is not None:
@@ -800,6 +852,35 @@ def create_app(
             app_instance.state.storage_backend = "postgres"
             logger.info("Initialized PostgreSQL bi-temporal memory repository")
 
+            shared_pool = getattr(managed_pg_repo, "_pool", None)
+            if pg_tnr_store_factory is not None:
+                managed_tnr_pg_store = pg_tnr_store_factory(settings.database_url)
+                open_tnr = getattr(managed_tnr_pg_store, "open", None)
+                if callable(open_tnr):
+                    await open_tnr()
+                owns_tnr_pg_store = True
+            elif shared_pool is not None:
+                managed_tnr_pg_store = PgTNRLedgerStore(pool=shared_pool)
+
+            if managed_tnr_pg_store is not None:
+                app_instance.state.tnr_pg_store = managed_tnr_pg_store
+                if hasattr(app_instance.state.tnr_runner, "set_pg_ledger_store"):
+                    app_instance.state.tnr_runner.set_pg_ledger_store(managed_tnr_pg_store)
+
+            if pg_incident_repo_factory is not None:
+                managed_incident_pg_repo = pg_incident_repo_factory(settings.database_url)
+                open_inc = getattr(managed_incident_pg_repo, "open", None)
+                if callable(open_inc):
+                    await open_inc()
+                owns_incident_pg_repo = True
+            elif shared_pool is not None:
+                managed_incident_pg_repo = PgIncidentRepository(pool=shared_pool)
+
+            if managed_incident_pg_repo is not None:
+                app_instance.state.incident_pg_repo = managed_incident_pg_repo
+                if hasattr(app_instance.state.incident_service, "set_pg_repo"):
+                    app_instance.state.incident_service.set_pg_repo(managed_incident_pg_repo)
+
         if settings.nats_url_configured:
             projector = TopologyEntityProjector(app_instance.state.memory_store)
             alert_consumer = TelemetryAlertConsumer(app_instance.state.incident_service)
@@ -814,6 +895,12 @@ def create_app(
                     projector=projector,
                     alert_consumer=alert_consumer,
                     nats_url=settings.nats_url,
+                    nats_token=settings.nats_token,
+                    nats_user=settings.nats_user,
+                    nats_password=settings.nats_password,
+                    nats_tls_enabled=settings.nats_tls_enabled,
+                    event_signing_secret=settings.event_signing_secret,
+                    strict_source_verification=settings.event_signing_strict,
                 )
             app_instance.state.events_worker = worker
 
@@ -849,17 +936,39 @@ def create_app(
                 if callable(stop_fn):
                     await stop_fn()
                 app_instance.state.events_worker = None
+            if managed_tnr_pg_store is not None:
+                if hasattr(app_instance.state.tnr_runner, "set_pg_ledger_store"):
+                    app_instance.state.tnr_runner.set_pg_ledger_store(None)
+                if owns_tnr_pg_store:
+                    close_tnr = getattr(managed_tnr_pg_store, "close", None)
+                    if callable(close_tnr):
+                        await close_tnr()
+                app_instance.state.tnr_pg_store = None
+            if managed_incident_pg_repo is not None:
+                if hasattr(app_instance.state.incident_service, "set_pg_repo"):
+                    app_instance.state.incident_service.set_pg_repo(None)
+                if owns_incident_pg_repo:
+                    close_inc = getattr(managed_incident_pg_repo, "close", None)
+                    if callable(close_inc):
+                        await close_inc()
+                app_instance.state.incident_pg_repo = None
             if managed_pg_repo is not None:
                 close_fn = getattr(managed_pg_repo, "close", None)
                 if callable(close_fn):
                     await close_fn()
                 app_instance.state.storage_backend = "memory"
+            if monty_warmed:
+                try:
+                    await shutdown_codemode_pool()
+                except Exception:
+                    logger.exception("Error while shutting down AsyncMonty pool")
+                app_instance.state.monty_pool_warm = False
             if owns_guard_router:
                 await effective_guard_router.aclose()
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.0.0",
+        version="1.5.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -870,12 +979,15 @@ def create_app(
     fastapi_app.state.memory_store = store
     fastapi_app.state.storage_backend = "memory"
     fastapi_app.state.incident_service = incidents
+    fastapi_app.state.incident_pg_repo = incidents.pg_repo
     fastapi_app.state.tnr_runner = saga_runner
+    fastapi_app.state.tnr_pg_store = saga_runner.pg_ledger_store
     fastapi_app.state.chatops_registry = registry
     fastapi_app.state.chatops_secret = webhook_secret
     fastapi_app.state.chatops_nonce_cache = ReplayNonceCache()
     fastapi_app.state.auth_secret = effective_auth_secret
     fastapi_app.state.eval_signing_secret = effective_eval_secret
+    fastapi_app.state.metrics_token = effective_metrics_token
     fastapi_app.state.offline_vcr_demo = effective_demo
     fastapi_app.state.default_workspace_id = settings.default_workspace_id
     fastapi_app.state.llm_provider = effective_llm_provider
@@ -884,6 +996,8 @@ def create_app(
     fastapi_app.state.events_worker = None
     fastapi_app.state.events_worker_task = None
     fastapi_app.state.events_worker_active = False
+    fastapi_app.state.monty_pool_warm = False
+    fastapi_app.state.sse_replay_cache: OrderedDict[tuple[str, str, str], list[tuple[int, BaseEvent]]] = OrderedDict()
     # Lazy in-memory caches for expensive eval endpoints (H-15).
     fastapi_app.state.eval_cache_lock = asyncio.Lock()
     fastapi_app.state.harness_card_cache = None
@@ -895,16 +1009,36 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.0.0",
+            "version": "1.5.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
             "llmProviderMode": fastapi_app.state.llm_provider.provider_mode,
+            "montyPoolWarm": bool(fastapi_app.state.monty_pool_warm),
         }
 
     @fastapi_app.get("/metrics")
-    async def prometheus_metrics() -> Response:
-        """Expose Prometheus 0.0.4 text metrics for loopback/monitoring scraping."""
+    async def prometheus_metrics(request: Request) -> Response:
+        """Expose Prometheus 0.0.4 text metrics with optional Bearer token auth (M2-03)."""
+        expected_token = fastapi_app.state.metrics_token
+        if expected_token is None:
+            expected_token = os.getenv("INTERMIND_METRICS_TOKEN", "").strip()
+        if expected_token:
+            auth_header = request.headers.get("authorization", "")
+            scheme, _, provided = auth_header.partition(" ")
+            if (
+                scheme.lower() != "bearer"
+                or not provided.strip()
+                or not secrets.compare_digest(provided.strip(), expected_token)
+            ):
+                raise HTTPException(
+                    status_code=401,
+                    detail={
+                        "code": ErrorCode.AUTH_WORKSPACE_REQUIRED.value,
+                        "error": "metrics_auth_required",
+                        "message": "Valid Authorization: Bearer token required for /metrics",
+                    },
+                )
         return Response(
             content=fastapi_app.state.metrics_registry.render_prometheus(),
             media_type=PROMETHEUS_CONTENT_TYPE,
@@ -1023,10 +1157,16 @@ def create_app(
         )
         ws = enforce_workspace_match(principal, workspace_id)
         try:
-            rows = fastapi_app.state.incident_service.list_incidents(
-                workspace_id=ws,
-                status=status,
-            )
+            if fastapi_app.state.incident_pg_repo is not None:
+                rows = await fastapi_app.state.incident_pg_repo.list_incidents(
+                    workspace_id=ws,
+                    status=status,
+                )
+            else:
+                rows = fastapi_app.state.incident_service.list_incidents(
+                    workspace_id=ws,
+                    status=status,
+                )
         except ValueError as exc:
             raise HTTPException(
                 status_code=400,
@@ -1192,7 +1332,11 @@ def create_app(
             if is_caller_supplied
             else build_demo_sleep_episodes(ws_uuid)
         )
-        worker = SleepConsolidationWorker(store=fastapi_app.state.memory_store)
+        record_sleep_fn = getattr(fastapi_app.state.memory_store, "record_sleep_run", None)
+        worker = SleepConsolidationWorker(
+            store=fastapi_app.state.memory_store,
+            on_run_completed=record_sleep_fn if callable(record_sleep_fn) else None,
+        )
         try:
             report = await worker.consolidate(
                 workspace_id=ws,
@@ -1212,8 +1356,12 @@ def create_app(
         data["simulated"] = not is_caller_supplied
         return data
 
-    def _require_workspace_incident(incident_id: str, workspace_id: str) -> IncidentDTO:
+    async def _require_workspace_incident(incident_id: str, workspace_id: str) -> IncidentDTO:
         inc = fastapi_app.state.incident_service.get_incident(incident_id)
+        if inc is None and fastapi_app.state.incident_pg_repo is not None:
+            inc = await fastapi_app.state.incident_pg_repo.get_incident(workspace_id, incident_id)
+            if inc is not None:
+                fastapi_app.state.incident_service.register_incident(inc)
         if inc is None or str(inc.workspace_id) != workspace_id:
             raise HTTPException(
                 status_code=404,
@@ -1235,7 +1383,7 @@ def create_app(
             allowed_roles=OPERATOR_ROLES,
             allow_demo_readonly=False,
         )
-        incident = _require_workspace_incident(incident_id, principal.workspace_id)
+        incident = await _require_workspace_incident(incident_id, principal.workspace_id)
         args_hash = compute_args_hash(body.args)
         target_urn = (body.target_urn or "").strip() or incident.primary_urn
         registry: HITLApprovalRegistry = fastapi_app.state.tnr_runner.hitl_registry
@@ -1250,6 +1398,18 @@ def create_app(
             txn_id=body.txn_id,
             ttl_seconds=body.ttl_seconds,
         )
+        if fastapi_app.state.tnr_pg_store is not None:
+            await fastapi_app.state.tnr_pg_store.create_proposal(
+                workspace_id=proposal.workspace_id,
+                proposal_id=proposal.proposal_id,
+                incident_id=proposal.incident_id,
+                txn_id=proposal.txn_id,
+                requested_by=proposal.requested_by,
+                capability=proposal.capability,
+                target_urn=proposal.target_urn,
+                target_version=proposal.target_version,
+                args_hash=proposal.args_hash,
+            )
         return {
             "proposalId": proposal.proposal_id,
             "incidentId": proposal.incident_id,
@@ -1290,13 +1450,32 @@ def create_app(
             allowed_roles=OPERATOR_ROLES,
             allow_demo_readonly=False,
         )
-        _require_workspace_incident(incident_id, principal.workspace_id)
+        await _require_workspace_incident(incident_id, principal.workspace_id)
         registry: HITLApprovalRegistry = fastapi_app.state.tnr_runner.hitl_registry
         pending = registry.get_proposal(
             workspace_id=principal.workspace_id,
             proposal_id=body.proposal_id,
             txn_id=body.txn_id,
         )
+        if pending is None and fastapi_app.state.tnr_pg_store is not None:
+            pg_prop = await fastapi_app.state.tnr_pg_store.get_proposal(
+                workspace_id=principal.workspace_id,
+                proposal_id=body.proposal_id,
+                txn_id=body.txn_id,
+            )
+            if pg_prop is not None and pg_prop.status == "pending":
+                pending = registry.register_pending(
+                    txn_id=pg_prop.txn_id,
+                    workspace_id=pg_prop.workspace_id,
+                    capability=pg_prop.capability,
+                    target_version=pg_prop.target_version,
+                    args_hash=pg_prop.args_hash,
+                    proposal_id=pg_prop.proposal_id,
+                    incident_id=pg_prop.incident_id,
+                    requested_by=pg_prop.requested_by,
+                    target_urn=pg_prop.target_urn,
+                    ttl_seconds=max(body.ttl_seconds, 600),
+                )
         if pending is None:
             raise HTTPException(
                 status_code=404,
@@ -1335,6 +1514,12 @@ def create_app(
                     "message": str(exc),
                 },
             ) from exc
+        if fastapi_app.state.tnr_pg_store is not None:
+            await fastapi_app.state.tnr_pg_store.mark_approved(
+                workspace_id=principal.workspace_id,
+                proposal_id=pending.proposal_id,
+                approved_by=principal.actor_id,
+            )
         return {
             "proposalId": pending.proposal_id,
             "incidentId": incident_id,
@@ -1414,7 +1599,7 @@ def create_app(
             ) from exc
         # C2-02: Simulated TNR NEVER transitions incident status to "mitigated".
         if result.simulated and result.state == TNRState.SUCCEEDED:
-            fastapi_app.state.incident_service.record_simulated_remediation(
+            updated_inc = fastapi_app.state.incident_service.record_simulated_remediation(
                 incident_id,
                 {
                     "txnId": result.txn_id,
@@ -1425,6 +1610,8 @@ def create_app(
                     "simulated": True,
                 },
             )
+            if updated_inc is not None and fastapi_app.state.incident_pg_repo is not None:
+                await fastapi_app.state.incident_pg_repo.upsert_incident(updated_inc)
         return _serialize_tnr_result(result)
 
     @fastapi_app.post("/api/v1/chatops/{provider}/cards/preview")
@@ -1646,22 +1833,46 @@ def create_app(
     ) -> StreamingResponse:
         encoder = EventEncoder(accept=request.headers.get("accept"))
         last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
-        if fastapi_app.state.offline_vcr_demo:
-            events = _build_offline_vcr_events(incident_id, body)
-        else:
-            events = await _build_live_investigation_events(
+        cache_key = (workspace_id, incident_id, body.run_id)
+        replay_cache: OrderedDict[tuple[str, str, str], list[tuple[int, BaseEvent]]] = (
+            fastapi_app.state.sse_replay_cache
+        )
+
+        async def event_gen() -> AsyncIterator[str]:
+            if fastapi_app.state.offline_vcr_demo:
+                events = _build_offline_vcr_events(incident_id, body)
+                for seq, event in events:
+                    if seq <= last_event_id:
+                        continue
+                    yield f"id: {seq}\n{encoder.encode(event)}"
+                return
+
+            if last_event_id > 0 and cache_key in replay_cache:
+                replay_cache.move_to_end(cache_key)
+                for seq, event in replay_cache[cache_key]:
+                    if seq <= last_event_id:
+                        continue
+                    yield f"id: {seq}\n{encoder.encode(event)}"
+                return
+
+            recorded: list[tuple[int, BaseEvent]] = []
+            async for seq, event in _stream_live_investigation_events(
                 incident_id=incident_id,
                 body=body,
                 workspace_id=workspace_id,
                 app_state=fastapi_app.state,
                 monty_code=monty_code,
-            )
-
-        async def event_gen() -> AsyncIterator[str]:
-            for seq, event in events:
+            ):
+                recorded.append((seq, event))
                 if seq <= last_event_id:
                     continue
                 yield f"id: {seq}\n{encoder.encode(event)}"
+
+            if recorded:
+                replay_cache[cache_key] = recorded
+                replay_cache.move_to_end(cache_key)
+                while len(replay_cache) > 128:
+                    replay_cache.popitem(last=False)
 
         return StreamingResponse(
             event_gen(),
