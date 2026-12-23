@@ -78,6 +78,7 @@ from app.incident.public import (
 )
 from app.investigation.public import (
     CitationVerifier,
+    ControlPlaneTNRExecutor,
     HITLApprovalRegistry,
     HITLApprovalRequiredError,
     HypothesisEntry,
@@ -89,6 +90,9 @@ from app.investigation.public import (
     PgTNRLedgerStore,
     SelfApprovalForbiddenError,
     TNRContract,
+    TNRExecutionContext,
+    TNRExecutor,
+    TNRExecutorMode,
     TNRSagaResult,
     TNRSagaRunner,
     TNRState,
@@ -394,6 +398,32 @@ def _parse_chatops_provider(raw_provider: str) -> ChatOpsProvider:
         ) from exc
 
 
+def _build_tnr_contract(capability: str) -> TNRContract:
+    cap = capability.strip().lower()
+    if cap in {"nginx.reload_config", "nginx.config_reload"}:
+        pre_tool = "nginx.snapshot_config"
+        rb_tool = "nginx.reload_config"
+    elif cap in {"k8s.scale_deployment", "k8s.deployment_scale"}:
+        pre_tool = "k8s.snapshot_deployment"
+        rb_tool = "k8s.scale_deployment"
+    else:
+        pre_tool = "k8s.snapshot_deployment"
+        rb_tool = "k8s.restore_snapshot"
+    return TNRContract(
+        capability=capability,
+        risk_level="write",
+        requires_hitl=True,
+        pre_snapshot_tool=pre_tool,
+        rollback_tool=rb_tool,
+        observation_window_sec=180,
+        rollback_timeout_sec=10.0,
+        invariant_checks=[
+            InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0),
+            InvariantCheck(metric="error_rate_5xx", op="<", threshold=0.02),
+        ],
+    )
+
+
 async def _run_default_tnr_saga(
     *,
     tnr_runner: TNRSagaRunner,
@@ -410,25 +440,61 @@ async def _run_default_tnr_saga(
     args: dict[str, Any] | None = None,
     allow_reconcile_retry: bool = False,
     simulated: bool = True,
+    tnr_executor: TNRExecutor | None = None,
+    target_urn: str = "",
 ) -> TNRSagaResult:
     idem_key = (
         idempotency_key
         or f"idem_{incident_id}_{target_version}_{int(simulate_degradation)}_{int(simulate_rollback_failure)}"
     )
     effective_txn_id = txn_id or f"tnr_{incident_id}_01"
-    contract = TNRContract(
-        capability=capability,
-        risk_level="write",
-        requires_hitl=True,
-        pre_snapshot_tool="k8s.snapshot_deployment",
-        rollback_tool="k8s.restore_snapshot",
-        observation_window_sec=180,
-        rollback_timeout_sec=10.0,
-        invariant_checks=[
-            InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0),
-            InvariantCheck(metric="error_rate_5xx", op="<", threshold=0.02),
-        ],
-    )
+    contract = _build_tnr_contract(capability)
+
+    if tnr_executor is not None:
+        exec_ctx = TNRExecutionContext(
+            txn_id=effective_txn_id,
+            incident_id=incident_id,
+            workspace_id=workspace_id,
+            capability=capability,
+            target_version=target_version,
+            idempotency_key=idem_key,
+            target_urn=target_urn,
+            args=dict(args or {}),
+            invariant_metrics=tuple(check.metric for check in contract.invariant_checks),
+        )
+
+        async def _live_dry_run(_target_ver: str) -> dict[str, Any]:
+            return await tnr_executor.dry_run(exec_ctx)
+
+        async def _live_snapshot(_target_ver: str) -> str:
+            return await tnr_executor.snapshot(exec_ctx)
+
+        async def _live_execute(_key: str, _target_ver: str) -> dict[str, Any]:
+            return await tnr_executor.execute(exec_ctx)
+
+        async def _live_observe() -> dict[str, float]:
+            return await tnr_executor.observe(exec_ctx)
+
+        async def _live_rollback(snapshot_id: str) -> dict[str, Any]:
+            return await tnr_executor.rollback(exec_ctx, snapshot_id)
+
+        return await tnr_runner.run(
+            txn_id=effective_txn_id,
+            workspace_id=workspace_id,
+            contract=contract,
+            idempotency_key=idem_key,
+            target_version=target_version,
+            dry_run_fn=_live_dry_run,
+            snapshot_fn=_live_snapshot,
+            execute_fn=_live_execute,
+            observe_fn=_live_observe,
+            rollback_fn=_live_rollback,
+            dry_run_only=dry_run,
+            args_hash=compute_args_hash(args),
+            approval_token=approval_token,
+            allow_reconcile_retry=allow_reconcile_retry,
+            simulated=False,
+        )
 
     async def _dry_run(target_ver: str) -> dict[str, object]:
         return {"ok": True, "summary": f"dry-run validated {target_ver}"}
@@ -769,8 +835,9 @@ def create_app(
     events_worker_factory: Callable[..., Any] | None = None,
     metrics: IntermindMetricsRegistry | None = None,
     guard_router: GuardEnforcementRouter | None = None,
+    tnr_executor: TNRExecutor | None = None,
 ) -> FastAPI:
-    """Create and configure the hardened Intermind v1.5 Harness FastAPI application."""
+    """Create and configure the hardened Intermind v1.6 Harness FastAPI application."""
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
@@ -820,11 +887,26 @@ def create_app(
         managed_pg_repo: Any | None = None
         managed_tnr_pg_store: Any | None = None
         managed_incident_pg_repo: Any | None = None
+        managed_tnr_executor: ControlPlaneTNRExecutor | None = None
         owns_tnr_pg_store = False
         owns_incident_pg_repo = False
         worker: Any | None = None
         worker_task: asyncio.Task[None] | None = None
         monty_warmed = False
+
+        if tnr_executor is None and settings.control_plane_url:
+            managed_tnr_executor = ControlPlaneTNRExecutor(
+                control_plane_url=settings.control_plane_url,
+                control_plane_token=settings.control_plane_token,
+                auth_secret=effective_auth_secret,
+                prometheus_url=settings.prometheus_url,
+            )
+            app_instance.state.tnr_executor = managed_tnr_executor
+            app_instance.state.tnr_executor_mode = "live_control_plane"
+            logger.info(
+                "Initialized live ControlPlaneTNRExecutor targeting %s",
+                settings.control_plane_url,
+            )
 
         if not settings.disable_monty_warmup:
             try:
@@ -965,10 +1047,14 @@ def create_app(
                 app_instance.state.monty_pool_warm = False
             if owns_guard_router:
                 await effective_guard_router.aclose()
+            if managed_tnr_executor is not None:
+                await managed_tnr_executor.aclose()
+                app_instance.state.tnr_executor = None
+                app_instance.state.tnr_executor_mode = "simulated_local"
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.5.0",
+        version="1.6.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -982,6 +1068,12 @@ def create_app(
     fastapi_app.state.incident_pg_repo = incidents.pg_repo
     fastapi_app.state.tnr_runner = saga_runner
     fastapi_app.state.tnr_pg_store = saga_runner.pg_ledger_store
+    fastapi_app.state.tnr_executor = tnr_executor
+    fastapi_app.state.tnr_executor_mode: TNRExecutorMode = (
+        "live_control_plane"
+        if (tnr_executor is not None or bool(settings.control_plane_url))
+        else "simulated_local"
+    )
     fastapi_app.state.chatops_registry = registry
     fastapi_app.state.chatops_secret = webhook_secret
     fastapi_app.state.chatops_nonce_cache = ReplayNonceCache()
@@ -1009,12 +1101,14 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.5.0",
+            "version": "1.6.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
             "llmProviderMode": fastapi_app.state.llm_provider.provider_mode,
             "montyPoolWarm": bool(fastapi_app.state.monty_pool_warm),
+            "tnrExecutorMode": fastapi_app.state.tnr_executor_mode,
+            "tnr_executor_mode": fastapi_app.state.tnr_executor_mode,
         }
 
     @fastapi_app.get("/metrics")
@@ -1263,6 +1357,8 @@ def create_app(
             "requestsTotal": snapshot["requests_total"],
             "blockedTotal": snapshot["blocked_total"],
             "errorsTotal": snapshot["errors_total"],
+            "tnr_executor_mode": fastapi_app.state.tnr_executor_mode,
+            "tnrExecutorMode": fastapi_app.state.tnr_executor_mode,
         }
 
     @fastapi_app.get("/api/v1/evals/chaos-benchmark")
@@ -1532,7 +1628,7 @@ def create_app(
             "requestedBy": pending.requested_by,
             "approvedBy": principal.actor_id,
             "approvalToken": token,
-            "simulated": True,
+            "simulated": fastapi_app.state.tnr_executor is None,
         }
 
     @fastapi_app.post("/api/v1/incidents/{incident_id}/tnr/approvals")
@@ -1570,6 +1666,19 @@ def create_app(
             allowed_roles=OPERATOR_ROLES,
             allow_demo_readonly=False,
         )
+        incident = fastapi_app.state.incident_service.get_incident(incident_id)
+        if incident is None and fastapi_app.state.incident_pg_repo is not None:
+            incident = await fastapi_app.state.incident_pg_repo.get_incident(
+                principal.workspace_id,
+                incident_id,
+            )
+            if incident is not None:
+                fastapi_app.state.incident_service.register_incident(incident)
+        target_urn = (
+            str(body.args.get("urn") or "").strip()
+            or (incident.primary_urn if incident is not None else "")
+        )
+        active_executor: TNRExecutor | None = fastapi_app.state.tnr_executor
         try:
             result = await _run_default_tnr_saga(
                 tnr_runner=fastapi_app.state.tnr_runner,
@@ -1585,7 +1694,9 @@ def create_app(
                 approval_token=body.approval_token,
                 args=body.args,
                 allow_reconcile_retry=body.allow_reconcile_retry,
-                simulated=True,
+                simulated=active_executor is None,
+                tnr_executor=active_executor,
+                target_urn=target_urn,
             )
         except HITLApprovalRequiredError as exc:
             raise HTTPException(
@@ -1597,8 +1708,15 @@ def create_app(
                 status_code=409,
                 detail={"code": ErrorCode.TNR_CONTRACT_VIOLATION.value, "message": str(exc)},
             ) from exc
-        # C2-02: Simulated TNR NEVER transitions incident status to "mitigated".
-        if result.simulated and result.state == TNRState.SUCCEEDED:
+        # C2-02: Only non-simulated live TNR with verified SLO recovery transitions incident to "mitigated".
+        if result.state == TNRState.SUCCEEDED and not result.simulated:
+            updated_inc = fastapi_app.state.incident_service.update_status(
+                incident_id,
+                "mitigated",
+            )
+            if updated_inc is not None and fastapi_app.state.incident_pg_repo is not None:
+                await fastapi_app.state.incident_pg_repo.upsert_incident(updated_inc)
+        elif result.simulated and result.state == TNRState.SUCCEEDED:
             updated_inc = fastapi_app.state.incident_service.record_simulated_remediation(
                 incident_id,
                 {
@@ -1725,6 +1843,7 @@ def create_app(
                 incident_status = "investigating"
             confirmation_note = f"Acknowledged by {verified_actor}."
         elif action_value == "approve_tnr":
+            active_executor = fastapi_app.state.tnr_executor
             try:
                 tnr_result = await _run_default_tnr_saga(
                     tnr_runner=fastapi_app.state.tnr_runner,
@@ -1738,7 +1857,9 @@ def create_app(
                     simulate_rollback_failure=callback.simulate_rollback_failure,
                     txn_id=callback.txn_id,
                     approval_token=callback.approval_token,
-                    simulated=True,
+                    simulated=active_executor is None,
+                    tnr_executor=active_executor,
+                    target_urn=incident.primary_urn if incident is not None else "",
                 )
             except HITLApprovalRequiredError as exc:
                 raise HTTPException(
@@ -1809,6 +1930,11 @@ def create_app(
             confirmation_card,
         )
 
+        callback_simulated = (
+            bool(tnr_result_payload.get("simulated", True))
+            if tnr_result_payload is not None
+            else (fastapi_app.state.tnr_executor is None)
+        )
         return {
             "provider": resolved_provider.value,
             "incidentId": callback.incident_id,
@@ -1820,7 +1946,7 @@ def create_app(
             "lastSimulatedRemediation": last_simulated_remediation,
             "incidentMitigated": incident_mitigated,
             "card": rendered_card,
-            "simulated": True,
+            "simulated": callback_simulated,
         }
 
     async def _stream_events(

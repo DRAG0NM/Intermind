@@ -9,6 +9,7 @@ import {
   Sun,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { switchLocale } from '@/locales';
 import { Badge, Button, IntermindLogo } from '@/design-system';
 import type { ApiSource, NavRouteId, SupportedLocale } from '@/shared';
 import { AI_NAV_ITEMS, ALL_NAV_ITEMS, INFRA_NAV_ITEMS } from './navConfig';
@@ -60,8 +61,7 @@ export function AppShell({
   const currentNav = ALL_NAV_ITEMS.find((i) => i.id === activeRoute);
 
   const handleLanguageChange = (nextLocale: SupportedLocale) => {
-    void i18n.changeLanguage(nextLocale);
-    document.documentElement.lang = nextLocale === 'pseudo' ? 'en' : nextLocale;
+    void switchLocale(nextLocale);
   };
 
   return (

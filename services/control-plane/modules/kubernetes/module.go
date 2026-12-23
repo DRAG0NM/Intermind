@@ -10,6 +10,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/app"
 	k8shttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/repo"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/gorm"
 )
 
@@ -49,6 +50,14 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 // WithClusterDriver attaches an optional live Kubernetes cluster driver.
 func (m *Module) WithClusterDriver(driver app.ClusterDriver) *Module {
 	m.svc.WithClusterDriver(driver)
+	return m
+}
+
+// WithPGPool attaches a PostgreSQL pgxpool-backed Kubernetes snapshot repository enforcing FORCE RLS.
+func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
+	if pool != nil {
+		m.svc.WithSnapshotRepository(repo.NewPgxSnapshotRepo(pool))
+	}
 	return m
 }
 

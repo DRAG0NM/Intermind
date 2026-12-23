@@ -9,6 +9,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/app"
 	comphttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/repo"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/gorm"
 )
 
@@ -39,6 +40,14 @@ func NewWithEnv(db *gorm.DB, registry *kernel.CapabilityRegistry, getenv func(st
 		handler:  comphttp.NewHandler(svc),
 		registry: registry,
 	}, nil
+}
+
+// WithPGPool attaches a PostgreSQL pgxpool-backed compliance audit repository enforcing FORCE RLS.
+func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
+	if pool != nil {
+		m.svc.WithRepository(repo.NewPgxAuditRepo(pool))
+	}
+	return m
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

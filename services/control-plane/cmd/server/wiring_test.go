@@ -425,3 +425,53 @@ func TestLiveTLSInspectorAndPluginHTTPHealthCheckerWiring(t *testing.T) {
 		t.Fatal("expected plugin module with HTTPHealthChecker")
 	}
 }
+
+func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := []byte("livez-wiring-test-auth-secret-32")
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+
+	modules := []sliceModule{
+		health.New(nil, reg),
+		topology.New(nil, kernel.NewInMemoryEventPublisher(), reg),
+	}
+	router, err := buildRouter(secret, nil, modules)
+	if err != nil {
+		t.Fatalf("buildRouter failed: %v", err)
+	}
+
+	// GET /livez must succeed without any Authorization header.
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/livez", nil)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected GET /livez without auth to return 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var livezResp struct {
+		Status  string `json:"status"`
+		Service string `json:"service"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
+		t.Fatalf("decode /livez response: %v", err)
+	}
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.6.0" {
+		t.Fatalf("unexpected /livez payload: %+v", livezResp)
+	}
+
+	// GET /api/v1/topology/clusters MUST remain behind WorkspaceActorMiddleware (401 without auth).
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/topology/clusters", nil)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected GET /api/v1/topology/clusters without auth to return 401, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// GET /healthz MUST also remain behind WorkspaceActorMiddleware (401 without auth).
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected GET /healthz without auth to return 401, got %d: %s", w.Code, w.Body.String())
+	}
+}

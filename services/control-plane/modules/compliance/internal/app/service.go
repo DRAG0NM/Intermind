@@ -102,6 +102,14 @@ func NewServiceWithEnv(repo ComplianceRepository, getenv func(string) string) (*
 func (s *Service) PublicKey() ed25519.PublicKey { return s.pubKey }
 func (s *Service) IsEphemeralKey() bool         { return s.ephemeral }
 
+// WithRepository replaces the backing compliance repository (used when wiring pgxpool).
+func (s *Service) WithRepository(repo ComplianceRepository) *Service {
+	if repo != nil {
+		s.repo = repo
+	}
+	return s
+}
+
 func (s *Service) AppendAudit(ctx context.Context, ws contracts.WorkspaceID, actorID, action, resourceURN, decision string, details map[string]any) (domain.AuditEntry, error) {
 	id, err := newUUID()
 	if err != nil {

@@ -199,7 +199,7 @@ services:
     ports:
       - "127.0.0.1:${CONTROL_PLANE_PORT:-8080}:8080"
     healthcheck:
-      test: ["CMD-SHELL", "code=$$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz) && [ \"$$code\" = '200' -o \"$$code\" = '401' ]"]
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/livez"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -231,12 +231,15 @@ services:
         condition: service_healthy
       guard-server:
         condition: service_healthy
+      control-plane:
+        condition: service_healthy
     environment:
       INTERMIND_OFFLINE_VCR_DEMO: "false"
       INTERMIND_DEFAULT_WORKSPACE_ID: "${INTERMIND_DEFAULT_WORKSPACE_ID:-01944000-0000-7000-8000-000000000001}"
       DATABASE_URL: "postgresql://harness_role:${INTERMIND_HARNESS_DB_PASSWORD:-dev_only_local_harness_override_me}@postgres:5432/${POSTGRES_DB:-intermind}"
       NATS_URL: "nats://nats:4222"
       NATS_TOKEN: "${INTERMIND_NATS_TOKEN:-dev_only_local_nats_token}"
+      INTERMIND_CONTROL_PLANE_URL: "http://control-plane:8080"
       INTERMIND_GUARD_HTTP_ADDR: "http://guard-server:50052"
       INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:-dev_only_local_guard_api_token_override_me}"
       INTERMIND_AUTH_SECRET: "${INTERMIND_AUTH_SECRET:-dev_only_local_auth_secret_override_me}"

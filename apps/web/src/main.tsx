@@ -4,6 +4,9 @@ import '@/locales';
 import '@/design-system/tokens.css';
 import { App } from '@/app/App';
 import { ErrorBoundary } from '@/app/ErrorBoundary';
+import { startWebVitalsObserver } from '@/shared';
+
+startWebVitalsObserver();
 
 const rootEl = document.getElementById('root');
 if (!rootEl) {

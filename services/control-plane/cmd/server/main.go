@@ -41,11 +41,51 @@ const (
 	envGatewayListenAddr    = "GATEWAY_LISTEN_ADDR"
 	envGatewayProtocol      = "GATEWAY_PROTOCOL"
 	envGatewayYamuxAddr     = "GATEWAY_YAMUX_LISTEN_ADDR"
+
+	serviceName    = "intermind-control-plane"
+	serviceVersion = "1.6.0"
 )
 
 type sliceModule interface {
 	RegisterRoutes(gin.IRoutes)
 	RegisterCapabilities() error
+}
+
+func buildRouter(authSecret []byte, pgOutboxStore *kernel.PgOutboxStore, modules []sliceModule) (*gin.Engine, error) {
+	router := gin.New()
+	router.Use(
+		gin.Recovery(),
+		kernel.MaxBodyBytesMiddleware(maxRequestBodyBytes),
+	)
+	// Unauthenticated liveness probe registered BEFORE WorkspaceActorMiddleware.
+	// /healthz and all /api/v1/* routes remain behind auth + RBAC middleware below.
+	router.GET("/livez", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{
+			"status":  "ok",
+			"service": serviceName,
+			"version": serviceVersion,
+		})
+	})
+
+	router.Use(
+		kernel.WorkspaceActorMiddleware(authSecret, true),
+		kernel.HTTPRBACMiddleware(),
+	)
+	if pgOutboxStore != nil {
+		router.Use(func(c *gin.Context) {
+			if actor, ok := kernel.ActorFromGin(c); ok {
+				pgOutboxStore.RegisterWorkspace(actor.WorkspaceID)
+			}
+			c.Next()
+		})
+	}
+	for _, mod := range modules {
+		if err := mod.RegisterCapabilities(); err != nil {
+			return nil, fmt.Errorf("register capabilities: %w", err)
+		}
+		mod.RegisterRoutes(router)
+	}
+	return router, nil
 }
 
 func parseOutboxPollInterval(raw string) (time.Duration, error) {
@@ -280,6 +320,14 @@ func main() {
 	dbMod := database.New(nil, registry)
 	k8sMod := kubernetes.New(nil, registry)
 	nginxMod := nginx.New(nil, registry)
+	compMod, err := compliance.New(nil, registry)
+	if err != nil {
+		log.Fatalf("init compliance module: %v", err)
+	}
+	consoleMod := console.New(nil, registry)
+	if err := consoleMod.ConfigureChainKeyFromEnv(os.Getenv); err != nil {
+		log.Fatalf("configure console HMAC chain key: %v", err)
+	}
 
 	if dsn := strings.TrimSpace(os.Getenv(kernel.DatabaseURLEnvVar)); dsn != "" {
 		pgPool, err := kernel.OpenPGPool(bgCtx, dsn)
@@ -292,8 +340,11 @@ func main() {
 		outboxStore = pgOutboxStore
 		assetMod.WithPGPool(pgPool)
 		topologyMod.WithPGPool(pgPool)
+		compMod.WithPGPool(pgPool)
+		consoleMod.WithPGPool(pgPool)
+		k8sMod.WithPGPool(pgPool)
 		// Never wire control-plane's own cp.* primary pool into dbMod as a fake target inspector (C2-01).
-		log.Printf("postgresql pool connected via %s (persistent outbox with RLS claim lease, asset/topology pgx repos enabled)", kernel.DatabaseURLEnvVar)
+		log.Printf("postgresql pool connected via %s (persistent outbox with RLS claim lease, asset/topology/compliance/console/k8s-snapshot pgx repos enabled)", kernel.DatabaseURLEnvVar)
 	} else {
 		topologyMod.WithOutboxStore(outboxStore)
 		log.Printf("%s unset; running with in-memory repositories, outbox, and db simulator", kernel.DatabaseURLEnvVar)
@@ -344,14 +395,6 @@ func main() {
 		log.Fatalf("init pki module: %v", err)
 	}
 	gwMod := gateway.New(nil, registry, pkiMod.RootPool(), pkiMod.TrustDomain())
-	compMod, err := compliance.New(nil, registry)
-	if err != nil {
-		log.Fatalf("init compliance module: %v", err)
-	}
-	consoleMod := console.New(nil, registry)
-	if err := consoleMod.ConfigureChainKeyFromEnv(os.Getenv); err != nil {
-		log.Fatalf("configure console HMAC chain key: %v", err)
-	}
 	if guardClient != nil {
 		dbMod.WithGuard(guardClient)
 		consoleMod.WithGuard(guardClient)
@@ -374,26 +417,9 @@ func main() {
 		pluginMod,
 	}
 
-	router := gin.New()
-	router.Use(
-		gin.Recovery(),
-		kernel.MaxBodyBytesMiddleware(maxRequestBodyBytes),
-		kernel.WorkspaceActorMiddleware(authSecret, true),
-		kernel.HTTPRBACMiddleware(),
-	)
-	if pgOutboxStore != nil {
-		router.Use(func(c *gin.Context) {
-			if actor, ok := kernel.ActorFromGin(c); ok {
-				pgOutboxStore.RegisterWorkspace(actor.WorkspaceID)
-			}
-			c.Next()
-		})
-	}
-	for _, mod := range modules {
-		if err := mod.RegisterCapabilities(); err != nil {
-			log.Fatalf("register capabilities: %v", err)
-		}
-		mod.RegisterRoutes(router)
+	router, err := buildRouter(authSecret, pgOutboxStore, modules)
+	if err != nil {
+		log.Fatalf("build router: %v", err)
 	}
 
 	var bgWG sync.WaitGroup

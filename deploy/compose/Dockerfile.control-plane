@@ -33,6 +33,6 @@ USER intermind
 EXPOSE 8080
 
 HEALTHCHECK --interval=5s --timeout=3s --start-period=10s --retries=10 \
-    CMD ["sh", "-c", "code=$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/healthz) && [ \"$code\" = '200' -o \"$code\" = '401' ]"]
+    CMD ["curl", "-fsS", "http://127.0.0.1:8080/livez"]
 
 ENTRYPOINT ["/usr/local/bin/intermind-control-plane"]

@@ -157,6 +157,14 @@ func (s *Service) WithGuard(guard kernel.GuardClient) *Service {
 	return s
 }
 
+// WithRepository replaces the backing console session repository (used when wiring pgxpool).
+func (s *Service) WithRepository(repo SessionRepository) *Service {
+	if repo != nil {
+		s.repo = repo
+	}
+	return s
+}
+
 func (s *Service) CreateSession(ctx context.Context, in CreateSessionInput) (domain.ConsoleSession, error) {
 	id, err := newUUID()
 	if err != nil {

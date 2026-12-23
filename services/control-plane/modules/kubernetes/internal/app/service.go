@@ -41,6 +41,12 @@ type DeploymentRepository interface {
 	ListByWorkspace(ctx context.Context, ws contracts.WorkspaceID) ([]domain.Deployment, error)
 }
 
+// SnapshotRepository defines the persistence port for Kubernetes TNR PreSnapshots.
+type SnapshotRepository interface {
+	SaveSnapshot(ctx context.Context, snap domain.PreSnapshot) error
+	GetSnapshot(ctx context.Context, ws contracts.WorkspaceID, snapshotID string) (domain.PreSnapshot, error)
+}
+
 // UpsertDeploymentInput carries attributes to create or update a deployment record.
 type UpsertDeploymentInput struct {
 	WorkspaceID       contracts.WorkspaceID
@@ -114,6 +120,7 @@ type ClusterDriver interface {
 // Service coordinates Kubernetes inventory and TNR-guarded remediation operations.
 type Service struct {
 	repo          DeploymentRepository
+	snapRepo      SnapshotRepository
 	driver        ClusterDriver
 	opMu          sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
 	mu            sync.RWMutex
@@ -189,6 +196,14 @@ func (s *Service) storeIdempotentLocked(key string, entry idempotencyEntry) {
 // When nil, mutations operate against the repository/simulator state only and report simulated=true.
 func (s *Service) WithClusterDriver(driver ClusterDriver) *Service {
 	s.driver = driver
+	return s
+}
+
+// WithSnapshotRepository attaches a persistent snapshot store (e.g. pgxpool-backed FORCE RLS repo).
+func (s *Service) WithSnapshotRepository(repo SnapshotRepository) *Service {
+	if repo != nil {
+		s.snapRepo = repo
+	}
 	return s
 }
 
@@ -365,13 +380,18 @@ func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, 
 		return domain.PreSnapshot{}, err
 	}
 	snap := dep.Snapshot("snap-"+id, time.Now().UTC())
+	if s.snapRepo != nil {
+		if err := s.snapRepo.SaveSnapshot(ctx, snap); err != nil {
+			return domain.PreSnapshot{}, err
+		}
+	}
 	s.mu.Lock()
 	s.storeSnapshotLocked(snapKey(ws, snap.SnapshotID), snap)
 	s.mu.Unlock()
 	return snap, nil
 }
 
-func (s *Service) resolvePreSnapshot(ws contracts.WorkspaceID, dep domain.Deployment, snapID string, dryRun bool) (domain.PreSnapshot, string, error) {
+func (s *Service) resolvePreSnapshot(ctx context.Context, ws contracts.WorkspaceID, dep domain.Deployment, snapID string, dryRun bool) (domain.PreSnapshot, string, error) {
 	if snapID == "" {
 		if dryRun {
 			snap := dep.Snapshot("dryrun-preview", time.Now().UTC())
@@ -379,9 +399,24 @@ func (s *Service) resolvePreSnapshot(ws contracts.WorkspaceID, dep domain.Deploy
 		}
 		return domain.PreSnapshot{}, "", fmt.Errorf("%w: pre_snapshot_id is required", ErrSnapshotInvalid)
 	}
-	s.mu.RLock()
-	existingSnap, ok := s.snapshots[snapKey(ws, snapID)]
-	s.mu.RUnlock()
+	var (
+		existingSnap domain.PreSnapshot
+		ok           bool
+	)
+	if s.snapRepo != nil {
+		loaded, err := s.snapRepo.GetSnapshot(ctx, ws, snapID)
+		if err == nil {
+			existingSnap = loaded
+			ok = true
+		} else if !errors.Is(err, domain.ErrSnapshotInvalid) {
+			return domain.PreSnapshot{}, "", err
+		}
+	}
+	if !ok {
+		s.mu.RLock()
+		existingSnap, ok = s.snapshots[snapKey(ws, snapID)]
+		s.mu.RUnlock()
+	}
 	if !ok {
 		return domain.PreSnapshot{}, "", fmt.Errorf("%w: unknown snapshot %q", ErrSnapshotInvalid, snapID)
 	}
@@ -425,7 +460,7 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 		return MutationResult{}, err
 	}
 
-	snap, snapID, err := s.resolvePreSnapshot(in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
+	snap, snapID, err := s.resolvePreSnapshot(ctx, in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
 	if err != nil {
 		return MutationResult{}, err
 	}
@@ -520,7 +555,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 		return MutationResult{}, err
 	}
 
-	snap, snapID, err := s.resolvePreSnapshot(in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
+	snap, snapID, err := s.resolvePreSnapshot(ctx, in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
 	if err != nil {
 		return MutationResult{}, err
 	}

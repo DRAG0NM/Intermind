@@ -1,10 +1,11 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import zhCN from './zh-CN/common.json';
 import zhTW from './zh-TW/common.json';
 import en from './en/common.json';
 import ja from './ja/common.json';
 import fr from './fr/common.json';
 import ru from './ru/common.json';
+import i18n, { LOCALE_STORAGE_KEY, loadLocaleBundle, switchLocale } from './index';
 import { pseudoLocalizeString } from './pseudo';
 
 const ALL_LOCALES: Record<string, Record<string, unknown>> = {
@@ -76,5 +77,49 @@ describe('i18n 6-locale parity (zh-CN, zh-TW, en, ja, fr, ru)', () => {
     const pseudo = pseudoLocalizeString(sample);
     expect(pseudo).toContain('{{seconds}}');
     expect(pseudo.length).toBeGreaterThan(sample.length);
+  });
+});
+
+describe('i18n on-demand lazy locale loading', () => {
+  afterEach(async () => {
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    await switchLocale('en', { persist: false });
+  });
+
+  it('keeps English eagerly bundled and lazily loads + caches non-English locales on demand', async () => {
+    expect(i18n.hasResourceBundle('en', 'common')).toBe(true);
+
+    const switchedJa = await switchLocale('ja');
+    expect(switchedJa).toBe('ja');
+    expect(i18n.language).toBe('ja');
+    expect(i18n.hasResourceBundle('ja', 'common')).toBe(true);
+    expect(i18n.t('investigate.canvasTitle')).toBe('エンティティ因果・影響範囲キャンバス');
+    expect(document.documentElement.lang).toBe('ja');
+    expect(window.localStorage.getItem(LOCALE_STORAGE_KEY)).toBe('ja');
+
+    const switchedRu = await switchLocale('ru');
+    expect(switchedRu).toBe('ru');
+    expect(i18n.hasResourceBundle('ru', 'common')).toBe(true);
+    expect(i18n.t('app.brand')).toBe(ru.app.brand);
+
+    // Loading a previously cached bundle returns the cached object cleanly
+    const cachedJa = await loadLocaleBundle('ja');
+    expect(cachedJa).toEqual(ja);
+  });
+
+  it('builds pseudo locale lazily and maps html lang to en', async () => {
+    await switchLocale('pseudo', { persist: false });
+    expect(i18n.language).toBe('pseudo');
+    expect(i18n.hasResourceBundle('pseudo', 'common')).toBe(true);
+    expect(document.documentElement.lang).toBe('en');
+  });
+
+  it('resolves concurrent switchLocale calls in last-write-wins order', async () => {
+    const first = switchLocale('fr', { persist: false });
+    const second = switchLocale('zh-TW', { persist: false });
+    await Promise.all([first, second]);
+
+    expect(i18n.language).toBe('zh-TW');
+    expect(document.documentElement.lang).toBe('zh-TW');
   });
 });

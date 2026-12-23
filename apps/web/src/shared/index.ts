@@ -1,5 +1,20 @@
 export { cn } from './cn';
 export { formatNumber, formatPercent, formatTimestamp } from './format';
+export {
+  clearWebVitalsBuffer,
+  getWebVitalsSnapshot,
+  rateWebVital,
+  startWebVitalsObserver,
+  stopWebVitalsObserver,
+} from './vitals';
+export type {
+  WebVitalMetric,
+  WebVitalName,
+  WebVitalRating,
+  WebVitalReporter,
+  WebVitalsObserverOptions,
+  WebVitalsSnapshot,
+} from './vitals';
 export { INTERMIND_ERROR_CODES } from './errorCodes';
 export type { IntermindErrorCode } from './errorCodes';
 export type { NavRouteId, ThemeMode, SupportedLocale, IncidentSummary } from './types';

@@ -7,6 +7,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console/internal/app"
 	consolehttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/console/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console/internal/repo"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/gorm"
 )
 
@@ -33,6 +34,14 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 // is forwarded to the external guard in addition to local checks.
 func (m *Module) WithGuard(guard kernel.GuardClient) *Module {
 	m.svc.WithGuard(guard)
+	return m
+}
+
+// WithPGPool attaches a PostgreSQL pgxpool-backed console session repository enforcing FORCE RLS.
+func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
+	if pool != nil {
+		m.svc.WithRepository(repo.NewPgxSessionRepo(pool))
+	}
 	return m
 }
 

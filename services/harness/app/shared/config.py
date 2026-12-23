@@ -47,6 +47,9 @@ class HarnessSettings:
     llm_model: str = DEFAULT_LLM_MODEL
     llm_timeout_sec: float = DEFAULT_LLM_TIMEOUT_SEC
     llm_max_retries: int = DEFAULT_LLM_MAX_RETRIES
+    control_plane_url: str = ""
+    control_plane_token: str = ""
+    prometheus_url: str = ""
 
 
 def load_settings() -> HarnessSettings:
@@ -110,4 +113,7 @@ def load_settings() -> HarnessSettings:
             0,
             int(os.getenv("INTERMIND_LLM_MAX_RETRIES", str(DEFAULT_LLM_MAX_RETRIES))),
         ),
+        control_plane_url=os.getenv("INTERMIND_CONTROL_PLANE_URL", "").strip().rstrip("/"),
+        control_plane_token=os.getenv("INTERMIND_CONTROL_PLANE_TOKEN", "").strip(),
+        prometheus_url=os.getenv("INTERMIND_PROMETHEUS_URL", "").strip().rstrip("/"),
     )

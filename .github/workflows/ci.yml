@@ -252,7 +252,7 @@ jobs:
             -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
             -c "SELECT count(*) FROM pgbouncer.get_auth('postgres')" | grep -qx '0'
 
-      - name: Apply all 8 Go cp.* migrations as cp_role and verify FORCE RLS
+      - name: Apply all 9 Go cp.* migrations as cp_role and verify FORCE RLS
         env:
           PGPASSWORD: ci_cp_password
         run: |
@@ -264,7 +264,7 @@ jobs:
               psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U cp_role -d intermind
             count=$((count + 1))
           done
-          test "$count" -eq 8
+          test "$count" -eq 9
 
           # Verify every table and partition in cp schema has ENABLE + FORCE RLS
           missing_rls=$(PGPASSWORD=ci_postgres_password psql -v ON_ERROR_STOP=1 -At \
@@ -277,7 +277,7 @@ jobs:
             -h 127.0.0.1 -p 5432 -U postgres -d intermind \
             -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'cp' AND c.relkind IN ('r', 'p');")
           echo "Total cp.* tables/partitions with FORCE RLS: ${cp_tables}"
-          test "$cp_tables" -ge 18
+          test "$cp_tables" -ge 21
 
       - name: Run Go live PG 17 integration tests as cp_role (0 skipped)
         working-directory: services/control-plane
@@ -285,7 +285,7 @@ jobs:
           INTERMIND_TEST_CP_PG_URL: postgresql://cp_role:ci_cp_password@127.0.0.1:5432/intermind?sslmode=disable
         run: |
           set -euo pipefail
-          go test -v -race -count=1 ./modules/topology/internal/repo -run TestPGXLive | tee /tmp/go_pg17.log
+          go test -v -race -count=1 ./modules/topology/internal/repo ./modules/compliance/internal/repo ./modules/console/internal/repo -run TestPGXLive | tee /tmp/go_pg17.log
           if grep -q -- "--- SKIP:" /tmp/go_pg17.log; then
             echo "ERROR: Go live PG 17 integration tests unexpectedly skipped!"
             exit 1

@@ -859,6 +859,7 @@ class TNRSagaRunner:
 
             steps: list[TNRSagaStep] = []
             approved_by: str | None = None
+            effective_simulated = bool(simulated)
 
             try:
                 # Enforce server-side single-use HITL approval token before any non-dry-run mutation.
@@ -917,6 +918,10 @@ class TNRSagaRunner:
                         simulated=simulated,
                     )
 
+                dry_simulated = effective_simulated
+                if isinstance(dry_res, dict) and isinstance(dry_res.get("simulated"), bool):
+                    dry_simulated = dry_simulated or dry_res["simulated"]
+
                 steps.append(
                     TNRSagaStep(
                         phase="dry_run",
@@ -935,7 +940,7 @@ class TNRSagaRunner:
                         dry_run_only=True,
                         steps=steps,
                         reason="Dry-run passed; no mutation executed.",
-                        simulated=simulated,
+                        simulated=dry_simulated,
                     )
 
                 # 2. Pre-execution snapshot (structured error handling).
@@ -977,6 +982,8 @@ class TNRSagaRunner:
             # 3. Execute idempotent mutation.
             try:
                 exec_res = await execute_fn(clean_key, clean_target)
+                if isinstance(exec_res, dict) and isinstance(exec_res.get("simulated"), bool):
+                    effective_simulated = effective_simulated or exec_res["simulated"]
                 if exec_res.get("ok") is False:
                     raise RuntimeError(str(exec_res.get("reason", "execute returned ok=False")))
                 steps.append(
@@ -1002,7 +1009,7 @@ class TNRSagaRunner:
                     rollback_fn=rollback_fn,
                     trigger_reason=f"Execution failed: {exc}",
                     approved_by=approved_by,
-                    simulated=simulated,
+                    simulated=effective_simulated,
                     has_pg_claim=pg_claimed,
                 )
                 if isinstance(exc, asyncio.CancelledError):
@@ -1089,7 +1096,7 @@ class TNRSagaRunner:
                     rollback_fn=rollback_fn,
                     trigger_reason=trigger,
                     approved_by=approved_by,
-                    simulated=simulated,
+                    simulated=effective_simulated,
                     has_pg_claim=pg_claimed,
                 )
                 if isinstance(observe_error, asyncio.CancelledError):
@@ -1120,7 +1127,7 @@ class TNRSagaRunner:
                     rollback_triggered=False,
                     approved_by=approved_by,
                     reason="Remediation succeeded and all post-change invariants passed.",
-                    simulated=simulated,
+                    simulated=effective_simulated,
                 )
                 await self._persist_ledger_result(
                     ledger_key,
@@ -1147,7 +1154,7 @@ class TNRSagaRunner:
                 rollback_fn=rollback_fn,
                 trigger_reason=trigger,
                 approved_by=approved_by,
-                simulated=simulated,
+                simulated=effective_simulated,
                 has_pg_claim=pg_claimed,
             )
 
