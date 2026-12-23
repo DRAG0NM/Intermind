@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import re
 import time
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -26,9 +27,27 @@ from app.shared.metrics import metrics_registry
 
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 _MAX_RETRY_AFTER_SEC = 5.0
+_MAX_RESPONSE_BODY_BYTES = 2 * 1024 * 1024  # 2 MiB response body cap (M2-04)
 _CODE_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*\n?(.*?)\n?\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
 ProviderMode = Literal["openai_compatible", "deterministic_offline"]
+
+
+def _safe_nonneg_int(raw: Any) -> int:
+    """Coerce provider usage numbers safely without raising on dicts/lists/bools/NaN (M2-04)."""
+    if raw is None or isinstance(raw, bool):
+        return 0
+    if isinstance(raw, int):
+        return max(0, raw)
+    if isinstance(raw, float):
+        return max(0, int(raw)) if math.isfinite(raw) else 0
+    if isinstance(raw, str):
+        try:
+            parsed = float(raw.strip())
+            return max(0, int(parsed)) if math.isfinite(parsed) else 0
+        except ValueError:
+            return 0
+    return 0
 
 
 def parse_json_object(raw_text: str) -> dict[str, Any] | None:
@@ -118,6 +137,9 @@ class LLMClientError(RuntimeError):
         self.retryable = retryable
 
 
+LLMProviderError = LLMClientError
+
+
 class LLMCompletionResult(BaseModel):
     """Structured LLM completion carrying real provider token usage and latency."""
 
@@ -169,6 +191,7 @@ class OpenAICompatibleLLMClient:
         timeout_sec: float = 30.0,
         max_retries: int = 2,
         retry_backoff_sec: float = 0.1,
+        max_response_bytes: int = _MAX_RESPONSE_BODY_BYTES,
         transport: httpx.AsyncBaseTransport | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -176,6 +199,8 @@ class OpenAICompatibleLLMClient:
             raise ValueError("timeout_sec must be positive")
         if max_retries < 0:
             raise ValueError("max_retries must be non-negative")
+        if max_response_bytes <= 0:
+            raise ValueError("max_response_bytes must be positive")
         cleaned_model = model.strip()
         if not cleaned_model:
             raise ValueError("LLM model must not be empty")
@@ -186,6 +211,7 @@ class OpenAICompatibleLLMClient:
         self._timeout_sec = float(timeout_sec)
         self._max_retries = int(max_retries)
         self._retry_backoff_sec = max(0.0, float(retry_backoff_sec))
+        self._max_response_bytes = int(max_response_bytes)
         self._transport = transport
         self._http_client = http_client
 
@@ -284,6 +310,13 @@ class OpenAICompatibleLLMClient:
                         retryable=False,
                     )
 
+                if len(response.content) > self._max_response_bytes:
+                    raise LLMClientError(
+                        f"LLM provider response body exceeded {self._max_response_bytes} byte cap",
+                        status_code=response.status_code,
+                        retryable=False,
+                    )
+
                 try:
                     data = response.json()
                 except ValueError as exc:
@@ -303,12 +336,13 @@ class OpenAICompatibleLLMClient:
                 usage = data.get("usage")
                 if not isinstance(usage, dict):
                     usage = {}
-                prompt_tokens = max(0, int(usage.get("prompt_tokens") or 0))
-                completion_tokens = max(0, int(usage.get("completion_tokens") or 0))
+                prompt_tokens = _safe_nonneg_int(usage.get("prompt_tokens"))
+                completion_tokens = _safe_nonneg_int(usage.get("completion_tokens"))
                 raw_total = usage.get("total_tokens")
+                parsed_total = _safe_nonneg_int(raw_total)
                 total_tokens = (
-                    max(0, int(raw_total))
-                    if raw_total is not None
+                    parsed_total
+                    if raw_total is not None and parsed_total > 0
                     else prompt_tokens + completion_tokens
                 )
                 resolved_model = str(data.get("model") or self._model).strip() or self._model

@@ -760,4 +760,239 @@ mod tests {
         );
         assert!(!deny_exp.valid);
     }
+
+    // -----------------------------------------------------------------------
+    // Round-2 Audit Regression Tests: C2-03, H2-06, H2-07, L2-02, M2-01
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn shell_blocks_c2_03_legacy_arithmetic_and_assignment_rhs_pocs() {
+        let policy = load_repo_policy();
+        for cmd in [
+            "x='a[$(id)]'; y=$[x] ps",
+            "y=$[$(id)] ps",
+            "a='$(touch /tmp/pwn)'; b=$[a] uname",
+            "ps $[1+1]",
+            "ps \"$[1+1]\"",
+            "ps '$[1+1]'",
+            "x=$(id) ps",
+            "x=`id` ps",
+            "x='a[`id`]' ps",
+            "a[$(id)]=1 ps",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                !res.allowed,
+                "expected C2-03 PoC to be blocked: {cmd}, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_blocks_h2_06_sensitive_paths_recursive_grep_ps_kubectl_ip_ss_journalctl() {
+        let policy = load_repo_policy();
+        for cmd in [
+            // Sensitive paths
+            "cat /etc/shadow-",
+            "cat /etc/passwd-",
+            "cat /etc/gshadow",
+            "cat /etc/gshadow-",
+            "cat /etc/sudoers",
+            "cat /etc/sudoers.d/wheel",
+            "cat /etc/ssh/ssh_host_rsa_key",
+            "cat /root/.kube/config",
+            "cat ~/.aws/credentials",
+            "cat ~/.aws/config",
+            "cat ~/.bash_history",
+            "cat ~/.zsh_history",
+            "cat ~/.netrc",
+            "cat ~/.pgpass",
+            "cat /proc/1/root/etc/hosts",
+            "cat /proc/self/root/etc/hosts",
+            "cat /proc/1/environ",
+            // Recursive grep targeting sensitive/root/tainted paths
+            "grep -R password /",
+            "grep -r root /etc",
+            "grep --recursive secret /root",
+            "grep -d recurse key ~",
+            "grep -r token $HOME",
+            "d=/etc; grep -r root \"$d\"",
+            "grep -rn -e secret \"$d\"",
+            // ps environment dumps
+            "ps eww",
+            "ps e",
+            "ps auxe",
+            "ps -eww",
+            // kubectl pre-subcommand flag masquerading, forbidden flags, and secret variants
+            "kubectl --cache-dir get delete pod x",
+            "kubectl --tls-server-name get delete pod x",
+            "kubectl get --raw /api/v1/secrets",
+            "kubectl get pods --certificate-authority=/tmp/ca.crt",
+            "kubectl get pods --client-certificate=/tmp/client.crt",
+            "kubectl get pods --client-key=/tmp/client.key",
+            "kubectl get pods --server=https://evil",
+            "kubectl get pods -s https://evil",
+            "kubectl get pods --token=abc",
+            "kubectl get pods --as=system:admin",
+            "kubectl get pods --as-group=system:masters",
+            "kubectl get secrets",
+            "kubectl get secret.v1",
+            "kubectl get secrets.v1",
+            "kubectl get secrets.v1.core",
+            "kubectl get pods,secrets.v1",
+            "kubectl get %73ecrets",
+            "kubectl get %53ecrets",
+            // ip / ss / journalctl bypasses
+            "ip -batch /tmp/cmds",
+            "ip -b /tmp/cmds",
+            "ip -force addr show",
+            "ip -netns ns1 addr show",
+            "ss --kil",
+            "ss --ki",
+            "ss -D /tmp/dump",
+            "ss -F /tmp/filter",
+            "journalctl --rotat",
+            "journalctl --vacuum-size=1M",
+            "journalctl --flush",
+            "journalctl --relinquish-var",
+            "journalctl --file=/var/log/journal/x",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                !res.allowed,
+                "expected H2-06 PoC to be blocked: {cmd}, got {res:?}"
+            );
+        }
+
+        // Valid POSIX `ps -e` / `ps -ef` / `ps -eo` and safe grep/ss/journalctl/ip must pass.
+        for cmd in [
+            "ps -e",
+            "ps -ef",
+            "ps -eo pid,etime,comm",
+            "ps aux",
+            "grep -r error /var/log/nginx",
+            "ss -tlnp",
+            "ss --tcp --listening --numeric",
+            "journalctl -u nginx -n 50 --no-pager",
+            "journalctl -b -1 -n 20",
+            "ip -br addr show",
+            "ip -4 route list",
+            "kubectl -A get pods",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                res.allowed,
+                "expected safe command to pass: {cmd}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn sql_blocks_h2_07_ast_wrappers_functions_executable_comments_and_fixes_l2_02_fetch() {
+        let policy = load_repo_policy();
+
+        for (stmt, dialect) in [
+            ("SELECT pg_read_file('/etc/passwd') COLLATE \"C\"", "postgres"),
+            (
+                "SELECT row_number() OVER (PARTITION BY nextval('s')) FROM t",
+                "postgres",
+            ),
+            ("SELECT ARRAY(SELECT nextval('s'))", "postgres"),
+            (
+                "SELECT (SELECT now() FROM users LIMIT 1 FOR UPDATE) AT TIME ZONE 'UTC'",
+                "postgres",
+            ),
+            (
+                "SELECT set_config('app.current_workspace_id', 'x', true)",
+                "postgres",
+            ),
+            ("SELECT pg_catalog.set_config('a', 'b', true)", "postgres"),
+            ("SELECT pg_notify('ch', 'payload')", "postgres"),
+            ("SELECT pg_advisory_lock(1)", "postgres"),
+            ("SELECT lo_create(0)", "postgres"),
+            ("SELECT pg_ls_waldir()", "postgres"),
+            ("SELECT pg_stat_reset()", "postgres"),
+            ("SELECT pg_switch_wal()", "postgres"),
+            ("SELECT currval('s')", "postgres"),
+            ("SELECT dblink_connect('host=evil')", "postgres"),
+            ("SELECT get_lock('l', 1)", "mysql"),
+            ("SELECT 1--0 /*!50000 UNION SELECT 2 */", "mysql"),
+            ("SELECT /*M!100000 1 */", "mysql"),
+        ] {
+            let res = validate_sql(stmt, dialect, true, &policy.sql);
+            assert!(
+                !res.allowed,
+                "expected H2-07 SQL PoC to be blocked ({dialect}): {stmt}, got {res:?}"
+            );
+        }
+
+        // L2-02: FETCH FIRST ... ROWS ONLY must NOT append invalid LIMIT clause.
+        let fetch_ok = validate_sql(
+            "SELECT id FROM t FETCH FIRST 5 ROWS ONLY",
+            "postgres",
+            true,
+            &policy.sql,
+        );
+        assert!(
+            fetch_ok.allowed,
+            "FETCH FIRST 5 ROWS ONLY should be allowed: {:?}",
+            fetch_ok.violations
+        );
+        assert!(!fetch_ok.limit_enforced);
+        assert!(
+            !fetch_ok.normalized_sql.to_uppercase().contains("LIMIT"),
+            "must not append LIMIT to FETCH query: {}",
+            fetch_ok.normalized_sql
+        );
+        assert!(
+            fetch_ok.normalized_sql.to_uppercase().contains("FETCH"),
+            "FETCH clause should be preserved: {}",
+            fetch_ok.normalized_sql
+        );
+
+        // Excessive FETCH count should be clamped without appending LIMIT.
+        let fetch_big = validate_sql(
+            "SELECT id FROM t FETCH FIRST 9999 ROWS ONLY",
+            "postgres",
+            true,
+            &policy.sql,
+        );
+        assert!(fetch_big.allowed);
+        assert!(fetch_big.limit_enforced);
+        assert!(!fetch_big.normalized_sql.to_uppercase().contains("LIMIT"));
+        assert!(fetch_big.normalized_sql.contains("500"));
+    }
+
+    #[test]
+    fn redaction_handles_multibyte_utf8_without_panic_and_merges_overlapping_spans() {
+        let policy = load_repo_policy();
+        let redactor = Redactor::with_known_secrets(
+            b"session-key-m201".to_vec(),
+            policy.redaction,
+            &["inner_secret_99"],
+        );
+
+        // Multi-byte UTF-8 immediately adjacent to high-entropy token (previously panicked on slice boundary).
+        let utf8_input = "密码🔑密钥aZ9kL2mQ8xR4vW7nP1cT6bY3fH0jD5结束日志";
+        let res = redactor.redact(utf8_input);
+        assert!(res.contains_secrets);
+        assert!(!res.redacted_text.contains("aZ9kL2mQ8xR4vW7nP1cT6bY3fH0jD5"));
+        assert!(res.redacted_text.starts_with("密码🔑密钥<SECRET:"));
+        assert!(res.redacted_text.ends_with(">结束日志"));
+
+        // Authorization: Basic <b64> (including Proxy-Authorization and URL-safe base64)
+        let basic_res = redactor.redact("Authorization: Basic dXNlcjpzZWNyZXQ= Proxy-Authorization: Basic YWJj_ZGVm-123");
+        assert!(basic_res.contains_secrets);
+        assert!(!basic_res.redacted_text.contains("dXNlcjpzZWNyZXQ="));
+        assert!(!basic_res.redacted_text.contains("YWJj_ZGVm-123"));
+
+        // Overlapping outer KV secret + inner known secret: neither outer nor inner leaks.
+        let overlap = "password=prefix_inner_secret_99_suffix";
+        let overlap_res = redactor.redact(overlap);
+        assert!(overlap_res.contains_secrets);
+        assert!(!overlap_res.redacted_text.contains("inner_secret_99"));
+        assert!(!overlap_res.redacted_text.contains("prefix_"));
+        assert!(overlap_res.entries.iter().any(|e| e.category == "hmac_secret"));
+    }
 }

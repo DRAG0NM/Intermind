@@ -4,8 +4,9 @@ import { useTranslation } from 'react-i18next';
 import type { TnrInterruptPayload, ToolTraceStep, Verdict } from '@/ag-ui';
 import { Badge, Button, Card } from '@/design-system';
 import {
+  approveTnrProposal,
+  executeTnrAction,
   formatPercent,
-  postInvestigationTnr,
   type ApiSource,
   type TnrActionMode,
   type TnrActionResponse,
@@ -45,24 +46,47 @@ export function RightHarnessPanel({
     setSubmitting(true);
     setTnrError(null);
     try {
-      const result = await postInvestigationTnr(
+      const demoMode = dataMode === 'demo';
+      let approvalToken: string | undefined;
+
+      // Two-step HITL approval flow in live mode: request single-use approvalToken before execution.
+      if (!demoMode && mode === 'approve') {
+        const approvalRes = await approveTnrProposal(
+          incidentId,
+          {
+            txnId: interrupt.txn_id,
+            capability: interrupt.action,
+            targetVersion: interrupt.target,
+          },
+          undefined,
+          { demoMode: false },
+        );
+        if (!approvalRes.ok) {
+          setTnrError(approvalRes.error);
+          return;
+        }
+        approvalToken = approvalRes.data.approvalToken;
+      }
+
+      const result = await executeTnrAction(
         incidentId,
         {
           action: interrupt.action,
           target: interrupt.target,
           mode,
           txnId: interrupt.txn_id,
+          approvalToken,
           idempotencyKey: interrupt.idempotency_key,
           snapshotId: interrupt.snapshot_id,
           observationWindowSec: interrupt.observation_window_sec,
         },
-        { demoMode: dataMode === 'demo' },
+        undefined,
+        { demoMode },
       );
 
       if (!result.ok) {
         // Never overwrite prior state with fake approval on live write failure.
         setTnrError(result.error);
-        onDataSourceChange?.(result.source);
         return;
       }
 
@@ -215,7 +239,9 @@ export function RightHarnessPanel({
                   {decision === 'approved'
                     ? t('investigate.hitlApprovedState')
                     : decision === 'simulated'
-                      ? t('investigate.hitlSimulatedState')
+                      ? tnrSource === 'live' && tnrResult?.incidentMitigated === false
+                        ? t('investigate.hitlSimulatedNotMitigated')
+                        : t('investigate.hitlSimulatedState')
                       : decision === 'dry_run'
                         ? t('investigate.hitlDryRunState')
                         : decision === 'failed'

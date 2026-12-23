@@ -49,6 +49,44 @@ class CitationVerificationResult(BaseModel):
     errors: list[str] = Field(default_factory=list)
 
 
+def _extract_entity_slug(urn: str) -> str:
+    """Extract the terminal resource slug from an entity URN."""
+    cleaned = urn.strip().lower()
+    if "/" in cleaned:
+        slug = cleaned.rsplit("/", 1)[-1]
+    elif ":" in cleaned:
+        slug = cleaned.rsplit(":", 1)[-1]
+    else:
+        slug = cleaned
+    return slug.strip()
+
+
+def _evidence_grounds_edge(edge: CausalEdge, ref: EvidenceRef) -> bool:
+    """Verify that cited evidence actually references edge.from_urn or edge.to_urn (H2-11)."""
+    ref_urn = ref.entity_urn.strip().lower()
+    ref_summary = ref.summary.strip().lower()
+    ref_summary_norm = ref_summary.replace("_", "-")
+    ref_urn_norm = ref_urn.replace("_", "-")
+
+    for endpoint in (edge.from_urn, edge.to_urn):
+        ep_lower = endpoint.strip().lower()
+        if not ep_lower:
+            continue
+        if ep_lower == ref_urn or ep_lower in ref_summary:
+            return True
+        slug = _extract_entity_slug(ep_lower)
+        if len(slug) >= 3:
+            slug_norm = slug.replace("_", "-")
+            if (
+                slug in ref_urn
+                or slug in ref_summary
+                or slug_norm in ref_urn_norm
+                or slug_norm in ref_summary_norm
+            ):
+                return True
+    return False
+
+
 class CitationVerifier:
     """Checks causal edge citations against evidence records and optional authoritative store."""
 
@@ -123,6 +161,18 @@ class CitationVerifier:
                     )
                     continue
 
+                if not _evidence_grounds_edge(edge, auth_ref):
+                    tampered_ids.append(edge.evidence_id)
+                    errors.append(
+                        f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
+                        f"is not grounded in authoritative evidence '{edge.evidence_id}' "
+                        f"(entityUrn='{auth_ref.entity_urn}')"
+                    )
+                    verified_edges.append(
+                        edge.model_copy(update={"verified": False, "tainted": auth_ref.tainted or True})
+                    )
+                    continue
+
                 verified_edges.append(
                     edge.model_copy(update={"verified": True, "tainted": auth_ref.tainted})
                 )
@@ -142,6 +192,18 @@ class CitationVerifier:
                         edge.model_copy(update={"verified": False, "tainted": True})
                     )
                     continue
+
+            if not _evidence_grounds_edge(edge, caller_ref):
+                tampered_ids.append(edge.evidence_id)
+                errors.append(
+                    f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
+                    f"is not grounded in cited evidence '{edge.evidence_id}' "
+                    f"(entityUrn='{caller_ref.entity_urn}')"
+                )
+                verified_edges.append(
+                    edge.model_copy(update={"verified": False, "tainted": True})
+                )
+                continue
 
             verified_edges.append(
                 edge.model_copy(update={"verified": True, "tainted": caller_ref.tainted})

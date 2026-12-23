@@ -44,8 +44,11 @@ func (m *Module) IssueSVID(ws contracts.WorkspaceID, agentID string, ttl time.Du
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/pki/ca.pem", m.handler.GetCABundle)
-	router.POST("/api/v1/pki/svids", m.handler.IssueSVID)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	adminGuard := kernel.RequireRoles("admin")
+
+	router.GET("/api/v1/pki/ca.pem", readGuard, m.handler.GetCABundle)
+	router.POST("/api/v1/pki/svids", adminGuard, m.handler.IssueSVID)
 }
 
 func (m *Module) RegisterCapabilities() error {

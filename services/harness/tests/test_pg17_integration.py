@@ -275,3 +275,108 @@ async def test_pg17_sleep_consolidation_runs_insert_and_rls_isolation() -> None:
                     assert visible_a == [run_id_a]
     finally:
         await repo.close()
+
+
+async def test_pg17_true_bitemporal_system_time_history_not_overwritten() -> None:
+    """H2-12: Querying (valid=Jan7, system=Jan2) returns v1 after v2 lands on Jan10."""
+    ws_a = str(uuid4())
+    urn = f"urn:k8s:prod:checkout/deployment/bitemp-sys-{uuid4().hex[:8]}"
+    jan1 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    jan2 = datetime(2026, 1, 2, tzinfo=timezone.utc)
+    jan5 = datetime(2026, 1, 5, tzinfo=timezone.utc)
+    jan7 = datetime(2026, 1, 7, tzinfo=timezone.utc)
+    jan10 = datetime(2026, 1, 10, tzinfo=timezone.utc)
+
+    repo = await _open_repo()
+    try:
+        rev0 = repo.revision(ws_a)
+        await repo.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"v": "v1", "pool": 250},
+            summary_text="v1 active from Jan1",
+            valid_from=jan1,
+            recorded_at=jan1,
+            provenance_hash=f"sha256:v1_{uuid4().hex[:8]}",
+        )
+        assert repo.revision(ws_a) == rev0 + 1
+
+        await repo.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn,
+            fact_key="db.max_pool_size",
+            fact_value={"v": "v2", "pool": 100},
+            summary_text="v2 effective Jan5 recorded Jan10",
+            valid_from=jan5,
+            recorded_at=jan10,
+            provenance_hash=f"sha256:v2_{uuid4().hex[:8]}",
+        )
+        assert repo.revision(ws_a) == rev0 + 2
+
+        # Historical system-time view (valid=Jan7, system=Jan2) MUST still return v1!
+        as_of_jan2 = await repo.query_as_of(
+            ws_a,
+            urn,
+            as_of_valid_time=jan7,
+            as_of_system_time=jan2,
+            fact_key="db.max_pool_size",
+        )
+        assert len(as_of_jan2) == 1
+        assert as_of_jan2[0].fact_value["v"] == "v1"
+        assert as_of_jan2[0].valid_to is None
+
+        # Current system-time view at valid=Jan3 sees closed v1 [Jan1, Jan5).
+        as_of_jan3_now = await repo.query_as_of(
+            ws_a,
+            urn,
+            as_of_valid_time=datetime(2026, 1, 3, tzinfo=timezone.utc),
+            fact_key="db.max_pool_size",
+        )
+        assert len(as_of_jan3_now) == 1
+        assert as_of_jan3_now[0].fact_value["v"] == "v1"
+        assert as_of_jan3_now[0].valid_to == jan5
+
+        # Current system-time view at valid=Jan7 sees v2.
+        as_of_jan7_now = await repo.query_as_of(
+            ws_a,
+            urn,
+            as_of_valid_time=jan7,
+            fact_key="db.max_pool_size",
+        )
+        assert len(as_of_jan7_now) == 1
+        assert as_of_jan7_now[0].fact_value["v"] == "v2"
+        assert as_of_jan7_now[0].valid_to is None
+    finally:
+        await repo.close()
+
+
+async def test_pg17_concurrent_upserts_produce_single_active_row() -> None:
+    """H2-12: 12 concurrent upsert_fact calls serialize via advisory lock -> exactly 1 active row."""
+    import asyncio
+
+    ws_a = str(uuid4())
+    urn = f"urn:k8s:prod:checkout/deployment/concurrent-{uuid4().hex[:8]}"
+    base_vf = datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    repo = await _open_repo()
+    try:
+        async def _worker(idx: int) -> None:
+            await repo.upsert_fact(
+                workspace_id=ws_a,
+                entity_urn=urn,
+                fact_key="db.max_pool_size",
+                fact_value={"worker": idx, "pool": 100 + idx},
+                summary_text=f"concurrent write {idx}",
+                valid_from=base_vf,
+                provenance_hash=f"sha256:conc_{idx}_{uuid4().hex[:6]}",
+            )
+
+        await asyncio.gather(*(_worker(i) for i in range(12)))
+
+        active = await repo.get_active_facts(ws_a, urn)
+        assert len(active) == 1
+        assert active[0].valid_to is None
+        assert active[0].invalidated_at is None
+    finally:
+        await repo.close()

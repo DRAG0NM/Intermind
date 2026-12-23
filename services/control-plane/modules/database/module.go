@@ -44,22 +44,26 @@ func (m *Module) WithLiveInspector(inspector app.LiveDBInspector) *Module {
 	return m
 }
 
-// WithPGPool attaches a read-only PostgreSQL diagnostic driver backed by pool.
-func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
+// WithTargetPGPool attaches a dedicated read-only PostgreSQL diagnostic pool for a specific
+// registered instance URN. Never pass the control-plane's own cp.* primary database pool here.
+func (m *Module) WithTargetPGPool(instanceURN string, pool *pgxpool.Pool) *Module {
 	if pool != nil {
-		m.svc.WithLiveInspector(adapter.NewPGReadOnlyInspector(pool))
+		m.svc.WithTargetInspector(instanceURN, adapter.NewPGReadOnlyInspector(pool))
 	}
 	return m
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/databases", m.handler.ListInstances)
-	router.GET("/api/v1/databases/instances", m.handler.ListInstances)
-	router.GET("/api/v1/databases/instances/lookup", m.handler.GetInstance)
-	router.POST("/api/v1/databases/instances", m.handler.UpsertInstance)
-	router.POST("/api/v1/databases/inspect-pool", m.handler.InspectPool)
-	router.POST("/api/v1/databases/active-queries", m.handler.ActiveQueries)
-	router.POST("/api/v1/databases/redis-info", m.handler.RedisInfo)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.GET("/api/v1/databases", readGuard, m.handler.ListInstances)
+	router.GET("/api/v1/databases/instances", readGuard, m.handler.ListInstances)
+	router.GET("/api/v1/databases/instances/lookup", readGuard, m.handler.GetInstance)
+	router.POST("/api/v1/databases/instances", writeGuard, m.handler.UpsertInstance)
+	router.POST("/api/v1/databases/inspect-pool", writeGuard, m.handler.InspectPool)
+	router.POST("/api/v1/databases/active-queries", writeGuard, m.handler.ActiveQueries)
+	router.POST("/api/v1/databases/redis-info", writeGuard, m.handler.RedisInfo)
 }
 
 func (m *Module) RegisterCapabilities() error {

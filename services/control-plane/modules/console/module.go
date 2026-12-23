@@ -37,12 +37,15 @@ func (m *Module) WithGuard(guard kernel.GuardClient) *Module {
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.POST("/api/v1/console/sessions", m.handler.CreateSession)
-	router.GET("/api/v1/console/sessions", m.handler.ListSessions)
-	router.GET("/api/v1/console/sessions/:id", m.handler.GetSession)
-	router.POST("/api/v1/console/sessions/:id/exec", m.handler.ExecuteCommand)
-	router.POST("/api/v1/console/sessions/:id/close", m.handler.CloseSession)
-	router.GET("/api/v1/console/sessions/:id/verify", m.handler.VerifyIntegrity)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.POST("/api/v1/console/sessions", writeGuard, m.handler.CreateSession)
+	router.GET("/api/v1/console/sessions", readGuard, m.handler.ListSessions)
+	router.GET("/api/v1/console/sessions/:id", readGuard, m.handler.GetSession)
+	router.POST("/api/v1/console/sessions/:id/exec", writeGuard, m.handler.ExecuteCommand)
+	router.POST("/api/v1/console/sessions/:id/close", writeGuard, m.handler.CloseSession)
+	router.GET("/api/v1/console/sessions/:id/verify", readGuard, m.handler.VerifyIntegrity)
 }
 
 func (m *Module) RegisterCapabilities() error {

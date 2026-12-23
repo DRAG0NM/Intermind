@@ -35,6 +35,7 @@ class ErrorCode(StrEnum):
     AUTH_BISCUIT_INVALID = "IM_AUTH_BISCUIT_INVALID"
     TNR_CONTRACT_VIOLATION = "IM_TNR_CONTRACT_VIOLATION"
     TNR_COMPENSATION_FAILED = "IM_TNR_COMPENSATION_FAILED"
+    TNR_SELF_APPROVAL_FORBIDDEN = "IM_TNR_SELF_APPROVAL_FORBIDDEN"
     MEMORY_MEMTX_BLOCKED = "IM_MEMORY_MEMTX_BLOCKED"
     HARNESS_TAINTED_WRITE = "IM_HARNESS_TAINTED_WRITE"
     HARNESS_BUDGET_EXCEEDED = "IM_HARNESS_BUDGET_EXCEEDED"
@@ -75,3 +76,4 @@ class CausalEdge(BaseModel):
     evidence_id: str = Field(alias="evidenceId", min_length=1)
     verified: bool = False
     tainted: bool = True
+    provenance: str = "observed"

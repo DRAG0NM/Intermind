@@ -184,6 +184,15 @@ class PgBiTemporalRepository:
         self._min_size = min_size
         self._max_size = max_size
         self._owns_pool = False
+        self._ws_revisions: dict[str, int] = defaultdict(int)
+
+    def revision(self, workspace_id: str | UUID) -> int:
+        """Return monotonic write revision for a workspace (used by HippoRAG graph cache)."""
+        canonical_ws = _validate_workspace_id(str(workspace_id))
+        return self._ws_revisions.get(canonical_ws, 0)
+
+    def _bump_revision(self, canonical_ws: str) -> None:
+        self._ws_revisions[canonical_ws] += 1
 
     async def open(self) -> None:
         """Open the psycopg AsyncConnectionPool if initialized with database_url."""
@@ -250,42 +259,116 @@ class PgBiTemporalRepository:
         confidence: float,
         recorded_at_utc: datetime | None,
     ) -> BiTemporalFactDTO:
-        # 1. Close prior active fact only if valid_from <= new.valid_from (never create negative intervals).
+        # 1. Serialize concurrent upserts per (workspace_id, entity_urn, fact_key) (H2-12).
         await cur.execute(
-            "UPDATE harness.bi_temporal_facts "
-            "SET valid_to = %s "
+            "SELECT pg_advisory_xact_lock(hashtext(%s || '|' || %s || '|' || %s))",
+            (canonical_ws, entity_urn, fact_key),
+        )
+
+        # 2. Establish one consistent transaction system timestamp so invalidated_at,
+        #    closed historical copy recorded_at, and new active row recorded_at align.
+        if recorded_at_utc is not None:
+            tx_recorded_at = recorded_at_utc
+        else:
+            await cur.execute("SELECT now()")
+            tx_recorded_at = ensure_utc((await cur.fetchone())[0])
+
+        # 3. Inspect current active row (if any) without mutating historical valid_to in-place.
+        await cur.execute(
+            "SELECT id, fact_value, summary_text, embedding::text, "
+            "       valid_from, memtx_zone, taint_level, source_type, "
+            "       author_actor, provenance_hash, evidence_refs, confidence "
+            "FROM harness.bi_temporal_facts "
             "WHERE workspace_id = %s "
             "  AND entity_urn = %s "
             "  AND fact_key = %s "
             "  AND valid_to IS NULL "
             "  AND invalidated_at IS NULL "
-            "  AND valid_from <= %s",
-            (valid_from_utc, canonical_ws, entity_urn, fact_key, valid_from_utc),
+            "LIMIT 1",
+            (canonical_ws, entity_urn, fact_key),
         )
+        prior_row = await cur.fetchone()
+        if prior_row is not None:
+            prior_id = prior_row[0]
+            prior_valid_from = ensure_utc(prior_row[4])
+            if valid_from_utc < prior_valid_from:
+                raise ValueError(
+                    f"Out-of-order stale write rejected for {entity_urn}/{fact_key}: "
+                    f"new valid_from {valid_from_utc.isoformat()} < active valid_from "
+                    f"{prior_valid_from.isoformat()}"
+                )
 
-        # 2. Insert new active fact version atomically rejecting out-of-order stale writes
-        #    (new.valid_from < active.valid_from) without extra round-trips.
+            # True Bi-Temporal Append-Only (H2-12):
+            # (a) Mark prior active row invalidated_at = tx_recorded_at, preserving valid_to = NULL
+            #     so historical system-time queries (as_of_system < tx_recorded_at) see the original
+            #     unbounded active fact unchanged.
+            await cur.execute(
+                "UPDATE harness.bi_temporal_facts "
+                "SET invalidated_at = %s "
+                "WHERE id = %s AND workspace_id = %s",
+                (tx_recorded_at, prior_id, canonical_ws),
+            )
+
+            # (b) Insert closed historical copy covering [prior_valid_from, valid_from_utc)
+            #     as of tx_recorded_at so current system time knows when prior fact ended.
+            if valid_from_utc > prior_valid_from:
+                prior_fact_val = prior_row[1]
+                prior_fact_val_json = (
+                    prior_fact_val
+                    if isinstance(prior_fact_val, str)
+                    else json.dumps(prior_fact_val)
+                )
+                prior_ev_refs = prior_row[10]
+                prior_ev_refs_json = (
+                    prior_ev_refs
+                    if isinstance(prior_ev_refs, str)
+                    else json.dumps(list(prior_ev_refs) if prior_ev_refs is not None else [])
+                )
+                await cur.execute(
+                    "INSERT INTO harness.bi_temporal_facts ("
+                    "  workspace_id, entity_urn, fact_key, fact_value, summary_text, "
+                    "  embedding, valid_from, valid_to, recorded_at, invalidated_at, "
+                    "  memtx_zone, taint_level, source_type, author_actor, "
+                    "  provenance_hash, evidence_refs, confidence"
+                    ") VALUES ("
+                    "  %s, %s, %s, %s::jsonb, %s, "
+                    "  %s::vector, %s, %s, %s, NULL, "
+                    "  %s, %s, %s, %s, "
+                    "  %s, %s::jsonb, %s"
+                    ")",
+                    (
+                        canonical_ws,
+                        entity_urn,
+                        fact_key,
+                        prior_fact_val_json,
+                        prior_row[2],
+                        prior_row[3],
+                        prior_valid_from,
+                        valid_from_utc,
+                        tx_recorded_at,
+                        prior_row[5],
+                        prior_row[6],
+                        prior_row[7],
+                        prior_row[8],
+                        prior_row[9],
+                        prior_ev_refs_json,
+                        prior_row[11],
+                    ),
+                )
+
+        # 4. Insert the brand-new active fact row (valid_to IS NULL, invalidated_at IS NULL).
         await cur.execute(
             f"INSERT INTO harness.bi_temporal_facts ("
             f"  workspace_id, entity_urn, fact_key, fact_value, summary_text, "
-            f"  embedding, valid_from, valid_to, recorded_at, "
+            f"  embedding, valid_from, valid_to, recorded_at, invalidated_at, "
             f"  memtx_zone, taint_level, source_type, author_actor, "
             f"  provenance_hash, evidence_refs, confidence"
-            f") SELECT "
+            f") VALUES ("
             f"  %s, %s, %s, %s::jsonb, %s, "
-            f"  %s::vector, %s, NULL, COALESCE(%s, now()), "
+            f"  %s::vector, %s, NULL, %s, NULL, "
             f"  %s, %s, %s, %s, "
-            f"  %s, %s::jsonb, %s "
-            f"WHERE NOT EXISTS ("
-            f"  SELECT 1 FROM harness.bi_temporal_facts "
-            f"  WHERE workspace_id = %s "
-            f"    AND entity_urn = %s "
-            f"    AND fact_key = %s "
-            f"    AND valid_to IS NULL "
-            f"    AND invalidated_at IS NULL "
-            f"    AND valid_from > %s"
-            f") "
-            f"RETURNING {_FACT_COLUMNS}",
+            f"  %s, %s::jsonb, %s"
+            f") RETURNING {_FACT_COLUMNS}",
             (
                 canonical_ws,
                 entity_urn,
@@ -294,7 +377,7 @@ class PgBiTemporalRepository:
                 summary_text,
                 vector_literal,
                 valid_from_utc,
-                recorded_at_utc,
+                tx_recorded_at,
                 memtx_zone.value,
                 taint_level.value,
                 source_type,
@@ -302,17 +385,12 @@ class PgBiTemporalRepository:
                 provenance_hash,
                 json.dumps(list(evidence_refs)),
                 confidence,
-                canonical_ws,
-                entity_urn,
-                fact_key,
-                valid_from_utc,
             ),
         )
         row = await cur.fetchone()
         if row is None:
-            raise ValueError(
-                f"Out-of-order stale write rejected for {entity_urn}/{fact_key}: "
-                f"new valid_from {valid_from_utc.isoformat()} < active valid_from"
+            raise RuntimeError(
+                f"Failed to insert active bi-temporal fact for {entity_urn}/{fact_key}"
             )
         return _row_to_fact_dto(row)
 
@@ -385,7 +463,7 @@ class PgBiTemporalRepository:
             async with conn.transaction():
                 async with conn.cursor() as cur:
                     canonical_ws = await self._set_local_workspace(cur, workspace_id)
-                    return await self._upsert_in_cursor(
+                    result = await self._upsert_in_cursor(
                         cur,
                         canonical_ws,
                         entity_urn=entity_urn,
@@ -403,6 +481,8 @@ class PgBiTemporalRepository:
                         confidence=confidence,
                         recorded_at_utc=recorded_at_utc,
                     )
+        self._bump_revision(canonical_ws)
+        return result
 
     async def project_batch(
         self,
@@ -442,7 +522,8 @@ class PgBiTemporalRepository:
                                 recorded_at_utc=recorded_at_utc or dto.recorded_at,
                             )
                         )
-                    return projected
+        self._bump_revision(canonical_ws)
+        return projected
 
     async def query_as_of(
         self,
@@ -692,10 +773,13 @@ class PgBiTemporalRepository:
                             (canonical_ws, cutoff, hashes),
                         )
                     rows = await cur.fetchall()
-                    return [
+                    affected = [
                         r[0] if isinstance(r[0], UUID) else UUID(str(r[0]))
                         for r in rows
                     ]
+        if not dry_run and affected:
+            self._bump_revision(canonical_ws)
+        return affected
 
     async def execute_rollback(self, plan: RollbackPlan) -> int:
         """FactStoreExecutor conformance for TemporalRollbackService."""

@@ -39,9 +39,12 @@ func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/assets/hosts", m.handler.ListHosts)
-	router.GET("/api/v1/assets/hosts/lookup", m.handler.GetHostByURN)
-	router.POST("/api/v1/assets/hosts", m.handler.UpsertHost)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.GET("/api/v1/assets/hosts", readGuard, m.handler.ListHosts)
+	router.GET("/api/v1/assets/hosts/lookup", readGuard, m.handler.GetHostByURN)
+	router.POST("/api/v1/assets/hosts", writeGuard, m.handler.UpsertHost)
 }
 
 func (m *Module) RegisterCapabilities() error {

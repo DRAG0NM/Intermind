@@ -2,8 +2,10 @@
 package http
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -37,11 +39,57 @@ type upsertEdgeReq struct {
 	TargetURN         string `json:"target_urn"`
 }
 
+type acquireRegionLeaseReq struct {
+	Region                string `json:"region"`
+	LeaderInstanceID      string `json:"leader_instance_id"`
+	LeaderInstanceIDCamel string `json:"leaderInstanceId"`
+	TTLSeconds            *int64 `json:"ttl_seconds,omitempty"`
+	TTLSecondsCamel       *int64 `json:"ttlSeconds,omitempty"`
+	LeaseToken            string `json:"lease_token,omitempty"`
+	LeaseTokenCamel       string `json:"leaseToken,omitempty"`
+}
+
+type triggerRegionFailoverReq struct {
+	SourceRegion          string `json:"source_region"`
+	SourceRegionCamel     string `json:"sourceRegion"`
+	TargetRegion          string `json:"target_region"`
+	TargetRegionCamel     string `json:"targetRegion"`
+	TargetInstanceID      string `json:"target_instance_id"`
+	TargetInstanceIDCamel string `json:"targetInstanceId"`
+	Reason                string `json:"reason"`
+	TTLSeconds            *int64 `json:"ttl_seconds,omitempty"`
+	TTLSecondsCamel       *int64 `json:"ttlSeconds,omitempty"`
+	DryRun                bool   `json:"dry_run"`
+	DryRunCamel           bool   `json:"dryRun"`
+	LeaseToken            string `json:"lease_token"`
+	LeaseTokenCamel       string `json:"leaseToken"`
+	ExpectedEpoch         int64  `json:"expected_epoch"`
+	ExpectedEpochCamel    int64  `json:"expectedEpoch"`
+	IdempotencyKey        string `json:"idempotency_key"`
+	IdempotencyKeyCamel   string `json:"idempotencyKey"`
+	ForceFence            bool   `json:"force_fence"`
+	ForceFenceCamel       bool   `json:"forceFence"`
+}
+
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
 type Handler struct {
-	svc *app.Service
+	svc         *app.Service
+	failoverSvc *app.FailoverService
 }
 
 func NewHandler(svc *app.Service) *Handler { return &Handler{svc: svc} }
+
+// WithFailoverService attaches the regional failover service to the HTTP handler.
+func (h *Handler) WithFailoverService(svc *app.FailoverService) *Handler {
+	h.failoverSvc = svc
+	return h
+}
 
 func (h *Handler) UpsertNode(c *gin.Context) {
 	ws := workspaceFromGin(c)
@@ -94,10 +142,11 @@ func (h *Handler) GetNeighbors(c *gin.Context) {
 	rootURN := c.Query("urn")
 	hops := 1
 	if raw := c.Query("hops"); raw != "" {
-		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+		if parsed, err := strconv.Atoi(raw); err == nil {
 			hops = parsed
 		}
 	}
+	hops = domain.ClampMaxHops(hops)
 	res, err := h.svc.GetNeighbors(c.Request.Context(), ws, rootURN, hops)
 	if err != nil {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "TOPOLOGY_QUERY_FAILED", "message": err.Error()})
@@ -111,7 +160,13 @@ func (h *Handler) GetNeighbors(c *gin.Context) {
 	for _, e := range res.Edges {
 		edges = append(edges, edgeToDTO(e))
 	}
-	writeJSON(c, http.StatusOK, gin.H{"root_urn": res.RootURN, "hops": res.Hops, "nodes": nodes, "edges": edges})
+	writeJSON(c, http.StatusOK, gin.H{
+		"root_urn":  res.RootURN,
+		"hops":      res.Hops,
+		"truncated": res.Truncated,
+		"nodes":     nodes,
+		"edges":     edges,
+	})
 }
 
 func (h *Handler) ListClusters(c *gin.Context) {
@@ -142,10 +197,174 @@ func (h *Handler) FederatedBlastRadius(c *gin.Context) {
 	}
 	writeJSON(c, http.StatusOK, gin.H{
 		"seed_urn":           res.SeedURN,
+		"max_hops":           res.MaxHops,
+		"truncated":          res.Truncated,
 		"affected_clusters":  res.AffectedClusters,
 		"cross_cluster_hops": res.CrossClusterHops,
 		"impacted_entities":  impacted,
 	})
+}
+
+// ListRegionLeases returns workspace regional leases with raw lease_token strictly redacted.
+func (h *Handler) ListRegionLeases(c *gin.Context) {
+	if h.failoverSvc == nil {
+		writeJSON(c, http.StatusServiceUnavailable, gin.H{"error_code": "FAILOVER_UNAVAILABLE", "message": "failover service not configured"})
+		return
+	}
+	ws := workspaceFromGin(c)
+	leases, err := h.failoverSvc.ListLeases(c.Request.Context(), ws)
+	if err != nil {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "REGION_LEASES_FAILED", "message": err.Error()})
+		return
+	}
+	out := make([]map[string]any, 0, len(leases))
+	for _, l := range leases {
+		out = append(out, redactedLeaseToDTO(l))
+	}
+	writeJSON(c, http.StatusOK, gin.H{"leases": out, "count": len(out)})
+}
+
+func (h *Handler) AcquireRegionLease(c *gin.Context) {
+	if h.failoverSvc == nil {
+		writeJSON(c, http.StatusServiceUnavailable, gin.H{"error_code": "FAILOVER_UNAVAILABLE", "message": "failover service not configured"})
+		return
+	}
+	ws := workspaceFromGin(c)
+	var req acquireRegionLeaseReq
+	if err := sonic.ConfigDefault.NewDecoder(c.Request.Body).Decode(&req); err != nil {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "INVALID_BODY", "message": err.Error()})
+		return
+	}
+	ttl := domain.DefaultLeaseTTL
+	ttlPtr := req.TTLSeconds
+	if ttlPtr == nil {
+		ttlPtr = req.TTLSecondsCamel
+	}
+	if ttlPtr != nil {
+		ttl = time.Duration(*ttlPtr) * time.Second
+	}
+	lease, err := h.failoverSvc.AcquireLease(c.Request.Context(), domain.AcquireLeaseRequest{
+		WorkspaceID:      ws,
+		Region:           req.Region,
+		LeaderInstanceID: firstNonEmpty(req.LeaderInstanceID, req.LeaderInstanceIDCamel),
+		TTL:              ttl,
+		LeaseToken:       firstNonEmpty(req.LeaseToken, req.LeaseTokenCamel),
+	})
+	if err != nil {
+		if errors.Is(err, domain.ErrLeaseHeldByOther) {
+			writeJSON(c, http.StatusConflict, gin.H{"error_code": "LEASE_HELD_BY_OTHER", "message": err.Error()})
+			return
+		}
+		if errors.Is(err, domain.ErrStaleFencingToken) {
+			writeJSON(c, http.StatusForbidden, gin.H{"error_code": "STALE_FENCING_TOKEN", "message": err.Error()})
+			return
+		}
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "LEASE_ACQUIRE_FAILED", "message": err.Error()})
+		return
+	}
+	writeJSON(c, http.StatusOK, acquiredLeaseToDTO(lease))
+}
+
+func (h *Handler) TriggerRegionFailover(c *gin.Context) {
+	if h.failoverSvc == nil {
+		writeJSON(c, http.StatusServiceUnavailable, gin.H{"error_code": "FAILOVER_UNAVAILABLE", "message": "failover service not configured"})
+		return
+	}
+	ws := workspaceFromGin(c)
+	var req triggerRegionFailoverReq
+	if err := sonic.ConfigDefault.NewDecoder(c.Request.Body).Decode(&req); err != nil {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "INVALID_BODY", "message": err.Error()})
+		return
+	}
+	var ttl time.Duration
+	ttlPtr := req.TTLSeconds
+	if ttlPtr == nil {
+		ttlPtr = req.TTLSecondsCamel
+	}
+	if ttlPtr != nil {
+		ttl = time.Duration(*ttlPtr) * time.Second
+	}
+	expectedEpoch := req.ExpectedEpoch
+	if expectedEpoch == 0 {
+		expectedEpoch = req.ExpectedEpochCamel
+	}
+	res, err := h.failoverSvc.TriggerRegionFailover(c.Request.Context(), domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     firstNonEmpty(req.SourceRegion, req.SourceRegionCamel),
+		TargetRegion:     firstNonEmpty(req.TargetRegion, req.TargetRegionCamel),
+		TargetInstanceID: firstNonEmpty(req.TargetInstanceID, req.TargetInstanceIDCamel),
+		Reason:           req.Reason,
+		TTL:              ttl,
+		DryRun:           req.DryRun || req.DryRunCamel,
+		LeaseToken:       firstNonEmpty(req.LeaseToken, req.LeaseTokenCamel),
+		ExpectedEpoch:    expectedEpoch,
+		IdempotencyKey:   firstNonEmpty(req.IdempotencyKey, req.IdempotencyKeyCamel),
+		ForceFence:       req.ForceFence || req.ForceFenceCamel,
+	})
+	if err != nil {
+		if errors.Is(err, domain.ErrEpochMismatch) {
+			writeJSON(c, http.StatusConflict, gin.H{"error_code": "FAILOVER_EPOCH_MISMATCH", "message": err.Error()})
+			return
+		}
+		if errors.Is(err, domain.ErrIdempotencyConflict) {
+			writeJSON(c, http.StatusConflict, gin.H{"error_code": "FAILOVER_IDEMPOTENCY_CONFLICT", "message": err.Error()})
+			return
+		}
+		if errors.Is(err, domain.ErrFailoverAuthRequired) || errors.Is(err, domain.ErrStaleFencingToken) {
+			writeJSON(c, http.StatusForbidden, gin.H{"error_code": "FAILOVER_AUTH_REQUIRED", "message": err.Error()})
+			return
+		}
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "REGION_FAILOVER_FAILED", "message": err.Error()})
+		return
+	}
+	targetDTO := acquiredLeaseToDTO(res.TargetLease)
+	if res.DryRun {
+		targetDTO = redactedLeaseToDTO(res.TargetLease)
+	}
+	payload := map[string]any{
+		"workspace_id":             res.WorkspaceID.String(),
+		"source_region":            res.SourceRegion,
+		"target_region":            res.TargetRegion,
+		"dry_run":                  res.DryRun,
+		"replayed":                 res.Replayed,
+		"force_fenced":             res.ForceFenced,
+		"data_plane_switched":      res.DataPlaneSwitched,
+		"control_plane_lease_only": res.ControlPlaneLeaseOnly,
+		"reason":                   res.Reason,
+		"previous_epoch":           res.PreviousEpoch,
+		"new_epoch":                res.NewEpoch,
+		"target_lease":             targetDTO,
+		"impacted_clusters":        res.ImpactedClusters,
+		"impacted_services":        res.ImpactedServices,
+		"reroute_targets":          res.RerouteTargets,
+		"impacted_entity_count":    res.ImpactedEntityCount,
+		"executed_at":              res.ExecutedAt.Format(time.RFC3339Nano),
+	}
+	if res.SourceLease != nil {
+		payload["source_lease"] = redactedLeaseToDTO(*res.SourceLease)
+	}
+	writeJSON(c, http.StatusOK, payload)
+}
+
+func redactedLeaseToDTO(l domain.RegionLease) map[string]any {
+	return map[string]any{
+		"workspace_id":            l.WorkspaceID.String(),
+		"region":                  l.Region,
+		"leader_instance_id":      l.LeaderInstanceID,
+		"lease_token_fingerprint": domain.LeaseTokenFingerprint(l.LeaseToken),
+		"epoch":                   l.Epoch,
+		"health_state":            string(l.HealthState),
+		"failover_count":          l.FailoverCount,
+		"acquired_at":             l.AcquiredAt.Format(time.RFC3339Nano),
+		"expires_at":              l.ExpiresAt.Format(time.RFC3339Nano),
+		"updated_at":              l.UpdatedAt.Format(time.RFC3339Nano),
+	}
+}
+
+func acquiredLeaseToDTO(l domain.RegionLease) map[string]any {
+	dto := redactedLeaseToDTO(l)
+	dto["lease_token"] = l.LeaseToken
+	return dto
 }
 
 func nodeToDTO(n domain.TopologyNode) map[string]any {

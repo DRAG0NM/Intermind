@@ -175,3 +175,79 @@ func TestKubernetesConcurrentCASOnlyOneSucceeds(t *testing.T) {
 		t.Fatalf("expected %d conflicts, got %d", workers-1, conflicts.Load())
 	}
 }
+
+type stubClusterDriver struct {
+	scaleCalls    int
+	rollbackCalls int
+	lastTarget    app.RollbackTargetSpec
+}
+
+func (d *stubClusterDriver) ScaleDeployment(_ context.Context, _, _ string, _ int32) error {
+	d.scaleCalls++
+	return nil
+}
+
+func (d *stubClusterDriver) RollbackDeployment(_ context.Context, _, _ string, target app.RollbackTargetSpec) error {
+	d.rollbackCalls++
+	d.lastTarget = target
+	return nil
+}
+
+func TestKubernetesSimulatedFlagAndTargetInventoryVerification(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_k8s_sec")
+	svc := app.NewService(nil)
+	dep := seedDeployment(t, svc, ws, "urn:k8s:prod/checkout/deployment/web", 2)
+
+	// Without a live cluster driver, scale reports simulated=true.
+	snap, err := svc.CreateSnapshot(ctx, ws, dep.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	simRes, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            dep.URN,
+		TargetReplicas: 3,
+		IdempotencyKey: "k-sim-1",
+		TargetVersion:  dep.VersionTag(),
+		PreSnapshotID:  snap.SnapshotID,
+	})
+	if err != nil || !simRes.Simulated {
+		t.Fatalf("expected simulated=true without live driver, got res=%+v err=%v", simRes, err)
+	}
+
+	// Attach live cluster driver: mismatched namespace/name MUST be rejected BEFORE driver invocation!
+	drv := &stubClusterDriver{}
+	svc.WithClusterDriver(drv)
+	snap2, err := svc.CreateSnapshot(ctx, ws, dep.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            dep.URN,
+		Namespace:      "kube-system", // mismatch!
+		TargetReplicas: 1,
+		IdempotencyKey: "k-mismatch-ns",
+		TargetVersion:  simRes.Deployment.VersionTag(),
+		PreSnapshotID:  snap2.SnapshotID,
+	}); !errors.Is(err, app.ErrTargetMismatch) {
+		t.Fatalf("expected ErrTargetMismatch for forged namespace, got %v", err)
+	}
+	if drv.scaleCalls != 0 {
+		t.Fatalf("expected 0 cluster driver calls on mismatched namespace, got %d", drv.scaleCalls)
+	}
+
+	// Valid rollback passes target image & replicas to driver and reports simulated=false.
+	rbRes, err := svc.RollbackDeployment(ctx, app.RollbackInput{
+		WorkspaceID:    ws,
+		URN:            dep.URN,
+		TargetRevision: 1,
+		IdempotencyKey: "k-rb-live",
+		TargetVersion:  simRes.Deployment.VersionTag(),
+		PreSnapshotID:  snap2.SnapshotID,
+	})
+	if err != nil || rbRes.Simulated || drv.rollbackCalls != 1 || drv.lastTarget.Image != "registry.local/api:v1" || drv.lastTarget.Replicas != 2 {
+		t.Fatalf("unexpected live rollback outcome: res=%+v drv=%+v err=%v", rbRes, drv, err)
+	}
+}

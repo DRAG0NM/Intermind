@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.3.0" src="https://img.shields.io/badge/release-v1.3.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.4.0" src="https://img.shields.io/badge/release-v1.4.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-215%20tests%20%2F%2026%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-265%20tests%20%2F%2026%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -195,7 +195,7 @@ Intermind separates **infrastructure state & execution** from **cognitive invest
 | **Rust** (`crates/`) | `intermind-guard` · `intermind-agent` · `intermind-plugin-host` | Memory safety and sub-millisecond latency on the security and edge path. `intermind-guard` compiles to **PyO3**, **gRPC (UDS/TCP)**, and **WASM**; `intermind-plugin-host` runs zero-FS/zero-net L1 Wasm micro-plugins in pure-Rust `wasmi`; `intermind-agent` handles QUIC / TCP-Yamux mTLS tunnels, 64 KB `zstd` dict compression, segmented WAL, and zero-code socket topology discovery. |
 | **Go** (`services/control-plane`) | `iam` · `pki` · `asset` · `gateway` · `topology` · `telemetry` · `compliance` · `kubernetes` · `database` · `nginx` · `console` · `plugin` | Mature cloud-infra libraries (`quic-go`, `yamux`, `nats.go`, `pgx/v5`). Signed bearer-token middleware, compiler `internal/` visibility, `go-arch-lint`, adjacency-indexed topology queries, background outbox relay, and live QUIC/Yamux mTLS gateway. |
 | **Python** (`services/harness`) | `incident` · `investigation` · `memory` · `knowledge` · `chatops` · `evals` | Direct access to agent orchestration, `Pydantic Monty` sandboxing, OpenAI-compatible LLM providers, `HippoRAG`/`A-MEM` retrieval, and evaluation pipelines. Cross-module imports are locked to `public.py` via `tach`. |
-| **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA Console | Route-split observability UI (`224 kB` entry) with `@xyflow/react`, Web Worker DAG layout, `@tanstack/react-virtual`, live AG-UI SSE streaming, federated multi-cluster inventory, prototype-pollution-safe JSON Patch, and 6 native locales. |
+| **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA Console | Route-split observability UI (`262 kB` entry, `@tanstack/react-table` deferred to lazy route) with `@xyflow/react`, Web Worker DAG layout, `@tanstack/react-virtual`, Bearer session auth, two-step TNR approvals, live AG-UI SSE streaming, federated multi-cluster & region failover views, reduced-motion support, and 6 native locales. |
 
 ### Zero-trust execution & rollback loop
 
@@ -222,34 +222,34 @@ On the write path, every memory candidate passes through the four-state `MemTX` 
 
 ## Benchmarks & Verification
 
-Measured on Docker Linux/amd64 across the `v1.3.0` codebase and enforced in `.github/workflows/ci.yml`:
+Measured on Docker Linux/amd64 across the `v1.4.0` codebase and enforced in `.github/workflows/ci.yml`:
 
-| Metric | Measured `v1.3.0` | Target / Gate | Verification Entry |
+| Metric | Measured `v1.4.0` | Target / Gate | Verification Entry |
 | :--- | :---: | :---: | :--- |
-| **`wasmi` L1 Wasm cold start & 3-op WIT ABI** | **`70.6 µs`** median (`p95 185 µs`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
-| **`AsyncMonty` warm sandbox pool** | **`1.43 ms`** median | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
-| **`Biscuit` attenuated verify & HTTP bridge** | **`~145 µs`** median (`p95 225 µs`) | offline Ed25519 | `cargo test -p intermind-guard --release` |
+| **`wasmi` L1 Wasm cold start & 3-op WIT ABI** | **`68.7 µs`** median (`p95 161 µs`, `wasmi 0.41.3`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
+| **`AsyncMonty` warm sandbox pool** | **`0.51 ms`** median (`p95 1.32 ms`) | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
+| **`Biscuit` attenuated verify & HTTP bridge** | **`~146 µs`** median (`p95 234 µs`) | offline Ed25519 | `cargo test -p intermind-guard --release` |
 | **Edge `zstd` 64 KB dict compression** | **`4.98×`** (`2.73 µs` compress) | `≥ 2.0×` | `cargo test -p intermind-agent` |
-| **Segmented WAL (3k × 300 B, 256 KiB cap)** | **`6.28 ms`** release | O(1) eviction | `cargo test -p intermind-agent --release` |
-| **Cached `/api/v1/evals/harness-card`** | **`2.42 ms`** median | `< 100 ms` (`ETag`) | `pytest tests/test_v11_audit_hardening.py` |
-| **`AMem` / `HippoRAG` (N=800 facts)** | **`96 ms`** / **`6.0 ms`** | indexed recall | `pytest tests/test_v11_audit_hardening.py` |
-| **Go Federated Topology 1-hop (10k nodes)** | **`< 10 ms`** | `< 50 ms` | `go test -race ./modules/topology/...` |
-| **Frontend entry bundle** | **`224 kB`** (`62.1 kB` gzip) | `< 500 kB` | `cd apps/web && pnpm build` |
-| **OpenRCA (`PAVE`), Blind Eval & Red-Team** | **`17 / 17`** (`1.00` PAVE, `5/5` blind, `3/3` red-team) | `≥ 0.80` / `3/3` | `uv run python -m evals.run_suite && uv run python -m evals.blind_runner` |
-| **Full-stack Docker Compose Demo E2E** | **`7 / 7` checks PASS** | non-root containers | `python3 scripts/e2e_smoke.py` |
+| **Segmented WAL (3k × 300 B, 256 KiB cap)** | **`7.74 ms`** release (exclusive `.wal.lock`) | O(1) eviction | `cargo test -p intermind-agent --release` |
+| **Cached `/api/v1/evals/harness-card`** | **`1.34 ms`** median | `< 100 ms` (`ETag`) | `pytest tests/test_v11_audit_hardening.py` |
+| **`AMem` / `HippoRAG` (N=800 facts)** | **`16.5 ms`** / **`8.5 ms`** (bounded LRU) | indexed recall | `pytest tests/test_v11_audit_hardening.py` |
+| **Go Federated Topology 1-hop (10k nodes)** | **`< 10 ms`** (capped `≤ 8` hops / `≤ 500` nodes) | `< 50 ms` | `go test -race ./modules/topology/...` |
+| **Frontend entry bundle** | **`262 kB`** (`72.0 kB` gzip) | `< 500 kB` | `cd apps/web && pnpm build` |
+| **OpenRCA (`PAVE`), Blind & Chaos Benchmark** | **`22 / 22`** (`12/12` VCR, `5/5` blind, `5/5` chaos, `3/3` red-team) | `≥ 0.85` / `3/3` | `evals.run_suite`, `evals.blind_runner`, `evals.chaos_benchmark` |
+| **Full-stack Docker Compose Demo E2E** | **`11 / 11` checks PASS** | non-root + `401` gate | `python3 scripts/e2e_smoke.py` |
 
 <details>
 <summary>Automated CI pipeline (7 GitHub Actions jobs in <code>.github/workflows/ci.yml</code>)</summary>
 
-| Job | Tools | Result (`v1.3.0`) |
+| Job | Tools | Result (`v1.4.0`) |
 | :--- | :--- | :--- |
-| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 401 files scanned, 0 violations; Protobuf contracts valid |
-| **2. Rust Workspace** | `cargo test --workspace` (Rust 1.85) | **69 passed** (`guard` 31 incl. Biscuit HTTP bridge, `plugin-host` 15 with 3-op WIT ABI, `agent` 23 incl. `aya` eBPF probe) |
-| **3. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **26 packages passed** (`-race`, incl. multi-cluster federation & PGX repos); `OK` |
-| **4. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **83 passed** (5 live PG 17 + live Rust Guard bridge); `5/5` blind eval |
+| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 0 naming violations; Protobuf contracts valid |
+| **2. Rust Workspace** | `cargo test --workspace` (Rust 1.85) | **90 passed** (`guard` 37 incl. `$[x]`/SQL AST/Bearer auth, `plugin-host` 19 on `wasmi 0.41.3`, `agent` 34 incl. Ed25519 eBPF bundle & WAL lock) |
+| **3. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **26 packages passed** (`-race`, incl. RBAC, template-only DB inspector, lease failover & PG outbox claim lease); `OK` |
+| **4. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **103 passed live** (94 offline + 7 live PG 17 + 2 live Rust Guard); `5/5` chaos benchmark (zero GT leakage) |
 | **5. Chaos Lab** | `pytest deploy/chaos-lab` | **19 passed** (5 scenarios × recover + regression auto-rollback) |
-| **6. Web Console & 6 Locales** | `typecheck` + `vitest` + `depcruise` + `build` | **44 passed**; 88 modules 0 violations; `224 kB` entry chunk |
-| **7. Compose, PG 17 RLS & E2E** | `docker compose` + PG 17 + `scripts/e2e_smoke.py` | `7/7` live non-root Compose smoke; 6 Go + 2 Alembic migrations + `FORCE RLS` verified live |
+| **6. Web Console & 6 Locales** | `typecheck` + `vitest` + `depcruise` + `build` | **53 passed**; 90 modules 0 violations; static `import.meta.env` inlining; `262 kB` entry chunk |
+| **7. Compose, PG 17 RLS & E2E** | `docker compose` + PG 17 + `scripts/e2e_smoke.py` | `11/11` live non-root Compose smoke; 8 Go + 3 Alembic migrations + `FORCE RLS` verified live |
 
 </details>
 
@@ -273,7 +273,7 @@ intermind/
 │   └── harness/                # Python (PG harness.*): CaMeL, warm Monty pool, OpenAI-compatible LLM, bi-temporal memory, TNR
 ├── plugins/
 │   └── l2-finops-billing-mcp/  # External L2 MCP plugin reference (FinOps billing connector)
-├── apps/web/                   # React 19 + PWA + 6 locales + live AG-UI SSE + federated cluster console (224 kB entry)
+├── apps/web/                   # React 19 + PWA + 6 locales + Bearer auth + live AG-UI SSE + region failover console (262 kB entry)
 ├── deploy/
 │   ├── compose/                # Multi-stage non-root Dockerfiles, 127.0.0.1 Compose (`demo` & `dev`), Nginx
 │   └── chaos-lab/              # 5 deterministic fault scenarios + TNR dual-path verifier + VCR exporter
@@ -288,8 +288,9 @@ intermind/
 - **`v1.0.0`:** Initial core architecture across Rust, Go, Python, and React with bi-temporal memory, TNR contracts, and zero-key demo.
 - **`v1.1.0`:** Expanded Go infrastructure modules (`kubernetes`, `database`, `nginx`, `console`, `plugin`), pure-Rust `wasmi` L1 plugin host, L2 FinOps reference plugin, pluggable `HippoRAG` / `A-MEM` retrievers, `SleepConsolidationWorker`, live OpenAI-compatible LLM & AG-UI SSE wiring, 7-job GitHub Actions CI, and full security & performance hardening.
 - **`v1.2.0`:** Persistent PostgreSQL `FOR UPDATE SKIP LOCKED` Outbox Relay (`00005`), native Go drivers (`KubeRESTClient`, `LiveTLSInspector` + `nginx -t`, `PGReadOnlyInspector`), Rust `guard-server` HTTP/JSON bridge, `wasmi` linear-memory JSON ABI (`json_alert_normalizer`), dual-stack IPv4/IPv6 agent topology discovery, native Prometheus `/metrics`, blind held-out evaluation runner, live PG 17 integration suite, and live bi-temporal slider / multi-domain UI API wiring.
-- **`v1.3.0` (Current):** Multi-cluster federated topology & cross-cluster blast-radius propagation (`00006_cp_federated_clusters.sql` + live PGX repositories), Rust `guard-server` Biscuit verification endpoint & Python async HTTP/UDS `RustGuardClient`, 3-operation WIT linear-memory Wasm plugin contract (`normalize_alert` / `score_anomaly` / `redact_custom`), Linux `aya` eBPF kernel capability probe & 32-byte `SockConnectEvent` ABI, 5-scenario federated blind held-out eval suite, federated cluster inventory UI, and automated 7-check live Docker Compose E2E smoke verification.
-- **`v1.4` (Next):** Multi-region active-active control-plane failover, signed eBPF CO-RE bytecode distribution, and live multi-agent chaos benchmarks.
+- **`v1.3.0`:** Multi-cluster federated topology & cross-cluster blast-radius propagation (`00006_cp_federated_clusters.sql` + live PGX repositories), Rust `guard-server` Biscuit verification endpoint & Python async HTTP/UDS `RustGuardClient`, 3-operation WIT linear-memory Wasm plugin contract, Linux `aya` eBPF kernel capability probe, 5-scenario federated blind held-out eval suite, and federated cluster inventory UI.
+- **`v1.4.0` (Current):** Multi-region active-active lease election & fencing-token failover (`00007_cp_region_leases.sql`), two-phase RLS-safe PG outbox claim lease (`00008_cp_outbox_relay_lease.sql`), full REST RBAC across all Go modules, template-only DB inspector isolation, Ed25519-signed eBPF CO-RE bundle verification, exhaustive Rust Shell/SQL AST hardening + `wasmi 0.41.3` (`CVE-2025-66627` resolved) + mandatory signed plugin policy + WAL exclusive lock, true append-only PG 17 bi-temporal history + unique active constraint (`0003`) + dual-party TNR approvals + zero-leakage 5-scenario multi-agent chaos benchmark, and Web Bearer session auth + static Vite env inlining + 11/11 live Compose E2E.
+- **`v1.5` (Next):** Full-stack live Compose (`control-plane` + `guard-server` + `harness` + `web` + PG 17 + NATS), persistent PG TNR ledger & incident store, and live CI service-container integration gates.
 
 ---
 
@@ -363,16 +364,16 @@ Intermind builds on work from the systems, security, and agent research communit
 ## Citation & License
 
 ```bibtex
-@software{intermind_v1_3_2026,
+@software{intermind_v1_4_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.3.0},
+  version = {1.4.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
 }
 ```
 
-This repository is licensed under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal, academic, research, educational, and other noncommercial uses are permitted; **commercial use is strictly prohibited** without a separate written commercial license from the author.
+This repository is source-available under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal, academic, research, educational, and other noncommercial uses are permitted; **commercial use is strictly prohibited** without a separate written commercial license from the author.
 
-<p align="center"><sub>Intermind · v1.3.0</sub></p>
+<p align="center"><sub>Intermind · v1.4.0</sub></p>

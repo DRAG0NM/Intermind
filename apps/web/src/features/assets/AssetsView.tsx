@@ -1,25 +1,34 @@
 import { useEffect, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   Container,
   Database,
   Globe,
   GlobeLock,
   Network,
+  RefreshCw,
   Server,
+  ShieldAlert,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import { Badge, Card } from '@/design-system';
+import { Badge, Button, Card } from '@/design-system';
 import {
+  DEFAULT_REGION_LEASES,
   fetchDatabases,
   fetchFederatedClusters,
   fetchK8sDeployments,
   fetchNginxUpstreams,
+  fetchRegionLeases,
+  triggerRegionFailover,
   type ApiSource,
   type DatabaseInstanceDto,
   type FederatedClusterDto,
   type K8sDeploymentDto,
   type NginxUpstreamDto,
+  type RegionFailoverResponse,
+  type RegionHealthState,
+  type RegionLeaseDto,
 } from '@/shared';
 
 type AssetTab = 'hosts' | 'k8s' | 'databases' | 'nginx';
@@ -419,10 +428,30 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
   const [clusters, setClusters] = useState<FederatedClusterDto[]>(FEDERATED_CLUSTERS);
   const [clustersSource, setClustersSource] = useState<ApiSource>('demo');
   const [selectedCluster, setSelectedCluster] = useState<string>('all');
+  const [regionLeases, setRegionLeases] = useState<RegionLeaseDto[]>(() =>
+    DEFAULT_REGION_LEASES.map((lease) => ({ ...lease })),
+  );
+  const [leasesSource, setLeasesSource] = useState<ApiSource>('demo');
+  const [failoverBusyRegion, setFailoverBusyRegion] = useState<string | null>(null);
+  const [failoverPreview, setFailoverPreview] = useState<{
+    data: RegionFailoverResponse;
+    source: ApiSource;
+    simulated: boolean;
+  } | null>(null);
+  const [failoverConfirmed, setFailoverConfirmed] = useState<{
+    data: RegionFailoverResponse;
+    source: ApiSource;
+    simulated: boolean;
+  } | null>(null);
+  const [failoverError, setFailoverError] = useState<string | null>(null);
   const [k8sWorkloads, setK8sWorkloads] = useState<K8sWorkloadItem[]>(K8S_WORKLOADS);
   const [dbInstances, setDbInstances] = useState<DatabaseInstanceItem[]>(DB_INSTANCES);
   const [nginxItems, setNginxItems] = useState<NginxTlsItem[]>(NGINX_TLS_ITEMS);
-  const [assetsSource, setAssetsSource] = useState<ApiSource>('demo');
+  const [k8sSource, setK8sSource] = useState<ApiSource>('demo');
+  const [dbSource, setDbSource] = useState<ApiSource>('demo');
+  const [nginxSource, setNginxSource] = useState<ApiSource>('demo');
+  const [assetsProvenance, setAssetsProvenance] = useState<'live' | 'partial' | 'demo'>('demo');
+  const [liveEndpointCount, setLiveEndpointCount] = useState(0);
   const [syncing, setSyncing] = useState(false);
 
   useEffect(() => {
@@ -430,10 +459,11 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
     setSyncing(true);
     void Promise.all([
       fetchFederatedClusters(FEDERATED_CLUSTERS, { signal: controller.signal }),
+      fetchRegionLeases(controller.signal),
       fetchK8sDeployments([], { signal: controller.signal }),
       fetchDatabases([], { signal: controller.signal }),
       fetchNginxUpstreams([], { signal: controller.signal }),
-    ]).then(([clustersRes, k8sRes, dbRes, nginxRes]) => {
+    ]).then(([clustersRes, leasesRes, k8sRes, dbRes, nginxRes]) => {
       if (controller.signal.aborted) return;
       setSyncing(false);
 
@@ -447,27 +477,166 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
         setClustersSource('demo');
       }
 
+      if (leasesRes.source === 'live') {
+        setRegionLeases(leasesRes.data);
+        setLeasesSource('live');
+      } else {
+        setLeasesSource('demo');
+      }
+
       if (k8sRes.source === 'live') {
         setK8sWorkloads(k8sRes.data.map(mapK8sDeployment));
+        setK8sSource('live');
+      } else {
+        setK8sSource('demo');
       }
       if (dbRes.source === 'live') {
         setDbInstances(dbRes.data.map(mapDatabaseInstance));
+        setDbSource('live');
+      } else {
+        setDbSource('demo');
       }
       if (nginxRes.source === 'live') {
         setNginxItems(mapNginxUpstreams(nginxRes.data));
+        setNginxSource('live');
+      } else {
+        setNginxSource('demo');
       }
 
-      const anyLive =
-        clustersRes.source === 'live' ||
-        k8sRes.source === 'live' ||
-        dbRes.source === 'live' ||
-        nginxRes.source === 'live';
-      const nextSource: ApiSource = anyLive ? 'live' : 'demo';
-      setAssetsSource(nextSource);
-      onDataSourceChange?.(nextSource);
+      const sources: ApiSource[] = [
+        clustersRes.source,
+        leasesRes.source,
+        k8sRes.source,
+        dbRes.source,
+        nginxRes.source,
+      ];
+      const liveCount = sources.filter((s) => s === 'live').length;
+      const allLive = liveCount === sources.length;
+      const nextProvenance: 'live' | 'partial' | 'demo' = allLive
+        ? 'live'
+        : liveCount > 0
+          ? 'partial'
+          : 'demo';
+      setLiveEndpointCount(liveCount);
+      setAssetsProvenance(nextProvenance);
+      // Never mark the global page live unless all primary control-plane sources succeeded.
+      onDataSourceChange?.(allLive ? 'live' : 'demo');
     });
     return () => controller.abort();
   }, [onDataSourceChange]);
+
+  const resolveTargetRegion = (sourceRegion: string): string => {
+    const activeCandidate = regionLeases.find(
+      (item) => item.region !== sourceRegion && item.healthState === 'active',
+    );
+    if (activeCandidate) return activeCandidate.region;
+    const fallbackCandidate = regionLeases.find((item) => item.region !== sourceRegion);
+    return fallbackCandidate?.region ?? 'us-east-1';
+  };
+
+  const handleDryRunFailover = async (sourceRegion: string) => {
+    const targetRegion = resolveTargetRegion(sourceRegion);
+    const sourceLease = regionLeases.find((item) => item.region === sourceRegion);
+    const targetLease = regionLeases.find((item) => item.region === targetRegion);
+    setFailoverBusyRegion(sourceRegion);
+    setFailoverConfirmed(null);
+    setFailoverError(null);
+    const res = await triggerRegionFailover(
+      {
+        sourceRegion,
+        targetRegion,
+        targetInstanceId: targetLease?.leaderInstanceId,
+        expectedEpoch: sourceLease?.epoch,
+        dryRun: true,
+      },
+      undefined,
+      { demoMode: leasesSource === 'demo' },
+    );
+    setFailoverBusyRegion(null);
+    if (!res.ok) {
+      setFailoverPreview(null);
+      setFailoverError(res.error);
+      return;
+    }
+    setFailoverPreview({ data: res.data, source: res.source, simulated: res.simulated });
+  };
+
+  const handleConfirmFailover = async () => {
+    if (!failoverPreview) return;
+    const { sourceRegion, targetRegion } = failoverPreview.data;
+    const sourceLease = regionLeases.find((item) => item.region === sourceRegion);
+    const targetLease = regionLeases.find((item) => item.region === targetRegion);
+    setFailoverBusyRegion(sourceRegion);
+    setFailoverError(null);
+    const res = await triggerRegionFailover(
+      {
+        sourceRegion,
+        targetRegion,
+        targetInstanceId: targetLease?.leaderInstanceId ?? failoverPreview.data.newLeaderInstanceId,
+        expectedEpoch: sourceLease?.epoch ?? failoverPreview.data.previousEpoch,
+        dryRun: false,
+        forceFence: true,
+        idempotencyKey: `failover-${sourceRegion}-${targetRegion}-${sourceLease?.epoch ?? 0}`,
+      },
+      undefined,
+      { demoMode: false },
+    );
+    setFailoverBusyRegion(null);
+    setFailoverPreview(null);
+
+    // STRICT WRITE HONESTY: Never mutate local regionLeases on error or simulated response!
+    if (!res.ok) {
+      setFailoverConfirmed(null);
+      setFailoverError(res.error);
+      return;
+    }
+
+    setFailoverConfirmed({ data: res.data, source: res.source, simulated: res.simulated });
+
+    if (res.source !== 'live' || res.simulated) {
+      return;
+    }
+
+    setRegionLeases((prev) =>
+      prev.map((lease) => {
+        if (lease.region === res.data.sourceRegion) {
+          if (res.data.sourceLease) {
+            return { ...lease, ...res.data.sourceLease };
+          }
+          return {
+            ...lease,
+            healthState: 'fenced',
+            failoverCount: lease.failoverCount + 1,
+          };
+        }
+        if (lease.region === res.data.targetRegion) {
+          if (res.data.targetLease) {
+            return { ...lease, ...res.data.targetLease };
+          }
+          return {
+            ...lease,
+            leaderInstanceId: res.data.newLeaderInstanceId,
+            epoch: res.data.newEpoch,
+            healthState: 'active',
+          };
+        }
+        return lease;
+      }),
+    );
+  };
+
+  const leaseHealthMeta = (state: RegionHealthState) => {
+    if (state === 'active') {
+      return { tone: 'healthy' as const, label: t('assets.leaseHealthActive') };
+    }
+    if (state === 'degraded') {
+      return { tone: 'warning' as const, label: t('assets.leaseHealthDegraded') };
+    }
+    if (state === 'draining') {
+      return { tone: 'warning' as const, label: t('assets.leaseHealthDraining') };
+    }
+    return { tone: 'critical' as const, label: t('assets.leaseHealthFenced') };
+  };
 
   const matchesCluster = (cluster: string) =>
     selectedCluster === 'all' || cluster === selectedCluster;
@@ -513,9 +682,13 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
           <Badge tone="healthy" mono>
             ALPN intermind-tunnel/1
           </Badge>
-          {assetsSource === 'live' ? (
+          {assetsProvenance === 'live' ? (
             <Badge tone="healthy" mono data-testid="assets-source-badge">
               {t('assets.sourceLive')}
+            </Badge>
+          ) : assetsProvenance === 'partial' ? (
+            <Badge tone="warning" mono data-testid="assets-source-badge">
+              {t('assets.sourcePartial', { live: liveEndpointCount, total: 5 })}
             </Badge>
           ) : (
             <>
@@ -576,14 +749,20 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                 ? 'healthy'
                 : cluster.status === 'degraded'
                   ? 'warning'
-                  : 'critical';
+                  : cluster.status === 'offline'
+                    ? 'critical'
+                    : 'neutral';
             const statusLabel =
               cluster.status === 'healthy'
                 ? t('assets.federationStatusHealthy')
                 : cluster.status === 'degraded'
                   ? t('assets.federationStatusDegraded')
-                  : t('assets.federationStatusOffline');
-            const linksHealthy = cluster.crossClusterLinksHealthy >= cluster.crossClusterLinksTotal;
+                  : cluster.status === 'offline'
+                    ? t('assets.federationStatusOffline')
+                    : t('assets.federationStatusUnknown');
+            const hasLinks = cluster.crossClusterLinksTotal > 0;
+            const linksHealthy =
+              hasLinks && cluster.crossClusterLinksHealthy >= cluster.crossClusterLinksTotal;
             return (
               <button
                 key={cluster.id}
@@ -603,13 +782,19 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                 <span className="font-mono text-[10px] text-[var(--text-secondary)]">
                   {cluster.region}
                 </span>
-                <Badge tone={tone}>{statusLabel}</Badge>
+                <Badge tone={tone} data-testid={`cluster-status-${cluster.id}`}>
+                  {statusLabel}
+                </Badge>
                 <span className="font-mono text-[11px] tabular-nums">
                   {t('assets.federationNodes', { count: cluster.nodeCount })}
                 </span>
                 <span
                   className={`font-mono text-[11px] tabular-nums ${
-                    linksHealthy ? 'text-[var(--status-healthy)]' : 'text-[var(--status-warning)]'
+                    !hasLinks
+                      ? 'text-[var(--text-secondary)]'
+                      : linksHealthy
+                        ? 'text-[var(--status-healthy)]'
+                        : 'text-[var(--status-warning)]'
                   }`}
                 >
                   {t('assets.federationLinks', {
@@ -624,6 +809,212 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
             );
           })}
         </div>
+      </Card>
+
+      {/* Active-Active Region Leases & Failover */}
+      <Card className="p-3.5 space-y-3 max-w-6xl" data-testid="region-leases-card">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <RefreshCw className="w-4 h-4 text-[var(--accent-primary)]" />
+            <h2 className="text-xs font-semibold m-0">{t('assets.regionLeasesTitle')}</h2>
+            <span className="text-[11px] font-mono text-[var(--text-secondary)]">
+              {t('assets.regionLeasesSubtitle')}
+            </span>
+          </div>
+          <Badge
+            tone={leasesSource === 'live' ? 'healthy' : 'warning'}
+            mono
+            data-testid="region-leases-source-badge"
+          >
+            {leasesSource === 'live'
+              ? t('assets.regionLeasesSourceLive')
+              : t('assets.regionLeasesSourceDemo')}
+          </Badge>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+          {regionLeases.map((lease) => {
+            const meta = leaseHealthMeta(lease.healthState);
+            const busy = failoverBusyRegion === lease.region;
+            const targetRegion = resolveTargetRegion(lease.region);
+            return (
+              <div
+                key={lease.region}
+                data-testid={`region-lease-${lease.region}`}
+                className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/40 p-2.5 space-y-2"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-mono text-xs font-semibold text-[var(--text-primary)]">
+                    {lease.region}
+                  </span>
+                  <Badge tone={meta.tone} data-testid={`region-health-${lease.region}`}>
+                    {meta.label}
+                  </Badge>
+                </div>
+
+                <div className="grid grid-cols-2 gap-x-2 gap-y-1 text-[11px]">
+                  <span className="text-[var(--text-secondary)]">
+                    {t('assets.leaseLeaderLabel')}
+                  </span>
+                  <span className="font-mono text-right text-[var(--text-primary)] truncate">
+                    {lease.leaderInstanceId}
+                  </span>
+
+                  <span className="text-[var(--text-secondary)]">
+                    {t('assets.leaseEpochLabel')}
+                  </span>
+                  <span
+                    data-testid={`region-epoch-${lease.region}`}
+                    className="font-mono font-semibold text-right tabular-nums text-[var(--text-primary)]"
+                  >
+                    #{lease.epoch}
+                  </span>
+
+                  <span className="text-[var(--text-secondary)]">
+                    {t('assets.leaseFingerprintLabel')}
+                  </span>
+                  <span className="font-mono text-right text-[10px] text-[var(--text-secondary)] truncate">
+                    {lease.leaseTokenFingerprint}
+                  </span>
+
+                  <span className="text-[var(--text-secondary)]">
+                    {t('assets.leaseFailoverCount')}
+                  </span>
+                  <span className="font-mono text-right tabular-nums text-[var(--text-secondary)]">
+                    {lease.failoverCount}
+                  </span>
+                </div>
+
+                <div className="pt-1 border-t border-[var(--border-subtle)]/70 flex items-center justify-between gap-2">
+                  <span className="font-mono text-[10px] text-[var(--text-secondary)] truncate">
+                    → {targetRegion}
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="xs"
+                    disabled={busy || lease.healthState === 'fenced'}
+                    data-testid={`failover-dryrun-${lease.region}`}
+                    onClick={() => void handleDryRunFailover(lease.region)}
+                  >
+                    {busy ? t('assets.failoverRunningBtn') : t('assets.failoverDryRunBtn')}
+                  </Button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {failoverPreview && (
+          <div
+            data-testid="failover-preview-panel"
+            className="rounded-md border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)]/50 p-3 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <ShieldAlert className="w-4 h-4 text-[var(--status-warning)] shrink-0" />
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  {t('assets.failoverPreviewTitle', {
+                    source: failoverPreview.data.sourceRegion,
+                    target: failoverPreview.data.targetRegion,
+                  })}
+                </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <Badge tone="warning" mono data-testid="failover-preview-epoch">
+                  {t('assets.failoverNextEpoch', {
+                    prev: failoverPreview.data.previousEpoch,
+                    next: failoverPreview.data.nextEpoch,
+                  })}
+                </Badge>
+                <Badge tone="neutral" mono>
+                  {t('assets.failoverCutoverEst', {
+                    ms: failoverPreview.data.estimatedCutoverMs,
+                  })}
+                </Badge>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+              <span className="text-[var(--text-secondary)] font-medium">
+                {t('assets.failoverImpactedServices')}:
+              </span>
+              {failoverPreview.data.impactedServices.map((svc) => (
+                <Badge key={svc} tone="neutral" mono>
+                  {svc}
+                </Badge>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]/60">
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                {t('assets.failoverNoMutationNotice')}
+              </span>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  data-testid="failover-preview-cancel"
+                  onClick={() => setFailoverPreview(null)}
+                >
+                  {t('assets.failoverCancelBtn')}
+                </Button>
+                <Button
+                  variant="danger"
+                  size="xs"
+                  disabled={failoverBusyRegion !== null}
+                  data-testid="failover-confirm-btn"
+                  onClick={() => void handleConfirmFailover()}
+                >
+                  {t('assets.failoverConfirmBtn')}
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {failoverError && (
+          <div
+            role="alert"
+            data-testid="failover-error-banner"
+            className="rounded-md border border-[var(--status-critical)]/40 bg-[var(--status-critical-soft)] px-3 py-2 flex items-start gap-2 text-xs text-[var(--status-critical)]"
+          >
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+            <span className="font-mono">
+              {t('assets.failoverError', { error: failoverError })}
+            </span>
+          </div>
+        )}
+
+        {failoverConfirmed && (
+          <div
+            data-testid="failover-confirmed-banner"
+            className={`rounded-md border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs ${
+              failoverConfirmed.simulated
+                ? 'border-[var(--status-warning)]/40 bg-[var(--status-warning-soft)]/50'
+                : 'border-[var(--status-healthy)]/30 bg-[var(--status-healthy-soft)]/50'
+            }`}
+          >
+            <div className="space-y-0.5">
+              <div className="font-mono text-[var(--text-primary)]">
+                {failoverConfirmed.simulated
+                  ? t('assets.failoverSimulatedNotice')
+                  : t('assets.failoverConfirmedLive', {
+                      source: failoverConfirmed.data.sourceRegion,
+                      target: failoverConfirmed.data.targetRegion,
+                      epoch: failoverConfirmed.data.newEpoch,
+                    })}
+              </div>
+              {!failoverConfirmed.simulated && failoverConfirmed.data.controlPlaneLeaseOnly && (
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  {t('assets.failoverControlPlaneOnly')}
+                </div>
+              )}
+            </div>
+            <Badge tone={failoverConfirmed.simulated ? 'warning' : 'healthy'} mono>
+              {failoverConfirmed.data.newLeaderInstanceId}
+            </Badge>
+          </div>
+        )}
       </Card>
 
       {/* KPI Summary Strip */}
@@ -688,6 +1079,14 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
         {tabs.map((tab) => {
           const Icon = tab.icon;
           const active = activeTab === tab.id;
+          const tabSource: ApiSource | null =
+            tab.id === 'k8s'
+              ? k8sSource
+              : tab.id === 'databases'
+                ? dbSource
+                : tab.id === 'nginx'
+                  ? nginxSource
+                  : 'demo';
           return (
             <button
               key={tab.id}
@@ -704,6 +1103,18 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
             >
               <Icon className="w-3.5 h-3.5" />
               {tab.label}
+              {tabSource && (
+                <span
+                  data-testid={`assets-tab-source-${tab.id}`}
+                  className={`font-mono text-[10px] px-1 rounded ${
+                    tabSource === 'live'
+                      ? 'bg-[var(--status-healthy-soft)] text-[var(--status-healthy)]'
+                      : 'bg-[var(--bg-elevated)] text-[var(--text-secondary)]'
+                  }`}
+                >
+                  {tabSource === 'live' ? t('assets.tabSourceLive') : t('assets.tabSourceDemo')}
+                </span>
+              )}
             </button>
           );
         })}

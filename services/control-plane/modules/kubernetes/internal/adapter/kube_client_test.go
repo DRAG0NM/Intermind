@@ -20,6 +20,7 @@ func TestKubeRESTClientGetScaleAndRollbackAgainstTLSServer(t *testing.T) {
 		gotAuth        string
 		gotContentType string
 		gotBody        string
+		returnWrongImg bool
 	)
 
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -46,7 +47,7 @@ func TestKubeRESTClientGetScaleAndRollbackAgainstTLSServer(t *testing.T) {
 					"replicas": 3,
 					"template": map[string]any{
 						"spec": map[string]any{
-							"containers": []map[string]any{{"image": "registry.local/api:v7"}},
+							"containers": []map[string]any{{"name": "checkout-api", "image": "registry.local/api:v7"}},
 						},
 					},
 				},
@@ -64,6 +65,10 @@ func TestKubeRESTClientGetScaleAndRollbackAgainstTLSServer(t *testing.T) {
 				"spec":     map[string]any{"replicas": req.Spec.Replicas},
 			})
 		case r.Method == http.MethodPatch && r.URL.Path == "/apis/apps/v1/namespaces/checkout/deployments/api":
+			img := "registry.local/api:v5"
+			if returnWrongImg {
+				img = "registry.local/api:v7"
+			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"metadata": map[string]any{
 					"name":      "api",
@@ -74,14 +79,14 @@ func TestKubeRESTClientGetScaleAndRollbackAgainstTLSServer(t *testing.T) {
 					},
 				},
 				"spec": map[string]any{
-					"replicas": 3,
+					"replicas": 4,
 					"template": map[string]any{
 						"spec": map[string]any{
-							"containers": []map[string]any{{"image": "registry.local/api:v5"}},
+							"containers": []map[string]any{{"name": "checkout-api", "image": img}},
 						},
 					},
 				},
-				"status": map[string]any{"availableReplicas": 3},
+				"status": map[string]any{"availableReplicas": 4},
 			})
 		default:
 			http.Error(w, "unexpected route", http.StatusNotFound)
@@ -110,7 +115,7 @@ func TestKubeRESTClientGetScaleAndRollbackAgainstTLSServer(t *testing.T) {
 	if gotMethod != http.MethodGet || gotAuth != "Bearer test-sa-token" {
 		t.Fatalf("unexpected GET metadata: method=%s auth=%q", gotMethod, gotAuth)
 	}
-	if dep.Replicas != 3 || dep.Revision != 7 || dep.Image != "registry.local/api:v7" {
+	if dep.Replicas != 3 || dep.Revision != 7 || dep.Image != "registry.local/api:v7" || dep.ContainerName != "checkout-api" {
 		t.Fatalf("unexpected deployment parsed: %+v", dep)
 	}
 
@@ -129,22 +134,38 @@ func TestKubeRESTClientGetScaleAndRollbackAgainstTLSServer(t *testing.T) {
 		t.Fatalf("unexpected scale body=%s result=%+v", gotBody, scaleRes)
 	}
 
-	// 3. RollbackDeployment
-	rbDep, err := client.RollbackDeployment(ctx, "checkout", "api", 5)
+	// 3. RollbackDeployment patches real spec.replicas + container image & verifies returned object.
+	rbDep, err := client.RollbackDeployment(ctx, "checkout", "api", 5, "registry.local/api:v5", 4)
 	if err != nil {
 		t.Fatalf("RollbackDeployment failed: %v", err)
 	}
 	if gotContentType != "application/strategic-merge-patch+json" {
 		t.Fatalf("expected strategic-merge-patch+json, got %q", gotContentType)
 	}
-	if !strings.Contains(gotBody, `"intermind.io/rollback-target-revision":"5"`) {
-		t.Fatalf("expected rollback revision annotation in patch body: %s", gotBody)
+	for _, want := range []string{
+		`"intermind.io/rollback-target-revision":"5"`,
+		`"replicas":4`,
+		`"name":"checkout-api"`,
+		`"image":"registry.local/api:v5"`,
+		fixedNow.Format(time.RFC3339),
+	} {
+		if !strings.Contains(gotBody, want) {
+			t.Fatalf("expected rollback patch body to contain %s, got: %s", want, gotBody)
+		}
 	}
-	if !strings.Contains(gotBody, fixedNow.Format(time.RFC3339)) {
-		t.Fatalf("expected restartedAt annotation in patch body: %s", gotBody)
-	}
-	if rbDep.Revision != 8 {
+	if rbDep.Revision != 8 || rbDep.Replicas != 4 || rbDep.Image != "registry.local/api:v5" {
 		t.Fatalf("unexpected rollback response: %+v", rbDep)
+	}
+
+	// 4. RollbackDeployment MUST fail if cluster response does not match target image/replicas.
+	returnWrongImg = true
+	if _, err := client.RollbackDeployment(ctx, "checkout", "api", 5, "registry.local/api:v5", 4); err == nil || !strings.Contains(err.Error(), "verification failed") {
+		t.Fatalf("expected rollback verification failure when image mismatches, got %v", err)
+	}
+
+	// 5. RollbackDeployment rejects empty target image (no fake annotation-only restart).
+	if _, err := client.RollbackDeployment(ctx, "checkout", "api", 5, "", 4); err == nil {
+		t.Fatal("expected error for empty target image")
 	}
 }
 

@@ -49,6 +49,7 @@ type KubeClientConfig struct {
 type KubeDeployment struct {
 	Namespace         string
 	Name              string
+	ContainerName     string
 	Image             string
 	Replicas          int32
 	AvailableReplicas int32
@@ -216,6 +217,7 @@ type kubeDeploymentWire struct {
 		Template struct {
 			Spec struct {
 				Containers []struct {
+					Name  string `json:"name"`
 					Image string `json:"image"`
 				} `json:"containers"`
 			} `json:"spec"`
@@ -239,8 +241,9 @@ func (w kubeDeploymentWire) toDeployment(fallbackNS, fallbackName string) KubeDe
 	if w.Spec.Replicas != nil {
 		replicas = *w.Spec.Replicas
 	}
-	var image string
+	var containerName, image string
 	if len(w.Spec.Template.Spec.Containers) > 0 {
+		containerName = w.Spec.Template.Spec.Containers[0].Name
 		image = w.Spec.Template.Spec.Containers[0].Image
 	}
 	var revision int64
@@ -252,6 +255,7 @@ func (w kubeDeploymentWire) toDeployment(fallbackNS, fallbackName string) KubeDe
 	return KubeDeployment{
 		Namespace:         ns,
 		Name:              name,
+		ContainerName:     containerName,
 		Image:             image,
 		Replicas:          replicas,
 		AvailableReplicas: w.Status.AvailableReplicas,
@@ -358,6 +362,9 @@ func (c *KubeRESTClient) ScaleDeployment(ctx context.Context, namespace, name st
 	if err := c.doJSON(ctx, http.MethodPatch, endpoint, "application/merge-patch+json", patch, &wire); err != nil {
 		return KubeScaleResult{}, err
 	}
+	if wire.Spec.Replicas != replicas {
+		return KubeScaleResult{}, fmt.Errorf("kubernetes scale verification failed: expected replicas=%d, got %d", replicas, wire.Spec.Replicas)
+	}
 	resNS := wire.Metadata.Namespace
 	if resNS == "" {
 		resNS = namespace
@@ -373,8 +380,16 @@ func (c *KubeRESTClient) ScaleDeployment(ctx context.Context, namespace, name st
 	}, nil
 }
 
-// RollbackDeployment patches deployment metadata/template annotations to trigger a revision rollback.
-func (c *KubeRESTClient) RollbackDeployment(ctx context.Context, namespace, name string, targetRevision int64) (KubeDeployment, error) {
+// RollbackDeployment fetches the live deployment to resolve the container name, patches
+// spec.replicas and spec.template.spec.containers[0].image to the target revision values,
+// and verifies the returned Deployment object matches before reporting success.
+func (c *KubeRESTClient) RollbackDeployment(
+	ctx context.Context,
+	namespace, name string,
+	targetRevision int64,
+	targetImage string,
+	targetReplicas int32,
+) (KubeDeployment, error) {
 	if err := validateK8sSegment("namespace", namespace); err != nil {
 		return KubeDeployment{}, err
 	}
@@ -384,6 +399,23 @@ func (c *KubeRESTClient) RollbackDeployment(ctx context.Context, namespace, name
 	if targetRevision < 0 {
 		return KubeDeployment{}, fmt.Errorf("target revision %d must be >= 0", targetRevision)
 	}
+	img := strings.TrimSpace(targetImage)
+	if img == "" {
+		return KubeDeployment{}, errors.New("target container image is required for live kubernetes rollback")
+	}
+	if targetReplicas < 0 || targetReplicas > domain.MaxReplicas {
+		return KubeDeployment{}, fmt.Errorf("target replicas %d must be between 0 and %d", targetReplicas, domain.MaxReplicas)
+	}
+
+	current, err := c.GetDeployment(ctx, namespace, name)
+	if err != nil {
+		return KubeDeployment{}, fmt.Errorf("fetch live deployment before rollback: %w", err)
+	}
+	containerName := strings.TrimSpace(current.ContainerName)
+	if containerName == "" {
+		containerName = name
+	}
+
 	nowRFC3339 := c.nowFn().UTC().Format(time.RFC3339)
 	patch := map[string]any{
 		"metadata": map[string]any{
@@ -392,11 +424,20 @@ func (c *KubeRESTClient) RollbackDeployment(ctx context.Context, namespace, name
 			},
 		},
 		"spec": map[string]any{
+			"replicas": targetReplicas,
 			"template": map[string]any{
 				"metadata": map[string]any{
 					"annotations": map[string]string{
 						annotationRollbackTargetRevision: strconv.FormatInt(targetRevision, 10),
 						annotationRestartedAt:            nowRFC3339,
+					},
+				},
+				"spec": map[string]any{
+					"containers": []map[string]any{
+						{
+							"name":  containerName,
+							"image": img,
+						},
 					},
 				},
 			},
@@ -407,5 +448,12 @@ func (c *KubeRESTClient) RollbackDeployment(ctx context.Context, namespace, name
 	if err := c.doJSON(ctx, http.MethodPatch, endpoint, "application/strategic-merge-patch+json", patch, &wire); err != nil {
 		return KubeDeployment{}, err
 	}
-	return wire.toDeployment(namespace, name), nil
+	updated := wire.toDeployment(namespace, name)
+	if updated.Replicas != targetReplicas || updated.Image != img {
+		return KubeDeployment{}, fmt.Errorf(
+			"kubernetes rollback verification failed: expected image=%q replicas=%d, got image=%q replicas=%d",
+			img, targetReplicas, updated.Image, updated.Replicas,
+		)
+	}
+	return updated, nil
 }

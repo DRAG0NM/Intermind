@@ -489,7 +489,24 @@ async def test_orchestrator_zero_llm_fallback_and_full_eval_suite() -> None:
 
 @pytest.mark.asyncio
 async def test_api_version_harness_card_and_tnr_endpoints() -> None:
-    test_app = create_app(auth_secret="test-p2-auth-secret")
+    inc_svc = IncidentService()
+    for inc_id in ("inc_api_1", "inc_api_2", "inc_api_3", "inc_api_4"):
+        inc_svc.register_incident(
+            inc_svc.open_incident(
+                incident_id=inc_id,
+                workspace_id=WS_A,
+                primary_urn="urn:k8s:prod:checkout/deployment/checkout-api",
+                title=f"Incident {inc_id}",
+                severity="p1",
+                started_at=__import__("datetime").datetime(
+                    2026, 12, 22, 6, 0, 0, tzinfo=__import__("datetime").timezone.utc
+                ),
+            )
+        )
+    test_app = create_app(incident_service=inc_svc, auth_secret="test-p2-auth-secret")
+    proposer_headers = {
+        "Authorization": f"Bearer {mint_auth_token(secret='test-p2-auth-secret', workspace_id=WS_A, actor_id='sre-proposer', roles=('operator',))}"
+    }
     op_headers = {
         "Authorization": f"Bearer {mint_auth_token(secret='test-p2-auth-secret', workspace_id=WS_A, actor_id='sre-op', roles=('operator',))}"
     }
@@ -518,19 +535,25 @@ async def test_api_version_harness_card_and_tnr_endpoints() -> None:
         assert dr.json()["simulated"] is True
 
         async def _approve(inc_id: str, txn_id: str) -> str:
-            ap = await client.post(
-                f"/api/v1/investigations/{inc_id}/tnr/approvals",
-                headers=op_headers,
+            prop = await client.post(
+                f"/api/v1/incidents/{inc_id}/tnr/proposals",
+                headers=proposer_headers,
                 json={
                     "txnId": txn_id,
                     "capability": "k8s.rollout_rollback",
                     "targetVersion": "checkout-api:rev41",
                 },
             )
+            assert prop.status_code == 201
+            ap = await client.post(
+                f"/api/v1/incidents/{inc_id}/tnr/approvals",
+                headers=op_headers,
+                json={"proposalId": prop.json()["proposalId"]},
+            )
             assert ap.status_code == 200
             return str(ap.json()["approvalToken"])
 
-        # Clean recovery
+        # Clean recovery (simulated -> incidentMitigated is False)
         tok_ok = await _approve("inc_api_2", "tnr_inc_api_2_01")
         ok = await client.post(
             "/api/v1/investigations/inc_api_2/tnr",
@@ -541,6 +564,8 @@ async def test_api_version_harness_card_and_tnr_endpoints() -> None:
         assert ok.json()["state"] == "succeeded"
         assert ok.json()["invariantsVerified"] is True
         assert ok.json()["rollbackReady"] is True
+        assert ok.json()["simulated"] is True
+        assert ok.json()["incidentMitigated"] is False
 
         # Metric degradation auto-rollback
         tok_rb = await _approve("inc_api_3", "tnr_inc_api_3_01")

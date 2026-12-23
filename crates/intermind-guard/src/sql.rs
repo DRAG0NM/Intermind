@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 use sqlparser::ast::{
-    Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, Statement,
-    TableFactor, Value,
+    Array, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
+    GroupByExpr, JoinConstraint, JoinOperator, JsonPathElem, ListAggOnOverflow, NamedWindowExpr,
+    Query, SelectItem, SetExpr, Statement, Subscript, TableFactor, TableVersion, TopQuantity,
+    Value, WindowFrameBound, WindowSpec, WindowType,
 };
 use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -17,21 +19,63 @@ fn blocked_functions() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
     SET.get_or_init(|| {
         [
+            "set_config",
+            "pg_notify",
+            "pg_advisory_lock",
+            "pg_advisory_lock_shared",
+            "pg_advisory_xact_lock",
+            "pg_advisory_xact_lock_shared",
+            "pg_try_advisory_lock",
+            "pg_try_advisory_lock_shared",
+            "pg_try_advisory_xact_lock",
+            "pg_try_advisory_xact_lock_shared",
+            "pg_advisory_unlock",
+            "pg_advisory_unlock_all",
+            "pg_advisory_unlock_shared",
+            "pg_export_snapshot",
+            "lo_create",
+            "lo_creat",
+            "lo_open",
+            "lo_import",
+            "lo_export",
+            "lo_unlink",
+            "lo_put",
+            "lo_from_bytea",
+            "pg_sleep",
+            "pg_sleep_for",
+            "pg_sleep_until",
+            "pg_ls_dir",
+            "pg_ls_logdir",
+            "pg_ls_waldir",
+            "pg_ls_tmpdir",
+            "pg_ls_archive_statusdir",
             "pg_read_file",
             "pg_read_binary_file",
-            "pg_ls_dir",
             "pg_stat_file",
-            "pg_sleep",
+            "pg_stat_reset",
+            "pg_stat_reset_shared",
+            "pg_stat_reset_single_table_counters",
+            "pg_stat_reset_single_function_counters",
+            "pg_switch_wal",
+            "pg_backup_start",
+            "pg_backup_stop",
+            "pg_start_backup",
+            "pg_stop_backup",
             "pg_terminate_backend",
             "pg_cancel_backend",
             "pg_reload_conf",
             "pg_rotate_logfile",
             "nextval",
             "setval",
-            "lo_import",
-            "lo_export",
+            "currval",
             "dblink",
+            "dblink_connect",
+            "dblink_connect_u",
             "dblink_exec",
+            "dblink_send_query",
+            "get_lock",
+            "release_lock",
+            "release_all_locks",
             "sleep",
             "benchmark",
             "load_file",
@@ -91,7 +135,8 @@ pub fn validate_sql(
             normalized_sql: String::new(),
             violations: vec![PolicyViolation {
                 rule_id: "SQL_EXECUTABLE_COMMENT_FORBIDDEN".to_string(),
-                message: "MySQL executable versioned comments (/*!...*/) are forbidden".to_string(),
+                message: "MySQL/MariaDB executable versioned comments (/*!...*/, /*M!...*/) are forbidden"
+                    .to_string(),
                 token: "/*!".to_string(),
             }],
             limit_enforced: false,
@@ -202,8 +247,11 @@ pub fn validate_sql(
     }
 }
 
-/// Detect MySQL executable versioned comments (`/*!...*/` or `/*!50000 ...*/`) outside
-/// string literals and `--` line comments.
+/// Detect MySQL/MariaDB executable versioned comments (`/*!...*/`, `/*!50000 ...*/`,
+/// `/*M!...*/`, `/*M!100000 ...*/`) outside string literals and real `-- <ws>` line comments.
+///
+/// Note: in MySQL, `--0` (double negation without trailing whitespace) is NOT a comment,
+/// so we only skip `--` when followed by ASCII whitespace or EOF.
 fn contains_mysql_executable_comment(sql: &str) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
@@ -251,22 +299,44 @@ fn contains_mysql_executable_comment(sql: &str) -> bool {
             continue;
         }
 
-        // Line comment -- ... \n
-        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+        // Line comment `--` only when followed by whitespace or EOF (prevents `--0 /*!50000 ...*/` bypass).
+        if b == b'-'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'-'
+            && (i + 2 >= bytes.len() || bytes[i + 2].is_ascii_whitespace())
+        {
             i += 2;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        // MySQL executable comment /*! ... */
+        // MySQL executable comment `/*! ... */`
         if b == b'/' && i + 2 < bytes.len() && bytes[i + 1] == b'*' && bytes[i + 2] == b'!' {
             return true;
         }
-        // Regular block comment /* ... */
+        // MariaDB executable comment `/*M! ... */` (case-insensitive M)
+        if b == b'/'
+            && i + 3 < bytes.len()
+            && bytes[i + 1] == b'*'
+            && (bytes[i + 2] == b'M' || bytes[i + 2] == b'm')
+            && bytes[i + 3] == b'!'
+        {
+            return true;
+        }
+        // Regular block comment `/* ... */` (still scan inside for nested `/*!` / `/*M!`).
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'/' && i + 2 < bytes.len() && bytes[i + 1] == b'*' {
+                    if bytes[i + 2] == b'!'
+                        || (i + 3 < bytes.len()
+                            && (bytes[i + 2] == b'M' || bytes[i + 2] == b'm')
+                            && bytes[i + 3] == b'!')
+                    {
+                        return true;
+                    }
+                }
                 i += 1;
             }
             i = (i + 2).min(bytes.len());
@@ -368,12 +438,86 @@ fn check_query_readonly(query: &Query, violations: &mut Vec<PolicyViolation>) {
         for ob in &order_by.exprs {
             check_expr_readonly(&ob.expr, violations);
         }
+        if let Some(interp) = &order_by.interpolate {
+            if let Some(exprs) = &interp.exprs {
+                for ie in exprs {
+                    if let Some(e) = &ie.expr {
+                        check_expr_readonly(e, violations);
+                    }
+                }
+            }
+        }
     }
     if let Some(limit) = &query.limit {
         check_expr_readonly(limit, violations);
     }
+    for e in &query.limit_by {
+        check_expr_readonly(e, violations);
+    }
     if let Some(offset) = &query.offset {
         check_expr_readonly(&offset.value, violations);
+    }
+    if let Some(fetch) = &query.fetch {
+        if let Some(qty) = &fetch.quantity {
+            check_expr_readonly(qty, violations);
+        }
+    }
+}
+
+fn check_join_operator_readonly(op: &JoinOperator, violations: &mut Vec<PolicyViolation>) {
+    match op {
+        JoinOperator::Inner(c)
+        | JoinOperator::LeftOuter(c)
+        | JoinOperator::RightOuter(c)
+        | JoinOperator::FullOuter(c)
+        | JoinOperator::LeftSemi(c)
+        | JoinOperator::RightSemi(c)
+        | JoinOperator::LeftAnti(c)
+        | JoinOperator::RightAnti(c)
+        | JoinOperator::Semi(c)
+        | JoinOperator::Anti(c) => {
+            if let JoinConstraint::On(e) = c {
+                check_expr_readonly(e, violations);
+            }
+        }
+        JoinOperator::AsOf {
+            match_condition,
+            constraint,
+        } => {
+            check_expr_readonly(match_condition, violations);
+            if let JoinConstraint::On(e) = constraint {
+                check_expr_readonly(e, violations);
+            }
+        }
+        JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => {}
+    }
+}
+
+fn check_window_spec_readonly(spec: &WindowSpec, violations: &mut Vec<PolicyViolation>) {
+    for e in &spec.partition_by {
+        check_expr_readonly(e, violations);
+    }
+    for ob in &spec.order_by {
+        check_expr_readonly(&ob.expr, violations);
+    }
+    if let Some(frame) = &spec.window_frame {
+        check_window_frame_bound_readonly(&frame.start_bound, violations);
+        if let Some(end_bound) = &frame.end_bound {
+            check_window_frame_bound_readonly(end_bound, violations);
+        }
+    }
+}
+
+fn check_window_frame_bound_readonly(
+    bound: &WindowFrameBound,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    match bound {
+        WindowFrameBound::CurrentRow => {}
+        WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) => {
+            check_expr_readonly(e, violations);
+        }
+        WindowFrameBound::Preceding(None) | WindowFrameBound::Following(None) => {}
     }
 }
 
@@ -388,12 +532,30 @@ fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>
                 });
             }
 
+            if let Some(Distinct::On(exprs)) = &select.distinct {
+                for e in exprs {
+                    check_expr_readonly(e, violations);
+                }
+            }
+
+            if let Some(top) = &select.top {
+                if let Some(TopQuantity::Expr(e)) = &top.quantity {
+                    check_expr_readonly(e, violations);
+                }
+            }
+
             for item in &select.projection {
                 match item {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
                         check_expr_readonly(e, violations);
                     }
-                    _ => {}
+                    SelectItem::QualifiedWildcard(_, opts) | SelectItem::Wildcard(opts) => {
+                        if let Some(replace) = &opts.opt_replace {
+                            for rep in &replace.items {
+                                check_expr_readonly(&rep.expr, violations);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -401,22 +563,12 @@ fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>
                 check_table_factor_readonly(&twj.relation, violations);
                 for join in &twj.joins {
                     check_table_factor_readonly(&join.relation, violations);
-                    match &join.join_operator {
-                        sqlparser::ast::JoinOperator::Inner(c)
-                        | sqlparser::ast::JoinOperator::LeftOuter(c)
-                        | sqlparser::ast::JoinOperator::RightOuter(c)
-                        | sqlparser::ast::JoinOperator::FullOuter(c)
-                        | sqlparser::ast::JoinOperator::LeftSemi(c)
-                        | sqlparser::ast::JoinOperator::RightSemi(c)
-                        | sqlparser::ast::JoinOperator::LeftAnti(c)
-                        | sqlparser::ast::JoinOperator::RightAnti(c) => {
-                            if let sqlparser::ast::JoinConstraint::On(e) = c {
-                                check_expr_readonly(e, violations);
-                            }
-                        }
-                        _ => {}
-                    }
+                    check_join_operator_readonly(&join.join_operator, violations);
                 }
+            }
+
+            for lv in &select.lateral_views {
+                check_expr_readonly(&lv.lateral_view, violations);
             }
 
             if let Some(sel) = &select.selection {
@@ -425,13 +577,27 @@ fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>
             if let Some(prewhere) = &select.prewhere {
                 check_expr_readonly(prewhere, violations);
             }
-            if let sqlparser::ast::GroupByExpr::Expressions(exprs, _) = &select.group_by {
+            if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
                 for e in exprs {
                     check_expr_readonly(e, violations);
                 }
             }
+            for e in &select.cluster_by {
+                check_expr_readonly(e, violations);
+            }
+            for e in &select.distribute_by {
+                check_expr_readonly(e, violations);
+            }
+            for e in &select.sort_by {
+                check_expr_readonly(e, violations);
+            }
             if let Some(having) = &select.having {
                 check_expr_readonly(having, violations);
+            }
+            for nw in &select.named_window {
+                if let NamedWindowExpr::WindowSpec(spec) = &nw.1 {
+                    check_window_spec_readonly(spec, violations);
+                }
             }
             if let Some(qualify) = &select.qualify {
                 check_expr_readonly(qualify, violations);
@@ -462,12 +628,24 @@ fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>
 
 fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<PolicyViolation>) {
     match factor {
-        TableFactor::Table { name, args, .. } => {
+        TableFactor::Table {
+            name,
+            args,
+            with_hints,
+            version,
+            ..
+        } => {
             if let Some(fn_args) = args {
                 check_function_name_readonly(&name.0, violations);
                 for arg in &fn_args.args {
                     check_function_arg_readonly(arg, violations);
                 }
+            }
+            for hint in with_hints {
+                check_expr_readonly(hint, violations);
+            }
+            if let Some(TableVersion::ForSystemTimeAsOf(e)) = version {
+                check_expr_readonly(e, violations);
             }
         }
         TableFactor::Derived { subquery, .. } => {
@@ -479,6 +657,7 @@ fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<Policy
             check_table_factor_readonly(&table_with_joins.relation, violations);
             for join in &table_with_joins.joins {
                 check_table_factor_readonly(&join.relation, violations);
+                check_join_operator_readonly(&join.join_operator, violations);
             }
         }
         TableFactor::TableFunction { expr, .. } => {
@@ -498,7 +677,98 @@ fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<Policy
         TableFactor::JsonTable { json_expr, .. } => {
             check_expr_readonly(json_expr, violations);
         }
-        _ => {}
+        TableFactor::OpenJsonTable { json_expr, .. } => {
+            check_expr_readonly(json_expr, violations);
+        }
+        TableFactor::Pivot {
+            table,
+            aggregate_functions,
+            value_source,
+            default_on_null,
+            ..
+        } => {
+            check_table_factor_readonly(table, violations);
+            for af in aggregate_functions {
+                check_expr_readonly(&af.expr, violations);
+            }
+            match value_source {
+                sqlparser::ast::PivotValueSource::List(items) => {
+                    for item in items {
+                        check_expr_readonly(&item.expr, violations);
+                    }
+                }
+                sqlparser::ast::PivotValueSource::Any(order_by) => {
+                    for ob in order_by {
+                        check_expr_readonly(&ob.expr, violations);
+                    }
+                }
+                sqlparser::ast::PivotValueSource::Subquery(q) => {
+                    check_query_readonly(q, violations);
+                }
+            }
+            if let Some(e) = default_on_null {
+                check_expr_readonly(e, violations);
+            }
+        }
+        TableFactor::Unpivot { table, .. } => {
+            check_table_factor_readonly(table, violations);
+        }
+        TableFactor::MatchRecognize {
+            table,
+            partition_by,
+            order_by,
+            measures,
+            symbols,
+            ..
+        } => {
+            check_table_factor_readonly(table, violations);
+            for e in partition_by {
+                check_expr_readonly(e, violations);
+            }
+            for ob in order_by {
+                check_expr_readonly(&ob.expr, violations);
+            }
+            for m in measures {
+                check_expr_readonly(&m.expr, violations);
+            }
+            for s in symbols {
+                check_expr_readonly(&s.definition, violations);
+            }
+        }
+    }
+}
+
+fn check_function_arguments_readonly(
+    args: &FunctionArguments,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    match args {
+        FunctionArguments::None => {}
+        FunctionArguments::Subquery(q) => check_query_readonly(q, violations),
+        FunctionArguments::List(arg_list) => {
+            for arg in &arg_list.args {
+                check_function_arg_readonly(arg, violations);
+            }
+            for clause in &arg_list.clauses {
+                match clause {
+                    FunctionArgumentClause::OrderBy(order_by) => {
+                        for ob in order_by {
+                            check_expr_readonly(&ob.expr, violations);
+                        }
+                    }
+                    FunctionArgumentClause::Limit(e) => check_expr_readonly(e, violations),
+                    FunctionArgumentClause::OnOverflow(ListAggOnOverflow::Truncate {
+                        filler: Some(e),
+                        ..
+                    }) => check_expr_readonly(e, violations),
+                    FunctionArgumentClause::Having(hb) => check_expr_readonly(&hb.1, violations),
+                    FunctionArgumentClause::IgnoreOrRespectNulls(_)
+                    | FunctionArgumentClause::OnOverflow(_)
+                    | FunctionArgumentClause::Separator(_)
+                    | FunctionArgumentClause::JsonNullClause(_) => {}
+                }
+            }
+        }
     }
 }
 
@@ -522,9 +792,13 @@ fn check_function_name_readonly(
 
 fn check_function_arg_readonly(arg: &FunctionArg, violations: &mut Vec<PolicyViolation>) {
     match arg {
-        FunctionArg::Named { arg, .. }
-        | FunctionArg::ExprNamed { arg, .. }
-        | FunctionArg::Unnamed(arg) => {
+        FunctionArg::ExprNamed { name, arg, .. } => {
+            check_expr_readonly(name, violations);
+            if let FunctionArgExpr::Expr(e) = arg {
+                check_expr_readonly(e, violations);
+            }
+        }
+        FunctionArg::Named { arg, .. } | FunctionArg::Unnamed(arg) => {
             if let FunctionArgExpr::Expr(e) = arg {
                 check_expr_readonly(e, violations);
             }
@@ -532,17 +806,50 @@ fn check_function_arg_readonly(arg: &FunctionArg, violations: &mut Vec<PolicyVio
     }
 }
 
+fn check_subscript_readonly(sub: &Subscript, violations: &mut Vec<PolicyViolation>) {
+    match sub {
+        Subscript::Index { index } => check_expr_readonly(index, violations),
+        Subscript::Slice {
+            lower_bound,
+            upper_bound,
+            stride,
+        } => {
+            if let Some(e) = lower_bound {
+                check_expr_readonly(e, violations);
+            }
+            if let Some(e) = upper_bound {
+                check_expr_readonly(e, violations);
+            }
+            if let Some(e) = stride {
+                check_expr_readonly(e, violations);
+            }
+        }
+    }
+}
+
+/// Exhaustively inspect EVERY `sqlparser::ast::Expr` variant (no catch-all wildcard)
+/// so no wrapper expression (`Collate`, `AtTimeZone`, `Cast`, `Array`, `Function.over`,
+/// `FunctionArguments::Subquery`, `Subscript`, `JsonAccess`, etc.) can hide a subquery,
+/// locking clause, or forbidden function.
 fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
     match expr {
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::Value(_)
+        | Expr::TypedString { .. }
+        | Expr::Wildcard(_)
+        | Expr::QualifiedWildcard(_, _)
+        | Expr::IntroducedString { .. } => {}
+
         Expr::Function(func) => {
             check_function_name_readonly(&func.name.0, violations);
-            if let FunctionArguments::List(arg_list) = &func.args {
-                for arg in &arg_list.args {
-                    check_function_arg_readonly(arg, violations);
-                }
-            }
+            check_function_arguments_readonly(&func.parameters, violations);
+            check_function_arguments_readonly(&func.args, violations);
             if let Some(filter) = &func.filter {
                 check_expr_readonly(filter, violations);
+            }
+            if let Some(WindowType::WindowSpec(spec)) = &func.over {
+                check_window_spec_readonly(spec, violations);
             }
             for ob in &func.within_group {
                 check_expr_readonly(&ob.expr, violations);
@@ -566,11 +873,9 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
             check_expr_readonly(expr, violations);
             check_expr_readonly(array_expr, violations);
         }
-        Expr::BinaryOp { left, right, .. } => {
-            check_expr_readonly(left, violations);
-            check_expr_readonly(right, violations);
-        }
-        Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } => {
+        Expr::BinaryOp { left, right, .. }
+        | Expr::AnyOp { left, right, .. }
+        | Expr::AllOp { left, right, .. } => {
             check_expr_readonly(left, violations);
             check_expr_readonly(right, violations);
         }
@@ -587,8 +892,33 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
         | Expr::Cast { expr, .. }
         | Expr::Extract { expr, .. }
         | Expr::Ceil { expr, .. }
-        | Expr::Floor { expr, .. } => {
+        | Expr::Floor { expr, .. }
+        | Expr::Collate { expr, .. }
+        | Expr::Named { expr, .. }
+        | Expr::Prior(expr)
+        | Expr::OuterJoin(expr)
+        | Expr::CompositeAccess { expr, .. } => {
             check_expr_readonly(expr, violations);
+        }
+        Expr::AtTimeZone {
+            timestamp,
+            time_zone,
+        } => {
+            check_expr_readonly(timestamp, violations);
+            check_expr_readonly(time_zone, violations);
+        }
+        Expr::Position { expr, r#in } => {
+            check_expr_readonly(expr, violations);
+            check_expr_readonly(r#in, violations);
+        }
+        Expr::Convert { expr, styles, .. } => {
+            check_expr_readonly(expr, violations);
+            for s in styles {
+                check_expr_readonly(s, violations);
+            }
+        }
+        Expr::Interval(interval) => {
+            check_expr_readonly(&interval.value, violations);
         }
         Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
             check_expr_readonly(a, violations);
@@ -627,9 +957,16 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
                 check_expr_readonly(e, violations);
             }
         }
-        Expr::Tuple(exprs) | Expr::Array(sqlparser::ast::Array { elem: exprs, .. }) => {
+        Expr::Tuple(exprs) | Expr::Array(Array { elem: exprs, .. }) => {
             for e in exprs {
                 check_expr_readonly(e, violations);
+            }
+        }
+        Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => {
+            for group in sets {
+                for e in group {
+                    check_expr_readonly(e, violations);
+                }
             }
         }
         Expr::Substring {
@@ -677,14 +1014,89 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
         }
         Expr::JsonAccess { value, path } => {
             check_expr_readonly(value, violations);
-            let _ = path;
+            for elem in &path.path {
+                if let JsonPathElem::Bracket { key } = elem {
+                    check_expr_readonly(key, violations);
+                }
+            }
         }
-        _ => {}
+        Expr::Subscript { expr, subscript } => {
+            check_expr_readonly(expr, violations);
+            check_subscript_readonly(subscript, violations);
+        }
+        Expr::Struct { values, .. } => {
+            for v in values {
+                check_expr_readonly(v, violations);
+            }
+        }
+        Expr::Dictionary(fields) => {
+            for f in fields {
+                check_expr_readonly(&f.value, violations);
+            }
+        }
+        Expr::Map(map) => {
+            for entry in &map.entries {
+                check_expr_readonly(&entry.key, violations);
+                check_expr_readonly(&entry.value, violations);
+            }
+        }
+        Expr::MapAccess { column, keys } => {
+            check_expr_readonly(column, violations);
+            for k in keys {
+                check_expr_readonly(&k.key, violations);
+            }
+        }
+        Expr::MatchAgainst { .. } => {}
+        Expr::Lambda(lambda) => {
+            check_expr_readonly(&lambda.body, violations);
+        }
+        Expr::Method(method) => {
+            check_expr_readonly(&method.expr, violations);
+            for func in &method.method_chain {
+                check_function_name_readonly(&func.name.0, violations);
+                check_function_arguments_readonly(&func.parameters, violations);
+                check_function_arguments_readonly(&func.args, violations);
+                if let Some(filter) = &func.filter {
+                    check_expr_readonly(filter, violations);
+                }
+                if let Some(WindowType::WindowSpec(spec)) = &func.over {
+                    check_window_spec_readonly(spec, violations);
+                }
+                for ob in &func.within_group {
+                    check_expr_readonly(&ob.expr, violations);
+                }
+            }
+        }
     }
 }
 
 fn enforce_query_limit(query: &mut Query, max_limit: u64) -> bool {
     let max_expr = Expr::Value(Value::Number(max_limit.to_string(), false));
+
+    // L2-02: If the query already uses SQL-standard `FETCH FIRST ... ROWS ONLY`,
+    // do NOT append `LIMIT` (which produces invalid `FETCH ... LIMIT ...` SQL).
+    // Instead, preserve valid small FETCH counts and clamp excessive/percent FETCH counts.
+    if let Some(fetch) = &mut query.fetch {
+        if fetch.percent {
+            fetch.percent = false;
+            fetch.quantity = Some(max_expr);
+            return true;
+        }
+        return match &fetch.quantity {
+            None => false, // `FETCH FIRST ROW ONLY` => 1 row (<= max_limit)
+            Some(Expr::Value(Value::Number(num_str, _))) => match num_str.parse::<u64>() {
+                Ok(n) if n <= max_limit => false,
+                _ => {
+                    fetch.quantity = Some(max_expr);
+                    true
+                }
+            },
+            Some(_) => {
+                fetch.quantity = Some(max_expr);
+                true
+            }
+        };
+    }
 
     match &query.limit {
         None => {

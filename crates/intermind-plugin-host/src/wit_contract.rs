@@ -13,7 +13,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::sandbox::CompiledPlugin;
+use crate::sandbox::{sha256_hex, CompiledPlugin};
+use crate::trust::SignedPluginEnvelope;
 
 /// Canonical WIT operations supported by the linear-memory JSON ABI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -415,6 +416,28 @@ impl WitContract {
             }
         }
 
+        Ok(ops)
+    }
+
+    /// Validate a `SignedPluginEnvelope`'s manifest and payload SHA-256 consistency against
+    /// this parsed WIT contract prior to compilation.
+    pub fn validate_envelope_manifest(
+        &self,
+        envelope: &SignedPluginEnvelope,
+    ) -> Result<Vec<WitOperation>, WitContractError> {
+        let ops = self.validate_manifest(&envelope.manifest)?;
+        let expected = envelope.sha256_hex.trim().to_ascii_lowercase();
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(WitContractError::InvalidDigest(envelope.sha256_hex.clone()));
+        }
+        let actual = sha256_hex(&envelope.wasm_bytes);
+        if actual != expected {
+            return Err(WitContractError::DigestMismatch {
+                plugin: envelope.manifest.name.clone(),
+                expected,
+                actual,
+            });
+        }
         Ok(ops)
     }
 }

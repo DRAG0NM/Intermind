@@ -33,10 +33,13 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) (*Module, error) {
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/compliance/audit-logs", m.handler.ListAuditLogs)
-	router.POST("/api/v1/compliance/legal-holds", m.handler.CreateLegalHold)
-	router.GET("/api/v1/compliance/legal-holds", m.handler.ListLegalHolds)
-	router.POST("/api/v1/compliance/evidence-bundles", m.handler.CreateEvidenceBundle)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.GET("/api/v1/compliance/audit-logs", readGuard, m.handler.ListAuditLogs)
+	router.POST("/api/v1/compliance/legal-holds", writeGuard, m.handler.CreateLegalHold)
+	router.GET("/api/v1/compliance/legal-holds", readGuard, m.handler.ListLegalHolds)
+	router.POST("/api/v1/compliance/evidence-bundles", writeGuard, m.handler.CreateEvidenceBundle)
 }
 
 func (m *Module) RegisterCapabilities() error {

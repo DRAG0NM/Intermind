@@ -153,8 +153,11 @@ func (m *Module) StartYamux(ctx context.Context, addr string, serverCert tls.Cer
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/gateway/tunnels", m.handler.ListTunnels)
-	router.POST("/api/v1/gateway/tunnels/:id/revoke", m.handler.RevokeTunnel)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.GET("/api/v1/gateway/tunnels", readGuard, m.handler.ListTunnels)
+	router.POST("/api/v1/gateway/tunnels/:id/revoke", writeGuard, m.handler.RevokeTunnel)
 }
 
 func (m *Module) RegisterCapabilities() error {

@@ -19,6 +19,7 @@ import (
 var (
 	ErrInstanceNotFound       = domain.ErrInstanceNotFound
 	ErrMutatingQueryForbidden = domain.ErrMutatingQueryForbidden
+	ErrArbitrarySQLForbidden  = domain.ErrArbitrarySQLForbidden
 	ErrInvalidEngine          = domain.ErrInvalidEngine
 )
 
@@ -46,36 +47,73 @@ type UpsertInstanceInput struct {
 	Metadata        map[string]string
 }
 
-// LiveDBInspector executes live read-only diagnostic queries against PostgreSQL.
+// ActiveQueriesResult reports active diagnostic query entries along with template and simulation provenance.
+type ActiveQueriesResult struct {
+	Template  string               `json:"template"`
+	Simulated bool                 `json:"simulated"`
+	Queries   []domain.ActiveQuery `json:"queries"`
+}
+
+// LiveDBInspector executes fixed read-only diagnostic templates against a dedicated target database.
 type LiveDBInspector interface {
 	InspectPoolStats(ctx context.Context, inst domain.DBInstance) (domain.PoolStats, error)
-	InspectActiveQueries(ctx context.Context, probeQuery string) ([]domain.ActiveQuery, error)
+	InspectActiveQueries(ctx context.Context, templateName string) ([]domain.ActiveQuery, error)
 }
 
 type Service struct {
-	repo      DBInstanceRepository
-	guard     kernel.GuardClient
-	inspector LiveDBInspector
+	repo             DBInstanceRepository
+	guard            kernel.GuardClient
+	inspector        LiveDBInspector
+	mu               sync.RWMutex
+	targetInspectors map[string]LiveDBInspector
 }
 
 func NewService(repo DBInstanceRepository) *Service {
 	if repo == nil {
 		repo = newMemoryRepo()
 	}
-	return &Service{repo: repo}
+	return &Service{
+		repo:             repo,
+		targetInspectors: make(map[string]LiveDBInspector),
+	}
 }
 
 // WithGuard attaches an optional out-of-process intermind-guard client.
-// When configured, SQL probes that pass local checks are also validated by the guard (fail-closed).
+// When configured, resolved template SQL is also validated by the guard (fail-closed).
 func (s *Service) WithGuard(guard kernel.GuardClient) *Service {
 	s.guard = guard
 	return s
 }
 
-// WithLiveInspector attaches an optional live read-only PostgreSQL inspector.
+// WithLiveInspector attaches a dedicated live read-only inspector (for explicit target pools or tests).
 func (s *Service) WithLiveInspector(inspector LiveDBInspector) *Service {
 	s.inspector = inspector
 	return s
+}
+
+// WithTargetInspector binds a dedicated live read-only inspector to a specific registered instance URN.
+func (s *Service) WithTargetInspector(instanceURN string, inspector LiveDBInspector) *Service {
+	urn := strings.TrimSpace(instanceURN)
+	if urn == "" || inspector == nil {
+		return s
+	}
+	s.mu.Lock()
+	if s.targetInspectors == nil {
+		s.targetInspectors = make(map[string]LiveDBInspector)
+	}
+	s.targetInspectors[urn] = inspector
+	s.mu.Unlock()
+	return s
+}
+
+func (s *Service) inspectorFor(urn string) LiveDBInspector {
+	s.mu.RLock()
+	insp := s.targetInspectors[urn]
+	s.mu.RUnlock()
+	if insp != nil {
+		return insp
+	}
+	return s.inspector
 }
 
 func (s *Service) UpsertInstance(ctx context.Context, in UpsertInstanceInput) (domain.DBInstance, error) {
@@ -139,55 +177,74 @@ func (s *Service) InspectPool(ctx context.Context, ws contracts.WorkspaceID, urn
 	if err != nil {
 		return domain.PoolStats{}, err
 	}
-	if s.inspector != nil && inst.Engine == domain.EnginePostgres {
-		return s.inspector.InspectPoolStats(ctx, inst)
+	if insp := s.inspectorFor(inst.URN); insp != nil && inst.Engine == domain.EnginePostgres {
+		stats, err := insp.InspectPoolStats(ctx, inst)
+		if err != nil {
+			return domain.PoolStats{}, err
+		}
+		stats.Simulated = false
+		return stats, nil
 	}
-	return inst.ComputePoolStats(), nil
+	stats := inst.ComputePoolStats()
+	stats.Simulated = true
+	return stats, nil
 }
 
-func (s *Service) InspectActiveQueries(ctx context.Context, ws contracts.WorkspaceID, urn string, probeQuery string) ([]domain.ActiveQuery, error) {
+// InspectActiveQueries strictly rejects arbitrary user-supplied SQL and only runs fixed,
+// server-defined diagnostic templates (active_connections, pg_settings_summary, replication_lag).
+// When no dedicated target inspector is bound to the instance, it returns simulated output
+// without ever touching the control-plane's own primary database pool.
+func (s *Service) InspectActiveQueries(ctx context.Context, ws contracts.WorkspaceID, urn string, probeTemplate string) (ActiveQueriesResult, error) {
 	inst, err := s.GetInstance(ctx, ws, urn)
 	if err != nil {
-		return nil, err
+		return ActiveQueriesResult{}, err
 	}
 	if inst.Engine == domain.EngineRedis {
-		return nil, fmt.Errorf("%w: active SQL queries are only supported on postgres/mysql", ErrInvalidEngine)
+		return ActiveQueriesResult{}, fmt.Errorf("%w: active SQL diagnostics are only supported on postgres/mysql", ErrInvalidEngine)
 	}
-	if strings.TrimSpace(probeQuery) != "" {
-		if err := domain.ValidateReadOnlySQL(probeQuery); err != nil {
-			return nil, err
+	tmpl, err := domain.ParseDiagnosticTemplate(probeTemplate)
+	if err != nil {
+		return ActiveQueriesResult{}, err
+	}
+	templateSQL, _ := domain.DiagnosticTemplateSQL(tmpl)
+	if s.guard != nil {
+		decision, err := s.guard.CheckSQL(ctx, templateSQL)
+		if err != nil {
+			return ActiveQueriesResult{}, fmt.Errorf("%w: intermind-guard validation failed: %v", ErrMutatingQueryForbidden, err)
 		}
-		if s.guard != nil {
-			decision, err := s.guard.CheckSQL(ctx, probeQuery)
-			if err != nil {
-				return nil, fmt.Errorf("%w: intermind-guard validation failed: %v", ErrMutatingQueryForbidden, err)
+		if !decision.Allowed {
+			reason := decision.Reason
+			if reason == "" {
+				reason = "query denied by intermind-guard"
 			}
-			if !decision.Allowed {
-				reason := decision.Reason
-				if reason == "" {
-					reason = "query denied by intermind-guard"
-				}
-				return nil, fmt.Errorf("%w: %s", ErrMutatingQueryForbidden, reason)
-			}
+			return ActiveQueriesResult{}, fmt.Errorf("%w: %s", ErrMutatingQueryForbidden, reason)
 		}
 	}
-	if s.inspector != nil && inst.Engine == domain.EnginePostgres {
-		return s.inspector.InspectActiveQueries(ctx, probeQuery)
-	}
-	queryText := strings.TrimSpace(probeQuery)
-	if queryText == "" {
-		if inst.Engine == domain.EnginePostgres {
-			queryText = "SELECT pid, state, query FROM pg_stat_activity WHERE state = 'active'"
-		} else {
-			queryText = "SHOW PROCESSLIST"
+	if insp := s.inspectorFor(inst.URN); insp != nil && inst.Engine == domain.EnginePostgres {
+		queries, err := insp.InspectActiveQueries(ctx, string(tmpl))
+		if err != nil {
+			return ActiveQueriesResult{}, err
 		}
+		return ActiveQueriesResult{
+			Template:  string(tmpl),
+			Simulated: false,
+			Queries:   queries,
+		}, nil
 	}
-	return []domain.ActiveQuery{
-		{
-			PID:        1042,
-			State:      "active",
-			DurationMS: 18,
-			Query:      queryText,
+	queryText := templateSQL
+	if inst.Engine == domain.EngineMySQL {
+		queryText = "SHOW PROCESSLIST"
+	}
+	return ActiveQueriesResult{
+		Template:  string(tmpl),
+		Simulated: true,
+		Queries: []domain.ActiveQuery{
+			{
+				PID:        1042,
+				State:      "active",
+				DurationMS: 18,
+				Query:      queryText,
+			},
 		},
 	}, nil
 }
@@ -214,6 +271,7 @@ func (s *Service) InspectRedisInfo(ctx context.Context, ws contracts.WorkspaceID
 		UsedMemoryHuman:  "128M",
 		Role:             "master",
 		UptimeSeconds:    86400,
+		Simulated:        true,
 	}, nil
 }
 

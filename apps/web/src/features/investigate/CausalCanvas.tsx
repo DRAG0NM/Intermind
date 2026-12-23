@@ -20,6 +20,7 @@ export interface CausalCanvasProps {
   onModeChange: (mode: 'causal' | 'live') => void;
   highlightedEvidenceId: string | null;
   onSelectEvidence: (evidenceId: string) => void;
+  isStreaming?: boolean;
 }
 
 const NODE_POSITIONS: Record<string, { x: number; y: number; label: string; sub: string; status: 'critical' | 'warning' | 'healthy' }> = {
@@ -89,6 +90,7 @@ export function CausalCanvas({
   onModeChange,
   highlightedEvidenceId,
   onSelectEvidence,
+  isStreaming = false,
 }: CausalCanvasProps) {
   const { t } = useTranslation();
   const prefersReducedMotion = usePrefersReducedMotion();
@@ -203,14 +205,16 @@ export function CausalCanvas({
       const isCausal = mode === 'causal' && edge.verified;
       const stroke = edge.verified ? 'var(--status-critical)' : 'var(--status-healthy)';
 
+      const shouldAnimate = Boolean(isHighlighted && isStreaming && !prefersReducedMotion);
+
       return {
         id: `${edge.fromUrn}-${edge.toUrn}-${idx}`,
         source: edge.fromUrn,
         target: edge.toUrn,
         label: `${edge.relation} [${edge.evidenceId}]`,
-        // Avoid continuous idle SVG edge animations; animate only the selected edge when motion is allowed.
-        animated: Boolean(isHighlighted && !prefersReducedMotion),
-        className: isHighlighted ? 'causal-edge-highlight' : undefined,
+        // Never run infinite idle pulse/SVG animations; animate only while actively streaming and motion is allowed.
+        animated: shouldAnimate,
+        className: shouldAnimate ? 'causal-edge-highlight' : undefined,
         style: {
           stroke,
           strokeWidth: isHighlighted ? 3 : isCausal ? 2.2 : 1.4,
@@ -232,7 +236,7 @@ export function CausalCanvas({
         data: { evidenceId: edge.evidenceId },
       };
     });
-  }, [causalChain, mode, highlightedEvidenceId, prefersReducedMotion]);
+  }, [causalChain, mode, highlightedEvidenceId, isStreaming, prefersReducedMotion]);
 
   return (
     <div className="flex flex-col rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden">

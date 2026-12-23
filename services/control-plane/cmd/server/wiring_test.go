@@ -11,10 +11,16 @@ import (
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/database"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/gateway"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/health"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/iam"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/pki"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology"
 	"github.com/gin-gonic/gin"
 )
 
@@ -92,7 +98,7 @@ func TestGuardWiringForConsoleAndDatabaseModules(t *testing.T) {
 	dbMod := database.New(nil, reg).WithGuard(guard)
 
 	router := gin.New()
-	router.Use(kernel.WorkspaceActorMiddleware(secret, true))
+	router.Use(kernel.WorkspaceActorMiddleware(secret, true), kernel.HTTPRBACMiddleware())
 	consoleMod.RegisterRoutes(router)
 	dbMod.RegisterRoutes(router)
 
@@ -124,7 +130,7 @@ func TestGuardWiringForConsoleAndDatabaseModules(t *testing.T) {
 		t.Fatalf("expected 1 CheckShell call, got %d", guard.shellCalls)
 	}
 
-	// Database active-queries probe that passes local SQL check must be blocked by remote guard.
+	// Database active-queries template probe must be forwarded to remote guard and blocked on denial.
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/databases/instances", bytes.NewBufferString(`{
 		"urn":"urn:db:prod/pg/main",
@@ -132,7 +138,7 @@ func TestGuardWiringForConsoleAndDatabaseModules(t *testing.T) {
 		"engine":"postgres",
 		"host":"127.0.0.1",
 		"port":5432,
-		"credential_ref":"vault:kv/prod/db",
+		"credential_ref":"vault://kv/prod/db",
 		"pool_max_conns":50
 	}`))
 	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
@@ -145,7 +151,7 @@ func TestGuardWiringForConsoleAndDatabaseModules(t *testing.T) {
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/databases/active-queries", bytes.NewBufferString(`{
 		"urn":"urn:db:prod/pg/main",
-		"query":"SELECT pid FROM pg_stat_activity"
+		"template":"active_connections"
 	}`))
 	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
@@ -157,18 +163,145 @@ func TestGuardWiringForConsoleAndDatabaseModules(t *testing.T) {
 		t.Fatalf("expected 1 CheckSQL call, got %d", guard.sqlCalls)
 	}
 
-	// Fail closed when remote guard returns a transport error.
+	// Arbitrary SQL (including cross-tenant GUC escape) MUST be rejected with 403 before guard/DB!
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/databases/active-queries", bytes.NewBufferString(`{
+		"urn":"urn:db:prod/pg/main",
+		"query":"SELECT action FROM cp.audit_logs WHERE (SELECT set_config('app.current_workspace_id', '00000000-0000-0000-0000-000000000000', true)) IS NOT NULL"
+	}`))
+	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for arbitrary GUC escape SQL, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Fail closed when remote guard returns a transport error on a valid template.
 	guard.err = errors.New("connection refused")
 	w = httptest.NewRecorder()
 	req = httptest.NewRequest(http.MethodPost, "/api/v1/databases/active-queries", bytes.NewBufferString(`{
 		"urn":"urn:db:prod/pg/main",
-		"query":"SELECT 1"
+		"template":"pg_settings_summary"
 	}`))
 	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("expected fail-closed 403 when guard errors, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestHTTPRBACViewerAndOperatorEnforcement(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := []byte("rbac-test-auth-secret-32-bytes!!")
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	pkiMod, err := pki.New("intermind.local", reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	router := gin.New()
+	router.Use(
+		kernel.MaxBodyBytesMiddleware(maxRequestBodyBytes),
+		kernel.WorkspaceActorMiddleware(secret, true),
+		kernel.HTTPRBACMiddleware(),
+	)
+	for _, mod := range []sliceModule{
+		health.New(nil, reg),
+		iam.New(nil, reg),
+		pkiMod,
+		asset.New(nil, reg),
+		topology.New(nil, kernel.NewInMemoryEventPublisher(), reg),
+		kubernetes.New(nil, reg),
+		database.New(nil, reg),
+		nginx.New(nil, reg),
+		console.New(nil, reg),
+	} {
+		mod.RegisterRoutes(router)
+	}
+
+	mint := func(role string) string {
+		tok, err := kernel.MintSignedToken(secret, kernel.SignedTokenClaims{
+			WorkspaceID: "ws_rbac_01",
+			ActorID:     "user-" + role,
+			Roles:       []string{role},
+			Exp:         time.Now().UTC().Add(5 * time.Minute).Unix(),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+	viewerTok := mint("viewer")
+	operatorTok := mint("operator")
+	adminTok := mint("admin")
+
+	call := func(tok, method, path, body string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, bytes.NewBufferString(body))
+		req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	// Viewer CAN call GET routes.
+	for _, path := range []string{
+		"/healthz",
+		"/api/v1/assets/hosts",
+		"/api/v1/k8s/deployments",
+		"/api/v1/databases/instances",
+		"/api/v1/topology/regions/leases",
+		"/api/v1/nginx/upstreams",
+		"/api/v1/console/sessions",
+	} {
+		if w := call(viewerTok, http.MethodGet, path, ""); w.Code != http.StatusOK {
+			t.Fatalf("expected viewer GET %s to return 200, got %d: %s", path, w.Code, w.Body.String())
+		}
+	}
+
+	// Viewer MUST get 403 on ALL write routes (H2-01).
+	viewerWriteCases := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/v1/assets/hosts", `{"urn":"urn:host:prod/node/h1","hostname":"h1","address":"10.0.0.1","credential_ref":"vault://kv/prod/ssh"}`},
+		{http.MethodPost, "/api/v1/k8s/deployments/scale", `{"urn":"urn:k8s:prod/ns/dep/a","target_replicas":3}`},
+		{http.MethodPost, "/api/v1/databases/instances", `{"urn":"urn:db:prod/pg/a","name":"a","engine":"postgres","host":"10.0.0.1","port":5432,"credential_ref":"vault://kv/prod/db"}`},
+		{http.MethodPost, "/api/v1/databases/active-queries", `{"urn":"urn:db:prod/pg/a","template":"active_connections"}`},
+		{http.MethodPost, "/api/v1/topology/regions/failover", `{"source_region":"us-east-1","target_region":"eu-west-1","dry_run":true}`},
+		{http.MethodPost, "/api/v1/topology/regions/leases/acquire", `{"region":"us-east-1","leader_instance_id":"cp-1"}`},
+		{http.MethodPost, "/api/v1/console/sessions", `{"target_urn":"urn:host:prod/node/h1","kind":"ssh_readonly"}`},
+		{http.MethodPost, "/api/v1/nginx/config/reload", `{"urn":"urn:nginx:prod/upstream/a","idempotency_key":"k1","target_version":"v1","dry_run":true}`},
+		{http.MethodPost, "/api/v1/workspaces", `{"slug":"ws-new","name":"New WS"}`},
+		{http.MethodPost, "/api/v1/pki/svids", `{"agent_id":"agent-1"}`},
+	}
+	for _, tc := range viewerWriteCases {
+		if w := call(viewerTok, tc.method, tc.path, tc.body); w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for viewer %s %s, got %d: %s", tc.method, tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	// Operator MUST get 403 on high-privilege admin routes.
+	adminOnlyCases := []struct {
+		path string
+		body string
+	}{
+		{"/api/v1/topology/regions/failover", `{"source_region":"us-east-1","target_region":"eu-west-1","dry_run":true}`},
+		{"/api/v1/topology/regions/leases/acquire", `{"region":"us-east-1","leader_instance_id":"cp-1"}`},
+		{"/api/v1/workspaces", `{"slug":"ws-new","name":"New WS"}`},
+		{"/api/v1/pki/svids", `{"agent_id":"agent-1"}`},
+	}
+	for _, tc := range adminOnlyCases {
+		if w := call(operatorTok, http.MethodPost, tc.path, tc.body); w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for operator POST %s, got %d: %s", tc.path, w.Code, w.Body.String())
+		}
+	}
+
+	// Admin succeeds on admin-only routes.
+	if w := call(adminTok, http.MethodPost, "/api/v1/topology/regions/leases/acquire", `{"region":"us-east-1","leader_instance_id":"cp-1","ttl_seconds":30}`); w.Code != http.StatusOK {
+		t.Fatalf("expected admin lease acquire 200, got %d: %s", w.Code, w.Body.String())
 	}
 }
 

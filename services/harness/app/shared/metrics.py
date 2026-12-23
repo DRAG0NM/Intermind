@@ -16,6 +16,16 @@ from collections.abc import Sequence
 
 PROMETHEUS_CONTENT_TYPE = "text/plain; version=0.0.4; charset=utf-8"
 
+ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
+    {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
+)
+
+
+def normalize_http_method(method: str | None) -> str:
+    """Normalize HTTP method label to a bounded allowlist (M2-03)."""
+    candidate = (method or "").strip().upper()
+    return candidate if candidate in ALLOWED_HTTP_METHODS else "OTHER"
+
 DEFAULT_HTTP_DURATION_BUCKETS: tuple[float, ...] = (
     0.005,
     0.01,
@@ -112,7 +122,7 @@ class IntermindMetricsRegistry:
         status: int | str,
         duration_seconds: float,
     ) -> None:
-        key = (method.upper(), path, str(status))
+        key = (normalize_http_method(method), path, str(status))
         with self._lock:
             self._http_requests[key] += 1
             self._http_duration.observe(duration_seconds)

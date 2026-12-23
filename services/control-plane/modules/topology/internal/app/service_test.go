@@ -275,3 +275,75 @@ func TestFederatedBlastRadiusAcrossThreeClusters(t *testing.T) {
 		t.Fatalf("expected 4 impacted entities (excluding isolated), got %d", len(br3.ImpactedEntities))
 	}
 }
+
+func TestTopologyOutboxRelayActivePreventsDoublePublish(t *testing.T) {
+	pub := kernel.NewInMemoryEventPublisher()
+	outbox := kernel.NewInMemoryOutboxStore()
+	svc := app.NewService(nil, pub).WithOutboxStore(outbox)
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_outbox_nodup")
+
+	if _, err := svc.UpsertNode(ctx, app.UpsertNodeInput{
+		WorkspaceID: ws, URN: "urn:k8s:prod/svc/a", EntityKind: "service", Name: "a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.UpsertEdge(ctx, app.UpsertEdgeInput{
+		WorkspaceID: ws, SourceWS: ws, SourceURN: "urn:k8s:prod/svc/a", RelationType: "calls", TargetWS: ws, TargetURN: "urn:k8s:prod/svc/b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Direct publisher MUST NOT have been called while outbox relay is active.
+	if got := len(pub.Events()); got != 0 {
+		t.Fatalf("expected 0 direct published events when outbox relay active, got %d", got)
+	}
+
+	// Relay drains exactly 2 events once.
+	relay := kernel.NewOutboxRelay(outbox, pub, 10, time.Second, 5*time.Second)
+	stats, err := relay.DispatchBatch(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Published != 2 || len(pub.Events()) != 2 {
+		t.Fatalf("expected exactly 2 relayed events (no double publish), stats=%+v events=%d", stats, len(pub.Events()))
+	}
+}
+
+func TestTopologyStarGraphAndHugeHopsCapped(t *testing.T) {
+	svc := app.NewService(nil, nil)
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_star_cap")
+
+	hubURN := "urn:k8s:prod/svc/hub"
+	if _, err := svc.UpsertNode(ctx, app.UpsertNodeInput{
+		WorkspaceID: ws, URN: hubURN, EntityKind: "service", Name: "hub",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Create a 700-spoke star graph.
+	for i := 0; i < 700; i++ {
+		spoke := fmt.Sprintf("urn:k8s:prod/svc/spoke-%04d", i)
+		if _, err := svc.UpsertNode(ctx, app.UpsertNodeInput{
+			WorkspaceID: ws, URN: spoke, EntityKind: "service", Name: fmt.Sprintf("spoke-%d", i),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.UpsertEdge(ctx, app.UpsertEdgeInput{
+			WorkspaceID: ws, SourceURN: hubURN, RelationType: "calls", TargetURN: spoke,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := svc.GetNeighbors(ctx, ws, hubURN, 1_000_000_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Hops != 8 {
+		t.Fatalf("expected hops capped at 8, got %d", res.Hops)
+	}
+	if len(res.Nodes) > 500 || !res.Truncated {
+		t.Fatalf("expected <= 500 returned nodes and truncated=true, got len=%d truncated=%v", len(res.Nodes), res.Truncated)
+	}
+}

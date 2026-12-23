@@ -49,6 +49,8 @@ type upsertReq struct {
 
 type scaleReq struct {
 	URN            string `json:"urn"`
+	Namespace      string `json:"namespace,omitempty"`
+	Name           string `json:"name,omitempty"`
 	TargetReplicas int32  `json:"target_replicas"`
 	IdempotencyKey string `json:"idempotency_key"`
 	TargetVersion  string `json:"target_version"`
@@ -58,6 +60,8 @@ type scaleReq struct {
 
 type rollbackReq struct {
 	URN            string `json:"urn"`
+	Namespace      string `json:"namespace,omitempty"`
+	Name           string `json:"name,omitempty"`
 	TargetRevision int64  `json:"target_revision"`
 	IdempotencyKey string `json:"idempotency_key"`
 	TargetVersion  string `json:"target_version"`
@@ -187,6 +191,8 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 	res, err := h.svc.ScaleDeployment(c.Request.Context(), app.ScaleInput{
 		WorkspaceID:    workspaceFromGin(c),
 		URN:            req.URN,
+		Namespace:      req.Namespace,
+		Name:           req.Name,
 		TargetReplicas: req.TargetReplicas,
 		IdempotencyKey: req.IdempotencyKey,
 		TargetVersion:  req.TargetVersion,
@@ -195,6 +201,10 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 	})
 	if errors.Is(err, app.ErrDeploymentNotFound) {
 		writeJSON(c, http.StatusNotFound, gin.H{"error_code": "K8S_NOT_FOUND", "message": err.Error()})
+		return
+	}
+	if errors.Is(err, app.ErrTargetMismatch) {
+		writeJSON(c, http.StatusForbidden, gin.H{"error_code": "K8S_TARGET_MISMATCH", "message": err.Error()})
 		return
 	}
 	if errors.Is(err, app.ErrVersionConflict) {
@@ -217,6 +227,7 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 		"status":       res.Status,
 		"dry_run":      res.DryRun,
 		"replayed":     res.Replayed,
+		"simulated":    res.Simulated,
 		"pre_snapshot": res.PreSnapshot,
 		"diff":         res.Diff,
 		"deployment":   toDTO(res.Deployment),
@@ -232,6 +243,8 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 	res, err := h.svc.RollbackDeployment(c.Request.Context(), app.RollbackInput{
 		WorkspaceID:    workspaceFromGin(c),
 		URN:            req.URN,
+		Namespace:      req.Namespace,
+		Name:           req.Name,
 		TargetRevision: req.TargetRevision,
 		IdempotencyKey: req.IdempotencyKey,
 		TargetVersion:  req.TargetVersion,
@@ -240,6 +253,10 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 	})
 	if errors.Is(err, app.ErrDeploymentNotFound) || errors.Is(err, app.ErrRevisionNotFound) {
 		writeJSON(c, http.StatusNotFound, gin.H{"error_code": "K8S_NOT_FOUND", "message": err.Error()})
+		return
+	}
+	if errors.Is(err, app.ErrTargetMismatch) {
+		writeJSON(c, http.StatusForbidden, gin.H{"error_code": "K8S_TARGET_MISMATCH", "message": err.Error()})
 		return
 	}
 	if errors.Is(err, app.ErrVersionConflict) {
@@ -262,6 +279,7 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 		"status":       res.Status,
 		"dry_run":      res.DryRun,
 		"replayed":     res.Replayed,
+		"simulated":    res.Simulated,
 		"pre_snapshot": res.PreSnapshot,
 		"diff":         res.Diff,
 		"deployment":   toDTO(res.Deployment),

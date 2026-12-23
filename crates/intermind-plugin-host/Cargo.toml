@@ -11,10 +11,13 @@ name = "intermind_plugin_host"
 path = "src/lib.rs"
 
 [dependencies]
-wasmi = { version = "=0.45.0", default-features = false, features = ["std", "wat"] }
+# Patched against CVE-2025-66627 / GHSA-g4v2-cjqp-rfmq while preserving Rust 1.85 MSRV
+# (wasmi >= 0.47.0 requires Rust 1.86 trait_upcasting in wasmi_core).
+wasmi = { version = "=0.41.3", default-features = false, features = ["std", "wat"] }
 # Pin wat for Rust 1.85 MSRV compatibility (wat >=1.264 requires rustc 1.88).
 wat = { version = "=1.228.0", default-features = false }
 sha2 = "0.10"
+hmac = "0.12"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

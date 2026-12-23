@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -71,17 +72,21 @@ type recordedCall struct {
 }
 
 type stubPgOutboxTx struct {
-	execCalls  []recordedCall
-	queryCalls []recordedCall
-	queryRows  pgx.Rows
-	row        pgx.Row
-	committed  bool
-	rolledBack bool
+	execCalls    []recordedCall
+	queryCalls   []recordedCall
+	queryRows    pgx.Rows
+	row          pgx.Row
+	rowsAffected int64
+	committed    bool
+	rolledBack   bool
 }
 
-func (t *stubPgOutboxTx) Exec(_ context.Context, sql string, args ...any) error {
+func (t *stubPgOutboxTx) Exec(_ context.Context, sql string, args ...any) (int64, error) {
 	t.execCalls = append(t.execCalls, recordedCall{sql: sql, args: args})
-	return nil
+	if strings.Contains(strings.ToUpper(sql), "UPDATE CP.OUTBOX_EVENTS") {
+		return t.rowsAffected, nil
+	}
+	return 1, nil
 }
 func (t *stubPgOutboxTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	t.queryCalls = append(t.queryCalls, recordedCall{sql: sql, args: args})
@@ -101,16 +106,11 @@ func (t *stubPgOutboxTx) Rollback(_ context.Context) error {
 }
 
 type stubPgOutboxPool struct {
-	tx        *stubPgOutboxTx
-	execCalls []recordedCall
+	tx *stubPgOutboxTx
 }
 
 func (p *stubPgOutboxPool) Begin(_ context.Context) (pgOutboxTx, error) {
 	return p.tx, nil
-}
-func (p *stubPgOutboxPool) Exec(_ context.Context, sql string, args ...any) error {
-	p.execCalls = append(p.execCalls, recordedCall{sql: sql, args: args})
-	return nil
 }
 
 func TestComputeRetryBackoff(t *testing.T) {
@@ -138,7 +138,7 @@ func TestComputeRetryBackoff(t *testing.T) {
 func TestPgOutboxStoreNilPoolRejected(t *testing.T) {
 	store := NewPgOutboxStore(nil)
 	ctx := context.Background()
-	if err := store.Append(ctx, OutboxRecord{ID: "id-1", WorkspaceID: "ws_1"}); err == nil {
+	if err := store.Append(ctx, OutboxRecord{ID: "id-1", WorkspaceID: "22222222-2222-2222-2222-222222222222"}); err == nil {
 		t.Fatal("expected error for nil pool on Append")
 	}
 	if _, err := store.ListUnpublished(ctx, time.Now(), 10); err == nil {
@@ -152,14 +152,16 @@ func TestPgOutboxStoreNilPoolRejected(t *testing.T) {
 	}
 }
 
-func TestPgOutboxStoreListUnpublishedUsesSkipLocked(t *testing.T) {
+func TestPgOutboxStoreListUnpublishedEnforcesRLSAndTwoPhaseClaimLease(t *testing.T) {
 	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	ws := contracts.WorkspaceID("22222222-2222-2222-2222-222222222222")
+	claimExp := now.Add(30 * time.Second)
 	tx := &stubPgOutboxTx{
 		queryRows: &stubPgRows{
 			data: [][]any{
 				{
 					"11111111-1111-1111-1111-111111111111",
-					"22222222-2222-2222-2222-222222222222",
+					ws.String(),
 					"topology.entity.upserted.v1",
 					"intermind.v1.ws.topology.upserted",
 					"urn:k8s:prod/svc/api",
@@ -169,15 +171,21 @@ func TestPgOutboxStoreListUnpublishedUsesSkipLocked(t *testing.T) {
 					2,
 					"previous error",
 					now,
+					"worker-1",
+					claimExp,
 				},
 			},
 		},
 	}
 	store := &PgOutboxStore{
-		db:          &stubPgOutboxPool{tx: tx},
-		baseBackoff: 500 * time.Millisecond,
-		maxBackoff:  30 * time.Second,
-		nowFn:       func() time.Time { return now },
+		db:            &stubPgOutboxPool{tx: tx},
+		owner:         "worker-1",
+		leaseDuration: 30 * time.Second,
+		baseBackoff:   500 * time.Millisecond,
+		maxBackoff:    30 * time.Second,
+		nowFn:         func() time.Time { return now },
+		workspaces:    map[contracts.WorkspaceID]struct{}{ws: {}},
+		recordWS:      make(map[string]contracts.WorkspaceID),
 	}
 
 	records, err := store.ListUnpublished(context.Background(), now, 25)
@@ -187,38 +195,53 @@ func TestPgOutboxStoreListUnpublishedUsesSkipLocked(t *testing.T) {
 	if !tx.committed {
 		t.Fatal("expected transaction to commit")
 	}
+	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "app.current_workspace_id") || tx.execCalls[0].args[0] != ws.String() {
+		t.Fatalf("expected RLS set_config first with ws=%s, got %+v", ws, tx.execCalls)
+	}
 	if len(tx.queryCalls) != 1 {
 		t.Fatalf("expected 1 query call, got %d", len(tx.queryCalls))
 	}
 	sql := strings.ToUpper(tx.queryCalls[0].sql)
-	for _, want := range []string{"PUBLISHED_AT IS NULL", "NEXT_RETRY_AT <= NOW()", "ORDER BY CREATED_AT ASC", "FOR UPDATE SKIP LOCKED"} {
+	for _, want := range []string{
+		"PUBLISHED_AT IS NULL",
+		"NEXT_RETRY_AT <= NOW()",
+		"CLAIM_EXPIRES_AT IS NULL OR CLAIM_EXPIRES_AT <= NOW()",
+		"FOR UPDATE SKIP LOCKED",
+		"SET CLAIM_OWNER",
+		"ATTEMPT_COUNT",
+	} {
 		if !strings.Contains(sql, want) {
 			t.Errorf("expected SQL to contain %q, got:\n%s", want, tx.queryCalls[0].sql)
 		}
 	}
-	if len(tx.queryCalls[0].args) != 1 || tx.queryCalls[0].args[0] != 25 {
-		t.Fatalf("expected limit arg 25, got %v", tx.queryCalls[0].args)
+	if len(tx.queryCalls[0].args) != 3 || tx.queryCalls[0].args[0] != 25 || tx.queryCalls[0].args[1] != "worker-1" || tx.queryCalls[0].args[2] != 30 {
+		t.Fatalf("unexpected claim args: %v", tx.queryCalls[0].args)
 	}
-	if len(records) != 1 || records[0].Attempts != 2 || records[0].LastError != "previous error" {
+	if len(records) != 1 || records[0].AttemptCount != 2 || records[0].ClaimOwner != "worker-1" {
 		t.Fatalf("unexpected records: %+v", records)
 	}
 }
 
-func TestPgOutboxStoreAppendMarkPublishedAndRecordFailure(t *testing.T) {
+func TestPgOutboxStoreAppendMarkPublishedRowsAffectedAndRecordFailureUnderRLS(t *testing.T) {
 	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	ws := contracts.WorkspaceID("22222222-2222-2222-2222-222222222222")
+	recID := "11111111-1111-1111-1111-111111111111"
 
-	// Append sets workspace RLS config and inserts row.
+	// 1. Append sets workspace RLS config and inserts row.
 	appendTx := &stubPgOutboxTx{}
-	appendPool := &stubPgOutboxPool{tx: appendTx}
 	store := &PgOutboxStore{
-		db:          appendPool,
-		baseBackoff: 1 * time.Second,
-		maxBackoff:  10 * time.Second,
-		nowFn:       func() time.Time { return now },
+		db:            &stubPgOutboxPool{tx: appendTx},
+		owner:         "worker-a",
+		leaseDuration: 30 * time.Second,
+		baseBackoff:   1 * time.Second,
+		maxBackoff:    10 * time.Second,
+		nowFn:         func() time.Time { return now },
+		workspaces:    make(map[contracts.WorkspaceID]struct{}),
+		recordWS:      make(map[string]contracts.WorkspaceID),
 	}
 	err := store.Append(context.Background(), OutboxRecord{
-		ID:           "11111111-1111-1111-1111-111111111111",
-		WorkspaceID:  "22222222-2222-2222-2222-222222222222",
+		ID:           recID,
+		WorkspaceID:  ws,
 		EventType:    "alert.fired.v1",
 		Subject:      "intermind.v1.ws.alert.fired",
 		AggregateURN: "urn:host:prod/node/web-01",
@@ -235,28 +258,40 @@ func TestPgOutboxStoreAppendMarkPublishedAndRecordFailure(t *testing.T) {
 		t.Fatalf("expected workspace RLS set_config first, got %s", appendTx.execCalls[0].sql)
 	}
 
-	// MarkPublished updates published_at where published_at IS NULL.
-	if err := store.MarkPublished(context.Background(), "11111111-1111-1111-1111-111111111111", now); err != nil {
-		t.Fatalf("MarkPublished failed: %v", err)
-	}
-	if len(appendPool.execCalls) != 1 || !strings.Contains(strings.ToUpper(appendPool.execCalls[0].sql), "SET PUBLISHED_AT = $2") {
-		t.Fatalf("unexpected MarkPublished exec calls: %+v", appendPool.execCalls)
+	// 2. MarkPublished fails with ErrOutboxClaimLost if RowsAffected() == 0 (lease stolen/expired).
+	lostTx := &stubPgOutboxTx{rowsAffected: 0}
+	store.db = &stubPgOutboxPool{tx: lostTx}
+	if err := store.MarkPublished(context.Background(), recID, now); !errors.Is(err, ErrOutboxClaimLost) {
+		t.Fatalf("expected ErrOutboxClaimLost when RowsAffected==0, got %v", err)
 	}
 
-	// RecordFailure increments attempts and applies exponential backoff (attempt 3 -> 4s).
+	// 3. MarkPublished succeeds when RowsAffected() == 1 under workspace RLS checking claim_owner.
+	pubTx := &stubPgOutboxTx{rowsAffected: 1}
+	store.db = &stubPgOutboxPool{tx: pubTx}
+	if err := store.MarkPublished(context.Background(), recID, now); err != nil {
+		t.Fatalf("MarkPublished failed: %v", err)
+	}
+	if !pubTx.committed || len(pubTx.execCalls) != 2 ||
+		!strings.Contains(pubTx.execCalls[0].sql, "app.current_workspace_id") ||
+		!strings.Contains(strings.ToUpper(pubTx.execCalls[1].sql), "CLAIM_OWNER = $3") {
+		t.Fatalf("unexpected MarkPublished exec calls: %+v", pubTx.execCalls)
+	}
+
+	// 4. RecordFailure runs under workspace RLS, increments attempts, and applies exponential backoff (attempt 3 -> 4s).
 	failTx := &stubPgOutboxTx{
+		rowsAffected: 1,
 		row: stubPgRow{scanFn: func(dest ...any) error {
 			*(dest[0].(*int)) = 2
 			return nil
 		}},
 	}
 	store.db = &stubPgOutboxPool{tx: failTx}
-	attempts, nextRetry, err := store.RecordFailure(context.Background(), "11111111-1111-1111-1111-111111111111", "nats timeout")
+	attempts, nextRetry, err := store.RecordFailure(context.Background(), recID, "nats timeout")
 	if err != nil {
 		t.Fatalf("RecordFailure failed: %v", err)
 	}
-	if !failTx.committed {
-		t.Fatal("expected failure tx to commit")
+	if !failTx.committed || !strings.Contains(failTx.execCalls[0].sql, "app.current_workspace_id") {
+		t.Fatalf("expected RLS set_config + commit on RecordFailure, execCalls=%+v committed=%v", failTx.execCalls, failTx.committed)
 	}
 	if attempts != 3 {
 		t.Fatalf("expected attempts=3, got %d", attempts)

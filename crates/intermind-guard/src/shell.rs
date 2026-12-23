@@ -28,14 +28,24 @@ const ALLOWED_KUBECTL_SUBCOMMANDS: &[&str] = &[
 ];
 
 const EXTRA_FORBIDDEN_KUBECTL_FLAGS: &[&str] = &[
-    "--client-certificate",
+    "--kubeconfig",
+    "--server",
+    "-s",
+    "--token",
+    "--raw",
+    "--as",
+    "--as-group",
+    "--as-uid",
     "--certificate-authority",
+    "--client-certificate",
+    "--client-key",
     "--password",
     "--username",
     "--insecure-skip-tls-verify",
     "--context",
     "--cluster",
     "--user",
+    "--tls-server-name",
 ];
 
 const ALLOWED_KUBECTL_PRE_SUBCMD_VALUE_FLAGS: &[&str] = &[
@@ -47,6 +57,46 @@ const ALLOWED_KUBECTL_PRE_SUBCMD_VALUE_FLAGS: &[&str] = &[
     "--output",
     "--field-selector",
     "--sort-by",
+];
+
+const ALLOWED_KUBECTL_PRE_SUBCMD_BOOL_FLAGS: &[&str] = &["-A", "--all-namespaces"];
+
+const ALLOWED_IP_FLAGS: &[&str] = &[
+    "-4",
+    "-6",
+    "-br",
+    "-brief",
+    "--brief",
+    "-o",
+    "-oneline",
+    "--oneline",
+    "-s",
+    "-stats",
+    "--stats",
+    "-statistics",
+    "--statistics",
+    "-d",
+    "-details",
+    "--details",
+    "-c",
+    "-color",
+    "--color",
+    "-j",
+    "-json",
+    "--json",
+    "-p",
+    "-pretty",
+    "--pretty",
+    "-h",
+    "-human",
+    "-human-readable",
+    "--human-readable",
+    "-r",
+    "-resolve",
+    "--resolve",
+    "-V",
+    "-Version",
+    "--Version",
 ];
 
 const ALLOWED_IP_OBJECTS: &[&str] = &[
@@ -64,15 +114,132 @@ const ALLOWED_IP_OBJECTS: &[&str] = &[
 
 const ALLOWED_IP_ACTIONS: &[&str] = &["show", "list"];
 
-const FORBIDDEN_JOURNALCTL_PREFIXES: &[&str] = &[
-    "--vacuum",
-    "--rotate",
-    "--flush",
-    "--relinquish-var",
-    "--sync",
-    "--update-catalog",
-    "--setup-keys",
+const ALLOWED_SS_SHORT_BOOL_FLAGS: &[char] = &[
+    'h', 'V', 'n', 'r', 'a', 'l', 'o', 'e', 'm', 'p', 'i', 's', '4', '6', '0', 't', 'u', 'w', 'x',
+    'd', 'S', 'H', 'O', 'Z', 'z', 'T', 'M', 'E', 'b', 'C',
 ];
+
+const ALLOWED_SS_SHORT_VALUE_FLAGS: &[char] = &['f', 'A'];
+
+const ALLOWED_SS_LONG_BOOL_FLAGS: &[&str] = &[
+    "--help",
+    "--version",
+    "--numeric",
+    "--resolve",
+    "--all",
+    "--listening",
+    "--options",
+    "--extended",
+    "--memory",
+    "--processes",
+    "--info",
+    "--summary",
+    "--ipv4",
+    "--ipv6",
+    "--packet",
+    "--tcp",
+    "--udp",
+    "--raw",
+    "--unix",
+    "--dccp",
+    "--sctp",
+    "--vsock",
+    "--xdp",
+    "--no-header",
+    "--oneline",
+    "--context",
+    "--contexts",
+    "--threads",
+    "--mptcp",
+    "--events",
+    "--bpf",
+    "--tipc",
+    "--inet-sockopt",
+    "--tos",
+    "--cgroup",
+];
+
+const ALLOWED_SS_LONG_VALUE_FLAGS: &[&str] = &["--family", "--query"];
+
+const ALLOWED_JOURNALCTL_SHORT_BOOL_FLAGS: &[char] = &[
+    'a', 'e', 'f', 'h', 'k', 'l', 'm', 'q', 'r', 'x', 'N',
+];
+
+const ALLOWED_JOURNALCTL_SHORT_VALUE_FLAGS: &[char] = &[
+    'b', 'g', 'n', 'o', 'p', 'S', 'U', 'u', 't', 'F', 'c',
+];
+
+const ALLOWED_JOURNALCTL_LONG_BOOL_FLAGS: &[&str] = &[
+    "--all",
+    "--pager-end",
+    "--follow",
+    "--help",
+    "--version",
+    "--dmesg",
+    "--full",
+    "--merge",
+    "--quiet",
+    "--reverse",
+    "--catalog",
+    "--no-pager",
+    "--no-full",
+    "--no-hostname",
+    "--utc",
+    "--show-cursor",
+    "--list-boots",
+    "--disk-usage",
+    "--system",
+    "--user",
+    "--fields",
+    "--case-sensitive",
+    "--no-tail",
+    "--header",
+    "--verify",
+];
+
+const ALLOWED_JOURNALCTL_LONG_VALUE_FLAGS: &[&str] = &[
+    "--unit",
+    "--user-unit",
+    "--lines",
+    "--output",
+    "--output-fields",
+    "--priority",
+    "--since",
+    "--until",
+    "--boot",
+    "--identifier",
+    "--syslog-identifier",
+    "--grep",
+    "--facility",
+    "--field",
+    "--cursor",
+    "--after-cursor",
+    "--invocation",
+    "--namespace",
+];
+
+fn builtin_sensitive_regexes() -> &'static [Regex] {
+    static BUILTINS: OnceLock<Vec<Regex>> = OnceLock::new();
+    BUILTINS.get_or_init(|| {
+        [
+            r"(?i)(^|/)etc/(?:shadow|passwd|gshadow)-?($|/)",
+            r"(?i)(^|/)(?:shadow-|passwd-|gshadow-?)($|/)",
+            r"(?i)(^|/)etc/sudoers(?:\.d)?($|/)",
+            r"(?i)(^|/)etc/ssh/ssh_host_",
+            r"(?i)(^|/)\.kube/config($|/)",
+            r"(?i)(^|/)\.aws/(?:credentials|config)($|/)",
+            r"(?i)(^|/)\.bash_history($|/)",
+            r"(?i)(^|/)\.zsh_history($|/)",
+            r"(?i)(^|/)\.netrc($|/)",
+            r"(?i)(^|/)\.pgpass($|/)",
+            r"(?i)(^|/)proc/[^/]+/(?:root|environ|mem|cmdline|maps)($|/)",
+            r"(?i)(^|/)proc/kcore($|/)",
+        ]
+        .iter()
+        .map(|p| Regex::new(p).expect("valid builtin sensitive path regex"))
+        .collect()
+    })
+}
 
 struct CachedShellPolicy {
     allowed_bins: HashSet<String>,
@@ -197,9 +364,23 @@ impl<'a> ShellCheckContext<'a> {
         }
         let unquoted = shell_quote_remove(text);
         let normalized = normalize_path(&unquoted);
+        let rhs_normalized = unquoted.split_once('=').map(|(_, rhs)| normalize_path(rhs));
 
-        for regex in &self.compiled.sensitive_regexes {
-            if regex.is_match(text) || regex.is_match(&unquoted) || regex.is_match(&normalized) {
+        let candidates: Vec<&str> = {
+            let mut v = vec![text, unquoted.as_str(), normalized.as_str()];
+            if let Some(ref rhs) = rhs_normalized {
+                v.push(rhs.as_str());
+            }
+            v
+        };
+
+        for regex in self
+            .compiled
+            .sensitive_regexes
+            .iter()
+            .chain(builtin_sensitive_regexes().iter())
+        {
+            if candidates.iter().any(|c| regex.is_match(c)) {
                 self.violations.push(PolicyViolation {
                     rule_id: "SHELL_SENSITIVE_PATH".to_string(),
                     message: format!(
@@ -272,8 +453,8 @@ impl<'a> ShellCheckContext<'a> {
         });
     }
 
-    /// Inspect a raw shell word for embedded `$(...)`, `$((...))`, backtick `` `...` ``,
-    /// and process substitution `<(...)` / `>(...)` expressions.
+    /// Inspect a raw shell word for embedded `$(...)`, `$((...))`, legacy `$[...]`,
+    /// backtick `` `...` ``, and process substitution `<(...)` / `>(...)` expressions.
     fn scan_word_substitutions(&mut self, word: &Word) {
         let raw = word.value.as_str();
         let chars: Vec<char> = raw.chars().collect();
@@ -283,6 +464,26 @@ impl<'a> ShellCheckContext<'a> {
 
         while i < chars.len() {
             let c = chars[i];
+
+            // Legacy Bash arithmetic expansion: $[ ... ] — forbidden EVERYWHERE
+            // (command words, assignment RHS, quoted/unquoted tokens, arithmetic contexts).
+            if c == '$' && i + 1 < chars.len() && chars[i + 1] == '[' {
+                if let Some((inner, end_idx)) = extract_bracket_group(&chars, i + 2) {
+                    self.depth += 1;
+                    self.scan_arithmetic_expr(&inner, "SHELL_FORBIDDEN_ARITHMETIC_EXPANSION");
+                    self.depth -= 1;
+                    i = end_idx + 1;
+                    continue;
+                } else {
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_ARITHMETIC_EXPANSION".to_string(),
+                        message: "legacy arithmetic expansion ($[...]) is forbidden in readonly guard mode".to_string(),
+                        token: raw.to_string(),
+                    });
+                    return;
+                }
+            }
+
             if c == '\\' && !in_single {
                 i += 2;
                 continue;
@@ -374,6 +575,46 @@ impl<'a> ShellCheckContext<'a> {
             }
 
             i += 1;
+        }
+    }
+
+    /// Inspect variable assignments (both LHS and RHS, including quoted values) to block
+    /// deferred command substitution (`$(...)`, `` `...` ``), legacy arithmetic (`$[...]`),
+    /// and array subscript execution payloads (`x='a[$(id)]'`, `a[$(id)]=1`).
+    fn check_assignment(&mut self, assign_str: &str, word: &Word) {
+        self.scan_raw_substitutions(assign_str);
+        self.scan_word_substitutions(word);
+        self.check_sensitive_path(assign_str);
+        self.check_sensitive_path(&word.value);
+
+        let raw_word = word.value.as_str();
+        let unquoted_word = shell_quote_remove(raw_word);
+        let unquoted_assign = shell_quote_remove(assign_str);
+
+        let lhs = assign_str.split('=').next().unwrap_or("");
+        let has_lhs_subscript = lhs.contains('[');
+
+        let has_dangerous_payload = [
+            assign_str,
+            raw_word,
+            unquoted_word.as_str(),
+            unquoted_assign.as_str(),
+        ]
+        .iter()
+        .any(|s| {
+            s.contains("$(")
+                || s.contains('`')
+                || s.contains("$[")
+                || s.contains("<(")
+                || s.contains(">(")
+        });
+
+        if has_lhs_subscript || has_dangerous_payload {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_FORBIDDEN_ASSIGNMENT_SUBSTITUTION".to_string(),
+                message: "command substitution, legacy arithmetic expansion, or array subscript payload is forbidden in variable assignments".to_string(),
+                token: raw_word.to_string(),
+            });
         }
     }
 
@@ -535,9 +776,7 @@ impl<'a> ShellCheckContext<'a> {
                 match item {
                     CommandPrefixOrSuffixItem::AssignmentWord(assignment, word) => {
                         let assign_str = assignment.to_string();
-                        self.scan_raw_substitutions(&assign_str);
-                        self.check_sensitive_path(&assign_str);
-                        self.scan_word_substitutions(word);
+                        self.check_assignment(&assign_str, word);
                         let name_part = assign_str.split('=').next().unwrap_or("");
                         if name_part.eq_ignore_ascii_case("KUBECONFIG")
                             || assign_str.to_ascii_uppercase().contains("KUBECONFIG=")
@@ -589,9 +828,7 @@ impl<'a> ShellCheckContext<'a> {
                     CommandPrefixOrSuffixItem::IoRedirect(redir) => self.check_redirect(redir),
                     CommandPrefixOrSuffixItem::AssignmentWord(assignment, word) => {
                         let assign_str = assignment.to_string();
-                        self.scan_raw_substitutions(&assign_str);
-                        self.check_sensitive_path(&assign_str);
-                        self.scan_word_substitutions(word);
+                        self.check_assignment(&assign_str, word);
                         if assign_str.to_ascii_uppercase().contains("KUBECONFIG=") {
                             has_kubeconfig_env = true;
                         }
@@ -660,6 +897,8 @@ impl<'a> ShellCheckContext<'a> {
                 "ip" => self.check_ip(&unquoted_args),
                 "ss" => self.check_ss(&unquoted_args),
                 "journalctl" => self.check_journalctl(&unquoted_args),
+                "grep" => self.check_grep(&args, &unquoted_args),
+                "ps" => self.check_ps(&unquoted_args),
                 _ => {}
             }
         }
@@ -671,7 +910,8 @@ impl<'a> ShellCheckContext<'a> {
     }
 
     fn check_kubectl(&mut self, raw_args: &[String], unquoted_args: &[String]) {
-        // 1. Check all forbidden flags (policy + hardened extras) and dynamic flag expansions.
+        // 1. Check all forbidden flags (policy + hardened extras), secret resources,
+        // and dynamic flag expansions everywhere in arguments.
         for (raw, arg) in raw_args.iter().zip(unquoted_args.iter()) {
             if raw.contains('$') || raw.contains('`') {
                 self.violations.push(PolicyViolation {
@@ -688,54 +928,99 @@ impl<'a> ShellCheckContext<'a> {
                     token: arg.clone(),
                 });
             }
-            for flag in self
-                .policy
-                .forbidden_kubectl_flags
-                .iter()
-                .map(String::as_str)
-                .chain(EXTRA_FORBIDDEN_KUBECTL_FLAGS.iter().copied())
-            {
-                let is_match = if flag.starts_with("--") {
-                    arg == flag
-                        || arg
-                            .strip_prefix(flag)
-                            .is_some_and(|rest| rest.starts_with('='))
-                } else {
-                    arg == flag || (arg.starts_with(flag) && arg.len() > flag.len())
-                };
-                if is_match {
-                    self.violations.push(PolicyViolation {
-                        rule_id: "SHELL_FORBIDDEN_KUBECTL_FLAG".to_string(),
-                        message: format!("kubectl flag '{flag}' is forbidden by guard policy"),
-                        token: arg.clone(),
-                    });
+
+            let decoded = percent_decode_recursive(arg);
+            for candidate in [arg.as_str(), decoded.as_str()] {
+                for flag in self
+                    .policy
+                    .forbidden_kubectl_flags
+                    .iter()
+                    .map(String::as_str)
+                    .chain(EXTRA_FORBIDDEN_KUBECTL_FLAGS.iter().copied())
+                {
+                    let is_match = if flag.starts_with("--") {
+                        candidate == flag
+                            || candidate
+                                .strip_prefix(flag)
+                                .is_some_and(|rest| rest.starts_with('='))
+                    } else {
+                        !candidate.starts_with("--")
+                            && (candidate == flag
+                                || (candidate.starts_with(flag) && candidate.len() > flag.len()))
+                    };
+                    if is_match {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_KUBECTL_FLAG".to_string(),
+                            message: format!("kubectl flag '{flag}' is forbidden by guard policy"),
+                            token: arg.clone(),
+                        });
+                        break;
+                    }
                 }
+            }
+
+            if is_forbidden_kubectl_secret_arg(arg) {
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_KUBECTL_RESOURCE".to_string(),
+                    message: "access to Kubernetes Secret resources is forbidden by guard policy"
+                        .to_string(),
+                    token: arg.clone(),
+                });
             }
         }
 
-        // 2. Enforce strict read-only subcommand allowlist.
+        // 2. Enforce strict fail-closed pre-subcommand flag allowlist & read-only subcommand allowlist.
         let mut idx = 0usize;
         let mut subcommand: Option<&str> = None;
         while idx < unquoted_args.len() {
             let arg = unquoted_args[idx].as_str();
             if arg == "--" {
-                idx += 1;
-                if let Some(next) = unquoted_args.get(idx) {
-                    subcommand = Some(next.as_str());
-                }
-                break;
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_KUBECTL_FLAG".to_string(),
+                    message: "unexpected '--' before kubectl subcommand".to_string(),
+                    token: arg.to_string(),
+                });
+                return;
             }
             if arg.starts_with('-') {
                 if let Some((flag_name, _)) = arg.split_once('=') {
                     if !ALLOWED_KUBECTL_PRE_SUBCMD_VALUE_FLAGS.contains(&flag_name) {
-                        // Unknown pre-subcommand flag with value; continue scanning safely.
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_KUBECTL_FLAG".to_string(),
+                            message: format!(
+                                "kubectl pre-subcommand flag '{flag_name}' is not in the read-only allowlist"
+                            ),
+                            token: arg.to_string(),
+                        });
+                        return;
                     }
                     idx += 1;
                 } else if ALLOWED_KUBECTL_PRE_SUBCMD_VALUE_FLAGS.contains(&arg) {
-                    // Skip flag and its separate value token.
+                    if idx + 1 >= unquoted_args.len() {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_KUBECTL_FLAG".to_string(),
+                            message: format!(
+                                "kubectl pre-subcommand flag '{arg}' is missing its value argument"
+                            ),
+                            token: arg.to_string(),
+                        });
+                        return;
+                    }
+                    // Skip allowlisted flag and its separate value token.
                     idx += 2;
-                } else {
+                } else if ALLOWED_KUBECTL_PRE_SUBCMD_BOOL_FLAGS.contains(&arg) {
                     idx += 1;
+                } else {
+                    // Fail-closed: reject unknown flags before subcommand so a flag value
+                    // (e.g. `--cache-dir get delete pod x`) can never masquerade as `get`.
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_KUBECTL_FLAG".to_string(),
+                        message: format!(
+                            "unknown or disallowed kubectl flag '{arg}' before subcommand"
+                        ),
+                        token: arg.to_string(),
+                    });
+                    return;
                 }
                 continue;
             }
@@ -766,11 +1051,29 @@ impl<'a> ShellCheckContext<'a> {
     }
 
     fn check_ip(&mut self, args: &[String]) {
-        let positional: Vec<&str> = args
-            .iter()
-            .map(String::as_str)
-            .filter(|a| !a.starts_with('-'))
-            .collect();
+        let mut positional: Vec<&str> = Vec::new();
+        for arg in args {
+            let s = arg.as_str();
+            if s.starts_with('-') {
+                let allowed_flag = ALLOWED_IP_FLAGS.contains(&s)
+                    || s.split_once('=').is_some_and(|(flag, _)| {
+                        matches!(flag, "-c" | "-color" | "--color")
+                    });
+                if !allowed_flag {
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_IP_COMMAND".to_string(),
+                        message: format!(
+                            "ip flag '{s}' is forbidden; only allowlisted read-only flags are permitted"
+                        ),
+                        token: s.to_string(),
+                    });
+                    return;
+                }
+            } else {
+                positional.push(s);
+            }
+        }
+
         let Some(&obj) = positional.first() else {
             self.violations.push(PolicyViolation {
                 rule_id: "SHELL_FORBIDDEN_IP_COMMAND".to_string(),
@@ -804,33 +1107,375 @@ impl<'a> ShellCheckContext<'a> {
     }
 
     fn check_ss(&mut self, args: &[String]) {
+        let mut expect_value = false;
         for arg in args {
-            let is_kill = arg == "-K"
-                || arg == "--kill"
-                || arg.starts_with("--kill=")
-                || (arg.starts_with('-') && !arg.starts_with("--") && arg[1..].contains('K'));
-            if is_kill {
-                self.violations.push(PolicyViolation {
-                    rule_id: "SHELL_FORBIDDEN_SS_FLAG".to_string(),
-                    message: "ss -K/--kill is forbidden in readonly guard mode".to_string(),
-                    token: arg.clone(),
-                });
+            if expect_value {
+                expect_value = false;
+                continue;
+            }
+            if arg == "--" {
+                break;
+            }
+            if arg.starts_with("--") {
+                if let Some((flag_name, _)) = arg.split_once('=') {
+                    if !ALLOWED_SS_LONG_VALUE_FLAGS.contains(&flag_name) {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_SS_FLAG".to_string(),
+                            message: format!(
+                                "ss flag '{arg}' is not in the exact read-only allowlist"
+                            ),
+                            token: arg.clone(),
+                        });
+                    }
+                } else if ALLOWED_SS_LONG_VALUE_FLAGS.contains(&arg.as_str()) {
+                    expect_value = true;
+                } else if !ALLOWED_SS_LONG_BOOL_FLAGS.contains(&arg.as_str()) {
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_SS_FLAG".to_string(),
+                        message: format!(
+                            "ss flag '{arg}' is not in the exact read-only allowlist"
+                        ),
+                        token: arg.clone(),
+                    });
+                }
+            } else if arg.starts_with('-') && arg.len() > 1 {
+                let mut chars = arg[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    if ALLOWED_SS_SHORT_VALUE_FLAGS.contains(&c) {
+                        if chars.peek().is_none() {
+                            expect_value = true;
+                        }
+                        break;
+                    } else if !ALLOWED_SS_SHORT_BOOL_FLAGS.contains(&c) {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_SS_FLAG".to_string(),
+                            message: format!(
+                                "ss short flag '-{c}' in '{arg}' is forbidden in readonly guard mode"
+                            ),
+                            token: arg.clone(),
+                        });
+                        break;
+                    }
+                }
             }
         }
     }
 
     fn check_journalctl(&mut self, args: &[String]) {
+        let mut expect_value = false;
+        let mut prev_was_boot = false;
         for arg in args {
-            let flag_name = arg.split('=').next().unwrap_or(arg.as_str());
-            if FORBIDDEN_JOURNALCTL_PREFIXES
-                .iter()
-                .any(|prefix| flag_name == *prefix || flag_name.starts_with(prefix))
-            {
+            if expect_value {
+                expect_value = false;
+                prev_was_boot = false;
+                continue;
+            }
+            if prev_was_boot {
+                prev_was_boot = false;
+                // Allow negative boot offsets like `journalctl -b -1`.
+                if arg.starts_with('-') && arg.len() > 1 && arg[1..].bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+            }
+            if arg == "--" {
+                break;
+            }
+            if arg.starts_with("--") {
+                if let Some((flag_name, _)) = arg.split_once('=') {
+                    if !ALLOWED_JOURNALCTL_LONG_VALUE_FLAGS.contains(&flag_name) {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_JOURNALCTL_FLAG".to_string(),
+                            message: format!(
+                                "journalctl flag '{arg}' is not in the exact read-only allowlist"
+                            ),
+                            token: arg.clone(),
+                        });
+                    }
+                } else if arg == "--boot" {
+                    prev_was_boot = true;
+                } else if ALLOWED_JOURNALCTL_LONG_VALUE_FLAGS.contains(&arg.as_str()) {
+                    expect_value = true;
+                } else if !ALLOWED_JOURNALCTL_LONG_BOOL_FLAGS.contains(&arg.as_str()) {
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_JOURNALCTL_FLAG".to_string(),
+                        message: format!(
+                            "journalctl flag '{arg}' is not in the exact read-only allowlist"
+                        ),
+                        token: arg.clone(),
+                    });
+                }
+            } else if arg.starts_with('-') && arg.len() > 1 {
+                let mut chars = arg[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == 'b' {
+                        if chars.peek().is_none() {
+                            prev_was_boot = true;
+                        }
+                        break;
+                    } else if ALLOWED_JOURNALCTL_SHORT_VALUE_FLAGS.contains(&c) {
+                        if chars.peek().is_none() {
+                            expect_value = true;
+                        }
+                        break;
+                    } else if !ALLOWED_JOURNALCTL_SHORT_BOOL_FLAGS.contains(&c) {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_JOURNALCTL_FLAG".to_string(),
+                            message: format!(
+                                "journalctl short flag '-{c}' in '{arg}' is forbidden in readonly guard mode"
+                            ),
+                            token: arg.clone(),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_grep(&mut self, raw_args: &[String], unquoted_args: &[String]) {
+        let mut is_recursive = false;
+        let mut has_explicit_pattern = false;
+        let mut positionals: Vec<(&str, &str)> = Vec::new();
+        let mut after_double_dash = false;
+        let mut idx = 0usize;
+
+        while idx < unquoted_args.len() {
+            let raw = raw_args[idx].as_str();
+            let unq = unquoted_args[idx].as_str();
+
+            if after_double_dash || !unq.starts_with('-') || unq == "-" {
+                positionals.push((raw, unq));
+                idx += 1;
+                continue;
+            }
+            if unq == "--" {
+                after_double_dash = true;
+                idx += 1;
+                continue;
+            }
+
+            if unq.starts_with("--") {
+                if unq == "--recursive" || unq == "--dereference-recursive" {
+                    is_recursive = true;
+                } else if let Some((flag, val)) = unq.split_once('=') {
+                    if flag == "--directories" && val.eq_ignore_ascii_case("recurse") {
+                        is_recursive = true;
+                    } else if matches!(flag, "--regexp" | "--file") {
+                        has_explicit_pattern = true;
+                    }
+                } else if unq == "--directories" {
+                    if let Some(next) = unquoted_args.get(idx + 1) {
+                        if next.eq_ignore_ascii_case("recurse") {
+                            is_recursive = true;
+                        }
+                        idx += 2;
+                        continue;
+                    }
+                } else if matches!(unq, "--regexp" | "--file") {
+                    has_explicit_pattern = true;
+                    idx += 2;
+                    continue;
+                } else if matches!(
+                    unq,
+                    "--max-count"
+                        | "--after-context"
+                        | "--before-context"
+                        | "--context"
+                        | "--include"
+                        | "--exclude"
+                        | "--exclude-dir"
+                        | "--exclude-from"
+                        | "--label"
+                        | "--binary-files"
+                        | "--devices"
+                ) {
+                    idx += 2;
+                    continue;
+                }
+                idx += 1;
+                continue;
+            }
+
+            // Short flag cluster like `-rn`, `-R`, `-d`, `-drecurse`, `-efoo`
+            let mut chars = unq[1..].chars().peekable();
+            let mut consume_next = false;
+            while let Some(c) = chars.next() {
+                match c {
+                    'r' | 'R' => is_recursive = true,
+                    'd' => {
+                        let rest: String = chars.collect();
+                        if rest.is_empty() {
+                            if let Some(next) = unquoted_args.get(idx + 1) {
+                                if next.eq_ignore_ascii_case("recurse") {
+                                    is_recursive = true;
+                                }
+                            }
+                            consume_next = true;
+                        } else if rest.eq_ignore_ascii_case("recurse") {
+                            is_recursive = true;
+                        }
+                        break;
+                    }
+                    'e' | 'f' => {
+                        has_explicit_pattern = true;
+                        if chars.peek().is_none() {
+                            consume_next = true;
+                        }
+                        break;
+                    }
+                    'm' | 'A' | 'B' | 'C' => {
+                        if chars.peek().is_none() {
+                            consume_next = true;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            idx += if consume_next { 2 } else { 1 };
+        }
+
+        if !is_recursive {
+            return;
+        }
+
+        let target_start = if has_explicit_pattern { 0 } else { 1 };
+        for &(raw_target, unq_target) in positionals.iter().skip(target_start) {
+            let norm = normalize_path(unq_target);
+            let lower = norm.to_ascii_lowercase();
+            let forbidden_root = lower == "/"
+                || lower == "/etc"
+                || lower.starts_with("/etc/")
+                || lower == "/root"
+                || lower.starts_with("/root/")
+                || lower == "/proc"
+                || lower.starts_with("/proc/")
+                || lower == "/sys"
+                || lower.starts_with("/sys/")
+                || lower == "/home"
+                || lower.starts_with("/home/")
+                || lower == "/var/run/secrets"
+                || lower.starts_with("/var/run/secrets/")
+                || unq_target.starts_with('~');
+            let tainted_or_glob = raw_target.contains('$')
+                || unq_target.contains('$')
+                || raw_target.contains('`')
+                || raw_target.contains('*')
+                || raw_target.contains('?')
+                || raw_target.contains('[')
+                || raw_target.contains('{');
+
+            if forbidden_root || tainted_or_glob {
                 self.violations.push(PolicyViolation {
-                    rule_id: "SHELL_FORBIDDEN_JOURNALCTL_FLAG".to_string(),
-                    message: format!("journalctl flag '{arg}' is forbidden in readonly guard mode"),
-                    token: arg.clone(),
+                    rule_id: "SHELL_FORBIDDEN_GREP_TARGET".to_string(),
+                    message: format!(
+                        "recursive grep targeting sensitive or dynamic path '{unq_target}' is forbidden"
+                    ),
+                    token: raw_target.to_string(),
                 });
+            }
+        }
+    }
+
+    fn check_ps(&mut self, args: &[String]) {
+        const PS_VALUE_LONG_FLAGS: &[&str] = &[
+            "--format",
+            "--pid",
+            "--quick-pid",
+            "--ppid",
+            "--user",
+            "--User",
+            "--group",
+            "--Group",
+            "--tty",
+            "--sid",
+            "--sort",
+            "--cols",
+            "--columns",
+            "--width",
+            "--lines",
+            "--rows",
+            "--ns",
+            "--nslist",
+            "--deselect",
+        ];
+        const PS_POSIX_VALUE_SHORT: &[char] = &[
+            'o', 'O', 'p', 'q', 'u', 'U', 'g', 'G', 'C', 't', 's',
+        ];
+        const PS_BSD_VALUE_SHORT: &[char] = &['o', 'O', 'p', 'q', 'U', 't', 'k'];
+
+        let mut expect_value = false;
+        for arg in args {
+            if expect_value {
+                expect_value = false;
+                continue;
+            }
+            if arg == "--" {
+                break;
+            }
+            if !arg.starts_with('-') {
+                // BSD-style option cluster (e.g. `aux`, `e`, `eww`, `auxe`).
+                let mut chars = arg.chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == 'e' {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_PS_FLAG".to_string(),
+                            message: "ps BSD 'e' environment dump flag is forbidden in readonly guard mode".to_string(),
+                            token: arg.clone(),
+                        });
+                        break;
+                    }
+                    if PS_BSD_VALUE_SHORT.contains(&c) {
+                        if chars.peek().is_none() {
+                            expect_value = true;
+                        }
+                        break;
+                    }
+                }
+            } else if arg.starts_with("--") {
+                let flag_name = arg.split('=').next().unwrap_or(arg.as_str());
+                if flag_name.eq_ignore_ascii_case("--env")
+                    || flag_name.eq_ignore_ascii_case("--environment")
+                {
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_PS_FLAG".to_string(),
+                        message: format!(
+                            "ps environment flag '{arg}' is forbidden in readonly guard mode"
+                        ),
+                        token: arg.clone(),
+                    });
+                } else if !arg.contains('=') && PS_VALUE_LONG_FLAGS.contains(&flag_name) {
+                    expect_value = true;
+                }
+            } else if arg.len() > 1 {
+                // POSIX single-dash option cluster. Pure POSIX `-e` / `-ef` / `-eF` / `-eo ...`
+                // selects all processes, whereas combining `e` with BSD width/selector flags
+                // (`-eww`, `-ew`, `-auxe`, `-xe`, `-ae`) is forbidden.
+                let mut seen_e = false;
+                let mut seen_bsd_modifier = false;
+                let mut chars = arg[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == 'e' {
+                        seen_e = true;
+                    } else if matches!(c, 'w' | 'a' | 'u' | 'x') {
+                        seen_bsd_modifier = true;
+                    }
+                    if PS_POSIX_VALUE_SHORT.contains(&c) {
+                        if chars.peek().is_none() {
+                            expect_value = true;
+                        }
+                        break;
+                    }
+                }
+                if seen_e && seen_bsd_modifier {
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_PS_FLAG".to_string(),
+                        message: format!(
+                            "ps flag '{arg}' combines environment/BSD modifiers and is forbidden in readonly guard mode"
+                        ),
+                        token: arg.clone(),
+                    });
+                }
             }
         }
     }
@@ -1083,6 +1728,91 @@ fn extract_arith_group(chars: &[char], start: usize) -> Option<(String, usize)> 
         i += 1;
     }
     None
+}
+
+/// Extract the body of legacy `$[ ... ]`, returning `(inner_expr, index_of_closing_bracket)`.
+fn extract_bracket_group(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            depth -= 1;
+            if depth == 0 {
+                let inner: String = chars[start..i].iter().collect();
+                return Some((inner, i));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn percent_decode_once(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn percent_decode_recursive(s: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..3 {
+        let next = percent_decode_once(&cur);
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn is_forbidden_kubectl_secret_arg(arg: &str) -> bool {
+    let decoded = percent_decode_recursive(arg);
+    for candidate in [arg, decoded.as_str()] {
+        let val = candidate
+            .split_once('=')
+            .map(|(_, rhs)| rhs)
+            .unwrap_or(candidate);
+        for part in val.split(',') {
+            let trimmed = part.trim().to_ascii_lowercase();
+            let resource = trimmed.split('/').next().unwrap_or(&trimmed);
+            if resource == "secret"
+                || resource == "secrets"
+                || resource.starts_with("secret.")
+                || resource.starts_with("secrets.")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn extract_backtick_group(chars: &[char], start: usize) -> Option<(String, usize)> {

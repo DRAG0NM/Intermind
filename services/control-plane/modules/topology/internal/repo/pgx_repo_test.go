@@ -173,8 +173,8 @@ func TestPGXTopologyRepositoryEnforcesRLSAndSQLContracts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertNodeWithOutbox failed: %v", err)
 	}
-	if !tx.committed || len(tx.execCalls) != 3 {
-		t.Fatalf("expected committed tx with 3 exec calls (set_config + node + outbox), committed=%v calls=%d", tx.committed, len(tx.execCalls))
+	if !tx.committed || len(tx.execCalls) != 4 {
+		t.Fatalf("expected committed tx with 4 exec calls (set_config + node + federated_clusters + outbox), committed=%v calls=%d", tx.committed, len(tx.execCalls))
 	}
 	if !strings.Contains(tx.execCalls[0].sql, "app.current_workspace_id") || tx.execCalls[0].args[0] != ws.String() {
 		t.Fatalf("expected RLS set_config first with ws=%s, got %+v", ws, tx.execCalls[0])
@@ -182,15 +182,35 @@ func TestPGXTopologyRepositoryEnforcesRLSAndSQLContracts(t *testing.T) {
 	if !strings.Contains(tx.execCalls[1].sql, "cp.topology_nodes") || !strings.Contains(tx.execCalls[1].sql, "cluster_id") || !strings.Contains(tx.execCalls[1].sql, "region") {
 		t.Fatalf("expected upsert SQL targeting cp.topology_nodes with cluster_id/region, got:\n%s", tx.execCalls[1].sql)
 	}
-	if !strings.Contains(tx.execCalls[2].sql, "cp.outbox_events") {
-		t.Fatalf("expected outbox insert SQL targeting cp.outbox_events, got:\n%s", tx.execCalls[2].sql)
+	if !strings.Contains(tx.execCalls[2].sql, "cp.federated_clusters") {
+		t.Fatalf("expected federated_clusters upsert SQL, got:\n%s", tx.execCalls[2].sql)
+	}
+	if !strings.Contains(tx.execCalls[3].sql, "cp.outbox_events") {
+		t.Fatalf("expected outbox insert SQL targeting cp.outbox_events, got:\n%s", tx.execCalls[3].sql)
 	}
 
-	// ListClusters executes under RLS and aggregates rows.
+	// UpsertCluster persists directly to cp.federated_clusters under RLS.
+	upClusterTx := &stubTx{}
+	repo.db = &stubPool{tx: upClusterTx}
+	if err := repo.UpsertCluster(ctx, ws, domain.FederatedClusterRecord{
+		ClusterID: "prod-ap-sg",
+		Region:    "ap-southeast-1",
+		Provider:  "eks",
+		Status:    "healthy",
+		NodeCount: 5,
+		UpdatedAt: now,
+	}); err != nil {
+		t.Fatalf("UpsertCluster failed: %v", err)
+	}
+	if !upClusterTx.committed || len(upClusterTx.execCalls) != 2 || !strings.Contains(upClusterTx.execCalls[1].sql, "cp.federated_clusters") {
+		t.Fatalf("expected RLS set_config + federated_clusters upsert, got %+v", upClusterTx.execCalls)
+	}
+
+	// ListClusters executes under RLS and queries cp.federated_clusters.
 	clusterTx := &stubTx{
 		queryFn: func(sql string, _ ...any) (pgx.Rows, error) {
-			if !strings.Contains(sql, "GROUP BY cluster_id") {
-				t.Fatalf("expected GROUP BY cluster_id query, got:\n%s", sql)
+			if !strings.Contains(sql, "cp.federated_clusters") {
+				t.Fatalf("expected cp.federated_clusters query, got:\n%s", sql)
 			}
 			return &stubPgRows{
 				data: [][]any{

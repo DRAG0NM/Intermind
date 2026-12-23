@@ -22,6 +22,11 @@ use wasmi::{
     WasmResults,
 };
 
+use crate::trust::{
+    PluginHostMetrics, PluginMetricsSnapshot, PluginTrustPolicy, SignedPluginEnvelope,
+};
+use crate::wit_contract::{WitContract, WitOperation};
+
 pub const DEFAULT_FUEL_BUDGET: u64 = 1_000_000;
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
 pub const DEFAULT_MAX_TABLE_ELEMENTS: u32 = 1_024;
@@ -73,6 +78,20 @@ pub enum PluginError {
     },
     #[error("invalid SHA-256 digest format: {0}")]
     InvalidDigest(String),
+    #[error("plugin `{plugin}` rejected: SHA-256 digest `{digest}` is revoked")]
+    RevokedPlugin { plugin: String, digest: String },
+    #[error("plugin `{plugin}` rejected: SHA-256 digest `{digest}` is not in trust allow-list")]
+    UntrustedDigest { plugin: String, digest: String },
+    #[error("plugin rejected: untrusted HMAC signer key_id `{key_id}`")]
+    UntrustedSigner { key_id: String },
+    #[error("plugin `{plugin}` rejected: invalid HMAC-SHA256 signature for signer `{key_id}`")]
+    SignatureInvalid { plugin: String, key_id: String },
+    #[error("signed plugin verification requires a configured PluginTrustPolicy")]
+    TrustPolicyRequired,
+    #[error("plugin `{plugin}` rejected: strict trust policy requires a verified SignedPluginEnvelope")]
+    UnsignedPluginRejected { plugin: String },
+    #[error("WIT contract validation failed: {0}")]
+    ContractViolation(String),
     #[error("failed to compile plugin module `{name}`: {reason}")]
     Compile { name: String, reason: String },
     #[error("plugin `{plugin}` rejected: disallowed import `{module}::{name}` (zero ambient authority enforced)")]
@@ -140,6 +159,9 @@ pub struct PluginHost {
     engine: Engine,
     linker: Linker<StoreLimits>,
     limits: SandboxLimits,
+    trust_policy: Option<PluginTrustPolicy>,
+    require_signed: bool,
+    metrics: PluginHostMetrics,
 }
 
 impl PluginHost {
@@ -156,7 +178,26 @@ impl PluginHost {
             engine,
             linker,
             limits,
+            trust_policy: None,
+            require_signed: false,
+            metrics: PluginHostMetrics::new(),
         })
+    }
+
+    pub fn with_trust_policy(
+        limits: SandboxLimits,
+        trust_policy: PluginTrustPolicy,
+    ) -> Result<Self, PluginError> {
+        let mut host = Self::new(limits)?;
+        host.trust_policy = Some(trust_policy);
+        host.require_signed = true;
+        Ok(host)
+    }
+
+    /// Construct a strict `PluginHost` with default sandbox limits that enforces
+    /// `PluginTrustPolicy` and rejects all unsigned `compile_bytes` / `invoke_json` paths.
+    pub fn new_strict(trust_policy: PluginTrustPolicy) -> Result<Self, PluginError> {
+        Self::with_trust_policy(SandboxLimits::default(), trust_policy)
     }
 
     pub fn default_sandbox() -> Result<Self, PluginError> {
@@ -165,6 +206,27 @@ impl PluginHost {
 
     pub fn limits(&self) -> &SandboxLimits {
         &self.limits
+    }
+
+    pub fn trust_policy(&self) -> Option<&PluginTrustPolicy> {
+        self.trust_policy.as_ref()
+    }
+
+    pub fn require_signed(&self) -> bool {
+        self.require_signed
+    }
+
+    pub fn set_trust_policy(&mut self, trust_policy: PluginTrustPolicy) {
+        self.trust_policy = Some(trust_policy);
+        self.require_signed = true;
+    }
+
+    pub fn metrics(&self) -> &PluginHostMetrics {
+        &self.metrics
+    }
+
+    pub fn metrics_snapshot(&self) -> PluginMetricsSnapshot {
+        self.metrics.snapshot()
     }
 
     /// Compile and validate a WebAssembly Text (`.wat`) micro-plugin.
@@ -185,8 +247,11 @@ impl PluginHost {
         self.compile_bytes_with_digest(name, bytes, None)
     }
 
-    /// Compile and validate raw WASM binary (or WAT) bytes, enforcing `max_module_bytes`
-    /// and optionally verifying the artifact's SHA-256 hex digest prior to compilation.
+    /// Compile and validate raw WASM binary (or WAT) bytes, enforcing `max_module_bytes`,
+    /// optional SHA-256 hex digest pinning, and configured `PluginTrustPolicy` allow/deny rules.
+    ///
+    /// Fails closed with `PluginError::UnsignedPluginRejected` when `require_signed` is enabled
+    /// (i.e. hosts created via `with_trust_policy` or `new_strict`).
     pub fn compile_bytes_with_digest(
         &self,
         name: impl Into<String>,
@@ -194,8 +259,24 @@ impl PluginHost {
         expected_sha256_hex: Option<&str>,
     ) -> Result<CompiledPlugin, PluginError> {
         let plugin_name = name.into();
+        if self.require_signed {
+            self.metrics.record_denial();
+            return Err(PluginError::UnsignedPluginRejected {
+                plugin: plugin_name,
+            });
+        }
+        self.compile_bytes_internal(plugin_name, bytes, expected_sha256_hex)
+    }
+
+    fn compile_bytes_internal(
+        &self,
+        plugin_name: String,
+        bytes: &[u8],
+        expected_sha256_hex: Option<&str>,
+    ) -> Result<CompiledPlugin, PluginError> {
 
         if bytes.len() > self.limits.max_module_bytes {
+            self.metrics.record_denial();
             return Err(PluginError::ModuleTooLarge {
                 name: plugin_name,
                 size_bytes: bytes.len(),
@@ -207,9 +288,11 @@ impl PluginHost {
         if let Some(expected_raw) = expected_sha256_hex {
             let expected = expected_raw.trim().to_ascii_lowercase();
             if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                self.metrics.record_denial();
                 return Err(PluginError::InvalidDigest(expected_raw.to_string()));
             }
             if !constant_time_eq(actual_digest.as_bytes(), expected.as_bytes()) {
+                self.metrics.record_denial();
                 return Err(PluginError::DigestMismatch {
                     plugin: plugin_name,
                     expected,
@@ -218,12 +301,23 @@ impl PluginHost {
             }
         }
 
-        let module = Module::new(&self.engine, bytes).map_err(|e| PluginError::Compile {
-            name: plugin_name.clone(),
-            reason: e.to_string(),
+        if let Some(ref policy) = self.trust_policy {
+            if let Err(err) = policy.verify_digest(&plugin_name, &actual_digest) {
+                self.metrics.record_denial();
+                return Err(err);
+            }
+        }
+
+        let module = Module::new(&self.engine, bytes).map_err(|e| {
+            self.metrics.record_denial();
+            PluginError::Compile {
+                name: plugin_name.clone(),
+                reason: e.to_string(),
+            }
         })?;
 
         if let Some(import) = module.imports().next() {
+            self.metrics.record_denial();
             return Err(PluginError::DisallowedImport {
                 plugin: plugin_name,
                 module: import.module().to_string(),
@@ -236,6 +330,52 @@ impl PluginHost {
             sha256_hex: actual_digest,
             module,
         })
+    }
+
+    /// Verify a `SignedPluginEnvelope` against this host's configured `PluginTrustPolicy`
+    /// (and optional `WitContract`), then compile and validate the WASM module.
+    pub fn compile_signed_envelope(
+        &self,
+        envelope: &SignedPluginEnvelope,
+        contract: Option<&WitContract>,
+    ) -> Result<CompiledPlugin, PluginError> {
+        let Some(ref policy) = self.trust_policy else {
+            self.metrics.record_denial();
+            return Err(PluginError::TrustPolicyRequired);
+        };
+        self.compile_signed_envelope_with_policy(envelope, policy, contract)
+    }
+
+    /// Verify a `SignedPluginEnvelope` against an explicit `PluginTrustPolicy` and optional
+    /// `WitContract`, then compile and validate the WASM module.
+    pub fn compile_signed_envelope_with_policy(
+        &self,
+        envelope: &SignedPluginEnvelope,
+        policy: &PluginTrustPolicy,
+        contract: Option<&WitContract>,
+    ) -> Result<CompiledPlugin, PluginError> {
+        let verified_digest = match policy.verify_envelope(envelope) {
+            Ok(d) => d,
+            Err(err) => {
+                self.metrics.record_denial();
+                return Err(err);
+            }
+        };
+
+        let compiled = self.compile_bytes_internal(
+            envelope.manifest.name.clone(),
+            &envelope.wasm_bytes,
+            Some(&verified_digest),
+        )?;
+
+        if let Some(wit_contract) = contract {
+            if let Err(err) = wit_contract.validate_compiled_plugin(&compiled, &envelope.manifest) {
+                self.metrics.record_denial();
+                return Err(PluginError::ContractViolation(err.to_string()));
+            }
+        }
+
+        Ok(compiled)
     }
 
     /// Instantiate `plugin` inside a fresh per-call `Store` and invoke a typed exported function.
@@ -283,6 +423,7 @@ impl PluginHost {
 
         let exec_start = Instant::now();
         let output = func.call(&mut store, params).map_err(|e| {
+            self.metrics.record_denial();
             if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
                 return PluginError::FuelExhausted {
                     fuel_budget: self.limits.fuel_budget,
@@ -295,6 +436,9 @@ impl PluginHost {
 
         let fuel_remaining = store.get_fuel().unwrap_or(0);
         let fuel_consumed = self.limits.fuel_budget.saturating_sub(fuel_remaining);
+
+        self.metrics
+            .record_invocation(fuel_consumed, execution_time);
 
         Ok(PluginExecutionResult {
             output,
@@ -348,12 +492,14 @@ impl PluginHost {
 
         let input_bytes = input_json.as_bytes();
         if input_bytes.len() > self.limits.max_memory_bytes {
+            self.metrics.record_denial();
             return Err(PluginError::MemoryLimitExceeded {
                 limit_bytes: self.limits.max_memory_bytes,
                 requested_bytes: input_bytes.len(),
             });
         }
         let input_len_i32 = i32::try_from(input_bytes.len()).map_err(|_| {
+            self.metrics.record_denial();
             PluginError::MemoryLimitExceeded {
                 limit_bytes: self.limits.max_memory_bytes,
                 requested_bytes: input_bytes.len(),
@@ -398,6 +544,7 @@ impl PluginHost {
         let exec_start = Instant::now();
 
         let in_ptr_i32 = alloc_fn.call(&mut store, input_len_i32).map_err(|e| {
+            self.metrics.record_denial();
             if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
                 return PluginError::FuelExhausted {
                     fuel_budget: self.limits.fuel_budget,
@@ -407,6 +554,7 @@ impl PluginHost {
         })?;
 
         if in_ptr_i32 < 0 {
+            self.metrics.record_denial();
             return Err(PluginError::MemoryBoundsViolation(format!(
                 "guest alloc({input_len_i32}) returned negative pointer {in_ptr_i32}"
             )));
@@ -414,21 +562,25 @@ impl PluginHost {
         let in_ptr = in_ptr_i32 as usize;
         let mem_size_after_alloc = memory.data_size(&store);
         let in_end = in_ptr.checked_add(input_bytes.len()).ok_or_else(|| {
+            self.metrics.record_denial();
             PluginError::MemoryBoundsViolation("input pointer + length overflow".to_string())
         })?;
         if in_end > mem_size_after_alloc {
+            self.metrics.record_denial();
             return Err(PluginError::MemoryBoundsViolation(format!(
                 "input slice [{in_ptr}..{in_end}) exceeds linear memory size {mem_size_after_alloc}"
             )));
         }
 
-        memory
-            .write(&mut store, in_ptr, input_bytes)
-            .map_err(|e| PluginError::MemoryBoundsViolation(format!("memory write failed: {e}")))?;
+        memory.write(&mut store, in_ptr, input_bytes).map_err(|e| {
+            self.metrics.record_denial();
+            PluginError::MemoryBoundsViolation(format!("memory write failed: {e}"))
+        })?;
 
         let packed = target_fn
             .call(&mut store, (in_ptr_i32, input_len_i32))
             .map_err(|e| {
+                self.metrics.record_denial();
                 if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
                     return PluginError::FuelExhausted {
                         fuel_budget: self.limits.fuel_budget,
@@ -442,6 +594,7 @@ impl PluginHost {
         let out_len = (packed_u64 & 0xFFFF_FFFF) as u32 as usize;
 
         if out_len > self.limits.max_memory_bytes {
+            self.metrics.record_denial();
             return Err(PluginError::MemoryLimitExceeded {
                 limit_bytes: self.limits.max_memory_bytes,
                 requested_bytes: out_len,
@@ -449,18 +602,21 @@ impl PluginHost {
         }
         let mem_size_after_call = memory.data_size(&store);
         let out_end = out_ptr.checked_add(out_len).ok_or_else(|| {
+            self.metrics.record_denial();
             PluginError::MemoryBoundsViolation("output pointer + length overflow".to_string())
         })?;
         if out_end > mem_size_after_call {
+            self.metrics.record_denial();
             return Err(PluginError::MemoryBoundsViolation(format!(
                 "output slice [{out_ptr}..{out_end}) exceeds linear memory size {mem_size_after_call}"
             )));
         }
 
         let mut out_buf = vec![0u8; out_len];
-        memory
-            .read(&store, out_ptr, &mut out_buf)
-            .map_err(|e| PluginError::MemoryBoundsViolation(format!("memory read failed: {e}")))?;
+        memory.read(&store, out_ptr, &mut out_buf).map_err(|e| {
+            self.metrics.record_denial();
+            PluginError::MemoryBoundsViolation(format!("memory read failed: {e}"))
+        })?;
 
         let execution_time = exec_start.elapsed();
         let total_time = total_start.elapsed();
@@ -471,6 +627,9 @@ impl PluginHost {
         let fuel_remaining = store.get_fuel().unwrap_or(0);
         let fuel_consumed = self.limits.fuel_budget.saturating_sub(fuel_remaining);
 
+        self.metrics
+            .record_invocation(fuel_consumed, execution_time);
+
         Ok(PluginExecutionResult {
             output,
             fuel_consumed,
@@ -479,6 +638,42 @@ impl PluginHost {
             execution_time,
             total_time,
         })
+    }
+
+    /// Invoke a pre-compiled plugin via its canonical `WitOperation` export name.
+    pub fn call_wit_operation(
+        &self,
+        plugin: &CompiledPlugin,
+        operation: WitOperation,
+        input_json: &str,
+    ) -> Result<PluginExecutionResult<String>, PluginError> {
+        self.call_json(plugin, operation.export_name(), input_json)
+    }
+
+    /// Verify a `SignedPluginEnvelope` against this host's `PluginTrustPolicy` and `WitContract`,
+    /// compile it, and execute the requested canonical `WitOperation`.
+    pub fn invoke_signed_wit(
+        &self,
+        envelope: &SignedPluginEnvelope,
+        contract: &WitContract,
+        operation: WitOperation,
+        input_json: &str,
+    ) -> Result<PluginExecutionResult<String>, PluginError> {
+        let compiled = self.compile_signed_envelope(envelope, Some(contract))?;
+        self.call_wit_operation(&compiled, operation, input_json)
+    }
+
+    /// Compile and invoke raw WASM/WAT bytes on this host via the linear-memory JSON ABI.
+    ///
+    /// Fails closed with `PluginError::UnsignedPluginRejected` when strict trust policy is enabled.
+    pub fn invoke_json_bytes(
+        &self,
+        wasm_bytes: &[u8],
+        func_name: &str,
+        input_json: &str,
+    ) -> Result<PluginExecutionResult<String>, PluginError> {
+        let plugin = self.compile_bytes(func_name, wasm_bytes)?;
+        self.call_json(&plugin, func_name, input_json)
     }
 
     /// Compile and invoke raw WASM/WAT bytes via the linear-memory JSON ABI
@@ -511,7 +706,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(digest)
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

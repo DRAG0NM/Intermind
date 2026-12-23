@@ -194,14 +194,16 @@ func (h *Handler) ReloadConfig(c *gin.Context) {
 		return
 	}
 	writeJSON(c, http.StatusOK, gin.H{
-		"status":       res.Status,
-		"dry_run":      res.DryRun,
-		"replayed":     res.Replayed,
-		"simulated":    res.Simulated,
-		"test_passed":  res.TestPassed,
-		"test_message": res.TestMessage,
-		"pre_snapshot": res.PreSnapshot,
-		"upstream":     toDTO(res.Upstream),
+		"status":           res.Status,
+		"dry_run":          res.DryRun,
+		"replayed":         res.Replayed,
+		"simulated":        res.Simulated,
+		"applied":          res.Applied,
+		"syntax_validated": res.SyntaxValidated,
+		"test_passed":      res.TestPassed,
+		"test_message":     res.TestMessage,
+		"pre_snapshot":     res.PreSnapshot,
+		"upstream":         toDTO(res.Upstream),
 	})
 }
 

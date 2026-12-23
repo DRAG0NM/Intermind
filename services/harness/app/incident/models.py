@@ -46,3 +46,4 @@ class IncidentDTO(BaseModel):
     started_at: datetime
     alert_codes: tuple[str, ...] = ()
     prefetch: PrefetchSnapshotDTO | None = None
+    last_simulated_remediation: dict[str, Any] | None = None

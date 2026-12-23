@@ -36,6 +36,7 @@ class HypothesisEntry(BaseModel):
     rationale: str = ""
     estimated_tokens: int = Field(default=256, ge=0)
     prefix_hash: str | None = None
+    provenance: str = "observed"
 
 
 class HypothesisBoard:
@@ -141,6 +142,7 @@ class HypothesisBoard:
                 "evidenceIds": list(e.evidence_ids),
                 "sopRefs": list(e.sop_refs),
                 "rationale": e.rationale,
+                "provenance": e.provenance,
             }
             for e in self.entries
         ]

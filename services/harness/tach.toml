@@ -18,6 +18,9 @@ expose = [
     "KVCachePromptBuilder",
     "SOPIndexEntry",
     "RustGuardBridgeClient",
+    "RustGuardClient",
+    "GuardEnforcementRouter",
+    "GuardRouterMode",
     "ParsedGuardAddr",
     "GuardViolation",
     "GuardValidationResult",
@@ -28,6 +31,7 @@ expose = [
     "DEFAULT_GUARD_HTTP_ADDR",
     "DEFAULT_GUARD_TIMEOUT_SEC",
     "GUARD_ADDR_ENV",
+    "GUARD_API_TOKEN_ENV",
     "GUARD_HTTP_ADDR_ENV",
     "prompt_prefix.CodeModeStubSpec",
     "prompt_prefix.KVCachePrompt",
@@ -38,7 +42,13 @@ expose = [
     "public.KVCachePromptBuilder",
     "public.SOPIndexEntry",
     "public.RustGuardBridgeClient",
+    "public.RustGuardClient",
+    "public.GuardEnforcementRouter",
+    "public.GuardRouterMode",
     "public.ParsedGuardAddr",
+    "guard_router.GuardEnforcementRouter",
+    "guard_router.GuardRouterMode",
+    "guard_router.RustGuardClient",
     "public.GuardViolation",
     "public.GuardValidationResult",
     "public.RedactionEntryDTO",
@@ -48,6 +58,7 @@ expose = [
     "public.DEFAULT_GUARD_HTTP_ADDR",
     "public.DEFAULT_GUARD_TIMEOUT_SEC",
     "public.GUARD_ADDR_ENV",
+    "public.GUARD_API_TOKEN_ENV",
     "public.GUARD_HTTP_ADDR_ENV",
 ]
 
@@ -207,4 +218,4 @@ expose = [
 
 [[modules]]
 path = "app.api"
-depends_on = ["app.shared", "app.incident", "app.investigation", "app.memory", "app.knowledge", "app.chatops", "evals"]
+depends_on = ["app.shared", "app.gateway", "app.incident", "app.investigation", "app.memory", "app.knowledge", "app.chatops", "evals"]

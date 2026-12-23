@@ -30,9 +30,12 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/workspaces", m.handler.ListWorkspaces)
-	router.POST("/api/v1/workspaces", m.handler.CreateWorkspace)
-	router.GET("/api/v1/iam/roles", m.handler.ListRoles)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	adminGuard := kernel.RequireRoles("admin")
+
+	router.GET("/api/v1/workspaces", readGuard, m.handler.ListWorkspaces)
+	router.POST("/api/v1/workspaces", adminGuard, m.handler.CreateWorkspace)
+	router.GET("/api/v1/iam/roles", readGuard, m.handler.ListRoles)
 }
 
 func (m *Module) RegisterCapabilities() error {

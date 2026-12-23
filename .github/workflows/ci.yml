@@ -128,6 +128,9 @@ jobs:
       - name: Run blind held-out evaluation suite
         run: uv run python -m evals.blind_runner --mode offline
 
+      - name: Run multi-agent chaos benchmark
+        run: uv run python -m evals.chaos_benchmark
+
   chaos-lab:
     name: Chaos Lab
     runs-on: ubuntu-latest

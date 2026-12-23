@@ -4,6 +4,8 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -13,10 +15,46 @@ import (
 
 // Sentinel errors for database diagnostics.
 var (
-	ErrInstanceNotFound        = errors.New("database instance not found")
-	ErrMutatingQueryForbidden  = errors.New("mutating SQL or Redis command forbidden in read-only diagnostic mode")
-	ErrInvalidEngine           = errors.New("unsupported database engine")
+	ErrInstanceNotFound       = errors.New("database instance not found")
+	ErrMutatingQueryForbidden = errors.New("mutating SQL or Redis command forbidden in read-only diagnostic mode")
+	ErrArbitrarySQLForbidden  = errors.New("arbitrary user-supplied SQL is forbidden; use a predefined read-only diagnostic template")
+	ErrInvalidEngine          = errors.New("unsupported database engine")
 )
+
+// DiagnosticTemplate identifies a fixed, server-defined read-only PostgreSQL diagnostic query.
+type DiagnosticTemplate string
+
+const (
+	DiagnosticTemplateActiveConnections DiagnosticTemplate = "active_connections"
+	DiagnosticTemplatePGSettingsSummary DiagnosticTemplate = "pg_settings_summary"
+	DiagnosticTemplateReplicationLag    DiagnosticTemplate = "replication_lag"
+)
+
+var diagnosticTemplateSQL = map[DiagnosticTemplate]string{
+	DiagnosticTemplateActiveConnections: "SELECT pid, COALESCE(state, ''), COALESCE((EXTRACT(EPOCH FROM (now() - query_start)) * 1000)::bigint, 0), COALESCE(query, '') FROM pg_stat_activity WHERE state = 'active' ORDER BY query_start ASC LIMIT 50",
+	DiagnosticTemplatePGSettingsSummary: "SELECT 0::bigint, name, 0::bigint, COALESCE(setting, '') FROM pg_settings WHERE name IN ('max_connections', 'shared_buffers', 'work_mem', 'statement_timeout', 'server_version') ORDER BY name ASC LIMIT 50",
+	DiagnosticTemplateReplicationLag:    "SELECT pid, COALESCE(state, 'unknown'), COALESCE((EXTRACT(EPOCH FROM replay_lag) * 1000)::bigint, 0), COALESCE(application_name, '') FROM pg_stat_replication ORDER BY pid ASC LIMIT 50",
+}
+
+// ParseDiagnosticTemplate validates that raw is either empty (defaulting to active_connections)
+// or one of the server-defined diagnostic template names. Any raw SQL or unknown value is rejected.
+func ParseDiagnosticTemplate(raw string) (DiagnosticTemplate, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return DiagnosticTemplateActiveConnections, nil
+	}
+	candidate := DiagnosticTemplate(strings.ToLower(trimmed))
+	if _, ok := diagnosticTemplateSQL[candidate]; !ok {
+		return "", fmt.Errorf("%w: %q is not an allowed diagnostic template (allowed: active_connections, pg_settings_summary, replication_lag)", ErrArbitrarySQLForbidden, trimmed)
+	}
+	return candidate, nil
+}
+
+// DiagnosticTemplateSQL returns the fixed read-only SQL statement for a validated DiagnosticTemplate.
+func DiagnosticTemplateSQL(tmpl DiagnosticTemplate) (string, bool) {
+	q, ok := diagnosticTemplateSQL[tmpl]
+	return q, ok
+}
 
 // Engine identifies a supported database/cache engine.
 type Engine string
@@ -54,30 +92,64 @@ func (s InstanceStatus) Valid() bool {
 	}
 }
 
-var allowedCredPrefixes = []string{"enc:", "kms:", "vault:", "spiffe:"}
-
-var forbiddenPlaintextHints = []string{
-	"password=", "passwd=", "secret=", "api_key=", "token=", "-----BEGIN ",
+var allowedCredSchemes = map[string]struct{}{
+	"secret": {},
+	"vault":  {},
+	"kms":    {},
+	"env":    {},
 }
 
-// ValidateCredentialRef guarantees only encrypted credential references are stored.
+var envVarNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+var forbiddenPlaintextHints = []string{
+	"password=", "passwd=", "pwd=", "secret=", "api_key=", "token=",
+	"-----BEGIN ", "postgres://", "postgresql://", "mysql://", "redis://",
+}
+
+// ValidateCredentialRef guarantees only strict secret URI handles
+// (secret://, vault://, kms://, env://) are accepted and never raw passwords or DSNs.
 func ValidateCredentialRef(ref string) error {
-	trimmed := strings.TrimSpace(ref)
-	if trimmed == "" {
+	if ref == "" {
 		return errors.New("credential_ref is required")
 	}
-	lower := strings.ToLower(trimmed)
+	for _, r := range ref {
+		if unicode.IsSpace(r) {
+			return errors.New("credential_ref must not contain whitespace")
+		}
+	}
+	lower := strings.ToLower(ref)
 	for _, hint := range forbiddenPlaintextHints {
 		if strings.Contains(lower, strings.ToLower(hint)) {
 			return fmt.Errorf("credential_ref must not contain plaintext secret material (%q)", hint)
 		}
 	}
-	for _, prefix := range allowedCredPrefixes {
-		if strings.HasPrefix(lower, prefix) && len(trimmed) > len(prefix) {
-			return nil
-		}
+	u, err := url.Parse(ref)
+	if err != nil {
+		return fmt.Errorf("credential_ref %q is not a valid secret handle URI: %w", ref, err)
 	}
-	return fmt.Errorf("credential_ref %q must use enc:, kms:, vault:, or spiffe:", ref)
+	scheme := strings.ToLower(u.Scheme)
+	if _, ok := allowedCredSchemes[scheme]; !ok {
+		return fmt.Errorf("credential_ref %q must use a strict secret handle prefix (secret://, vault://, kms://, or env://)", ref)
+	}
+	if !strings.HasPrefix(lower, scheme+"://") {
+		return fmt.Errorf("credential_ref %q must use '://' authority syntax", ref)
+	}
+	if u.User != nil {
+		return errors.New("credential_ref must not contain embedded userinfo credentials")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("credential_ref must not contain query parameters or fragments")
+	}
+	if scheme == "env" {
+		if !envVarNamePattern.MatchString(u.Host) || u.Path != "" {
+			return fmt.Errorf("credential_ref %q must reference a valid env variable name (e.g. env://DB_CRED_HANDLE)", ref)
+		}
+		return nil
+	}
+	if u.Host == "" || strings.Trim(u.Path, "/") == "" {
+		return fmt.Errorf("credential_ref %q must include both host/mount and non-empty secret path", ref)
+	}
+	return nil
 }
 
 // DBInstance is the aggregate root for a registered database diagnostic target.
@@ -109,6 +181,7 @@ type PoolStats struct {
 	IdleConns        int     `json:"idle_conns"`
 	UtilizationRatio float64 `json:"utilization_ratio"`
 	Health           string  `json:"health"`
+	Simulated        bool    `json:"simulated"`
 }
 
 // ActiveQuery describes an active diagnostic query entry.
@@ -127,6 +200,7 @@ type RedisInfo struct {
 	UsedMemoryHuman  string `json:"used_memory_human"`
 	Role             string `json:"role"`
 	UptimeSeconds    int64  `json:"uptime_seconds"`
+	Simulated        bool   `json:"simulated"`
 }
 
 // NewDBInstance constructs a validated DBInstance aggregate.
@@ -290,20 +364,39 @@ var forbiddenSQLVerbs = map[string]struct{}{
 }
 
 var forbiddenSQLFunctions = map[string]struct{}{
-	"PG_READ_FILE":         {},
-	"PG_READ_BINARY_FILE":  {},
-	"PG_LS_DIR":            {},
-	"PG_TERMINATE_BACKEND": {},
-	"PG_CANCEL_BACKEND":    {},
-	"PG_SLEEP":             {},
-	"NEXTVAL":              {},
-	"SETVAL":               {},
-	"LOAD_FILE":            {},
-	"BENCHMARK":            {},
+	"SET_CONFIG":              {},
+	"CURRENT_SETTING":         {},
+	"DBLINK":                  {},
+	"DBLINK_EXEC":             {},
+	"DBLINK_CONNECT":          {},
+	"DBLINK_CONNECT_U":        {},
+	"DBLINK_SEND_QUERY":       {},
+	"PG_READ_FILE":            {},
+	"PG_READ_BINARY_FILE":     {},
+	"PG_STAT_FILE":            {},
+	"PG_LS_DIR":               {},
+	"PG_TERMINATE_BACKEND":    {},
+	"PG_CANCEL_BACKEND":       {},
+	"PG_SLEEP":                {},
+	"PG_RELOAD_CONF":          {},
+	"PG_ROTATE_LOGFILE":       {},
+	"PG_SWITCH_WAL":           {},
+	"PG_CREATE_RESTORE_POINT": {},
+	"PG_ADVISORY_LOCK":        {},
+	"PG_TRY_ADVISORY_LOCK":    {},
+	"LO_IMPORT":               {},
+	"LO_EXPORT":               {},
+	"LO_GET":                  {},
+	"LO_PUT":                  {},
+	"NEXTVAL":                 {},
+	"SETVAL":                  {},
+	"LOAD_FILE":               {},
+	"BENCHMARK":               {},
 }
 
-// ValidateReadOnlySQL strictly rejects mutating SQL verbs, side-effect functions,
-// MySQL executable comments, multi-statements, and non-diagnostic statements.
+// ValidateReadOnlySQL strictly rejects mutating SQL verbs, side-effect or GUC functions
+// (such as set_config, dblink, pg_read_file, pg_sleep), MySQL executable comments,
+// multi-statements, and non-diagnostic statements.
 func ValidateReadOnlySQL(query string) error {
 	if strings.Contains(query, "/*!") {
 		return fmt.Errorf("%w: MySQL executable comment '/*!' is forbidden", ErrMutatingQueryForbidden)

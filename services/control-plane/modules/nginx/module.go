@@ -36,6 +36,12 @@ func (m *Module) WithConfigTester(tester app.ConfigTester) *Module {
 	return m
 }
 
+// WithConfigReloader attaches an optional live nginx apply+reload driver.
+func (m *Module) WithConfigReloader(reloader app.ConfigReloader) *Module {
+	m.svc.WithConfigReloader(reloader)
+	return m
+}
+
 // WithTLSInspector attaches an optional live TLS certificate inspector.
 func (m *Module) WithTLSInspector(inspector app.TLSInspector) *Module {
 	m.svc.WithTLSInspector(inspector)
@@ -57,13 +63,16 @@ func (m *Module) ConfigureFromEnv(getenv func(string) string) (bool, error) {
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/nginx/upstreams", m.handler.ListUpstreams)
-	router.GET("/api/v1/nginx/upstreams/lookup", m.handler.GetUpstream)
-	router.POST("/api/v1/nginx/upstreams", m.handler.UpsertUpstream)
-	router.GET("/api/v1/nginx/certificates", m.handler.InspectCertificates)
-	router.POST("/api/v1/nginx/config/test", m.handler.TestConfig)
-	router.POST("/api/v1/nginx/config/snapshot", m.handler.CreateSnapshot)
-	router.POST("/api/v1/nginx/config/reload", m.handler.ReloadConfig)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.GET("/api/v1/nginx/upstreams", readGuard, m.handler.ListUpstreams)
+	router.GET("/api/v1/nginx/upstreams/lookup", readGuard, m.handler.GetUpstream)
+	router.POST("/api/v1/nginx/upstreams", writeGuard, m.handler.UpsertUpstream)
+	router.GET("/api/v1/nginx/certificates", readGuard, m.handler.InspectCertificates)
+	router.POST("/api/v1/nginx/config/test", writeGuard, m.handler.TestConfig)
+	router.POST("/api/v1/nginx/config/snapshot", writeGuard, m.handler.CreateSnapshot)
+	router.POST("/api/v1/nginx/config/reload", writeGuard, m.handler.ReloadConfig)
 }
 
 func (m *Module) RegisterCapabilities() error {

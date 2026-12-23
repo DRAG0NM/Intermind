@@ -13,7 +13,7 @@ from __future__ import annotations
 import hashlib
 import math
 import re
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
@@ -339,9 +339,13 @@ class HippoRAGRetriever:
         hop_weight: float = 0.10,
         vector_seed_top_k: int = 2,
         max_ppr_nodes: int = 256,
+        max_graph_cache_entries: int = 32,
+        max_embedding_cache_entries: int = 4096,
     ) -> None:
         if not (0.0 < damping < 1.0):
             raise ValueError("damping must be between 0 and 1")
+        if max_graph_cache_entries < 1:
+            raise ValueError("max_graph_cache_entries must be >= 1")
         self._store = store
         self._damping = damping
         self._max_iterations = max_iterations
@@ -352,12 +356,14 @@ class HippoRAGRetriever:
         self._hop_weight = hop_weight
         self._vector_seed_top_k = vector_seed_top_k
         self._max_ppr_nodes = max_ppr_nodes
-        # Cache: (workspace_id, as_of_valid, as_of_sys) -> (revision, facts, adjacency)
-        self._graph_cache: dict[
+        self._max_graph_cache_entries = max_graph_cache_entries
+        self._max_embedding_cache_entries = max(64, max_embedding_cache_entries)
+        # Bounded LRU cache: (workspace_id, as_of_valid, as_of_sys) -> (revision, facts, adjacency)
+        self._graph_cache: OrderedDict[
             tuple[str, datetime | None, datetime | None],
             tuple[int, list[BiTemporalFactDTO], dict[str, dict[str, float]]],
-        ] = {}
-        self._embedding_cache: dict[tuple[str, int], tuple[float, ...]] = {}
+        ] = OrderedDict()
+        self._embedding_cache: OrderedDict[tuple[str, int], tuple[float, ...]] = OrderedDict()
 
     async def get_active_facts(
         self,
@@ -507,12 +513,17 @@ class HippoRAGRetriever:
             dim,
         )
         vec = self._embedding_cache.get(cache_key)
-        if vec is None:
-            vec = _deterministic_text_embedding(
-                f"{fact.entity_urn} {fact.fact_key} {fact.summary_text}",
-                dims=dim,
-            )
-            self._embedding_cache[cache_key] = vec
+        if vec is not None:
+            self._embedding_cache.move_to_end(cache_key)
+            return vec
+        vec = _deterministic_text_embedding(
+            f"{fact.entity_urn} {fact.fact_key} {fact.summary_text}",
+            dims=dim,
+        )
+        self._embedding_cache[cache_key] = vec
+        self._embedding_cache.move_to_end(cache_key)
+        while len(self._embedding_cache) > self._max_embedding_cache_entries:
+            self._embedding_cache.popitem(last=False)
         return vec
 
     async def _load_cached_graph(
@@ -527,6 +538,7 @@ class HippoRAGRetriever:
         if current_rev is not None:
             cached = self._graph_cache.get(cache_key)
             if cached is not None and cached[0] == current_rev:
+                self._graph_cache.move_to_end(cache_key)
                 return cached[1], cached[2]
 
         facts = [
@@ -542,6 +554,9 @@ class HippoRAGRetriever:
         adjacency = self._build_graph(facts)
         if current_rev is not None:
             self._graph_cache[cache_key] = (current_rev, facts, adjacency)
+            self._graph_cache.move_to_end(cache_key)
+            while len(self._graph_cache) > self._max_graph_cache_entries:
+                self._graph_cache.popitem(last=False)
         return facts, adjacency
 
     async def retrieve(

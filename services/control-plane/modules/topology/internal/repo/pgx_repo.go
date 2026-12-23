@@ -83,11 +83,34 @@ SELECT
 FROM cp.topology_edges
 WHERE source_urn = ANY($1) OR target_urn = ANY($1)`
 
+	sqlUpsertFederatedCluster = `
+INSERT INTO cp.federated_clusters (
+	workspace_id, cluster_id, region, provider, status, node_count, updated_at
+) VALUES (
+	$1::uuid, $2, $3, $4, $5, $6, $7
+)
+ON CONFLICT (workspace_id, cluster_id) DO UPDATE SET
+	region     = EXCLUDED.region,
+	provider   = EXCLUDED.provider,
+	status     = EXCLUDED.status,
+	node_count = CASE
+		WHEN EXCLUDED.node_count > 0 THEN EXCLUDED.node_count
+		ELSE (SELECT COUNT(*)::int FROM cp.topology_nodes WHERE cluster_id = EXCLUDED.cluster_id)
+	END,
+	updated_at = EXCLUDED.updated_at`
+
 	sqlListTopologyClusters = `
-SELECT cluster_id, MIN(region), COUNT(*)::int
-FROM cp.topology_nodes
-GROUP BY cluster_id
-ORDER BY cluster_id ASC`
+SELECT
+	c.cluster_id,
+	c.region,
+	GREATEST(c.node_count, COALESCE(n.cnt, 0))::int
+FROM cp.federated_clusters c
+LEFT JOIN (
+	SELECT cluster_id, COUNT(*)::int AS cnt
+	FROM cp.topology_nodes
+	GROUP BY cluster_id
+) n ON n.cluster_id = c.cluster_id
+ORDER BY c.cluster_id ASC`
 )
 
 type pgxTx interface {
@@ -211,6 +234,19 @@ func (r *PGXTopologyRepository) UpsertNodeWithOutbox(ctx context.Context, node d
 		}
 		if err := tx.Exec(
 			ctx,
+			sqlUpsertFederatedCluster,
+			m.WorkspaceID,
+			m.ClusterID,
+			m.Region,
+			"kubernetes",
+			"healthy",
+			0,
+			m.ObservedAt,
+		); err != nil {
+			return fmt.Errorf("upsert federated cluster %q: %w", m.ClusterID, err)
+		}
+		if err := tx.Exec(
+			ctx,
 			sqlInsertTopologyOutbox,
 			rec.ID,
 			rec.WorkspaceID.String(),
@@ -222,6 +258,43 @@ func (r *PGXTopologyRepository) UpsertNodeWithOutbox(ctx context.Context, node d
 			nextRetryAt,
 		); err != nil {
 			return fmt.Errorf("insert topology node outbox %q: %w", rec.ID, err)
+		}
+		return nil
+	})
+}
+
+// UpsertCluster persists or updates a cluster entry in cp.federated_clusters under RLS.
+func (r *PGXTopologyRepository) UpsertCluster(ctx context.Context, ws contracts.WorkspaceID, cluster domain.FederatedClusterRecord) error {
+	cid, reg := domain.NormalizeCluster(cluster.ClusterID, cluster.Region)
+	provider := cluster.Provider
+	if provider == "" {
+		provider = "kubernetes"
+	}
+	status := cluster.Status
+	if status == "" {
+		status = "healthy"
+	}
+	updatedAt := cluster.UpdatedAt.UTC()
+	if updatedAt.IsZero() {
+		updatedAt = time.Now().UTC()
+	}
+	nodeCount := cluster.NodeCount
+	if nodeCount < 0 {
+		nodeCount = 0
+	}
+	return r.withWorkspaceTx(ctx, ws, func(tx pgxTx) error {
+		if err := tx.Exec(
+			ctx,
+			sqlUpsertFederatedCluster,
+			ws.String(),
+			cid,
+			reg,
+			provider,
+			status,
+			nodeCount,
+			updatedAt,
+		); err != nil {
+			return fmt.Errorf("upsert federated cluster %q: %w", cid, err)
 		}
 		return nil
 	})
@@ -412,16 +485,14 @@ func (r *PGXTopologyRepository) loadSubgraph(
 	rootURN string,
 	hops int,
 ) (map[string]domain.TopologyNode, map[string][]domain.TopologyEdge, error) {
-	if hops <= 0 {
-		hops = 1
-	}
+	hops = domain.ClampMaxHops(hops)
 	visitedNodes := map[string]struct{}{rootURN: {}}
 	visitedEdges := make(map[string]domain.TopologyEdge)
 	frontier := []string{rootURN}
 	nodeByURN := make(map[string]domain.TopologyNode)
 
 	err := r.withWorkspaceTx(ctx, ws, func(tx pgxTx) error {
-		for depth := 0; depth < hops && len(frontier) > 0; depth++ {
+		for depth := 0; depth < hops && len(frontier) > 0 && len(visitedNodes) < domain.MaxReturnedNodes; depth++ {
 			edgeRows, err := tx.Query(ctx, sqlSelectFrontierEdges, frontier)
 			if err != nil {
 				return err
@@ -433,15 +504,21 @@ func (r *PGXTopologyRepository) loadSubgraph(
 					edgeRows.Close()
 					return err
 				}
-				visitedEdges[e.ID] = e
 				if _, seen := visitedNodes[e.SourceURN]; !seen {
+					if len(visitedNodes) >= domain.MaxReturnedNodes {
+						continue
+					}
 					visitedNodes[e.SourceURN] = struct{}{}
 					nextFrontier = append(nextFrontier, e.SourceURN)
 				}
 				if _, seen := visitedNodes[e.TargetURN]; !seen {
+					if len(visitedNodes) >= domain.MaxReturnedNodes {
+						continue
+					}
 					visitedNodes[e.TargetURN] = struct{}{}
 					nextFrontier = append(nextFrontier, e.TargetURN)
 				}
+				visitedEdges[e.ID] = e
 			}
 			if err := edgeRows.Err(); err != nil {
 				edgeRows.Close()
@@ -485,9 +562,7 @@ func (r *PGXTopologyRepository) loadSubgraph(
 
 // GetNeighbors executes indexed k-hop frontier expansion in PostgreSQL under RLS.
 func (r *PGXTopologyRepository) GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error) {
-	if hops <= 0 {
-		hops = 1
-	}
+	hops = domain.ClampMaxHops(hops)
 	nodeByURN, adj, err := r.loadSubgraph(ctx, ws, rootURN, hops)
 	if err != nil {
 		return domain.BlastRadiusResult{}, err
@@ -507,9 +582,7 @@ func (r *PGXTopologyRepository) GetNeighbors(ctx context.Context, ws contracts.W
 
 // GetFederatedBlastRadius computes cross-cluster impact propagation from PostgreSQL under RLS.
 func (r *PGXTopologyRepository) GetFederatedBlastRadius(ctx context.Context, ws contracts.WorkspaceID, seedURN string, maxHops int) (domain.FederatedBlastRadius, error) {
-	if maxHops <= 0 {
-		maxHops = 2
-	}
+	maxHops = domain.ClampMaxHops(maxHops)
 	nodeByURN, adj, err := r.loadSubgraph(ctx, ws, seedURN, maxHops)
 	if err != nil {
 		return domain.FederatedBlastRadius{}, err

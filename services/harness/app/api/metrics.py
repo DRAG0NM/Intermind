@@ -7,10 +7,12 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from app.shared.metrics import (
+    ALLOWED_HTTP_METHODS,
     PROMETHEUS_CONTENT_TYPE,
     IntermindMetricsRegistry,
     get_metrics_registry,
     metrics_registry,
+    normalize_http_method,
 )
 
 ASGIApp = Callable[
@@ -45,7 +47,7 @@ class PrometheusMetricsMiddleware:
             return
 
         started = time.perf_counter()
-        method = str(scope.get("method") or "UNKNOWN")
+        method = normalize_http_method(str(scope.get("method") or ""))
         status_code = 500
 
         async def _send_wrapper(message: dict[str, Any]) -> None:
@@ -75,9 +77,11 @@ class PrometheusMetricsMiddleware:
 
 
 __all__ = [
+    "ALLOWED_HTTP_METHODS",
     "IntermindMetricsRegistry",
     "PROMETHEUS_CONTENT_TYPE",
     "PrometheusMetricsMiddleware",
     "get_metrics_registry",
     "metrics_registry",
+    "normalize_http_method",
 ]

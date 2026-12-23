@@ -78,7 +78,7 @@ fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
                 1,
             ),
             (
-                Regex::new(r"(?i)\bAuthorization\s*:\s*Basic\s+([A-Za-z0-9+/=]{4,})")
+                Regex::new(r"(?i)\b(?:Proxy-)?Authorization\s*:\s*Basic\s+([A-Za-z0-9+/_=-]{4,})")
                     .expect("valid Basic Auth regex"),
                 1,
             ),
@@ -199,14 +199,19 @@ impl Redactor {
             };
         }
 
-        let merged = merge_spans(spans);
+        let merged = merge_spans(spans, text);
         let mut out = String::with_capacity(text.len());
         let mut entries: Vec<RedactionEntry> = Vec::new();
         let mut seen_placeholders: HashSet<String> = HashSet::new();
         let mut cursor = 0usize;
 
         for span in merged {
-            if span.start < cursor {
+            if span.start < cursor
+                || span.end > text.len()
+                || span.start >= span.end
+                || !text.is_char_boundary(span.start)
+                || !text.is_char_boundary(span.end)
+            {
                 continue;
             }
             out.push_str(&text[cursor..span.start]);
@@ -311,10 +316,19 @@ impl Redactor {
     fn is_wrapped_in_valid_placeholder(&self, full_text: &str, start: usize, end: usize) -> bool {
         let p = &self.policy.hmac_token_prefix;
         let s = &self.policy.hmac_token_suffix;
-        if start < p.len() || end + s.len() > full_text.len() {
+        let Some(cand_start) = start.checked_sub(p.len()) else {
+            return false;
+        };
+        let Some(cand_end) = end.checked_add(s.len()) else {
+            return false;
+        };
+        if cand_end > full_text.len()
+            || !full_text.is_char_boundary(cand_start)
+            || !full_text.is_char_boundary(cand_end)
+        {
             return false;
         }
-        let candidate = &full_text[start - p.len()..end + s.len()];
+        let candidate = &full_text[cand_start..cand_end];
         self.is_valid_placeholder(candidate)
     }
 
@@ -358,15 +372,48 @@ pub fn shannon_entropy(s: &str) -> f64 {
     entropy
 }
 
-fn merge_spans(mut spans: Vec<MatchSpan>) -> Vec<MatchSpan> {
-    spans.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
-    let mut merged: Vec<MatchSpan> = Vec::with_capacity(spans.len());
-    for span in spans {
+fn category_priority(cat: &str) -> u8 {
+    match cat {
+        "hmac_secret" => 3,
+        "policy_pattern" => 2,
+        _ => 1,
+    }
+}
+
+fn floor_char_boundary(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx > 0 && !text.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(text: &str, mut idx: usize) -> usize {
+    idx = idx.min(text.len());
+    while idx < text.len() && !text.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+fn merge_spans(spans: Vec<MatchSpan>, text: &str) -> Vec<MatchSpan> {
+    let mut normalized: Vec<MatchSpan> = spans
+        .into_iter()
+        .filter_map(|mut s| {
+            s.start = floor_char_boundary(text, s.start);
+            s.end = ceil_char_boundary(text, s.end);
+            (s.start < s.end).then_some(s)
+        })
+        .collect();
+    normalized.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| b.end.cmp(&a.end)));
+    let mut merged: Vec<MatchSpan> = Vec::with_capacity(normalized.len());
+    for span in normalized {
         if let Some(last) = merged.last_mut() {
             if span.start < last.end {
-                // Keep the longer/earlier match; prioritize exact hmac_secret category.
-                if span.category == "hmac_secret" {
-                    last.category = "hmac_secret";
+                // Merge overlapping spans without dropping any inner or trailing secret bytes;
+                // promote higher-priority secret category (hmac_secret > policy_pattern > high_entropy).
+                if category_priority(span.category) > category_priority(last.category) {
+                    last.category = span.category;
                 }
                 if span.end > last.end {
                     last.end = span.end;

@@ -223,6 +223,71 @@ def _check_ag_ui_stream(harness_url: str, timeout: float) -> str:
     return f"HTTP 200 text/event-stream ({len(event_types)} AG-UI frames: {event_types[0]} .. {event_types[-1]})"
 
 
+def _check_web_proxy_healthz(web_url: str, timeout: float) -> str:
+    url = f"{web_url}/healthz"
+    status, _, body = _http_request(url, headers={"Accept": "application/json"}, timeout=timeout)
+    if status != 200:
+        raise AssertionError(f"GET {url} expected HTTP 200 via Nginx proxy, got {status}")
+    parsed = json.loads(body.decode("utf-8"))
+    if parsed.get("status") != "ok":
+        raise AssertionError(f"GET {url} expected proxied status='ok', got {parsed!r}")
+    return f"HTTP 200 same-origin Nginx -> Harness proxy verified (service={parsed.get('service')!r})"
+
+
+def _check_chaos_benchmark_etag(harness_url: str, timeout: float) -> str:
+    url = f"{harness_url}/api/v1/evals/chaos-benchmark"
+    status, headers, body = _http_request(url, headers={"Accept": "application/json"}, timeout=timeout)
+    if status != 200:
+        raise AssertionError(f"GET {url} expected HTTP 200, got {status}")
+    parsed = json.loads(body.decode("utf-8"))
+    if not isinstance(parsed, dict) or parsed.get("scenario_count", parsed.get("scenarioCount", 0)) < 5:
+        raise AssertionError(f"GET {url} expected >= 5 chaos scenarios, got {parsed!r}")
+    etag = headers.get("etag", "").strip()
+    if not etag:
+        raise AssertionError(f"GET {url} missing ETag response header")
+    status_304, _, _ = _http_request(
+        url, headers={"Accept": "application/json", "If-None-Match": etag}, timeout=timeout
+    )
+    if status_304 != 304:
+        raise AssertionError(f"Conditional GET {url} expected HTTP 304, got {status_304}")
+    return f"HTTP 200 JSON (5 scenarios, ETag={etag}) + conditional HTTP 304"
+
+
+def _check_guard_status(harness_url: str, timeout: float) -> str:
+    url = f"{harness_url}/api/v1/guard/status"
+    status, _, body = _http_request(url, headers={"Accept": "application/json"}, timeout=timeout)
+    if status != 200:
+        raise AssertionError(f"GET {url} expected HTTP 200, got {status}")
+    parsed = json.loads(body.decode("utf-8"))
+    if not isinstance(parsed, dict) or "mode" not in parsed:
+        raise AssertionError(f"GET {url} expected guard status JSON with mode, got {parsed!r}")
+    return f"HTTP 200 JSON (mode={parsed.get('mode')!r}, rust_bridge_connected={parsed.get('rust_bridge_connected')!r})"
+
+
+def _check_write_auth_negative_401(harness_url: str, timeout: float) -> str:
+    url = f"{harness_url}/api/v1/incidents/INC-2041/tnr/proposals"
+    payload = json.dumps(
+        {
+            "capability": "k8s.rollout_rollback",
+            "target_urn": TARGET_ENTITY_URN,
+            "target_version": "rev42",
+            "args": {"revision": "rev41"},
+        }
+    ).encode("utf-8")
+    status, _, _ = _http_request(
+        url,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        data=payload,
+        timeout=timeout,
+    )
+    if status != 401:
+        raise AssertionError(
+            f"Unauthenticated write POST {url} MUST fail closed with HTTP 401, got {status}"
+        )
+    return "HTTP 401 verified (unauthenticated TNR write rejected fail-closed)"
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Verify running Intermind web and harness containers end-to-end."
@@ -255,11 +320,15 @@ def main(argv: list[str] | None = None) -> int:
     checks: list[tuple[str, Callable[[], str]]] = [
         ("web.root_html_and_security_headers", lambda: _check_web_root(web_url, timeout)),
         ("web.manifest_webmanifest", lambda: _check_web_manifest(web_url, timeout)),
+        ("web.same_origin_proxy_healthz", lambda: _check_web_proxy_healthz(web_url, timeout)),
         ("harness.healthz", lambda: _check_harness_healthz(harness_url, timeout)),
         ("harness.metrics", lambda: _check_harness_metrics(harness_url, timeout)),
         ("harness.card_etag_304", lambda: _check_harness_card_etag(harness_url, timeout)),
+        ("harness.chaos_benchmark_etag_304", lambda: _check_chaos_benchmark_etag(harness_url, timeout)),
+        ("harness.guard_status", lambda: _check_guard_status(harness_url, timeout)),
         ("harness.memory_timeline", lambda: _check_memory_timeline(harness_url, timeout)),
         ("harness.ag_ui_stream", lambda: _check_ag_ui_stream(harness_url, timeout)),
+        ("harness.write_auth_negative_401", lambda: _check_write_auth_negative_401(harness_url, timeout)),
     ]
 
     failures = 0

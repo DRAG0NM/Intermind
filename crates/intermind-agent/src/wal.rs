@@ -26,6 +26,7 @@ const SEG_PREFIX: &str = "seg-";
 const SEG_SUFFIX: &str = ".wal";
 const ACK_FILE_NAME: &str = "ack.cursor";
 const ACK_TMP_FILE_NAME: &str = "ack.cursor.tmp";
+const LOCK_FILE_NAME: &str = ".wal.lock";
 
 #[derive(Debug, Error)]
 pub enum WalError {
@@ -35,6 +36,75 @@ pub enum WalError {
     RecordTooLarge(usize, usize),
     #[error("invalid ack cursor file format")]
     InvalidAckCursor,
+    #[error("wal sequence number overflow")]
+    SequenceOverflow,
+    #[error("wal directory is exclusively locked by another active handle: {0}")]
+    DirectoryLocked(PathBuf),
+}
+
+struct WalDirLock {
+    #[allow(dead_code)]
+    file: File,
+    #[cfg(not(unix))]
+    path: PathBuf,
+}
+
+impl WalDirLock {
+    fn acquire(dir: &Path) -> Result<Self, WalError> {
+        let lock_path = dir.join(LOCK_FILE_NAME);
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            const LOCK_EX: std::ffi::c_int = 2;
+            const LOCK_NB: std::ffi::c_int = 4;
+
+            extern "C" {
+                fn flock(fd: std::ffi::c_int, operation: std::ffi::c_int) -> std::ffi::c_int;
+            }
+
+            let file = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&lock_path)?;
+
+            // Safety: `file.as_raw_fd()` is a valid open file descriptor owned by `file`.
+            let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::WouldBlock {
+                    return Err(WalError::DirectoryLocked(lock_path));
+                }
+                return Err(WalError::Io(err));
+            }
+            Ok(Self { file })
+        }
+        #[cfg(not(unix))]
+        {
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)
+            {
+                Ok(file) => Ok(Self {
+                    file,
+                    path: lock_path,
+                }),
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    Err(WalError::DirectoryLocked(lock_path))
+                }
+                Err(err) => Err(WalError::Io(err)),
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Drop for WalDirLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +150,7 @@ struct SegmentMeta {
 pub struct DiskWal {
     config: WalConfig,
     ack_path: PathBuf,
+    _dir_lock: WalDirLock,
     sealed: VecDeque<SegmentMeta>,
     active: SegmentMeta,
     active_file: File,
@@ -94,17 +165,18 @@ pub struct DiskWal {
 
 impl DiskWal {
     /// Open or create a crash-safe segmented WAL in `config.dir`.
+    /// Acquires an exclusive directory lock (`.wal.lock`) before touching any segment files.
     /// Truncated or corrupted tail bytes are detected via CRC32 and truncated safely.
     pub fn open(config: WalConfig) -> Result<Self, WalError> {
         fs::create_dir_all(&config.dir)?;
+        let dir_lock = WalDirLock::acquire(&config.dir)?;
         let ack_path = config.dir.join(ACK_FILE_NAME);
-        let acked_seq = read_ack_cursor(&ack_path)?;
+        let raw_acked_seq = read_ack_cursor(&ack_path)?;
 
         let mut seg_files = list_segment_files(&config.dir)?;
         seg_files.sort_by_key(|(id, _)| *id);
 
-        let mut sealed = VecDeque::new();
-        let mut bytes_on_disk = 0u64;
+        let mut scanned = Vec::new();
         let mut max_seen_seq = 0u64;
         let mut recovered_corrupt_tail_bytes = 0u64;
         let mut max_seg_id = 0u64;
@@ -140,22 +212,45 @@ impl DiskWal {
             let max_seq = records.last().map(|r| r.seq).unwrap_or(0);
             max_seen_seq = max_seen_seq.max(max_seq);
 
-            // Drop already fully-acked segments discovered on startup.
-            if max_seq <= acked_seq {
-                drop(file);
-                let _ = fs::remove_file(&path);
-                continue;
-            }
-
-            let meta = SegmentMeta {
+            scanned.push(SegmentMeta {
                 id: seg_id,
                 path,
                 min_seq,
                 max_seq,
                 record_count: records.len() as u64,
                 size_bytes: valid_end,
-            };
-            bytes_on_disk += valid_end;
+            });
+        }
+
+        // Guard against `ack.cursor == u64::MAX` overflow and out-of-range cursor corruption:
+        // clamp acked_seq <= max_seen_seq whenever segments exist or ack.cursor == u64::MAX.
+        let mut acked_seq = raw_acked_seq;
+        let mut cursor_clamped = false;
+        if acked_seq == u64::MAX || (max_seen_seq > 0 && acked_seq > max_seen_seq) {
+            warn!(
+                raw_acked_seq,
+                max_seen_seq,
+                "WAL ack.cursor exceeded valid range; clamping to max_seen_seq"
+            );
+            acked_seq = max_seen_seq;
+            cursor_clamped = true;
+        }
+        if acked_seq == u64::MAX {
+            return Err(WalError::SequenceOverflow);
+        }
+        if cursor_clamped {
+            write_ack_cursor(&config.dir, &ack_path, acked_seq)?;
+        }
+
+        let mut sealed = VecDeque::new();
+        let mut bytes_on_disk = 0u64;
+        for meta in scanned {
+            // Drop already fully-acked segments discovered on startup.
+            if meta.max_seq <= acked_seq {
+                let _ = fs::remove_file(&meta.path);
+                continue;
+            }
+            bytes_on_disk += meta.size_bytes;
             sealed.push_back(meta);
         }
 
@@ -166,10 +261,15 @@ impl DiskWal {
                 .truncate(false)
                 .open(&last.path)?;
             f.seek(SeekFrom::End(0))?;
-            let next_id = max_seg_id.max(last.id) + 1;
+            let next_id = max_seg_id
+                .max(last.id)
+                .checked_add(1)
+                .ok_or(WalError::SequenceOverflow)?;
             (last, f, next_id)
         } else {
-            let id = max_seg_id + 1;
+            let id = max_seg_id
+                .checked_add(1)
+                .ok_or(WalError::SequenceOverflow)?;
             let path = segment_path(&config.dir, id);
             let f = open_new_segment_file(&path)?;
             let meta = SegmentMeta {
@@ -180,17 +280,21 @@ impl DiskWal {
                 record_count: 0,
                 size_bytes: 0,
             };
-            (meta, f, id + 1)
+            let next_id = id.checked_add(1).ok_or(WalError::SequenceOverflow)?;
+            (meta, f, next_id)
         };
 
         let last_appended_seq = max_seen_seq.max(acked_seq);
-        let next_seq = last_appended_seq + 1;
+        let next_seq = last_appended_seq
+            .checked_add(1)
+            .ok_or(WalError::SequenceOverflow)?;
 
         sync_dir(&config.dir);
 
         Ok(Self {
             config,
             ack_path,
+            _dir_lock: dir_lock,
             sealed,
             active,
             active_file,
@@ -231,7 +335,8 @@ impl DiskWal {
         }
 
         let seq = self.next_seq;
-        self.next_seq += 1;
+        let next_after = self.next_seq.checked_add(1).ok_or(WalError::SequenceOverflow)?;
+        self.next_seq = next_after;
         self.last_appended_seq = seq;
 
         let encoded = encode_record(seq, payload);
@@ -740,5 +845,74 @@ mod tests {
             elapsed < Duration::from_millis(2_000),
             "expected 3000 appends under 256 KiB budget in < 2000ms, got {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn wal_clamps_u64_max_ack_cursor_without_overflow_panic() {
+        // Case 1: u64::MAX ack.cursor on empty WAL directory -> clamped to 0, next_seq = 1.
+        let dir_empty = tempdir().unwrap();
+        fs::write(dir_empty.path().join(ACK_FILE_NAME), u64::MAX.to_string()).unwrap();
+        let cfg_empty = WalConfig::new(dir_empty.path());
+        let mut wal_empty = DiskWal::open(cfg_empty).expect("must not panic on u64::MAX cursor");
+        assert_eq!(wal_empty.acked_seq(), 0);
+        assert_eq!(wal_empty.next_seq(), 1);
+        assert_eq!(wal_empty.append(b"after-clamp").unwrap(), 1);
+
+        // Case 2: u64::MAX ack.cursor with existing records 1..=3 -> clamped to max_seen_seq (3), next_seq = 4.
+        let dir_existing = tempdir().unwrap();
+        let cfg_existing = WalConfig::new(dir_existing.path());
+        {
+            let mut wal = DiskWal::open(cfg_existing.clone()).unwrap();
+            assert_eq!(wal.append(b"r1").unwrap(), 1);
+            assert_eq!(wal.append(b"r2").unwrap(), 2);
+            assert_eq!(wal.append(b"r3").unwrap(), 3);
+        }
+        fs::write(
+            dir_existing.path().join(ACK_FILE_NAME),
+            u64::MAX.to_string(),
+        )
+        .unwrap();
+
+        let mut reopened =
+            DiskWal::open(cfg_existing).expect("must clamp u64::MAX to max_seen_seq cleanly");
+        assert_eq!(reopened.acked_seq(), 3);
+        assert_eq!(reopened.last_appended_seq(), 3);
+        assert_eq!(reopened.next_seq(), 4);
+        assert_eq!(reopened.append(b"r4").unwrap(), 4);
+    }
+
+    #[test]
+    fn wal_exclusive_directory_lock_blocks_concurrent_open_and_preserves_active_segment() {
+        let dir = tempdir().unwrap();
+        let cfg = WalConfig::new(dir.path());
+
+        let mut wal1 = DiskWal::open(cfg.clone()).expect("first open succeeds");
+        let active_path = wal1.wal_file_path().to_path_buf();
+        assert!(active_path.exists());
+
+        // Second concurrent open on same dir MUST fail cleanly without deleting wal1's active segment.
+        let err = match DiskWal::open(cfg.clone()) {
+            Ok(_) => panic!("concurrent open on locked WAL directory must fail"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, WalError::DirectoryLocked(_)),
+            "expected WalError::DirectoryLocked, got {err:?}"
+        );
+        assert!(
+            active_path.exists(),
+            "active segment of first WAL handle must remain intact"
+        );
+
+        // First instance remains completely functional.
+        let s1 = wal1.append(b"survives-concurrent-open").unwrap();
+        assert_eq!(s1, 1);
+        drop(wal1);
+
+        // After first handle drops, lock is released and reopen succeeds with record intact.
+        let mut wal2 = DiskWal::open(cfg).expect("reopen after lock release must succeed");
+        let records = wal2.replay_unacked().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payload, b"survives-concurrent-open");
     }
 }

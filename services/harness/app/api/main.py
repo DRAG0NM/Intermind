@@ -66,6 +66,7 @@ from app.chatops.public import (
     ReplayNonceCache,
     verify_callback_hmac,
 )
+from app.gateway.public import GuardEnforcementRouter
 from app.incident.public import (
     IncidentDTO,
     IncidentService,
@@ -82,12 +83,14 @@ from app.investigation.public import (
     InvariantCheck,
     InvestigationOrchestrator,
     LLMProviderPort,
+    SelfApprovalForbiddenError,
     TNRContract,
     TNRSagaResult,
     TNRSagaRunner,
     TNRState,
     build_llm_provider,
     compute_args_hash,
+    compute_evidence_provenance_hash,
 )
 from app.memory.public import (
     BiTemporalFactDTO,
@@ -101,6 +104,7 @@ from app.memory.public import (
 )
 from app.shared.config import load_settings
 from app.shared.types import CausalEdge, ErrorCode, EvidenceRef
+from evals.chaos_benchmark import run_chaos_benchmark
 from evals.retriever_ab import run_retriever_ab_benchmark
 from evals.run_suite import run_eval_suite
 
@@ -126,15 +130,35 @@ class TemporalRollbackRequest(BaseModel):
     dry_run: bool = Field(default=True, alias="dryRun")
 
 
-class TNRApprovalRequest(BaseModel):
-    """Request body for POST /api/v1/investigations/{incident_id}/tnr/approvals."""
+class TNRProposalRequest(BaseModel):
+    """Request body for POST /api/v1/incidents/{incident_id}/tnr/proposals (H2-09)."""
 
     model_config = ConfigDict(populate_by_name=True, extra="forbid")
 
-    txn_id: str = Field(alias="txnId", min_length=1, max_length=128)
+    txn_id: str | None = Field(default=None, alias="txnId", min_length=1, max_length=128)
     capability: str = Field(default="k8s.rollout_rollback", min_length=1, max_length=128)
-    target_version: str = Field(default="checkout-api:rev41", alias="targetVersion", min_length=1, max_length=256)
+    target_urn: str | None = Field(default=None, alias="targetUrn", max_length=256)
+    target_version: str = Field(
+        default="checkout-api:rev41",
+        alias="targetVersion",
+        min_length=1,
+        max_length=256,
+    )
     args: dict[str, Any] = Field(default_factory=dict)
+    ttl_seconds: int = Field(default=600, alias="ttlSeconds", ge=10, le=3600)
+
+
+class TNRApprovalRequest(BaseModel):
+    """Request body for POST /api/v1/incidents/{incident_id}/tnr/approvals (H2-09)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    proposal_id: str | None = Field(default=None, alias="proposalId", max_length=128)
+    txn_id: str | None = Field(default=None, alias="txnId", max_length=128)
+    capability: str | None = Field(default=None, min_length=1, max_length=128)
+    target_urn: str | None = Field(default=None, alias="targetUrn", max_length=256)
+    target_version: str | None = Field(default=None, alias="targetVersion", min_length=1, max_length=256)
+    args: dict[str, Any] | None = Field(default=None)
     ttl_seconds: int = Field(default=300, alias="ttlSeconds", ge=10, le=3600)
 
 
@@ -183,6 +207,7 @@ def _serialize_tnr_result(result: TNRSagaResult) -> dict[str, object]:
         inv.passed for inv in result.invariant_results
     )
     rollback_ready = bool(result.snapshot_id) or result.state == TNRState.DRY_RUN_OK
+    incident_mitigated = bool(result.state == TNRState.SUCCEEDED and not result.simulated)
     return {
         **raw,
         "dryRun": result.dry_run_only,
@@ -197,6 +222,7 @@ def _serialize_tnr_result(result: TNRSagaResult) -> dict[str, object]:
         "invariants": invariants_json,
         "approvedBy": result.approved_by,
         "simulated": result.simulated,
+        "incidentMitigated": incident_mitigated,
     }
 
 
@@ -485,16 +511,19 @@ async def _build_live_investigation_events(
             prefetch=prefetch,
         )
 
+    raw_prefetch_ev = EvidenceRef(
+        evidenceId=f"ev_prefetch_{incident_id}",
+        source="paste.prefetch",
+        entityUrn=incident.primary_urn,
+        summary=(
+            f"Prefetched metrics for {incident.primary_urn}: "
+            f"{json.dumps(incident.prefetch.metrics_summary if incident.prefetch else {})}"
+        ),
+        tainted=True,
+    )
     base_evidence = [
-        EvidenceRef(
-            evidenceId=f"ev_prefetch_{incident_id}",
-            source="paste.prefetch",
-            entityUrn=incident.primary_urn,
-            summary=(
-                f"Prefetched metrics for {incident.primary_urn}: "
-                f"{json.dumps(incident.prefetch.metrics_summary if incident.prefetch else {})}"
-            ),
-            tainted=True,
+        raw_prefetch_ev.model_copy(
+            update={"provenance_hash": compute_evidence_provenance_hash(raw_prefetch_ev)}
         )
     ]
 
@@ -509,6 +538,7 @@ async def _build_live_investigation_events(
     outcome = await orchestrator.investigate(
         incident=incident,
         evidence=base_evidence,
+        authoritative_evidence=base_evidence,
         monty_code=effective_monty_code,
         raw_untrusted_logs=user_prompt,
     )
@@ -525,6 +555,7 @@ async def _build_live_investigation_events(
                 "evidenceIds": list(h.evidence_ids),
                 "sopRefs": list(h.sop_refs),
                 "rationale": h.rationale,
+                "provenance": h.provenance,
             }
             for h in outcome.hypotheses
         ]
@@ -546,6 +577,7 @@ async def _build_live_investigation_events(
                 "evidenceIds": list(fallback_hyp.evidence_ids),
                 "sopRefs": list(fallback_hyp.sop_refs),
                 "rationale": fallback_hyp.rationale,
+                "provenance": fallback_hyp.provenance,
             }
         ]
 
@@ -569,7 +601,11 @@ async def _build_live_investigation_events(
             verified=False,
             tainted=True,
         )
-        fallback_ver = CitationVerifier().verify([candidate_edge], outcome.evidence or base_evidence)
+        fallback_ver = CitationVerifier().verify(
+            [candidate_edge],
+            outcome.evidence or base_evidence,
+            authoritative_evidence=base_evidence,
+        )
         causal_chain_payload = [e.model_dump(by_alias=True) for e in fallback_ver.verified_edges]
 
     monty_payload: dict[str, Any] = {}
@@ -699,6 +735,7 @@ def create_app(
     pg_repo_factory: Callable[[str], Any] | None = None,
     events_worker_factory: Callable[..., Any] | None = None,
     metrics: IntermindMetricsRegistry | None = None,
+    guard_router: GuardEnforcementRouter | None = None,
 ) -> FastAPI:
     """Create and configure the hardened Intermind v1 Harness FastAPI application."""
     settings = load_settings()
@@ -736,6 +773,10 @@ def create_app(
         model=settings.llm_model,
         timeout_sec=settings.llm_timeout_sec,
         max_retries=settings.llm_max_retries,
+    )
+    owns_guard_router = guard_router is None
+    effective_guard_router: GuardEnforcementRouter = guard_router or GuardEnforcementRouter(
+        workspace_id=settings.default_workspace_id,
     )
 
     @asynccontextmanager
@@ -813,6 +854,8 @@ def create_app(
                 if callable(close_fn):
                     await close_fn()
                 app_instance.state.storage_backend = "memory"
+            if owns_guard_router:
+                await effective_guard_router.aclose()
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
@@ -836,6 +879,7 @@ def create_app(
     fastapi_app.state.offline_vcr_demo = effective_demo
     fastapi_app.state.default_workspace_id = settings.default_workspace_id
     fastapi_app.state.llm_provider = effective_llm_provider
+    fastapi_app.state.guard_router = effective_guard_router
     fastapi_app.state.orchestrator = orchestrator
     fastapi_app.state.events_worker = None
     fastapi_app.state.events_worker_task = None
@@ -844,6 +888,7 @@ def create_app(
     fastapi_app.state.eval_cache_lock = asyncio.Lock()
     fastapi_app.state.harness_card_cache = None
     fastapi_app.state.retriever_ab_cache = None
+    fastapi_app.state.chaos_benchmark_cache = None
 
     @fastapi_app.get("/healthz")
     async def healthz() -> dict[str, object]:
@@ -1058,6 +1103,75 @@ def create_app(
             headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
         )
 
+    @fastapi_app.get("/api/v1/guard/status")
+    async def get_guard_status(request: Request) -> dict[str, object]:
+        authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        router: GuardEnforcementRouter = fastapi_app.state.guard_router
+        snapshot = router.status_snapshot()
+        live_reachable = await router.healthz()
+        return {
+            **snapshot,
+            "live_reachable": live_reachable,
+            "liveReachable": live_reachable,
+            "rustBridgeConnected": bool(snapshot["rust_bridge_connected"]),
+            "cryptographicBiscuitEnabled": bool(snapshot["cryptographic_biscuit_enabled"]),
+            "failClosed": bool(snapshot["fail_closed"]),
+            "requestsTotal": snapshot["requests_total"],
+            "blockedTotal": snapshot["blocked_total"],
+            "errorsTotal": snapshot["errors_total"],
+        }
+
+    @fastapi_app.get("/api/v1/evals/chaos-benchmark")
+    async def get_chaos_benchmark(request: Request) -> Response:
+        authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        cached = fastapi_app.state.chaos_benchmark_cache
+        if cached is None:
+            async with fastapi_app.state.eval_cache_lock:
+                cached = fastapi_app.state.chaos_benchmark_cache
+                if cached is None:
+                    try:
+                        scorecard = await run_chaos_benchmark(
+                            signing_secret=fastapi_app.state.eval_signing_secret
+                        )
+                    except Exception as exc:
+                        logger.exception("Chaos benchmark execution failed")
+                        raise HTTPException(
+                            status_code=503,
+                            detail={
+                                "code": ErrorCode.COMMON_INTERNAL.value,
+                                "error": "chaos_benchmark_unavailable",
+                                "message": f"Chaos benchmark temporarily unavailable: {exc}",
+                            },
+                        ) from exc
+                    raw_bytes = json.dumps(
+                        scorecard.model_dump(mode="json"),
+                        separators=(",", ":"),
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    etag = _compute_etag(raw_bytes)
+                    cached = (etag, raw_bytes)
+                    fastapi_app.state.chaos_benchmark_cache = cached
+
+        etag, raw_bytes = cached
+        if request.headers.get("if-none-match") == etag:
+            return Response(
+                status_code=304,
+                headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+            )
+        return Response(
+            content=raw_bytes,
+            media_type="application/json",
+            headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+        )
+
     @fastapi_app.post("/api/v1/memory/sleep/run")
     async def run_sleep_consolidation(
         request: Request,
@@ -1098,8 +1212,75 @@ def create_app(
         data["simulated"] = not is_caller_supplied
         return data
 
-    @fastapi_app.post("/api/v1/investigations/{incident_id}/tnr/approvals")
-    async def approve_tnr_execution(
+    def _require_workspace_incident(incident_id: str, workspace_id: str) -> IncidentDTO:
+        inc = fastapi_app.state.incident_service.get_incident(incident_id)
+        if inc is None or str(inc.workspace_id) != workspace_id:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": ErrorCode.COMMON_INVALID_ARGUMENT.value,
+                    "error": "incident_not_found",
+                    "message": f"Incident '{incident_id}' not found in workspace '{workspace_id}'",
+                },
+            )
+        return inc
+
+    async def _create_tnr_proposal_handler(
+        request: Request,
+        incident_id: str,
+        body: TNRProposalRequest,
+    ) -> dict[str, object]:
+        principal = authenticate_request(
+            request,
+            allowed_roles=OPERATOR_ROLES,
+            allow_demo_readonly=False,
+        )
+        incident = _require_workspace_incident(incident_id, principal.workspace_id)
+        args_hash = compute_args_hash(body.args)
+        target_urn = (body.target_urn or "").strip() or incident.primary_urn
+        registry: HITLApprovalRegistry = fastapi_app.state.tnr_runner.hitl_registry
+        proposal = registry.create_proposal(
+            workspace_id=principal.workspace_id,
+            incident_id=incident_id,
+            requested_by=principal.actor_id,
+            capability=body.capability,
+            target_urn=target_urn,
+            target_version=body.target_version,
+            args_hash=args_hash,
+            txn_id=body.txn_id,
+            ttl_seconds=body.ttl_seconds,
+        )
+        return {
+            "proposalId": proposal.proposal_id,
+            "incidentId": proposal.incident_id,
+            "txnId": proposal.txn_id,
+            "workspaceId": proposal.workspace_id,
+            "requestedBy": proposal.requested_by,
+            "capability": proposal.capability,
+            "targetUrn": proposal.target_urn,
+            "targetVersion": proposal.target_version,
+            "argsHash": proposal.args_hash,
+            "expiresAt": proposal.expires_at,
+            "status": "pending_approval",
+        }
+
+    @fastapi_app.post("/api/v1/incidents/{incident_id}/tnr/proposals", status_code=201)
+    async def create_incident_tnr_proposal(
+        request: Request,
+        incident_id: str,
+        body: TNRProposalRequest,
+    ) -> dict[str, object]:
+        return await _create_tnr_proposal_handler(request, incident_id, body)
+
+    @fastapi_app.post("/api/v1/investigations/{incident_id}/tnr/proposals", status_code=201)
+    async def create_investigation_tnr_proposal(
+        request: Request,
+        incident_id: str,
+        body: TNRProposalRequest,
+    ) -> dict[str, object]:
+        return await _create_tnr_proposal_handler(request, incident_id, body)
+
+    async def _approve_tnr_handler(
         request: Request,
         incident_id: str,
         body: TNRApprovalRequest,
@@ -1109,36 +1290,89 @@ def create_app(
             allowed_roles=OPERATOR_ROLES,
             allow_demo_readonly=False,
         )
-        args_hash = compute_args_hash(body.args)
+        _require_workspace_incident(incident_id, principal.workspace_id)
         registry: HITLApprovalRegistry = fastapi_app.state.tnr_runner.hitl_registry
-        registry.register_pending(
-            txn_id=body.txn_id,
+        pending = registry.get_proposal(
             workspace_id=principal.workspace_id,
-            capability=body.capability,
-            target_version=body.target_version,
-            args_hash=args_hash,
-            ttl_seconds=body.ttl_seconds,
-        )
-        token = registry.approve(
+            proposal_id=body.proposal_id,
             txn_id=body.txn_id,
-            workspace_id=principal.workspace_id,
-            approver_id=principal.actor_id,
-            capability=body.capability,
-            target_version=body.target_version,
-            args_hash=args_hash,
-            ttl_seconds=body.ttl_seconds,
         )
+        if pending is None:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": ErrorCode.TNR_CONTRACT_VIOLATION.value,
+                    "error": "proposal_not_found",
+                    "message": "No pending TNR proposal found; create a proposal first via /tnr/proposals",
+                },
+            )
+        args_hash = compute_args_hash(body.args) if body.args is not None else pending.args_hash
+        try:
+            token = registry.approve(
+                proposal_id=body.proposal_id or pending.proposal_id,
+                txn_id=body.txn_id or pending.txn_id,
+                incident_id=incident_id,
+                workspace_id=principal.workspace_id,
+                approver_id=principal.actor_id,
+                capability=body.capability or pending.capability,
+                target_version=body.target_version or pending.target_version,
+                args_hash=args_hash,
+                ttl_seconds=body.ttl_seconds,
+            )
+        except SelfApprovalForbiddenError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": ErrorCode.TNR_SELF_APPROVAL_FORBIDDEN.value,
+                    "message": str(exc),
+                },
+            ) from exc
+        except HITLApprovalRequiredError as exc:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": ErrorCode.TNR_CONTRACT_VIOLATION.value,
+                    "message": str(exc),
+                },
+            ) from exc
         return {
+            "proposalId": pending.proposal_id,
             "incidentId": incident_id,
-            "txnId": body.txn_id,
+            "txnId": pending.txn_id,
             "workspaceId": principal.workspace_id,
-            "capability": body.capability,
-            "targetVersion": body.target_version,
-            "argsHash": args_hash,
+            "capability": pending.capability,
+            "targetUrn": pending.target_urn,
+            "targetVersion": pending.target_version,
+            "argsHash": pending.args_hash,
+            "requestedBy": pending.requested_by,
             "approvedBy": principal.actor_id,
             "approvalToken": token,
             "simulated": True,
         }
+
+    @fastapi_app.post("/api/v1/incidents/{incident_id}/tnr/approvals")
+    async def approve_incident_tnr_execution(
+        request: Request,
+        incident_id: str,
+        body: TNRApprovalRequest,
+    ) -> dict[str, object]:
+        return await _approve_tnr_handler(request, incident_id, body)
+
+    @fastapi_app.post("/api/v1/investigations/{incident_id}/tnr/approvals")
+    async def approve_tnr_execution(
+        request: Request,
+        incident_id: str,
+        body: TNRApprovalRequest,
+    ) -> dict[str, object]:
+        return await _approve_tnr_handler(request, incident_id, body)
+
+    @fastapi_app.post("/api/v1/incidents/{incident_id}/tnr")
+    async def execute_incident_tnr_remediation(
+        request: Request,
+        incident_id: str,
+        body: TNRExecuteRequest,
+    ) -> dict[str, object]:
+        return await execute_tnr_remediation(request, incident_id, body)
 
     @fastapi_app.post("/api/v1/investigations/{incident_id}/tnr")
     async def execute_tnr_remediation(
@@ -1178,6 +1412,19 @@ def create_app(
                 status_code=409,
                 detail={"code": ErrorCode.TNR_CONTRACT_VIOLATION.value, "message": str(exc)},
             ) from exc
+        # C2-02: Simulated TNR NEVER transitions incident status to "mitigated".
+        if result.simulated and result.state == TNRState.SUCCEEDED:
+            fastapi_app.state.incident_service.record_simulated_remediation(
+                incident_id,
+                {
+                    "txnId": result.txn_id,
+                    "capability": result.capability,
+                    "targetVersion": result.target_version,
+                    "state": result.state.value,
+                    "approvedBy": result.approved_by,
+                    "simulated": True,
+                },
+            )
         return _serialize_tnr_result(result)
 
     @fastapi_app.post("/api/v1/chatops/{provider}/cards/preview")
@@ -1192,7 +1439,16 @@ def create_app(
             allow_demo_readonly=True,
         )
         resolved_provider = _parse_chatops_provider(provider)
-        rendered = fastapi_app.state.chatops_registry.build_card(resolved_provider, body)
+        try:
+            rendered = fastapi_app.state.chatops_registry.build_card(resolved_provider, body)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": ErrorCode.COMMON_INVALID_ARGUMENT.value,
+                    "message": str(exc),
+                },
+            ) from exc
         return {
             "provider": resolved_provider.value,
             "incidentId": body.incident_id,
@@ -1265,6 +1521,8 @@ def create_app(
         incident_severity = incident.severity if incident is not None else "p1"
         target_version = callback.target_version or "checkout-api:rev41"
         tnr_result_payload: dict[str, object] | None = None
+        last_simulated_remediation: dict[str, object] | None = None
+        incident_mitigated = False
         verified_actor = callback.actor
         confirmation_note: str
 
@@ -1307,7 +1565,9 @@ def create_app(
                 ) from exc
             verified_actor = tnr_result.approved_by or verified_actor
             tnr_result_payload = _serialize_tnr_result(tnr_result)
-            if tnr_result.state == TNRState.SUCCEEDED:
+            # C2-02: Only non-simulated live execution may transition incident status to "mitigated".
+            if tnr_result.state == TNRState.SUCCEEDED and not tnr_result.simulated:
+                incident_mitigated = True
                 if incident is not None:
                     updated = fastapi_app.state.incident_service.update_status(
                         callback.incident_id,
@@ -1317,9 +1577,24 @@ def create_app(
                         incident_status = updated.status
                 else:
                     incident_status = "mitigated"
+            elif tnr_result.state == TNRState.SUCCEEDED and tnr_result.simulated:
+                last_simulated_remediation = {
+                    "txnId": tnr_result.txn_id,
+                    "capability": tnr_result.capability,
+                    "targetVersion": tnr_result.target_version,
+                    "state": tnr_result.state.value,
+                    "approvedBy": verified_actor,
+                    "simulated": True,
+                }
+                if incident is not None:
+                    fastapi_app.state.incident_service.record_simulated_remediation(
+                        callback.incident_id,
+                        last_simulated_remediation,
+                    )
             confirmation_note = (
                 f"TNR approved by {verified_actor}: txn={tnr_result.txn_id} "
-                f"state={tnr_result.state.value}."
+                f"state={tnr_result.state.value}"
+                + (" (simulated; incident status unchanged)." if tnr_result.simulated else ".")
             )
         elif action_value == "reject_tnr":
             suffix = f" Reason: {callback.comment}" if callback.comment else ""
@@ -1355,6 +1630,8 @@ def create_app(
             "status": incident_status,
             "confirmation": confirmation_note,
             "tnrResult": tnr_result_payload,
+            "lastSimulatedRemediation": last_simulated_remediation,
+            "incidentMitigated": incident_mitigated,
             "card": rendered_card,
             "simulated": True,
         }

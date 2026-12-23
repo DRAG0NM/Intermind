@@ -27,6 +27,7 @@ import json
 import math
 import secrets
 import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -57,6 +58,15 @@ class IdempotencyConflictError(ValueError):
 
 class HITLApprovalRequiredError(PermissionError):
     """Raised when a HITL-protected TNR execution lacks a valid single-use approval token."""
+
+
+class SelfApprovalForbiddenError(HITLApprovalRequiredError):
+    """Raised when a proposer attempts to approve their own TNR proposal (H2-09)."""
+
+
+DEFAULT_MAX_LEDGER_ENTRIES = 1024
+DEFAULT_LEDGER_TTL_SEC = 3600.0
+DEFAULT_MAX_POLL_INTERVAL_SEC = 30.0
 
 
 InvariantOp = Literal["<", "<=", ">", ">=", "==", "!="]
@@ -108,6 +118,10 @@ class PendingHITLContract:
     target_version: str
     args_hash: str
     expires_at: int
+    proposal_id: str = ""
+    incident_id: str = ""
+    requested_by: str = ""
+    target_urn: str = ""
     approval_id: str | None = None
     approved_by: str | None = None
     consumed: bool = False
@@ -116,11 +130,96 @@ class PendingHITLContract:
 class HITLApprovalRegistry:
     """Server-side registry issuing and verifying single-use HMAC-signed HITL tokens."""
 
-    def __init__(self, *, secret: str | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        secret: str | None = None,
+        max_entries: int = DEFAULT_MAX_LEDGER_ENTRIES,
+    ) -> None:
         self._secret = (secret or "").strip() or secrets.token_hex(32)
-        self._pending: dict[tuple[str, str], PendingHITLContract] = {}
-        self._issued_tokens: dict[str, tuple[str, str]] = {}
+        self._max_entries = max(16, int(max_entries))
+        self._pending: OrderedDict[tuple[str, str], PendingHITLContract] = OrderedDict()
+        self._proposals: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
+        self._issued_tokens: OrderedDict[str, tuple[str, str]] = OrderedDict()
         self._lock = asyncio.Lock()
+
+    def _prune_expired(self, current: float) -> None:
+        expired_keys = [
+            key
+            for key, rec in self._pending.items()
+            if rec.expires_at <= int(current) or rec.consumed
+        ]
+        for key in expired_keys:
+            rec = self._pending.pop(key, None)
+            if rec is not None:
+                if rec.proposal_id:
+                    self._proposals.pop((rec.workspace_id, rec.proposal_id), None)
+                if rec.approval_id:
+                    self._issued_tokens.pop(rec.approval_id, None)
+        while len(self._pending) > self._max_entries:
+            _, evicted = self._pending.popitem(last=False)
+            if evicted.proposal_id:
+                self._proposals.pop((evicted.workspace_id, evicted.proposal_id), None)
+            if evicted.approval_id:
+                self._issued_tokens.pop(evicted.approval_id, None)
+
+    def create_proposal(
+        self,
+        *,
+        workspace_id: str,
+        incident_id: str,
+        requested_by: str,
+        capability: str,
+        target_urn: str,
+        target_version: str | None = None,
+        args_hash: str,
+        txn_id: str | None = None,
+        proposal_id: str | None = None,
+        ttl_seconds: int = 600,
+        now: float | None = None,
+    ) -> PendingHITLContract:
+        """Create an immutable server-side pending TNR proposal bound to proposer identity (H2-09)."""
+        clean_actor = requested_by.strip()
+        clean_inc = incident_id.strip()
+        clean_urn = target_urn.strip()
+        if not clean_actor:
+            raise ValueError("requested_by is required")
+        if not clean_inc:
+            raise ValueError("incident_id is required")
+        if not clean_urn:
+            raise ValueError("target_urn is required")
+        effective_txn = (txn_id or "").strip() or f"tnr_{clean_inc}_{secrets.token_hex(4)}"
+        effective_prop = (proposal_id or "").strip() or f"prop_{secrets.token_hex(12)}"
+        effective_target = (target_version or "").strip() or clean_urn
+        return self.register_pending(
+            txn_id=effective_txn,
+            workspace_id=workspace_id,
+            capability=capability,
+            target_version=effective_target,
+            args_hash=args_hash,
+            proposal_id=effective_prop,
+            incident_id=clean_inc,
+            requested_by=clean_actor,
+            target_urn=clean_urn,
+            ttl_seconds=ttl_seconds,
+            now=now,
+        )
+
+    def get_proposal(
+        self,
+        *,
+        workspace_id: str,
+        proposal_id: str | None = None,
+        txn_id: str | None = None,
+    ) -> PendingHITLContract | None:
+        """Look up a pending proposal by proposal_id or txn_id within workspace_id."""
+        clean_ws = workspace_id.strip()
+        if proposal_id and proposal_id.strip():
+            key = self._proposals.get((clean_ws, proposal_id.strip()))
+            return self._pending.get(key) if key is not None else None
+        if txn_id and txn_id.strip():
+            return self._pending.get((clean_ws, txn_id.strip()))
+        return None
 
     def register_pending(
         self,
@@ -130,15 +229,22 @@ class HITLApprovalRegistry:
         capability: str,
         target_version: str,
         args_hash: str,
+        proposal_id: str | None = None,
+        incident_id: str = "",
+        requested_by: str = "",
+        target_urn: str = "",
         ttl_seconds: int = 600,
         now: float | None = None,
     ) -> PendingHITLContract:
-        """Register or verify a server-side pending contract awaiting human approval."""
+        """Register a server-side pending contract awaiting independent human approval."""
         clean_txn = txn_id.strip()
         clean_ws = workspace_id.strip()
         if not clean_txn or not clean_ws:
             raise ValueError("txn_id and workspace_id are required")
         current = time.time() if now is None else now
+        self._prune_expired(current)
+        effective_prop = (proposal_id or "").strip() or f"prop_{secrets.token_hex(12)}"
+        effective_target_urn = target_urn.strip() or target_version.strip()
         record = PendingHITLContract(
             txn_id=clean_txn,
             workspace_id=clean_ws,
@@ -146,50 +252,81 @@ class HITLApprovalRegistry:
             target_version=target_version.strip(),
             args_hash=args_hash.strip(),
             expires_at=int(current) + int(ttl_seconds),
+            proposal_id=effective_prop,
+            incident_id=incident_id.strip(),
+            requested_by=requested_by.strip(),
+            target_urn=effective_target_urn,
         )
-        self._pending[(clean_ws, clean_txn)] = record
+        key = (clean_ws, clean_txn)
+        self._pending[key] = record
+        self._pending.move_to_end(key)
+        self._proposals[(clean_ws, effective_prop)] = key
+        self._proposals.move_to_end((clean_ws, effective_prop))
         return record
 
     def approve(
         self,
         *,
-        txn_id: str,
+        txn_id: str = "",
         workspace_id: str,
         approver_id: str,
-        capability: str,
-        target_version: str,
-        args_hash: str,
+        capability: str = "",
+        target_version: str = "",
+        args_hash: str = "",
+        proposal_id: str | None = None,
+        incident_id: str | None = None,
         ttl_seconds: int = 300,
         now: float | None = None,
     ) -> str:
-        """Approve a registered pending contract and mint a single-use signed HITL token."""
-        clean_txn = txn_id.strip()
+        """Approve a registered pending proposal and mint a single-use signed HITL token.
+
+        Enforces dual-party separation (H2-09): ``approver_id`` MUST NOT equal
+        ``pending.requested_by``.
+        """
         clean_ws = workspace_id.strip()
         clean_approver = approver_id.strip()
         if not clean_approver:
             raise ValueError("approver_id is required")
-        key = (clean_ws, clean_txn)
-        pending = self._pending.get(key)
+
+        pending = self.get_proposal(
+            workspace_id=clean_ws,
+            proposal_id=proposal_id,
+            txn_id=txn_id,
+        )
         if pending is None:
+            ref = proposal_id or txn_id
             raise HITLApprovalRequiredError(
-                f"No pending HITL contract found for txn_id='{clean_txn}' in workspace '{clean_ws}'"
+                f"No pending HITL proposal found for '{ref}' in workspace '{clean_ws}'"
             )
+        key = (clean_ws, pending.txn_id)
         current = time.time() if now is None else now
         if pending.consumed:
             raise HITLApprovalRequiredError(
-                f"HITL contract for txn_id='{clean_txn}' has already been consumed"
+                f"HITL contract for txn_id='{pending.txn_id}' has already been consumed"
             )
         if pending.expires_at <= int(current):
             raise HITLApprovalRequiredError(
-                f"HITL contract for txn_id='{clean_txn}' has expired"
+                f"HITL contract for txn_id='{pending.txn_id}' has expired"
             )
-        if (
-            pending.capability != capability.strip()
-            or pending.target_version != target_version.strip()
-            or pending.args_hash != args_hash.strip()
-        ):
+        if incident_id and pending.incident_id and pending.incident_id != incident_id.strip():
             raise HITLApprovalRequiredError(
-                "Approval parameters do not match server-side pending contract"
+                f"Proposal '{pending.proposal_id}' is bound to incident '{pending.incident_id}', not '{incident_id.strip()}'"
+            )
+        if pending.requested_by and pending.requested_by == clean_approver:
+            raise SelfApprovalForbiddenError(
+                f"IM_TNR_SELF_APPROVAL_FORBIDDEN: actor '{clean_approver}' cannot approve their own TNR proposal"
+            )
+        if capability.strip() and pending.capability != capability.strip():
+            raise HITLApprovalRequiredError(
+                "Approval capability does not match server-side pending proposal"
+            )
+        if target_version.strip() and pending.target_version != target_version.strip():
+            raise HITLApprovalRequiredError(
+                "Approval target_version does not match server-side pending proposal"
+            )
+        if args_hash.strip() and pending.args_hash != args_hash.strip():
+            raise HITLApprovalRequiredError(
+                "Approval args_hash does not match server-side pending proposal"
             )
 
         approval_id = f"hitl_{secrets.token_hex(12)}"
@@ -197,14 +334,19 @@ class HITLApprovalRegistry:
         pending.approval_id = approval_id
         pending.approved_by = clean_approver
         self._issued_tokens[approval_id] = key
+        self._issued_tokens.move_to_end(approval_id)
 
         payload = {
             "approval_id": approval_id,
+            "proposal_id": pending.proposal_id,
+            "incident_id": pending.incident_id,
             "txn_id": pending.txn_id,
             "workspace_id": pending.workspace_id,
             "capability": pending.capability,
+            "target_urn": pending.target_urn,
             "target_version": pending.target_version,
             "args_hash": pending.args_hash,
+            "requested_by": pending.requested_by,
             "approved_by": clean_approver,
             "exp": exp,
         }
@@ -353,7 +495,7 @@ class TNRContract(BaseModel):
     requires_hitl: bool = True
     pre_snapshot_tool: str = Field(min_length=1)
     rollback_tool: str = Field(min_length=1)
-    observation_window_sec: int = Field(default=180, ge=1)
+    observation_window_sec: int = Field(default=180, ge=0)
     rollback_timeout_sec: float = Field(default=15.0, gt=0.0)
     observe_timeout_sec: float = Field(default=30.0, gt=0.0)
     invariant_checks: list[InvariantCheck] = Field(min_length=1)
@@ -397,6 +539,7 @@ class TNRSagaResult(BaseModel):
 class _IdempotencyRecord:
     fingerprint: str
     result: TNRSagaResult
+    created_at: float
 
 
 DryRunFn = Callable[[str], Awaitable[dict[str, Any]]]
@@ -416,28 +559,75 @@ class TNRSagaRunner:
         hitl_registry: HITLApprovalRegistry | None = None,
         observation_samples: int = 1,
         poll_interval_sec: float = 0.0,
+        max_poll_interval_sec: float = DEFAULT_MAX_POLL_INTERVAL_SEC,
         sleep_fn: SleepFn | None = None,
+        max_ledger_entries: int = DEFAULT_MAX_LEDGER_ENTRIES,
+        ledger_ttl_sec: float = DEFAULT_LEDGER_TTL_SEC,
     ) -> None:
         if observation_samples < 1:
             raise ValueError("observation_samples must be >= 1")
         if poll_interval_sec < 0.0:
             raise ValueError("poll_interval_sec must be >= 0.0")
+        if max_poll_interval_sec < 0.0:
+            raise ValueError("max_poll_interval_sec must be >= 0.0")
+        if max_ledger_entries < 1:
+            raise ValueError("max_ledger_entries must be >= 1")
+        if ledger_ttl_sec <= 0.0:
+            raise ValueError("ledger_ttl_sec must be > 0.0")
         self._hitl_registry = hitl_registry or HITLApprovalRegistry()
         self._observation_samples = observation_samples
         self._poll_interval_sec = poll_interval_sec
+        self._max_poll_interval_sec = max_poll_interval_sec
         self._sleep_fn: SleepFn = sleep_fn or asyncio.sleep
-        self._ledger: dict[tuple[str, str], _IdempotencyRecord] = {}
-        self._key_locks: dict[tuple[str, str], asyncio.Lock] = {}
+        self._max_ledger_entries = int(max_ledger_entries)
+        self._ledger_ttl_sec = float(ledger_ttl_sec)
+        self._ledger: OrderedDict[tuple[str, str], _IdempotencyRecord] = OrderedDict()
+        self._key_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
 
     @property
     def hitl_registry(self) -> HITLApprovalRegistry:
         return self._hitl_registry
+
+    def _evict_ledger(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        expired = [
+            key
+            for key, rec in self._ledger.items()
+            if (current - rec.created_at) > self._ledger_ttl_sec
+        ]
+        for key in expired:
+            self._ledger.pop(key, None)
+        while len(self._ledger) > self._max_ledger_entries:
+            self._ledger.popitem(last=False)
+
+    def _store_ledger(self, key: tuple[str, str], fingerprint: str, result: TNRSagaResult) -> None:
+        now = time.monotonic()
+        self._ledger[key] = _IdempotencyRecord(
+            fingerprint=fingerprint,
+            result=result,
+            created_at=now,
+        )
+        self._ledger.move_to_end(key)
+        self._evict_ledger(now)
+
+    def _prune_key_locks(self) -> None:
+        if len(self._key_locks) <= self._max_ledger_entries:
+            return
+        for key in list(self._key_locks.keys()):
+            if len(self._key_locks) <= self._max_ledger_entries:
+                break
+            lock = self._key_locks.get(key)
+            if lock is not None and not lock.locked():
+                self._key_locks.pop(key, None)
 
     def _get_key_lock(self, key: tuple[str, str]) -> asyncio.Lock:
         lock = self._key_locks.get(key)
         if lock is None:
             lock = asyncio.Lock()
             self._key_locks[key] = lock
+        else:
+            self._key_locks.move_to_end(key)
+        self._prune_key_locks()
         return lock
 
     async def run(
@@ -543,6 +733,7 @@ class TNRSagaRunner:
 
         # Singleflight lock per (workspace_id, idempotency_key) prevents concurrent double execution.
         async with self._get_key_lock(ledger_key):
+            self._evict_ledger()
             if not dry_run_only:
                 existing = self._ledger.get(ledger_key)
                 if existing is not None:
@@ -733,12 +924,17 @@ class TNRSagaRunner:
             try:
                 for sample_idx in range(self._observation_samples):
                     if sample_idx > 0:
-                        wait_sec = (
-                            self._poll_interval_sec
-                            if self._poll_interval_sec > 0.0
-                            else float(contract.observation_window_sec) / max(1, self._observation_samples)
-                        )
-                        await self._sleep_fn(wait_sec)
+                        if self._poll_interval_sec > 0.0:
+                            wait_sec = min(self._poll_interval_sec, self._max_poll_interval_sec)
+                        elif contract.observation_window_sec > 0:
+                            derived = float(contract.observation_window_sec) / max(
+                                1, self._observation_samples
+                            )
+                            wait_sec = min(derived, self._max_poll_interval_sec)
+                        else:
+                            wait_sec = 0.0
+                        if wait_sec > 0.0:
+                            await self._sleep_fn(wait_sec)
                     metrics = await asyncio.wait_for(
                         observe_fn(),
                         timeout=contract.observe_timeout_sec,
@@ -831,7 +1027,7 @@ class TNRSagaRunner:
                     reason="Remediation succeeded and all post-change invariants passed.",
                     simulated=simulated,
                 )
-                self._ledger[ledger_key] = _IdempotencyRecord(fingerprint=fingerprint, result=result)
+                self._store_ledger(ledger_key, fingerprint, result)
                 return result
 
             # 5. Invariant degraded -> auto rollback (or CompensationFailed escalation).
@@ -902,12 +1098,12 @@ class TNRSagaRunner:
                 reason=f"{trigger_reason}; automatic rollback succeeded.",
                 simulated=simulated,
             )
-        except Exception as rb_exc:
+        except BaseException as rb_exc:
             steps.append(
                 TNRSagaStep(
                     phase="auto_rollback",
                     status="failed",
-                    detail=f"rollback failed: {rb_exc}",
+                    detail=f"rollback failed ({type(rb_exc).__name__}): {rb_exc}",
                 )
             )
             steps.append(
@@ -931,9 +1127,13 @@ class TNRSagaRunner:
                 rollback_triggered=True,
                 approved_by=approved_by,
                 error_code=ErrorCode.TNR_COMPENSATION_FAILED,
-                reason=f"{trigger_reason}; rollback failed ({rb_exc}); escalated to human.",
+                reason=f"{trigger_reason}; rollback failed ({type(rb_exc).__name__}: {rb_exc}); escalated to human.",
                 simulated=simulated,
             )
+            self._store_ledger(ledger_key, fingerprint, result)
+            if isinstance(rb_exc, asyncio.CancelledError):
+                raise
+            return result
 
-        self._ledger[ledger_key] = _IdempotencyRecord(fingerprint=fingerprint, result=result)
+        self._store_ledger(ledger_key, fingerprint, result)
         return result

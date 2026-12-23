@@ -16,6 +16,12 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+type stubConfigTester struct{}
+
+func (stubConfigTester) TestConfigSnippet(_ context.Context, _ string) (bool, string, error) {
+	return true, "nginx: configuration file syntax is ok", nil
+}
+
 func TestNginxRejectsClientLastTestPassedAndForgedSnapshot(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	secret := []byte("nginx-test-auth-secret")
@@ -50,7 +56,7 @@ func TestNginxRejectsClientLastTestPassedAndForgedSnapshot(t *testing.T) {
 		t.Fatalf("expected 400 NGINX_CLIENT_TEST_FLAG_FORBIDDEN when client supplies last_test_passed, got %d: %s", w.Code, w.Body.String())
 	}
 
-	// Service-level tests for forged snapshot, idempotency conflict, and simulated flag.
+	// Service-level tests for forged snapshot, snapshot immutability during TestConfig, and honest simulated reload.
 	ctx := context.Background()
 	ws := contracts.WorkspaceID("ws_nginx_01")
 	svc := app.NewService(nil)
@@ -72,6 +78,8 @@ func TestNginxRejectsClientLastTestPassedAndForgedSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	originalHash := uA.ConfigHash
+
 	uB, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
 		WorkspaceID: ws,
 		URN:         "urn:nginx:prod/upstream/b",
@@ -81,9 +89,22 @@ func TestNginxRejectsClientLastTestPassedAndForgedSnapshot(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Take snapshot BEFORE TestConfig: TestConfig MUST NOT mutate active uA.ConfigHash (H2-04)!
+	snapA, err := svc.CreateSnapshot(ctx, ws, uA.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	testRes, err := svc.TestConfig(ctx, ws, uA.URN, "upstream a { server 10.0.0.1:8080; }")
 	if err != nil || !testRes.Passed || !testRes.Simulated {
 		t.Fatalf("expected simulated passing test config, got res=%+v err=%v", testRes, err)
+	}
+	afterTest, err := svc.GetUpstream(ctx, ws, uA.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterTest.ConfigHash != originalHash {
+		t.Fatalf("H2-04 violation: TestConfig mutated active ConfigHash from %q to %q", originalHash, afterTest.ConfigHash)
 	}
 
 	// Forged snapshot rejected.
@@ -112,11 +133,9 @@ func TestNginxRejectsClientLastTestPassedAndForgedSnapshot(t *testing.T) {
 		t.Fatalf("expected ErrSnapshotInvalid for cross-target snapshot, got %v", err)
 	}
 
-	// Valid snapshot reload succeeds and marks simulated: true.
-	snapA, err := svc.CreateSnapshot(ctx, ws, uA.URN)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// Even with live nginx -t ConfigTester attached (but no live ConfigReloader),
+	// ReloadConfig MUST honestly report simulated=true, applied=false, syntax_validated=true!
+	svc.WithConfigTester(stubConfigTester{})
 	reloadRes, err := svc.ReloadConfig(ctx, app.ReloadInput{
 		WorkspaceID:    ws,
 		URN:            uA.URN,
@@ -125,8 +144,8 @@ func TestNginxRejectsClientLastTestPassedAndForgedSnapshot(t *testing.T) {
 		TargetVersion:  uA.VersionTag(),
 		PreSnapshotID:  snapA.SnapshotID,
 	})
-	if err != nil || !reloadRes.Simulated || reloadRes.Status != "ok" {
-		t.Fatalf("expected simulated ok reload, got res=%+v err=%v", reloadRes, err)
+	if err != nil || !reloadRes.Simulated || reloadRes.Applied || !reloadRes.SyntaxValidated || reloadRes.Status != "simulated" {
+		t.Fatalf("expected honest simulated=true applied=false syntax_validated=true status=simulated, got res=%+v err=%v", reloadRes, err)
 	}
 
 	// Same idempotency key with different config snippet returns ErrIdempotencyConflict.

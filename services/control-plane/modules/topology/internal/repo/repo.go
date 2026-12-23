@@ -126,18 +126,16 @@ func (r *Repository) ListGraph(ctx context.Context, ws contracts.WorkspaceID) ([
 }
 
 // GetNeighbors executes indexed k-hop frontier expansion in PostgreSQL instead of
-// loading the full workspace graph on every query.
+// loading the full workspace graph on every query, bounded by MaxAllowedHops and MaxReturnedNodes.
 func (r *Repository) GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error) {
-	if hops <= 0 {
-		hops = 1
-	}
+	hops = domain.ClampMaxHops(hops)
 	visitedNodes := map[string]struct{}{rootURN: {}}
 	visitedEdges := make(map[string]domain.TopologyEdge)
 	frontier := []string{rootURN}
 	nodeByURN := make(map[string]domain.TopologyNode)
 
 	err := withWorkspaceTx(ctx, r.db, ws, func(tx *gorm.DB) error {
-		for depth := 0; depth < hops && len(frontier) > 0; depth++ {
+		for depth := 0; depth < hops && len(frontier) > 0 && len(visitedNodes) < domain.MaxReturnedNodes; depth++ {
 			var edgeModels []TopologyEdgeModel
 			if err := tx.Where("source_urn IN ? OR target_urn IN ?", frontier, frontier).Find(&edgeModels).Error; err != nil {
 				return err
@@ -148,15 +146,21 @@ func (r *Repository) GetNeighbors(ctx context.Context, ws contracts.WorkspaceID,
 				if err != nil {
 					return err
 				}
-				visitedEdges[e.ID] = e
 				if _, seen := visitedNodes[e.SourceURN]; !seen {
+					if len(visitedNodes) >= domain.MaxReturnedNodes {
+						continue
+					}
 					visitedNodes[e.SourceURN] = struct{}{}
 					nextFrontier = append(nextFrontier, e.SourceURN)
 				}
 				if _, seen := visitedNodes[e.TargetURN]; !seen {
+					if len(visitedNodes) >= domain.MaxReturnedNodes {
+						continue
+					}
 					visitedNodes[e.TargetURN] = struct{}{}
 					nextFrontier = append(nextFrontier, e.TargetURN)
 				}
+				visitedEdges[e.ID] = e
 			}
 			frontier = nextFrontier
 		}

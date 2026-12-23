@@ -1,10 +1,23 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { IncidentSummary } from './types';
 import {
+  clearAuthSession,
+  getAuthHeaders,
+  getAuthSession,
+  isAuthenticated,
+  setAuthSession,
+  subscribeAuthSession,
+} from './auth';
+import {
+  approveTnrProposal,
+  createTnrProposal,
+  executeTnrAction,
   fetchCapabilities,
+  fetchChaosBenchmark,
   fetchDatabases,
   fetchEntityTimeline,
   fetchFederatedClusters,
+  fetchGuardStatus,
   fetchHarnessCard,
   fetchHarnessHealth,
   fetchIncidents,
@@ -12,9 +25,11 @@ import {
   fetchMemoryTimeline,
   fetchMetricsStatus,
   fetchNginxUpstreams,
+  fetchRegionLeases,
   postInvestigationTnr,
   postMemoryRollback,
   postSleepConsolidation,
+  triggerRegionFailover,
 } from './api';
 
 const SAMPLE_INCIDENTS: IncidentSummary[] = [
@@ -30,6 +45,178 @@ const SAMPLE_INCIDENTS: IncidentSummary[] = [
 ];
 
 describe('shared/api dual-mode client & strict write honesty', () => {
+  afterEach(() => {
+    clearAuthSession();
+  });
+
+  it('injects Authorization Bearer headers from auth.ts across GET and POST requests and clears cleanly', async () => {
+    const listener = vi.fn();
+    const unsub = subscribeAuthSession(listener);
+
+    expect(isAuthenticated()).toBe(false);
+    expect(getAuthHeaders()).toEqual({});
+
+    setAuthSession({
+      token: 'hmac-token-operator-123',
+      workspaceId: '01944000-0000-7000-8000-000000000099',
+      actorRole: 'operator',
+    });
+    expect(isAuthenticated()).toBe(true);
+    expect(getAuthSession().actorRole).toBe('operator');
+    expect(getAuthHeaders()).toEqual({ Authorization: 'Bearer hmac-token-operator-123' });
+    expect(listener).toHaveBeenCalledTimes(1);
+
+    const fetchSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ incidents: [] }),
+    });
+    await fetchIncidents(SAMPLE_INCIDENTS, { fetchFn: fetchSpy as unknown as typeof fetch });
+    expect(fetchSpy).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/incidents'),
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: 'Bearer hmac-token-operator-123',
+        }),
+      }),
+    );
+
+    const postSpy = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        run_id: 'sleep_auth_1',
+        episodes_processed: 1,
+        facts_promoted: 1,
+      }),
+    });
+    await postSleepConsolidation({ fetchFn: postSpy as unknown as typeof fetch });
+    expect(postSpy).toHaveBeenCalledWith(
+      expect.stringContaining('/api/v1/memory/sleep/run'),
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer hmac-token-operator-123',
+        }),
+      }),
+    );
+
+    clearAuthSession();
+    expect(isAuthenticated()).toBe(false);
+    expect(getAuthHeaders()).toEqual({});
+    unsub();
+  });
+
+  it('supports two-step TNR proposal -> approval -> execute flow and respects simulated/incidentMitigated flags', async () => {
+    setAuthSession({ token: 'operator-tok', actorRole: 'operator' });
+
+    const fetchSpy = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/incidents/INC-2041/tnr/proposals')) {
+        return {
+          ok: true,
+          json: async () => ({
+            incidentId: 'INC-2041',
+            proposalId: 'prop_01',
+            txnId: 'tnr_01_inc2041',
+            capability: 'k8s.rollout_rollback',
+            targetVersion: 'checkout-api:rev41',
+            status: 'pending_approval',
+            simulated: false,
+          }),
+        };
+      }
+      if (url.endsWith('/api/v1/incidents/INC-2041/tnr/approvals')) {
+        return {
+          ok: true,
+          json: async () => ({
+            incidentId: 'INC-2041',
+            txnId: 'tnr_01_inc2041',
+            proposalId: 'prop_01',
+            approvedBy: 'sre-alice',
+            approvalToken: 'single-use-approval-tok-99',
+            simulated: true,
+          }),
+        };
+      }
+      if (url.endsWith('/api/v1/investigations/INC-2041/tnr')) {
+        return {
+          ok: true,
+          json: async () => ({
+            txn_id: 'tnr_01_inc2041',
+            state: 'succeeded',
+            pre_snapshot_id: 'snap_01',
+            simulated: true,
+            incidentMitigated: false,
+            approvedBy: 'sre-alice',
+            invariant_results: [
+              { metric: 'error_rate_5xx', op: '<', threshold: 0.02, observed: 0.002, passed: true },
+            ],
+          }),
+        };
+      }
+      return { ok: false, status: 404, json: async () => ({ message: 'not found' }) };
+    });
+
+    const propRes = await createTnrProposal(
+      'INC-2041',
+      {
+        txnId: 'tnr_01_inc2041',
+        capability: 'k8s.rollout_rollback',
+        targetVersion: 'checkout-api:rev41',
+      },
+      undefined,
+      { fetchFn: fetchSpy as unknown as typeof fetch },
+    );
+    expect(propRes.ok).toBe(true);
+    if (propRes.ok) {
+      expect(propRes.data.proposalId).toBe('prop_01');
+    }
+
+    const appRes = await approveTnrProposal(
+      'INC-2041',
+      {
+        txnId: 'tnr_01_inc2041',
+        proposalId: 'prop_01',
+        capability: 'k8s.rollout_rollback',
+        targetVersion: 'checkout-api:rev41',
+      },
+      undefined,
+      { fetchFn: fetchSpy as unknown as typeof fetch },
+    );
+    expect(appRes.ok).toBe(true);
+    expect(appRes.ok && appRes.data.approvalToken).toBe('single-use-approval-tok-99');
+
+    const execRes = await executeTnrAction(
+      'INC-2041',
+      {
+        action: 'k8s.rollout_rollback',
+        target: 'checkout-api:rev41',
+        mode: 'approve',
+        txnId: 'tnr_01_inc2041',
+        approvalToken: appRes.ok ? appRes.data.approvalToken : undefined,
+      },
+      undefined,
+      { fetchFn: fetchSpy as unknown as typeof fetch },
+    );
+    expect(execRes.ok).toBe(true);
+    expect(execRes.simulated).toBe(true);
+    if (execRes.ok) {
+      expect(execRes.data.simulated).toBe(true);
+      expect(execRes.data.incidentMitigated).toBe(false);
+      expect(execRes.data.status).toBe('simulated');
+    }
+
+    const execCall = fetchSpy.mock.calls.find(([url]) =>
+      String(url).endsWith('/api/v1/investigations/INC-2041/tnr'),
+    );
+    expect(execCall).toBeDefined();
+    expect(JSON.parse(String(execCall?.[1]?.body))).toEqual(
+      expect.objectContaining({
+        approvalToken: 'single-use-approval-tok-99',
+        txnId: 'tnr_01_inc2041',
+      }),
+    );
+  });
+
   it('returns explicit demo simulation data when demoMode is forced', async () => {
     const fetchSpy = vi.fn();
     const res = await fetchIncidents(SAMPLE_INCIDENTS, {
@@ -509,6 +696,25 @@ describe('shared/api dual-mode client & strict write honesty', () => {
       },
     ]);
 
+    // Missing cluster status MUST map to 'unknown' (never default to 'healthy')
+    const missingStatusFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        clusters: [
+          {
+            cluster_id: 'prod-minimal',
+            region: 'us-west-2',
+            node_count: 4,
+          },
+        ],
+      }),
+    });
+    const minimalRes = await fetchFederatedClusters([], {
+      fetchFn: missingStatusFetch as unknown as typeof fetch,
+    });
+    expect(minimalRes.source).toBe('live');
+    expect(minimalRes.data[0].status).toBe('unknown');
+
     // Never backfill empty live array
     const emptyFetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -519,5 +725,279 @@ describe('shared/api dual-mode client & strict write honesty', () => {
     });
     expect(emptyRes.source).toBe('live');
     expect(emptyRes.data).toEqual([]);
+  });
+
+  it('aligns region leases & failover with Go control-plane snake_case contract and NEVER falls back on failed writes', async () => {
+    const failingFetch = vi.fn().mockRejectedValue(new Error('cp offline'));
+    const offlineLeases = await fetchRegionLeases(undefined, {
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+    expect(offlineLeases.source).toBe('demo');
+    expect(offlineLeases.simulated).toBe(true);
+    expect(offlineLeases.data).toHaveLength(3);
+    expect(offlineLeases.data.map((l) => l.region)).toEqual([
+      'us-east-1',
+      'eu-west-1',
+      'ap-southeast-1',
+    ]);
+
+    // Go GET /regions/leases returns lease_token_fingerprint (NEVER raw lease_token)
+    const okLeasesFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        leases: [
+          {
+            workspace_id: 'ws_live_1',
+            region: 'us-west-2',
+            leader_instance_id: 'cp-us-west-09',
+            lease_token_fingerprint: 'a1b2c3d4e5f6',
+            epoch: 22,
+            health_state: 'draining',
+            failover_count: 3,
+            expires_at: '2026-12-22T15:00:00Z',
+          },
+        ],
+        count: 1,
+      }),
+    });
+    const liveLeases = await fetchRegionLeases(undefined, {
+      controlPlaneUrl: 'http://cp.test:8080',
+      fetchFn: okLeasesFetch as unknown as typeof fetch,
+    });
+    expect(okLeasesFetch).toHaveBeenCalledWith(
+      'http://cp.test:8080/api/v1/topology/regions/leases',
+      expect.objectContaining({ method: 'GET' }),
+    );
+    expect(liveLeases.source).toBe('live');
+    expect(liveLeases.data).toEqual([
+      {
+        workspaceId: 'ws_live_1',
+        region: 'us-west-2',
+        leaderInstanceId: 'cp-us-west-09',
+        leaseTokenFingerprint: 'a1b2c3d4e5f6',
+        epoch: 22,
+        healthState: 'draining',
+        failoverCount: 3,
+        expiresAt: '2026-12-22T15:00:00Z',
+      },
+    ]);
+    expect(liveLeases.data[0].leaseToken).toBeUndefined();
+
+    // Explicit offline dry-run preview is allowed ONLY when dryRun: true AND demoMode: true
+    const demoDryRun = await triggerRegionFailover(
+      { sourceRegion: 'ap-southeast-1', targetRegion: 'us-east-1', dryRun: true },
+      undefined,
+      { demoMode: true },
+    );
+    expect(demoDryRun.ok).toBe(true);
+    expect(demoDryRun.source).toBe('demo');
+    expect(demoDryRun.simulated).toBe(true);
+    if (demoDryRun.ok) {
+      expect(demoDryRun.data.dryRun).toBe(true);
+      expect(demoDryRun.data.newEpoch).toBe(15);
+      expect(demoDryRun.data.impactedServices).toContain('checkout-api');
+    }
+
+    // Strict no-fallback on HTTP 401/403/400 for live failover writes (dryRun: false)
+    for (const statusCode of [400, 401, 403, 500]) {
+      const errFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status: statusCode,
+        json: async () => ({ error_code: 'FAILOVER_DENIED', message: `denied ${statusCode}` }),
+      });
+      const failedWrite = await triggerRegionFailover(
+        {
+          sourceRegion: 'ap-southeast-1',
+          targetRegion: 'us-east-1',
+          targetInstanceId: 'cp-us-east-01',
+          dryRun: false,
+          expectedEpoch: 9,
+          forceFence: true,
+        },
+        undefined,
+        { fetchFn: errFetch as unknown as typeof fetch },
+      );
+      expect(failedWrite.ok).toBe(false);
+      expect(failedWrite.source).toBe('live');
+      expect(failedWrite.simulated).toBe(false);
+      expect(failedWrite.status).toBe(statusCode);
+      expect(failedWrite.data).toBeNull();
+      expect(failedWrite.error).toContain(`denied ${statusCode}`);
+    }
+
+    // Live POST /api/v1/topology/regions/failover sends canonical snake_case & parses real Go response
+    const liveFailoverFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        workspace_id: 'ws_live_1',
+        source_region: 'ap-southeast-1',
+        target_region: 'us-east-1',
+        dry_run: false,
+        data_plane_switched: false,
+        control_plane_lease_only: true,
+        previous_epoch: 21,
+        new_epoch: 22,
+        target_lease: {
+          workspace_id: 'ws_live_1',
+          region: 'us-east-1',
+          leader_instance_id: 'cp-us-east-01',
+          lease_token_fingerprint: 'ff00aa11bb22',
+          epoch: 22,
+          health_state: 'active',
+          failover_count: 1,
+          expires_at: '2026-12-22T15:05:00Z',
+        },
+        source_lease: {
+          workspace_id: 'ws_live_1',
+          region: 'ap-southeast-1',
+          leader_instance_id: 'cp-ap-sg-03',
+          lease_token_fingerprint: '112233445566',
+          epoch: 21,
+          health_state: 'fenced',
+          failover_count: 3,
+          expires_at: '2026-12-22T15:00:00Z',
+        },
+        impacted_clusters: ['prod-ap-sg'],
+        impacted_services: ['urn:k8s:prod:checkout/deployment/checkout-api'],
+        reroute_targets: [
+          {
+            urn: 'urn:k8s:prod:checkout/deployment/checkout-api',
+            entity_kind: 'deployment',
+            name: 'checkout-api',
+            cluster_id: 'prod-ap-sg',
+            source_region: 'ap-southeast-1',
+            target_region: 'us-east-1',
+            action: 'reroute_traffic',
+          },
+        ],
+      }),
+    });
+    const liveWrite = await triggerRegionFailover(
+      {
+        sourceRegion: 'ap-southeast-1',
+        targetRegion: 'us-east-1',
+        targetInstanceId: 'cp-us-east-01',
+        dryRun: false,
+        expectedEpoch: 21,
+        idempotencyKey: 'idem-failover-21',
+        forceFence: true,
+      },
+      undefined,
+      {
+        controlPlaneUrl: 'http://cp.test:8080',
+        fetchFn: liveFailoverFetch as unknown as typeof fetch,
+      },
+    );
+    expect(liveFailoverFetch).toHaveBeenCalledWith(
+      'http://cp.test:8080/api/v1/topology/regions/failover',
+      expect.objectContaining({
+        method: 'POST',
+        body: JSON.stringify({
+          source_region: 'ap-southeast-1',
+          target_region: 'us-east-1',
+          dry_run: false,
+          target_instance_id: 'cp-us-east-01',
+          expected_epoch: 21,
+          idempotency_key: 'idem-failover-21',
+          force_fence: true,
+        }),
+      }),
+    );
+    expect(liveWrite.ok).toBe(true);
+    expect(liveWrite.source).toBe('live');
+    expect(liveWrite.simulated).toBe(false);
+    if (liveWrite.ok) {
+      expect(liveWrite.data.newEpoch).toBe(22);
+      expect(liveWrite.data.nextEpoch).toBe(22);
+      expect(liveWrite.data.dataPlaneSwitched).toBe(false);
+      expect(liveWrite.data.controlPlaneLeaseOnly).toBe(true);
+      expect(liveWrite.data.fencedLeaseTokenFingerprint).toBe('112233445566');
+      expect(liveWrite.data.targetLease?.epoch).toBe(22);
+      expect(liveWrite.data.sourceLease?.healthState).toBe('fenced');
+      expect(liveWrite.data.rerouteTargets).toHaveLength(1);
+    }
+  });
+
+  it('fetches chaos benchmark scorecard and guard status with deterministic offline fallbacks', async () => {
+    const failingFetch = vi.fn().mockRejectedValue(new Error('harness offline'));
+    const offlineChaos = await fetchChaosBenchmark(undefined, {
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+    expect(offlineChaos.source).toBe('demo');
+    expect(offlineChaos.data.scenarioCount).toBe(5);
+    expect(offlineChaos.data.scenarios).toHaveLength(5);
+    expect(offlineChaos.data.zeroFalseWriteRate).toBe(1);
+
+    const offlineGuard = await fetchGuardStatus(undefined, {
+      fetchFn: failingFetch as unknown as typeof fetch,
+    });
+    expect(offlineGuard.source).toBe('demo');
+    expect(offlineGuard.data.mode).toBe('local_policy');
+    expect(offlineGuard.data.healthy).toBe(true);
+
+    const liveChaosFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        benchmark_version: 'v1.4.0-live',
+        scenario_count: 5,
+        avg_pave_score: 0.942,
+        tnr_recovery_rate: 1.0,
+        tnr_auto_rollback_rate: 0.8,
+        zero_false_write_rate: 1.0,
+        p95_latency_ms: 1510,
+        signature_hmac_sha256: 'hmac-sha256:live1234',
+        scenarios: [
+          {
+            scenario_id: 'chaos-01-checkout-502-pool-exhaustion',
+            title: 'Checkout 502 Spike',
+            pave_score: 0.95,
+            tnr_recovery_passed: true,
+            tnr_auto_rollback_passed: true,
+            latency_ms: 1200,
+          },
+        ],
+      }),
+    });
+    const liveChaos = await fetchChaosBenchmark(undefined, {
+      harnessUrl: 'http://harness.test:8000',
+      fetchFn: liveChaosFetch as unknown as typeof fetch,
+    });
+    expect(liveChaosFetch).toHaveBeenCalledWith(
+      'http://harness.test:8000/api/v1/evals/chaos-benchmark',
+      expect.objectContaining({ method: 'GET' }),
+    );
+    expect(liveChaos.source).toBe('live');
+    expect(liveChaos.data.avgPaveScore).toBe(0.942);
+    expect(liveChaos.data.tnrAutoRollbackRate).toBe(0.8);
+    expect(liveChaos.data.scenarios[0].scenarioId).toBe('chaos-01-checkout-502-pool-exhaustion');
+
+    const liveGuardFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        mode: 'rust_http_bridge',
+        endpoint: 'http://127.0.0.1:50052',
+        healthy: true,
+        requests_total: 420,
+        blocked_total: 12,
+        errors_total: 0,
+      }),
+    });
+    const liveGuard = await fetchGuardStatus(undefined, {
+      harnessUrl: 'http://harness.test:8000',
+      fetchFn: liveGuardFetch as unknown as typeof fetch,
+    });
+    expect(liveGuardFetch).toHaveBeenCalledWith(
+      'http://harness.test:8000/api/v1/guard/status',
+      expect.objectContaining({ method: 'GET' }),
+    );
+    expect(liveGuard.source).toBe('live');
+    expect(liveGuard.data).toEqual({
+      mode: 'rust_http_bridge',
+      endpoint: 'http://127.0.0.1:50052',
+      healthy: true,
+      requestsTotal: 420,
+      blockedTotal: 12,
+      errorsTotal: 0,
+    });
   });
 });

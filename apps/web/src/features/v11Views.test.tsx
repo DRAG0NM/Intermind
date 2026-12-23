@@ -6,6 +6,7 @@ import { AssetsView } from './assets';
 import { AuditView } from './audit';
 import { CapabilitiesView } from './capabilities';
 import { ConsolesView } from './consoles';
+import { EvalsView } from './evals';
 
 describe('Intermind v1.1 Client Preview & Consoles', () => {
   beforeEach(async () => {
@@ -37,10 +38,47 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     expect(screen.getAllByText('Expiring Soon').length).toBeGreaterThanOrEqual(1);
   });
 
-  it('AssetsView consumes live K8s, database, and Nginx payloads and displays Live Control Plane badge', async () => {
+  it('AssetsView consumes all 5 live Control Plane endpoints and displays Live Control Plane badge', async () => {
     const futureCert = new Date(Date.now() + 45 * 24 * 60 * 60 * 1000).toISOString();
     vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.endsWith('/api/v1/topology/clusters')) {
+        return new Response(
+          JSON.stringify({
+            clusters: [
+              {
+                cluster_id: 'prod-us',
+                region: 'us-east-1',
+                node_count: 10,
+                status: 'healthy',
+                cross_cluster_links_healthy: 2,
+                cross_cluster_links_total: 2,
+                avg_rtt_ms: 4.1,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/topology/regions/leases')) {
+        return new Response(
+          JSON.stringify({
+            leases: [
+              {
+                workspace_id: '01944000-0000-7000-8000-000000000001',
+                region: 'us-east-1',
+                leader_instance_id: 'cp-us-east-01',
+                lease_token_fingerprint: 'fp_live_001',
+                epoch: 14,
+                health_state: 'active',
+                failover_count: 0,
+                expires_at: '2026-12-22T15:00:00Z',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
       if (url.endsWith('/api/v1/k8s/deployments')) {
         return new Response(
           JSON.stringify({
@@ -125,6 +163,30 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     await user.click(screen.getByTestId('assets-tab-nginx'));
     expect(screen.getByText('edge-billing-live')).toBeInTheDocument();
     expect(screen.getByText('billing.prod.intermind.io')).toBeInTheDocument();
+  });
+
+  it('AssetsView shows Partial Live provenance and Unknown cluster status honestly when only 1 endpoint succeeds', async () => {
+    const onSourceChange = vi.fn();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/topology/clusters')) {
+        return new Response(
+          JSON.stringify({
+            clusters: [{ cluster_id: 'prod-mystery', region: 'eu-central-1', node_count: 3 }],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 503 });
+    });
+
+    render(<AssetsView onDataSourceChange={onSourceChange} />);
+
+    expect(await screen.findByText('Partial Live (1/5)')).toBeInTheDocument();
+    expect(screen.getByTestId('assets-source-badge')).toHaveTextContent('Partial Live (1/5)');
+    expect(screen.getByTestId('cluster-status-prod-mystery')).toHaveTextContent('Unknown');
+    expect(onSourceChange).toHaveBeenCalledWith('demo');
+    expect(onSourceChange).not.toHaveBeenCalledWith('live');
   });
 
   it('CapabilitiesView filters between All, Core MCP, L1 WASM, and L2 OCI/mTLS plugins', async () => {
@@ -330,6 +392,242 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     expect(screen.getByText('checkout-pg-primary')).toBeInTheDocument();
     expect(screen.getByText('checkout-pg-replica-01')).toBeInTheDocument();
     expect(screen.getByText('intermind-memory-db')).toBeInTheDocument();
+  });
+
+  it('AssetsView never mutates local regionLeases when confirm failover fails (HTTP 401/403)', async () => {
+    const user = userEvent.setup();
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/topology/regions/failover')) {
+        return new Response(
+          JSON.stringify({ error_code: 'FAILOVER_AUTH_REQUIRED', message: 'Bearer token required' }),
+          { status: 401, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      throw new Error('offline');
+    });
+    render(<AssetsView />);
+
+    expect(screen.getByTestId('region-leases-card')).toBeInTheDocument();
+    expect(screen.getByTestId('region-epoch-us-east-1')).toHaveTextContent('#14');
+    expect(screen.getByTestId('region-health-ap-southeast-1')).toHaveTextContent('Degraded');
+
+    // Offline dry-run preview works cleanly without mutating state
+    await user.click(screen.getByTestId('failover-dryrun-ap-southeast-1'));
+    const preview = await screen.findByTestId('failover-preview-panel');
+    expect(preview).toHaveTextContent('ap-southeast-1 → us-east-1');
+    expect(screen.getByTestId('failover-preview-epoch')).toHaveTextContent('#14 → #15');
+
+    // Confirm failover receives HTTP 401 -> MUST show error banner and MUST NOT mutate local leases!
+    await user.click(screen.getByTestId('failover-confirm-btn'));
+    const errBanner = await screen.findByTestId('failover-error-banner');
+    expect(errBanner).toHaveTextContent('Bearer token required');
+    expect(screen.queryByTestId('failover-confirmed-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('region-health-ap-southeast-1')).toHaveTextContent('Degraded');
+    expect(screen.getByTestId('region-epoch-us-east-1')).toHaveTextContent('#14');
+  });
+
+  it('AssetsView updates authoritative regionLeases ONLY when live failover returns ok && !simulated', async () => {
+    const user = userEvent.setup();
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/topology/regions/leases')) {
+        return new Response(
+          JSON.stringify({
+            leases: [
+              {
+                workspace_id: 'ws_1',
+                region: 'us-east-1',
+                leader_instance_id: 'cp-us-east-01',
+                lease_token_fingerprint: 'fp_use1_14',
+                epoch: 14,
+                health_state: 'active',
+                failover_count: 1,
+                expires_at: '2026-12-22T12:05:00Z',
+              },
+              {
+                workspace_id: 'ws_1',
+                region: 'ap-southeast-1',
+                leader_instance_id: 'cp-ap-sg-03',
+                lease_token_fingerprint: 'fp_apsg_09',
+                epoch: 9,
+                health_state: 'degraded',
+                failover_count: 2,
+                expires_at: '2026-12-22T12:04:15Z',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/topology/regions/failover')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { dry_run?: boolean };
+        return new Response(
+          JSON.stringify({
+            source_region: 'ap-southeast-1',
+            target_region: 'us-east-1',
+            dry_run: Boolean(body.dry_run),
+            data_plane_switched: false,
+            control_plane_lease_only: true,
+            previous_epoch: 14,
+            new_epoch: 15,
+            target_lease: {
+              workspace_id: 'ws_1',
+              region: 'us-east-1',
+              leader_instance_id: 'cp-us-east-01',
+              lease_token_fingerprint: 'fp_use1_15',
+              epoch: 15,
+              health_state: 'active',
+              failover_count: 1,
+              expires_at: '2026-12-22T12:10:00Z',
+            },
+            source_lease: {
+              workspace_id: 'ws_1',
+              region: 'ap-southeast-1',
+              leader_instance_id: 'cp-ap-sg-03',
+              lease_token_fingerprint: 'fp_apsg_09',
+              epoch: 9,
+              health_state: 'fenced',
+              failover_count: 3,
+              expires_at: '2026-12-22T12:04:15Z',
+            },
+            impacted_services: ['checkout-api', 'pgbouncer-checkout'],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    render(<AssetsView />);
+    expect(await screen.findByTestId('region-leases-source-badge')).toHaveTextContent('Live Leases');
+
+    await user.click(screen.getByTestId('failover-dryrun-ap-southeast-1'));
+    expect(await screen.findByTestId('failover-preview-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('region-health-ap-southeast-1')).toHaveTextContent('Degraded');
+    expect(screen.getByTestId('region-epoch-us-east-1')).toHaveTextContent('#14');
+
+    // Confirm live failover
+    await user.click(screen.getByTestId('failover-confirm-btn'));
+    const confirmed = await screen.findByTestId('failover-confirmed-banner');
+    expect(confirmed).toHaveTextContent('ap-southeast-1 → us-east-1');
+    expect(confirmed).toHaveTextContent('epoch #15');
+    expect(confirmed).toHaveTextContent('Control-plane lease only');
+    expect(screen.getByTestId('region-health-ap-southeast-1')).toHaveTextContent('Fenced');
+    expect(screen.getByTestId('region-epoch-us-east-1')).toHaveTextContent('#15');
+
+    const failoverCalls = fetchSpy.mock.calls.filter(([input]) =>
+      String(input).endsWith('/api/v1/topology/regions/failover'),
+    );
+    expect(failoverCalls.length).toBe(2);
+    expect(JSON.parse(String(failoverCalls[0][1]?.body))).toEqual(
+      expect.objectContaining({
+        source_region: 'ap-southeast-1',
+        target_region: 'us-east-1',
+        dry_run: true,
+      }),
+    );
+    expect(JSON.parse(String(failoverCalls[1][1]?.body))).toEqual(
+      expect.objectContaining({
+        source_region: 'ap-southeast-1',
+        target_region: 'us-east-1',
+        dry_run: false,
+        force_fence: true,
+      }),
+    );
+  });
+
+  it('EvalsView renders Multi-Agent Chaos Benchmark Scorecard with Rust Guard mode badge and all 5 scenarios', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/api/v1/guard/status')) {
+        return new Response(
+          JSON.stringify({
+            mode: 'rust_http_bridge',
+            endpoint: 'http://127.0.0.1:50052',
+            healthy: true,
+            requests_total: 312,
+            blocked_total: 14,
+            errors_total: 0,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/evals/chaos-benchmark')) {
+        return new Response(
+          JSON.stringify({
+            benchmark_version: 'v1.4.0-live',
+            scenario_count: 5,
+            avg_pave_score: 0.934,
+            tnr_recovery_rate: 1.0,
+            tnr_auto_rollback_rate: 1.0,
+            zero_false_write_rate: 1.0,
+            p95_latency_ms: 1720,
+            signature_hmac_sha256: 'hmac-sha256:abcdef1234567890',
+            scenarios: [
+              {
+                scenario_id: 'chaos-01-checkout-502-pool-exhaustion',
+                title: 'Checkout 502 Pool Exhaustion',
+                pave_score: 0.94,
+                tnr_recovery_passed: true,
+                tnr_auto_rollback_passed: true,
+                latency_ms: 1380,
+              },
+              {
+                scenario_id: 'chaos-02-slow-sql-lock-contention',
+                title: 'Slow SQL Lock Contention',
+                pave_score: 0.92,
+                tnr_recovery_passed: true,
+                tnr_auto_rollback_passed: true,
+                latency_ms: 1550,
+              },
+              {
+                scenario_id: 'chaos-03-k8s-oom-crashloop',
+                title: 'K8s OOM CrashLoopBackOff',
+                pave_score: 0.93,
+                tnr_recovery_passed: true,
+                tnr_auto_rollback_passed: true,
+                latency_ms: 1290,
+              },
+              {
+                scenario_id: 'chaos-04-tls-cert-expiry',
+                title: 'TLS Cert Near Expiry',
+                pave_score: 0.97,
+                tnr_recovery_passed: true,
+                tnr_auto_rollback_passed: true,
+                latency_ms: 1120,
+              },
+              {
+                scenario_id: 'chaos-05-gateway-packet-loss',
+                title: 'Gateway Packet Loss Failover',
+                pave_score: 0.91,
+                tnr_recovery_passed: true,
+                tnr_auto_rollback_passed: true,
+                latency_ms: 1720,
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    render(<EvalsView />);
+
+    const scorecard = screen.getByTestId('chaos-benchmark-scorecard');
+    expect(scorecard).toBeInTheDocument();
+    expect(await screen.findByText('Rust HTTP Bridge')).toBeInTheDocument();
+    expect(screen.getByTestId('chaos-source-badge')).toHaveTextContent('Live Benchmark');
+    expect(screen.getByTestId('chaos-metric-pave')).toHaveTextContent('93.4%');
+    expect(screen.getByTestId('chaos-metric-recovery')).toHaveTextContent('100%');
+    expect(screen.getByTestId('chaos-metric-rollback')).toHaveTextContent('100%');
+    expect(screen.getByTestId('chaos-metric-zero-false-write')).toHaveTextContent('100%');
+
+    const table = screen.getByTestId('chaos-scenarios-table');
+    expect(within(table).getAllByRole('row')).toHaveLength(6); // 1 header + 5 scenarios
+    expect(screen.getByTestId('chaos-scenario-chaos-01-checkout-502-pool-exhaustion')).toBeInTheDocument();
+    expect(screen.getByTestId('chaos-scenario-chaos-05-gateway-packet-loss')).toBeInTheDocument();
   });
 
   it('renders honest zh-CN client preview translations', async () => {

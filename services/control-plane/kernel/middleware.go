@@ -86,6 +86,125 @@ func WorkspaceActorMiddleware(secret []byte, requireWorkspace bool) gin.HandlerF
 	}
 }
 
+// RequireRoles enforces that the authenticated actor holds at least one of the
+// specified roles, aborting with HTTP 403 JSON when unauthorized.
+func RequireRoles(roles ...string) gin.HandlerFunc {
+	allowed := make(map[string]struct{}, len(roles))
+	for _, r := range roles {
+		norm := strings.ToLower(strings.TrimSpace(r))
+		if norm != "" {
+			allowed[norm] = struct{}{}
+		}
+	}
+	return func(c *gin.Context) {
+		actor, ok := ActorFromGin(c)
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error_code": "UNAUTHORIZED",
+				"message":    "authenticated actor context is required",
+			})
+			return
+		}
+		if !actorHasAnyRole(actor.Roles, allowed) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error_code": "FORBIDDEN",
+				"message":    "actor lacks required role for this operation",
+			})
+			return
+		}
+		c.Next()
+	}
+}
+
+// HTTPRBACMiddleware enforces method- and route-aware REST RBAC across all control-plane endpoints:
+//   - GET / HEAD / OPTIONS: viewer, auditor, operator, admin
+//   - High-privilege write mutations (failover, lease acquire, iam/workspaces write, pki write): admin
+//   - All other write methods (POST, PUT, PATCH, DELETE): operator, admin
+func HTTPRBACMiddleware() gin.HandlerFunc {
+	readRoles := map[string]struct{}{
+		"viewer":   {},
+		"auditor":  {},
+		"operator": {},
+		"admin":    {},
+	}
+	writeRoles := map[string]struct{}{
+		"operator": {},
+		"admin":    {},
+	}
+	adminRoles := map[string]struct{}{
+		"admin": {},
+	}
+	return func(c *gin.Context) {
+		actor, ok := ActorFromGin(c)
+		if !ok {
+			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+				"error_code": "UNAUTHORIZED",
+				"message":    "authenticated actor context is required",
+			})
+			return
+		}
+		method := strings.ToUpper(c.Request.Method)
+		path := c.Request.URL.Path
+
+		switch method {
+		case http.MethodGet, http.MethodHead, http.MethodOptions:
+			if !actorHasAnyRole(actor.Roles, readRoles) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error_code": "FORBIDDEN",
+					"message":    "read access requires viewer, auditor, operator, or admin role",
+				})
+				return
+			}
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+			if isAdminMutationPath(path) {
+				if !actorHasAnyRole(actor.Roles, adminRoles) {
+					c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+						"error_code": "FORBIDDEN",
+						"message":    "admin role is required for this high-privilege mutation",
+					})
+					return
+				}
+			} else if !actorHasAnyRole(actor.Roles, writeRoles) {
+				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+					"error_code": "FORBIDDEN",
+					"message":    "write access requires operator or admin role",
+				})
+				return
+			}
+		default:
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+				"error_code": "FORBIDDEN",
+				"message":    "HTTP method not permitted by RBAC policy",
+			})
+			return
+		}
+		c.Next()
+	}
+}
+
+func isAdminMutationPath(path string) bool {
+	p := strings.TrimRight(strings.ToLower(strings.TrimSpace(path)), "/")
+	if p == "/api/v1/topology/regions/failover" || p == "/api/v1/topology/regions/leases/acquire" {
+		return true
+	}
+	if p == "/api/v1/iam" || strings.HasPrefix(p, "/api/v1/iam/") ||
+		p == "/api/v1/workspaces" || strings.HasPrefix(p, "/api/v1/workspaces/") ||
+		p == "/api/v1/pki" || strings.HasPrefix(p, "/api/v1/pki/") {
+		return true
+	}
+	return false
+}
+
+func actorHasAnyRole(actorRoles []string, allowed map[string]struct{}) bool {
+	for _, raw := range actorRoles {
+		r := strings.ToLower(strings.TrimSpace(raw))
+		if _, ok := allowed[r]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 func extractBearerToken(header string) (string, error) {
 	header = strings.TrimSpace(header)
 	if header == "" {

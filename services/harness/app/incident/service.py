@@ -13,8 +13,11 @@ from app.shared.cloudevents import ensure_utc
 
 _SEVERITY_MAP: dict[str, str] = {
     "critical": "p0",
+    "high": "p1",
     "error": "p1",
+    "medium": "p2",
     "warning": "p2",
+    "low": "p3",
     "info": "info",
     "p0": "p0",
     "p1": "p1",
@@ -85,7 +88,7 @@ class IncidentService:
             fingerprint=fingerprint,
             primary_urn=primary_urn,
             title=title,
-            severity=severity,
+            severity=normalize_incident_severity(severity),
             status="open",
             started_at=ensure_utc(started_at),
             alert_codes=sorted_codes,
@@ -227,6 +230,21 @@ class IncidentService:
             return None
         updated = IncidentDTO.model_validate(
             {**existing.model_dump(), "status": status}
+        )
+        self._incidents_by_id[incident_id] = updated
+        return updated
+
+    def record_simulated_remediation(
+        self,
+        incident_id: str,
+        metadata: Mapping[str, Any],
+    ) -> IncidentDTO | None:
+        """Attach simulated remediation metadata without mutating incident lifecycle status."""
+        existing = self._incidents_by_id.get(incident_id)
+        if existing is None:
+            return None
+        updated = existing.model_copy(
+            update={"last_simulated_remediation": dict(metadata)}
         )
         self._incidents_by_id[incident_id] = updated
         return updated

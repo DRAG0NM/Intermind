@@ -12,6 +12,7 @@ import { useTranslation } from 'react-i18next';
 import { Badge, Button, IntermindLogo } from '@/design-system';
 import type { ApiSource, NavRouteId, SupportedLocale } from '@/shared';
 import { AI_NAV_ITEMS, ALL_NAV_ITEMS, INFRA_NAV_ITEMS } from './navConfig';
+import { AuthSessionControl } from './AuthSessionControl';
 import { useTheme } from './ThemeProvider';
 
 const LOCALE_OPTIONS: ReadonlyArray<{ value: SupportedLocale; label: string }> = [
@@ -24,6 +25,8 @@ const LOCALE_OPTIONS: ReadonlyArray<{ value: SupportedLocale; label: string }> =
   { value: 'pseudo', label: 'Pseudo (+35%)' },
 ];
 
+export type ConnectionBadgeStatus = 'live' | 'demo' | 'demo_fallback';
+
 export interface AppShellProps {
   activeRoute: NavRouteId;
   onNavigate: (route: NavRouteId) => void;
@@ -32,6 +35,7 @@ export interface AppShellProps {
   onReplay: () => void;
   onOpenSearch: () => void;
   dataMode?: ApiSource;
+  connectionStatus?: ConnectionBadgeStatus;
   children: ReactNode;
 }
 
@@ -43,11 +47,15 @@ export function AppShell({
   onReplay,
   onOpenSearch,
   dataMode = 'demo',
+  connectionStatus,
   children,
 }: AppShellProps) {
   const { t, i18n } = useTranslation();
   const { theme, toggleTheme } = useTheme();
   const [railExpanded, setRailExpanded] = useState(false);
+
+  const effectiveStatus: ConnectionBadgeStatus =
+    connectionStatus ?? (dataMode === 'live' ? 'live' : 'demo');
 
   const currentNav = ALL_NAV_ITEMS.find((i) => i.id === activeRoute);
 
@@ -196,16 +204,22 @@ export function AppShell({
               ● {t('app.envProdReadonly')}
             </Badge>
             <Badge
-              tone={dataMode === 'live' ? 'healthy' : 'warning'}
+              tone={effectiveStatus === 'live' ? 'healthy' : 'warning'}
               className="hidden md:inline-flex"
               data-testid="topbar-mode-badge"
+              data-status={effectiveStatus}
             >
-              {dataMode === 'live' ? t('app.liveBadge') : t('app.demoBadge')}
+              {effectiveStatus === 'live'
+                ? t('app.liveBadge')
+                : effectiveStatus === 'demo_fallback'
+                  ? t('app.demoFallbackBadge')
+                  : t('app.demoBadge')}
             </Badge>
           </div>
 
           {/* Right controls */}
           <div className="flex items-center gap-1.5 shrink-0">
+            <AuthSessionControl />
             <Button
               variant="secondary"
               size="sm"

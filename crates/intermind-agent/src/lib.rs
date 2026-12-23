@@ -2,6 +2,7 @@
 
 pub mod aya_ebpf;
 pub mod compression;
+pub mod ebpf_bundle;
 pub mod ebpf_probe;
 pub mod probe;
 pub mod protocol;
@@ -14,6 +15,12 @@ pub use aya_ebpf::{
     SOCK_CONNECT_EVENT_SIZE,
 };
 pub use compression::{CompressionError, DictCodec, DictStats, DEFAULT_DICT_SIZE_BYTES};
+pub use ebpf_bundle::{
+    sign_ebpf_bundle, validate_elf64_bpf_header, EbpfBackendSelection, EbpfBundleError,
+    EbpfBundleVerifier, EbpfBytecodeManifest, EbpfLoaderPipeline, SignedEbpfBundle,
+    VerifiedEbpfBundle, DEFAULT_MAX_ELF_BYTES, ELF64_HEADER_SIZE, ELFCLASS64, ELFDATA2LSB,
+    ELF_MAGIC, EM_BPF, ET_REL,
+};
 pub use ebpf_probe::{
     AyaRingEvent, AyaRingEventDecoder, DependencyEdge, EbpfProbeBackend, ProbeError,
     ProcNetTcpFallbackProbe, TopologyDiscoveredEvent, TopologyDiscoveryEmitter,

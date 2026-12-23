@@ -22,6 +22,7 @@ export interface InvestigateViewProps {
   eventCount: number;
   interrupt: TnrInterruptPayload;
   dataMode?: ApiSource;
+  isStreaming?: boolean;
   onDataSourceChange?: (source: ApiSource) => void;
 }
 
@@ -65,6 +66,7 @@ export function InvestigateView({
   eventCount,
   interrupt,
   dataMode = 'demo',
+  isStreaming = false,
   onDataSourceChange,
 }: InvestigateViewProps) {
   const { t } = useTranslation();
@@ -177,6 +179,7 @@ export function InvestigateView({
           onModeChange={setCanvasMode}
           highlightedEvidenceId={highlightedEvidenceId}
           onSelectEvidence={handleSelectEvidence}
+          isStreaming={isStreaming}
         />
 
         {/* Progressive Disclosure Bottom Tabs */}

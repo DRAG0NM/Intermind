@@ -318,8 +318,25 @@ async def test_h02_chatops_fail_closed_nan_and_nonce_replay() -> None:
 
 @pytest.mark.asyncio
 async def test_h03_hitl_approval_required_and_single_use() -> None:
-    app = create_app(auth_secret=AUTH_SECRET, chatops_secret=CHATOPS_SECRET)
+    inc_svc = IncidentService()
+    inc_svc.register_incident(
+        inc_svc.open_incident(
+            incident_id="inc_h03",
+            workspace_id=UUID(WS_A),
+            primary_urn=URN,
+            title="H03 TNR incident",
+            severity="p1",
+            started_at=datetime(2026, 12, 22, 6, 0, 0, tzinfo=timezone.utc),
+        )
+    )
+    app = create_app(
+        incident_service=inc_svc,
+        auth_secret=AUTH_SECRET,
+        chatops_secret=CHATOPS_SECRET,
+    )
+    proposer_tok = mint_auth_token(secret=AUTH_SECRET, workspace_id=WS_A, actor_id="alice-proposer", roles=("operator",))
     op_tok = mint_auth_token(secret=AUTH_SECRET, workspace_id=WS_A, actor_id="sre", roles=("operator",))
+    proposer_hdrs = {"Authorization": f"Bearer {proposer_tok}"}
     hdrs = {"Authorization": f"Bearer {op_tok}"}
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -331,16 +348,45 @@ async def test_h03_hitl_approval_required_and_single_use() -> None:
         )
         assert bypass.status_code == 403
 
-        # Mint approval token bound to checkout-api:rev41.
-        ap = await client.post(
-            "/api/v1/investigations/inc_h03/tnr/approvals",
-            headers=hdrs,
+        # Missing incident -> 404 on proposal creation.
+        missing_inc = await client.post(
+            "/api/v1/incidents/inc_does_not_exist/tnr/proposals",
+            headers=proposer_hdrs,
+            json={
+                "txnId": "tnr_missing",
+                "capability": "k8s.rollout_rollback",
+                "targetVersion": "checkout-api:rev41",
+            },
+        )
+        assert missing_inc.status_code == 404
+
+        # Create proposal as alice-proposer, reject self-approval, then approve as independent sre.
+        prop = await client.post(
+            "/api/v1/incidents/inc_h03/tnr/proposals",
+            headers=proposer_hdrs,
             json={
                 "txnId": "tnr_h03_1",
                 "capability": "k8s.rollout_rollback",
                 "targetVersion": "checkout-api:rev41",
             },
         )
+        assert prop.status_code == 201
+        proposal_id = prop.json()["proposalId"]
+
+        self_ap = await client.post(
+            "/api/v1/incidents/inc_h03/tnr/approvals",
+            headers=proposer_hdrs,
+            json={"proposalId": proposal_id},
+        )
+        assert self_ap.status_code == 403
+        assert self_ap.json()["detail"]["code"] == "IM_TNR_SELF_APPROVAL_FORBIDDEN"
+
+        ap = await client.post(
+            "/api/v1/incidents/inc_h03/tnr/approvals",
+            headers=hdrs,
+            json={"proposalId": proposal_id},
+        )
+        assert ap.status_code == 200
         token = ap.json()["approvalToken"]
 
         # Mismatched targetVersion -> 403.
@@ -357,7 +403,7 @@ async def test_h03_hitl_approval_required_and_single_use() -> None:
         )
         assert mismatch.status_code == 403
 
-        # Matching request succeeds once.
+        # Matching request succeeds once (simulated=True, incidentMitigated=False).
         ok = await client.post(
             "/api/v1/investigations/inc_h03/tnr",
             headers=hdrs,
@@ -373,6 +419,8 @@ async def test_h03_hitl_approval_required_and_single_use() -> None:
         assert ok.status_code == 200
         assert ok.json()["state"] == "succeeded"
         assert ok.json()["approvedBy"] == "sre"
+        assert ok.json()["simulated"] is True
+        assert ok.json()["incidentMitigated"] is False
 
         # Reusing consumed token on a new idempotency key -> 403.
         reused = await client.post(

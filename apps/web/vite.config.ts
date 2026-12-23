@@ -22,8 +22,9 @@ export default defineConfig({
           if (id.includes('@xyflow/react') || id.includes('@xyflow/system')) {
             return 'xyflow';
           }
-          if (id.includes('@tanstack/')) {
-            return 'tanstack';
+          // Keep @tanstack/react-table inside the lazy evals chunk instead of forcing it into eager boot.
+          if (id.includes('@tanstack/react-virtual') || id.includes('@tanstack/virtual-core')) {
+            return 'tanstack-virtual';
           }
           if (
             id.includes('/react/') ||

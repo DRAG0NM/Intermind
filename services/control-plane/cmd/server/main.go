@@ -205,8 +205,9 @@ func main() {
 	}
 
 	var (
-		dbPinger    func(context.Context) error
-		outboxStore kernel.OutboxStore = kernel.NewInMemoryOutboxStore()
+		dbPinger      func(context.Context) error
+		outboxStore   kernel.OutboxStore = kernel.NewInMemoryOutboxStore()
+		pgOutboxStore *kernel.PgOutboxStore
 	)
 	trustDomain := os.Getenv("INTERMIND_TRUST_DOMAIN")
 	registry := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
@@ -223,12 +224,14 @@ func main() {
 		}
 		defer pgPool.Close()
 		dbPinger = pgPool.Ping
-		outboxStore = kernel.NewPgOutboxStore(pgPool)
+		pgOutboxStore = kernel.NewPgOutboxStore(pgPool)
+		outboxStore = pgOutboxStore
 		assetMod.WithPGPool(pgPool)
 		topologyMod.WithPGPool(pgPool)
-		dbMod.WithPGPool(pgPool)
-		log.Printf("postgresql pool connected via %s (persistent outbox, asset/topology pgx repos, read-only pg inspector enabled)", kernel.DatabaseURLEnvVar)
+		// Never wire control-plane's own cp.* primary pool into dbMod as a fake target inspector (C2-01).
+		log.Printf("postgresql pool connected via %s (persistent outbox with RLS claim lease, asset/topology pgx repos enabled)", kernel.DatabaseURLEnvVar)
 	} else {
+		topologyMod.WithOutboxStore(outboxStore)
 		log.Printf("%s unset; running with in-memory repositories, outbox, and db simulator", kernel.DatabaseURLEnvVar)
 	}
 
@@ -300,7 +303,16 @@ func main() {
 		gin.Recovery(),
 		kernel.MaxBodyBytesMiddleware(maxRequestBodyBytes),
 		kernel.WorkspaceActorMiddleware(authSecret, true),
+		kernel.HTTPRBACMiddleware(),
 	)
+	if pgOutboxStore != nil {
+		router.Use(func(c *gin.Context) {
+			if actor, ok := kernel.ActorFromGin(c); ok {
+				pgOutboxStore.RegisterWorkspace(actor.WorkspaceID)
+			}
+			c.Next()
+		})
+	}
 	for _, mod := range modules {
 		if err := mod.RegisterCapabilities(); err != nil {
 			log.Fatalf("register capabilities: %v", err)

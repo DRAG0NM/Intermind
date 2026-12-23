@@ -16,8 +16,10 @@ COPY apps/web/src ./src
 
 # Route Harness API & AG-UI SSE calls through the same-origin Nginx reverse proxy (/api/)
 ARG VITE_HARNESS_URL=/
+ARG VITE_CONTROL_PLANE_URL=/
 ARG VITE_DEMO_MODE=false
 ENV VITE_HARNESS_URL=${VITE_HARNESS_URL} \
+    VITE_CONTROL_PLANE_URL=${VITE_CONTROL_PLANE_URL} \
     VITE_DEMO_MODE=${VITE_DEMO_MODE}
 
 RUN pnpm build

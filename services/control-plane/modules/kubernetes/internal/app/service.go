@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -22,6 +24,7 @@ var (
 	ErrVersionConflict     = domain.ErrVersionConflict
 	ErrSnapshotInvalid     = domain.ErrSnapshotInvalid
 	ErrIdempotencyConflict = domain.ErrIdempotencyConflict
+	ErrTargetMismatch      = errors.New("requested kubernetes namespace/name does not match registered workspace deployment inventory")
 )
 
 // DeploymentRepository defines the persistence port for Kubernetes deployments.
@@ -50,6 +53,8 @@ type UpsertDeploymentInput struct {
 type ScaleInput struct {
 	WorkspaceID    contracts.WorkspaceID
 	URN            string
+	Namespace      string // optional caller hint; if supplied, must match registered inventory
+	Name           string // optional caller hint; if supplied, must match registered inventory
 	TargetReplicas int32
 	IdempotencyKey string
 	TargetVersion  string
@@ -61,6 +66,8 @@ type ScaleInput struct {
 type RollbackInput struct {
 	WorkspaceID    contracts.WorkspaceID
 	URN            string
+	Namespace      string // optional caller hint; if supplied, must match registered inventory
+	Name           string // optional caller hint; if supplied, must match registered inventory
 	TargetRevision int64
 	IdempotencyKey string
 	TargetVersion  string
@@ -68,11 +75,19 @@ type RollbackInput struct {
 	DryRun         bool
 }
 
+// RollbackTargetSpec carries the exact pod template image and replica count for a target revision.
+type RollbackTargetSpec struct {
+	Revision int64
+	Image    string
+	Replicas int32
+}
+
 // MutationResult captures the output of a TNR-guarded Kubernetes action.
 type MutationResult struct {
 	Status      string             `json:"status"` // "ok" | "dry_run_ok"
 	DryRun      bool               `json:"dry_run"`
 	Replayed    bool               `json:"replayed"`
+	Simulated   bool               `json:"simulated"`
 	PreSnapshot domain.PreSnapshot `json:"pre_snapshot"`
 	Diff        domain.DryRunDiff  `json:"diff"`
 	Deployment  domain.Deployment  `json:"deployment"`
@@ -86,7 +101,7 @@ type idempotencyEntry struct {
 // ClusterDriver executes live Kubernetes deployment mutations when configured.
 type ClusterDriver interface {
 	ScaleDeployment(ctx context.Context, namespace, name string, replicas int32) error
-	RollbackDeployment(ctx context.Context, namespace, name string, targetRevision int64) error
+	RollbackDeployment(ctx context.Context, namespace, name string, target RollbackTargetSpec) error
 }
 
 // Service coordinates Kubernetes inventory and TNR-guarded remediation operations.
@@ -111,10 +126,26 @@ func NewService(repo DeploymentRepository) *Service {
 }
 
 // WithClusterDriver attaches an optional live Kubernetes cluster driver.
-// When nil, mutations operate against the repository/simulator state only.
+// When nil, mutations operate against the repository/simulator state only and report simulated=true.
 func (s *Service) WithClusterDriver(driver ClusterDriver) *Service {
 	s.driver = driver
 	return s
+}
+
+func verifyRegisteredTarget(ws contracts.WorkspaceID, dep domain.Deployment, reqURN, reqNS, reqName string) error {
+	if dep.WorkspaceID != ws || dep.URN != reqURN {
+		return fmt.Errorf("%w: deployment %q not owned by workspace %q", ErrTargetMismatch, reqURN, ws)
+	}
+	if strings.TrimSpace(dep.Namespace) == "" || strings.TrimSpace(dep.Name) == "" {
+		return fmt.Errorf("%w: registered deployment %q is missing namespace or name", ErrTargetMismatch, dep.URN)
+	}
+	if ns := strings.TrimSpace(reqNS); ns != "" && ns != dep.Namespace {
+		return fmt.Errorf("%w: namespace %q does not match registered %q", ErrTargetMismatch, ns, dep.Namespace)
+	}
+	if nm := strings.TrimSpace(reqName); nm != "" && nm != dep.Name {
+		return fmt.Errorf("%w: name %q does not match registered %q", ErrTargetMismatch, nm, dep.Name)
+	}
+	return nil
 }
 
 func (s *Service) UpsertDeployment(ctx context.Context, in UpsertDeploymentInput) (domain.Deployment, error) {
@@ -330,6 +361,9 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 	if err != nil {
 		return MutationResult{}, err
 	}
+	if err := verifyRegisteredTarget(in.WorkspaceID, dep, in.URN, in.Namespace, in.Name); err != nil {
+		return MutationResult{}, err
+	}
 
 	snap, snapID, err := s.resolvePreSnapshot(in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
 	if err != nil {
@@ -341,10 +375,12 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 		return MutationResult{}, err
 	}
 
+	simulated := s.driver == nil
 	if in.DryRun {
 		return MutationResult{
 			Status:      "dry_run_ok",
 			DryRun:      true,
+			Simulated:   simulated,
 			PreSnapshot: snap,
 			Diff:        diff,
 			Deployment:  dep,
@@ -382,6 +418,7 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 	res := MutationResult{
 		Status:      "ok",
 		DryRun:      false,
+		Simulated:   simulated,
 		PreSnapshot: snap,
 		Diff:        diff,
 		Deployment:  dep,
@@ -419,6 +456,9 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 	if err != nil {
 		return MutationResult{}, err
 	}
+	if err := verifyRegisteredTarget(in.WorkspaceID, dep, in.URN, in.Namespace, in.Name); err != nil {
+		return MutationResult{}, err
+	}
 
 	snap, snapID, err := s.resolvePreSnapshot(in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
 	if err != nil {
@@ -430,10 +470,12 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 		return MutationResult{}, err
 	}
 
+	simulated := s.driver == nil
 	if in.DryRun {
 		return MutationResult{
 			Status:      "dry_run_ok",
 			DryRun:      true,
+			Simulated:   simulated,
 			PreSnapshot: snap,
 			Diff:        diff,
 			Deployment:  dep,
@@ -441,7 +483,11 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 	}
 
 	if s.driver != nil {
-		if err := s.driver.RollbackDeployment(ctx, dep.Namespace, dep.Name, rev.Revision); err != nil {
+		if err := s.driver.RollbackDeployment(ctx, dep.Namespace, dep.Name, RollbackTargetSpec{
+			Revision: rev.Revision,
+			Image:    rev.Image,
+			Replicas: rev.Replicas,
+		}); err != nil {
 			return MutationResult{}, fmt.Errorf("live kubernetes rollback deployment: %w", err)
 		}
 	}
@@ -472,6 +518,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 	res := MutationResult{
 		Status:      "ok",
 		DryRun:      false,
+		Simulated:   simulated,
 		PreSnapshot: snap,
 		Diff:        diff,
 		Deployment:  dep,

@@ -11,6 +11,7 @@ export interface BadgeProps {
   onClick?: () => void;
   title?: string;
   'data-testid'?: string;
+  'data-status'?: string;
 }
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
@@ -29,6 +30,7 @@ export function Badge({
   onClick,
   title,
   'data-testid': testId,
+  'data-status': dataStatus,
 }: BadgeProps) {
   const classes = cn(
     'inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[11px] font-medium leading-tight whitespace-nowrap shrink-0',
@@ -40,14 +42,21 @@ export function Badge({
 
   if (onClick) {
     return (
-      <button type="button" onClick={onClick} className={classes} title={title} data-testid={testId}>
+      <button
+        type="button"
+        onClick={onClick}
+        className={classes}
+        title={title}
+        data-testid={testId}
+        data-status={dataStatus}
+      >
         {children}
       </button>
     );
   }
 
   return (
-    <span className={classes} title={title} data-testid={testId}>
+    <span className={classes} title={title} data-testid={testId} data-status={dataStatus}>
       {children}
     </span>
   );

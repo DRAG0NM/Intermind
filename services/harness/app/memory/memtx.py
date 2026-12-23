@@ -159,17 +159,29 @@ def _redact_recursive(
     hmac_key: bytes,
     parent_key: str = "",
 ) -> tuple[Any, list[str]]:
+    normalized_parent = _normalize_for_inspection(parent_key).strip().lower()
+    parent_is_secret = normalized_parent in _SECRET_FIELD_NAMES
+
     if isinstance(obj, str):
-        normalized_key = parent_key.strip().lower()
-        if normalized_key in _SECRET_FIELD_NAMES and obj and not obj.startswith("<SECRET:"):
-            return _hmac_tag(hmac_key, f"field_{normalized_key}", obj), [f"secret_field:{normalized_key}"]
+        if parent_is_secret and obj and not obj.startswith("<SECRET:"):
+            return _hmac_tag(hmac_key, f"field_{normalized_parent}", obj), [
+                f"secret_field:{normalized_parent}"
+            ]
         return _redact_secret_text(obj, hmac_key=hmac_key)
     if isinstance(obj, Mapping):
         new_dict: dict[str, Any] = {}
         hits: list[str] = []
         for k, v in obj.items():
             key_str = str(k)
-            new_v, sub_hits = _redact_recursive(v, hmac_key=hmac_key, parent_key=key_str)
+            norm_k = _normalize_for_inspection(key_str).strip().lower()
+            # Preserve sensitive parent_key context across nested wrapper dicts
+            # (e.g. {"password": {"value": "hunter2plaintext"}}).
+            effective_parent = key_str if norm_k in _SECRET_FIELD_NAMES else (
+                parent_key if parent_is_secret else key_str
+            )
+            new_v, sub_hits = _redact_recursive(
+                v, hmac_key=hmac_key, parent_key=effective_parent
+            )
             new_dict[key_str] = new_v
             hits.extend(sub_hits)
         return new_dict, hits

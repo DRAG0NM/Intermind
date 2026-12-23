@@ -7,7 +7,7 @@ use biscuit_auth::PublicKey;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
@@ -28,6 +28,8 @@ pub(crate) const MAX_HTTP_BODY_BYTES: usize = 256 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 /// Per-connection HTTP read/write timeout.
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default maximum concurrent HTTP bridge requests.
+const DEFAULT_HTTP_MAX_CONCURRENCY: usize = 64;
 
 #[derive(Clone)]
 struct GuardState {
@@ -36,6 +38,8 @@ struct GuardState {
     biscuit_public_key: Option<PublicKey>,
     allow_request_biscuit_pubkey: bool,
     allow_non_readonly_sql: bool,
+    api_token: Option<Arc<Vec<u8>>>,
+    http_semaphore: Arc<Semaphore>,
 }
 
 impl GuardState {
@@ -403,9 +407,42 @@ impl HttpResponse {
     }
 }
 
+struct ParsedHttpRequest {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+    body: Vec<u8>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_bearer_auth(expected_token: &[u8], auth_header: Option<&str>) -> bool {
+    let Some(header) = auth_header else {
+        return false;
+    };
+    let trimmed = header.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return false;
+    }
+    let provided = trimmed[7..].trim();
+    if provided.is_empty() {
+        return false;
+    }
+    constant_time_eq(provided.as_bytes(), expected_token)
+}
+
 async fn read_http_request<R: AsyncRead + Unpin>(
     reader: &mut R,
-) -> Result<(String, String, Vec<u8>), HttpResponse> {
+) -> Result<ParsedHttpRequest, HttpResponse> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
 
@@ -476,6 +513,7 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         .to_string();
 
     let mut content_length: Option<usize> = None;
+    let mut authorization: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             continue;
@@ -491,6 +529,16 @@ async fn read_http_request<R: AsyncRead + Unpin>(
                 "Length Required",
                 "Transfer-Encoding is not supported; send explicit Content-Length",
             ));
+        }
+        if name_lc == "authorization" {
+            if authorization.is_some() {
+                return Err(HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "duplicate Authorization header",
+                ));
+            }
+            authorization = Some(val.to_string());
         }
         if name_lc == "content-length" {
             let parsed = val.parse::<usize>().map_err(|_| {
@@ -542,18 +590,45 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         body.extend_from_slice(&chunk[..n]);
     }
 
-    Ok((method.to_string(), path, body))
+    Ok(ParsedHttpRequest {
+        method: method.to_string(),
+        path,
+        authorization,
+        body,
+    })
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
-fn dispatch_http_request(state: &GuardState, method: &str, path: &str, body: &[u8]) -> HttpResponse {
-    match (method, path) {
-        ("GET", "/healthz") => {
-            HttpResponse::json(200, "OK", &serde_json::json!({ "status": "ok" }))
+fn dispatch_http_request(state: &GuardState, req: &ParsedHttpRequest) -> HttpResponse {
+    let method = req.method.as_str();
+    let path = req.path.as_str();
+    let body = req.body.as_slice();
+
+    if path == "/healthz" {
+        return match method {
+            "GET" => HttpResponse::json(200, "OK", &serde_json::json!({ "status": "ok" })),
+            _ => HttpResponse::error(
+                405,
+                "Method Not Allowed",
+                format!("method {method} not allowed for {path}"),
+            ),
+        };
+    }
+
+    if let Some(ref expected_token) = state.api_token {
+        if !verify_bearer_auth(expected_token.as_slice(), req.authorization.as_deref()) {
+            return HttpResponse::error(
+                401,
+                "Unauthorized",
+                "missing or invalid Authorization bearer token",
+            );
         }
+    }
+
+    match (method, path) {
         ("POST", "/v1/guard/shell") => {
             let req: HttpGuardShellRequest = match serde_json::from_slice(body) {
                 Ok(r) => r,
@@ -680,7 +755,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let resp = match tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_request(&mut stream)).await {
-        Ok(Ok((method, path, body))) => dispatch_http_request(&state, &method, &path, &body),
+        Ok(Ok(req)) => dispatch_http_request(&state, &req),
         Ok(Err(err_resp)) => err_resp,
         Err(_) => HttpResponse::error(408, "Request Timeout", "timed out reading HTTP request"),
     };
@@ -704,6 +779,35 @@ where
     }
 }
 
+async fn spawn_bounded_http_stream<S>(mut stream: S, state: GuardState)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    match state.http_semaphore.clone().try_acquire_owned() {
+        Ok(permit) => {
+            tokio::spawn(async move {
+                let _permit = permit;
+                handle_http_stream(stream, state).await;
+            });
+        }
+        Err(_) => {
+            tokio::spawn(async move {
+                let resp = HttpResponse::error(
+                    503,
+                    "Service Unavailable",
+                    "guard HTTP concurrency limit exceeded",
+                );
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    resp.write_to(&mut stream),
+                )
+                .await;
+                let _ = tokio::time::timeout(Duration::from_millis(100), stream.shutdown()).await;
+            });
+        }
+    }
+}
+
 async fn serve_http_tcp(
     listener: TcpListener,
     state: GuardState,
@@ -719,10 +823,7 @@ async fn serve_http_tcp(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            handle_http_stream(stream, st).await;
-                        });
+                        spawn_bounded_http_stream(stream, state.clone()).await;
                     }
                     Err(e) => {
                         eprintln!("intermind-guard HTTP accept error: {e}");
@@ -750,10 +851,7 @@ async fn serve_http_unix(
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, _peer)) => {
-                        let st = state.clone();
-                        tokio::spawn(async move {
-                            handle_http_stream(stream, st).await;
-                        });
+                        spawn_bounded_http_stream(stream, state.clone()).await;
                     }
                     Err(e) => {
                         eprintln!("intermind-guard HTTP UDS accept error: {e}");
@@ -827,6 +925,23 @@ fn load_biscuit_pubkey() -> Option<PublicKey> {
     PublicKey::from_bytes(&bytes).ok()
 }
 
+fn resolve_max_concurrency(env_val: Option<&str>) -> usize {
+    env_val
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_HTTP_MAX_CONCURRENCY)
+}
+
+fn load_api_token() -> Option<Arc<Vec<u8>>> {
+    let raw = env::var("INTERMIND_GUARD_API_TOKEN").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(Arc::new(trimmed.as_bytes().to_vec()))
+    }
+}
+
 fn parse_env_bool(name: &str) -> bool {
     env::var(name)
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"))
@@ -853,6 +968,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let allow_non_readonly_sql = parse_env_bool("INTERMIND_GUARD_ALLOW_NON_READONLY_SQL");
     let allow_request_biscuit_pubkey = parse_env_bool("INTERMIND_DEV_ALLOW_REQUEST_PUBKEY");
     let biscuit_public_key = load_biscuit_pubkey();
+    let api_token = load_api_token();
+    let max_concurrency =
+        resolve_max_concurrency(env::var("INTERMIND_GUARD_MAX_CONCURRENCY").ok().as_deref());
 
     let state = GuardState {
         policy,
@@ -860,6 +978,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         biscuit_public_key,
         allow_request_biscuit_pubkey,
         allow_non_readonly_sql,
+        api_token,
+        http_semaphore: Arc::new(Semaphore::new(max_concurrency)),
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -987,19 +1107,26 @@ mod tests {
             biscuit_public_key: None,
             allow_request_biscuit_pubkey: false,
             allow_non_readonly_sql: false,
+            api_token: None,
+            http_semaphore: Arc::new(Semaphore::new(DEFAULT_HTTP_MAX_CONCURRENCY)),
         }
     }
 
-    async fn send_http_request(
+    async fn send_http_request_with_auth(
         addr: SocketAddr,
         method: &str,
         path: &str,
         body: Option<&str>,
+        auth_header: Option<&str>,
     ) -> (u16, String) {
         let mut stream = TcpStream::connect(addr).await.expect("connect HTTP bridge");
         let payload = body.unwrap_or("");
+        let auth_line = match auth_header {
+            Some(h) => format!("Authorization: {h}\r\n"),
+            None => String::new(),
+        };
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth_line}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         );
         stream.write_all(req.as_bytes()).await.expect("write request");
@@ -1017,6 +1144,15 @@ mod tests {
             .parse()
             .expect("numeric status code");
         (code, resp_body.to_string())
+    }
+
+    async fn send_http_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        send_http_request_with_auth(addr, method, path, body, None).await
     }
 
     #[test]
@@ -1403,5 +1539,102 @@ mod tests {
             Some(&pub_hex),
         );
         assert!(allowed.valid, "expected dev pubkey allow: {}", allowed.reason);
+    }
+
+    #[tokio::test]
+    async fn http_bridge_enforces_optional_bearer_auth_and_keeps_healthz_open() {
+        let mut state = test_state();
+        state.api_token = Some(Arc::new(b"super-secret-bridge-token".to_vec()));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP port");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http_tcp(listener, state, shutdown_rx));
+
+        // /healthz stays open without Authorization header.
+        let (status, _) = send_http_request(addr, "GET", "/healthz", None).await;
+        assert_eq!(status, 200);
+
+        let req_body = serde_json::json!({ "command": "ps aux" }).to_string();
+
+        // Missing token -> 401.
+        let (status, _) = send_http_request(addr, "POST", "/v1/guard/shell", Some(&req_body)).await;
+        assert_eq!(status, 401);
+
+        // Wrong token -> 401.
+        let (status, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/shell",
+            Some(&req_body),
+            Some("Bearer wrong-token"),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Correct token -> 200.
+        let (status, body) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/shell",
+            Some(&req_body),
+            Some("Bearer super-secret-bridge-token"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).expect("shell json");
+        assert_eq!(v["allowed"], true);
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn http_bridge_enforces_bounded_concurrency_semaphore() {
+        assert_eq!(resolve_max_concurrency(None), DEFAULT_HTTP_MAX_CONCURRENCY);
+        assert_eq!(resolve_max_concurrency(Some("0")), DEFAULT_HTTP_MAX_CONCURRENCY);
+        assert_eq!(resolve_max_concurrency(Some("128")), 128);
+
+        let mut state = test_state();
+        state.http_semaphore = Arc::new(Semaphore::new(1));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP port");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http_tcp(listener, state, shutdown_rx));
+
+        // Hold the single concurrency permit with an incomplete HTTP request.
+        let mut slow_client = TcpStream::connect(addr).await.expect("connect slow client");
+        slow_client
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .expect("write partial headers");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Second concurrent request must be rejected with 503 Service Unavailable.
+        let (status, _) = send_http_request(addr, "GET", "/healthz", None).await;
+        assert_eq!(status, 503);
+
+        // Complete the first request to release the permit.
+        slow_client
+            .write_all(b"Connection: close\r\n\r\n")
+            .await
+            .expect("finish headers");
+        let mut buf = Vec::new();
+        let _ = slow_client.read_to_end(&mut buf).await;
+        drop(slow_client);
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Subsequent request succeeds once concurrency slot is free.
+        let (status, _) = send_http_request(addr, "GET", "/healthz", None).await;
+        assert_eq!(status, 200);
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
     }
 }

@@ -30,11 +30,14 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry) *Module {
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.POST("/api/v1/plugins", m.handler.RegisterPlugin)
-	router.GET("/api/v1/plugins", m.handler.ListPlugins)
-	router.GET("/api/v1/plugins/:plugin_id", m.handler.GetPlugin)
-	router.DELETE("/api/v1/plugins/:plugin_id", m.handler.DeletePlugin)
-	router.POST("/api/v1/plugins/:plugin_id/healthcheck", m.handler.CheckHealth)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.POST("/api/v1/plugins", writeGuard, m.handler.RegisterPlugin)
+	router.GET("/api/v1/plugins", readGuard, m.handler.ListPlugins)
+	router.GET("/api/v1/plugins/:plugin_id", readGuard, m.handler.GetPlugin)
+	router.DELETE("/api/v1/plugins/:plugin_id", writeGuard, m.handler.DeletePlugin)
+	router.POST("/api/v1/plugins/:plugin_id/healthcheck", writeGuard, m.handler.CheckHealth)
 }
 
 func (m *Module) RegisterCapabilities() error {

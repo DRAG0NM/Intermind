@@ -64,14 +64,16 @@ type ReloadInput struct {
 }
 
 type ReloadResult struct {
-	Status      string                `json:"status"` // "ok" | "dry_run_ok"
-	DryRun      bool                  `json:"dry_run"`
-	Replayed    bool                  `json:"replayed"`
-	Simulated   bool                  `json:"simulated"`
-	TestPassed  bool                  `json:"test_passed"`
-	TestMessage string                `json:"test_message"`
-	PreSnapshot domain.ConfigSnapshot `json:"pre_snapshot"`
-	Upstream    domain.NginxUpstream  `json:"upstream"`
+	Status          string                `json:"status"` // "ok" | "simulated" | "dry_run_ok"
+	DryRun          bool                  `json:"dry_run"`
+	Replayed        bool                  `json:"replayed"`
+	Simulated       bool                  `json:"simulated"`
+	Applied         bool                  `json:"applied"`
+	SyntaxValidated bool                  `json:"syntax_validated"`
+	TestPassed      bool                  `json:"test_passed"`
+	TestMessage     string                `json:"test_message"`
+	PreSnapshot     domain.ConfigSnapshot `json:"pre_snapshot"`
+	Upstream        domain.NginxUpstream  `json:"upstream"`
 }
 
 type idempotencyEntry struct {
@@ -84,19 +86,25 @@ type ConfigTester interface {
 	TestConfigSnippet(ctx context.Context, snippet string) (passed bool, message string, err error)
 }
 
+// ConfigReloader applies a validated nginx configuration snippet and executes a live reload.
+type ConfigReloader interface {
+	ApplyAndReload(ctx context.Context, upstreamURN, snippet string) (message string, err error)
+}
+
 // TLSInspector probes live TLS endpoints for peer leaf certificate metadata.
 type TLSInspector interface {
 	InspectCertExpiry(ctx context.Context, upstreamURN, address, serverName string) (domain.CertExpiryInfo, error)
 }
 
 type Service struct {
-	repo         UpstreamRepository
-	configTester ConfigTester
-	tlsInspector TLSInspector
-	opMu         sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
-	mu           sync.RWMutex
-	snapshots    map[string]domain.ConfigSnapshot
-	idempotent   map[string]idempotencyEntry
+	repo           UpstreamRepository
+	configTester   ConfigTester
+	configReloader ConfigReloader
+	tlsInspector   TLSInspector
+	opMu           sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu             sync.RWMutex
+	snapshots      map[string]domain.ConfigSnapshot
+	idempotent     map[string]idempotencyEntry
 }
 
 func NewService(repo UpstreamRepository) *Service {
@@ -113,6 +121,12 @@ func NewService(repo UpstreamRepository) *Service {
 // WithConfigTester attaches an optional live nginx -t driver.
 func (s *Service) WithConfigTester(tester ConfigTester) *Service {
 	s.configTester = tester
+	return s
+}
+
+// WithConfigReloader attaches an optional live nginx apply+reload driver.
+func (s *Service) WithConfigReloader(reloader ConfigReloader) *Service {
+	s.configReloader = reloader
 	return s
 }
 
@@ -200,6 +214,8 @@ func (s *Service) InspectCertificates(ctx context.Context, ws contracts.Workspac
 	return certs, nil
 }
 
+// TestConfig validates a proposed nginx config snippet WITHOUT mutating the active
+// upstream's ConfigHash, preserving pre-reload snapshot immutability.
 func (s *Service) TestConfig(ctx context.Context, ws contracts.WorkspaceID, urn string, snippet string) (ConfigTestResult, error) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -222,12 +238,12 @@ func (s *Service) TestConfig(ctx context.Context, ws contracts.WorkspaceID, urn 
 		passed, msg = domain.ValidateConfigSyntax(snippet)
 		msg = "[simulated] " + msg
 	}
-	hash := u.ConfigHash
+	testedHash := u.ConfigHash
 	if strings.TrimSpace(snippet) != "" {
 		sum := sha256.Sum256([]byte(snippet))
-		hash = hex.EncodeToString(sum[:])
+		testedHash = hex.EncodeToString(sum[:])
 	}
-	u.ConfigHash = hash
+	// Do NOT mutate u.ConfigHash before an actual reload applies the config.
 	u.LastTestPassed = passed
 	u.UpdatedAt = time.Now().UTC()
 	if err := s.repo.Upsert(ctx, u); err != nil {
@@ -237,7 +253,7 @@ func (s *Service) TestConfig(ctx context.Context, ws contracts.WorkspaceID, urn 
 		UpstreamURN: u.URN,
 		Passed:      passed,
 		Message:     msg,
-		ConfigHash:  hash,
+		ConfigHash:  testedHash,
 		Simulated:   simulated,
 	}, nil
 }
@@ -291,7 +307,6 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 
 	testPassed := u.LastTestPassed
 	testMsg := "[simulated] nginx: using prior validated config"
-	simulated := true
 	if strings.TrimSpace(in.ConfigSnippet) != "" {
 		if s.configTester != nil {
 			livePassed, liveMsg, err := s.configTester.TestConfigSnippet(ctx, in.ConfigSnippet)
@@ -300,7 +315,6 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 			}
 			testPassed = livePassed
 			testMsg = liveMsg
-			simulated = false
 		} else {
 			passed, msg := domain.ValidateConfigSyntax(in.ConfigSnippet)
 			testPassed = passed
@@ -333,35 +347,57 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 
 	if in.DryRun {
 		return ReloadResult{
-			Status:      "dry_run_ok",
-			DryRun:      true,
-			Simulated:   simulated,
-			TestPassed:  testPassed,
-			TestMessage: testMsg,
-			PreSnapshot: snap,
-			Upstream:    u,
+			Status:          "dry_run_ok",
+			DryRun:          true,
+			Simulated:       s.configReloader == nil,
+			Applied:         false,
+			SyntaxValidated: testPassed,
+			TestPassed:      testPassed,
+			TestMessage:     testMsg,
+			PreSnapshot:     snap,
+			Upstream:        u,
 		}, nil
 	}
 
-	if strings.TrimSpace(in.ConfigSnippet) != "" {
-		sum := sha256.Sum256([]byte(in.ConfigSnippet))
-		u.ConfigHash = hex.EncodeToString(sum[:])
+	// Only report live applied=true, simulated=false when a real ConfigReloader executes and succeeds.
+	// When only nginx -t syntax validation executes without a live apply+reload driver, honestly report
+	// simulated=true, applied=false, syntax_validated=true.
+	applied := false
+	simulated := true
+	status := "simulated"
+	if s.configReloader != nil {
+		reloadMsg, err := s.configReloader.ApplyAndReload(ctx, u.URN, in.ConfigSnippet)
+		if err != nil {
+			return ReloadResult{}, fmt.Errorf("live nginx reload: %w", err)
+		}
+		applied = true
+		simulated = false
+		status = "ok"
+		if strings.TrimSpace(reloadMsg) != "" {
+			testMsg = reloadMsg
+		}
+		if strings.TrimSpace(in.ConfigSnippet) != "" {
+			sum := sha256.Sum256([]byte(in.ConfigSnippet))
+			u.ConfigHash = hex.EncodeToString(sum[:])
+		}
+		u.Version++
 	}
 	u.LastTestPassed = true
-	u.Version++
 	u.UpdatedAt = time.Now().UTC()
 	if err := s.repo.Upsert(ctx, u); err != nil {
 		return ReloadResult{}, err
 	}
 
 	res := ReloadResult{
-		Status:      "ok",
-		DryRun:      false,
-		Simulated:   simulated,
-		TestPassed:  true,
-		TestMessage: testMsg,
-		PreSnapshot: snap,
-		Upstream:    u,
+		Status:          status,
+		DryRun:          false,
+		Simulated:       simulated,
+		Applied:         applied,
+		SyntaxValidated: true,
+		TestPassed:      true,
+		TestMessage:     testMsg,
+		PreSnapshot:     snap,
+		Upstream:        u,
 	}
 	s.mu.Lock()
 	s.idempotent[idemKey] = idempotencyEntry{fingerprint: fp, result: res}

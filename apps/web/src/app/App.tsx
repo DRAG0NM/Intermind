@@ -13,6 +13,7 @@ import {
 import { ACTIVE_INCIDENTS, InvestigateView } from '@/features/investigate';
 import {
   fetchIncidents,
+  getAuthHeaders,
   getHarnessStreamUrl,
   isForceDemoMode,
   isHarnessUrlConfigured,
@@ -20,7 +21,7 @@ import {
   type IncidentSummary,
   type NavRouteId,
 } from '@/shared';
-import { AppShell } from './AppShell';
+import { AppShell, type ConnectionBadgeStatus } from './AppShell';
 import { CommandPalette } from './CommandPalette';
 import { ThemeProvider } from './ThemeProvider';
 
@@ -118,6 +119,7 @@ function IntermindWorkspace() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [incidents, setIncidents] = useState<IncidentSummary[]>(ACTIVE_INCIDENTS);
   const [dataMode, setDataMode] = useState<ApiSource>('demo');
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionBadgeStatus>('demo');
 
   const [investigationState, setInvestigationState] = useState<InvestigationState>(
     INC_2041_INITIAL_STATE,
@@ -191,6 +193,7 @@ function IntermindWorkspace() {
       if (controller.signal.aborted) return;
       setIncidents(result.data);
       setDataMode(result.source);
+      setConnectionStatus(result.source === 'live' ? 'live' : 'demo');
     });
     return () => controller.abort();
   }, []);
@@ -252,6 +255,7 @@ function IntermindWorkspace() {
         lastEventId: resumeId,
         signal: controller.signal,
         locale: localeRef.current,
+        headers: getAuthHeaders(),
       });
 
       if (controller.signal.aborted || streamAbortRef.current !== controller) {
@@ -265,10 +269,14 @@ function IntermindWorkspace() {
           lastEventIdByIncidentRef.current.set(incidentId, lastId);
         }
         setDataMode('live');
+        setConnectionStatus('live');
         setIsReplaying(false);
         return;
       }
 
+      // Immediately downgrade badge on SSE failure so UI never claims "Live API · Connected" during fallback.
+      setDataMode('demo');
+      setConnectionStatus('demo_fallback');
       if (options.fallbackToDemo !== false) {
         replayDemo(incidentId);
       } else {
@@ -285,6 +293,9 @@ function IntermindWorkspace() {
 
   const handleDataSource = useCallback((source: ApiSource) => {
     setDataMode(source);
+    setConnectionStatus((prev) =>
+      source === 'live' ? 'live' : prev === 'demo_fallback' ? 'demo_fallback' : 'demo',
+    );
   }, []);
 
   const handleSelectIncident = useCallback(
@@ -328,6 +339,7 @@ function IntermindWorkspace() {
             eventCount={eventCount}
             interrupt={interrupt}
             dataMode={dataMode}
+            isStreaming={isReplaying}
             onDataSourceChange={handleDataSource}
           />
         );
@@ -360,6 +372,7 @@ function IntermindWorkspace() {
         onReplay={handleReplay}
         onOpenSearch={() => setSearchOpen(true)}
         dataMode={dataMode}
+        connectionStatus={connectionStatus}
       >
         <WorkspaceErrorBoundary>
           <Suspense fallback={<ViewLoadingFallback />}>{renderContent()}</Suspense>

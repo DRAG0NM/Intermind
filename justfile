@@ -1,4 +1,4 @@
-# Intermind v1 (v1.0.0) Unified Developer Experience
+# Intermind Unified Developer Experience
 # Cross-platform compatible (Linux / macOS / Windows PowerShell via `just`)
 
 set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
@@ -20,11 +20,11 @@ gen:
 
 # Start local PostgreSQL 17 (pgvector) + PgBouncer + NATS JetStream
 dev-infra:
-    docker compose -f deploy/compose/docker-compose.yml up -d
+    docker compose -f deploy/compose/docker-compose.yml --profile dev up -d
 
 # Stop local infrastructure
 dev-infra-down:
-    docker compose -f deploy/compose/docker-compose.yml down
+    docker compose -f deploy/compose/docker-compose.yml --profile dev down
 
 # Zero-Key 3-minute Offline VCR demo (no Postgres, NATS, or LLM API key required)
 demo:

@@ -26,6 +26,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 GUARD_HTTP_ADDR_ENV = "INTERMIND_GUARD_HTTP_ADDR"
 GUARD_ADDR_ENV = "INTERMIND_GUARD_ADDR"
+GUARD_API_TOKEN_ENV = "INTERMIND_GUARD_API_TOKEN"
 DEFAULT_GUARD_HTTP_ADDR = "http://127.0.0.1:50052"
 DEFAULT_GUARD_TIMEOUT_SEC = 3.0
 _DEFAULT_UDS_BASE_URL = "http://intermind-guard"
@@ -178,6 +179,7 @@ class RustGuardBridgeClient:
         *,
         workspace_id: str = "",
         timeout_sec: float = DEFAULT_GUARD_TIMEOUT_SEC,
+        api_token: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -193,6 +195,11 @@ class RustGuardBridgeClient:
         self._parsed = parse_guard_http_addr(raw_addr)
         self._workspace_id = workspace_id.strip()
         self._timeout_sec = timeout_sec
+        self._api_token = (
+            api_token.strip()
+            if api_token is not None
+            else os.getenv(GUARD_API_TOKEN_ENV, "").strip()
+        )
         self._owns_client = client is None
 
         if client is not None:
@@ -201,11 +208,14 @@ class RustGuardBridgeClient:
             effective_transport = transport
             if effective_transport is None and self._parsed.uds_path is not None:
                 effective_transport = httpx.AsyncHTTPTransport(uds=self._parsed.uds_path)
+            headers = {"Accept": "application/json"}
+            if self._api_token:
+                headers["Authorization"] = f"Bearer {self._api_token}"
             self._client = httpx.AsyncClient(
                 base_url=self._parsed.base_url,
                 timeout=timeout_sec,
                 transport=effective_transport,
-                headers={"Accept": "application/json"},
+                headers=headers,
             )
 
     @property

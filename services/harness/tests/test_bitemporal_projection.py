@@ -118,6 +118,24 @@ class _FakeCursor:
         self._last_sql = sql
 
     async def fetchone(self) -> tuple[Any, ...] | None:
+        sql_clean = self._last_sql.strip().upper()
+        if sql_clean == "SELECT NOW()":
+            return (T_0441,)
+        if sql_clean.startswith("SELECT ID, FACT_VALUE, SUMMARY_TEXT"):
+            return (
+                uuid4(),
+                {"value": 250, "rev": "rev41"},
+                "checkout-api db.max_pool_size=250",
+                None,
+                T_0000,
+                "verified",
+                "clean",
+                "cp_topology_event",
+                "cp.topology",
+                "sha256:rev41",
+                ["ev_rev41"],
+                1.0,
+            )
         return self._rows[0] if self._rows else None
 
     async def fetchall(self) -> list[tuple[Any, ...]]:
@@ -355,12 +373,16 @@ async def test_pg_repo_projection_query_vector_and_rollback_sql_contracts() -> N
     sqls = [sql for sql, _ in pool.log]
     assert sqls[0] == "__TX_BEGIN__"
     assert sqls[1] == f"SET LOCAL app.current_workspace_id = '{WS_A}'"
-    assert "UPDATE harness.bi_temporal_facts SET valid_to = %s" in sqls[2]
-    assert "valid_to IS NULL" in sqls[2]
-    assert "invalidated_at IS NULL" in sqls[2]
-    assert "fact_value =" not in sqls[2]
-    assert "INSERT INTO harness.bi_temporal_facts" in sqls[3]
-    assert sqls[4] == "__TX_COMMIT__"
+    assert "pg_advisory_xact_lock(hashtext(" in sqls[2]
+    assert sqls[3] == "SELECT now()"
+    assert "FROM harness.bi_temporal_facts" in sqls[4]
+    assert "UPDATE harness.bi_temporal_facts SET invalidated_at = %s" in sqls[5]
+    # True bi-temporal append-only: NEVER mutate valid_to or fact_value in-place!
+    assert "valid_to =" not in sqls[5]
+    assert "fact_value =" not in sqls[5]
+    assert "INSERT INTO harness.bi_temporal_facts" in sqls[6]  # closed historical copy
+    assert "INSERT INTO harness.bi_temporal_facts" in sqls[7]  # new active row
+    assert sqls[8] == "__TX_COMMIT__"
 
     # 2. Bi-temporal point-in-time query
     pool.log.clear()

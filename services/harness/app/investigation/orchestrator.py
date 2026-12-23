@@ -17,10 +17,11 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any, Literal
 
+import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.gateway.prompt_prefix import (
@@ -47,7 +48,7 @@ from app.investigation.hypothesis_board import (
     HypothesisEntry,
     HypothesisStatus,
 )
-from app.investigation.llm_client import LLMProviderPort
+from app.investigation.llm_client import LLMClientError, LLMProviderPort
 from app.investigation.monty_sandbox import run_codemode_sandbox
 from app.investigation.tnr_saga import TNRSagaResult, TNRSagaRunner
 from app.knowledge.public import (
@@ -117,6 +118,7 @@ class InvestigationOutcome(BaseModel):
     completion_tokens: int = 0
     provider_mode: str = "deterministic_offline"
     llm_model: str | None = None
+    llm_error: str | None = None
     recalled_facts_count: int = 0
     latency_ms: float = 0.0
 
@@ -173,6 +175,7 @@ class InvestigationOrchestrator:
         hypotheses: Sequence[HypothesisEntry] = (),
         causal_chain: Sequence[CausalEdge] = (),
         evidence: Sequence[EvidenceRef] = (),
+        authoritative_evidence: Sequence[EvidenceRef] | Mapping[str, EvidenceRef] | None = None,
         sop_anchors: Sequence[str] = (),
         monty_code: str | None = None,
         readonly_mcp_stubs: dict[str, Callable[..., Any]] | None = None,
@@ -311,6 +314,7 @@ class InvestigationOrchestrator:
         provider_tokens: int | None = None
         provider_mode = "deterministic_offline"
         llm_model: str | None = None
+        llm_error: str | None = None
 
         if self._llm_provider is not None:
             system_prompt = (
@@ -326,12 +330,46 @@ class InvestigationOrchestrator:
                 "evidence": [e.model_dump(by_alias=True) for e in evidence_list[:16]],
                 "montyStatus": monty_summary.get("status") if monty_summary else None,
             }
-            llm_result = await self._llm_provider.complete(
-                system_prompt=system_prompt,
-                user_prompt=json.dumps(user_payload, ensure_ascii=False),
-                temperature=0.0,
-                response_format_json=True,
-            )
+            try:
+                llm_result = await self._llm_provider.complete(
+                    system_prompt=system_prompt,
+                    user_prompt=json.dumps(user_payload, ensure_ascii=False),
+                    temperature=0.0,
+                    response_format_json=True,
+                )
+            except (LLMClientError, httpx.HTTPError) as exc:
+                # M2-04: Graceful zero-LLM fallback on provider failure instead of unhandled 500.
+                llm_error = str(exc)
+                degraded_decision = cb_decision.model_copy(
+                    update={
+                        "mode": "zero_llm",
+                        "reason": f"LLM provider unavailable; degraded to zero-LLM fallback: {llm_error}",
+                    }
+                )
+                report = self._zero_llm_builder.build(
+                    incident=incident,
+                    prefetch=snapshot,
+                    decision=degraded_decision,
+                )
+                elapsed_ms = (time.perf_counter() - started) * 1000.0
+                return InvestigationOutcome(
+                    incident_id=incident.incident_id,
+                    mode="zero_llm",
+                    circuit_breaker=degraded_decision,
+                    prefetch=snapshot,
+                    zero_llm_report=report,
+                    camel_plan=camel_plan,
+                    monty_summary=monty_summary,
+                    static_prefix_hash=prefix_hash,
+                    evidence=evidence_list,
+                    tokens_used=0,
+                    provider_mode="degraded_fallback",
+                    llm_model=self._llm_provider.model,
+                    llm_error=llm_error,
+                    recalled_facts_count=recalled_facts_count,
+                    latency_ms=round(elapsed_ms, 3),
+                )
+
             prompt_tokens = llm_result.prompt_tokens
             completion_tokens = llm_result.completion_tokens
             provider_mode = llm_result.provider_mode
@@ -374,6 +412,7 @@ class InvestigationOrchestrator:
                                 evidence_ids=ev_ids,
                                 sop_refs=sop_refs,
                                 rationale=str(raw_h.get("rationale") or ""),
+                                provenance="model_inferred",
                             )
                         )
                 if not candidate_edges and isinstance(parsed.get("causal_chain"), list):
@@ -381,7 +420,10 @@ class InvestigationOrchestrator:
                         if not isinstance(raw_e, dict):
                             continue
                         try:
-                            candidate_edges.append(CausalEdge.model_validate(raw_e))
+                            edge_obj = CausalEdge.model_validate(raw_e)
+                            candidate_edges.append(
+                                edge_obj.model_copy(update={"provenance": "model_inferred"})
+                            )
                         except Exception:
                             continue
 
@@ -395,7 +437,11 @@ class InvestigationOrchestrator:
             board.add_or_update(hyp, allow_evict=True)
 
         # 7. Deterministic Citation Verifier.
-        verification = self._citation_verifier.verify(candidate_edges, evidence_list)
+        verification = self._citation_verifier.verify(
+            candidate_edges,
+            evidence_list,
+            authoritative_evidence=authoritative_evidence,
+        )
 
         # 8. SiteMind dual-provenance anchors & negative lessons.
         resolved_anchors: list[ProvenanceAnchorResult] = []
@@ -461,6 +507,7 @@ class InvestigationOrchestrator:
             completion_tokens=completion_tokens,
             provider_mode=provider_mode,
             llm_model=llm_model,
+            llm_error=llm_error,
             recalled_facts_count=recalled_facts_count,
             latency_ms=round(elapsed_ms, 3),
         )

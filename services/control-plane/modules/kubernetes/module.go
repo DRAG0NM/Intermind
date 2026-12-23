@@ -22,8 +22,8 @@ func (d kubeClusterDriver) ScaleDeployment(ctx context.Context, namespace, name 
 	return err
 }
 
-func (d kubeClusterDriver) RollbackDeployment(ctx context.Context, namespace, name string, targetRevision int64) error {
-	_, err := d.client.RollbackDeployment(ctx, namespace, name, targetRevision)
+func (d kubeClusterDriver) RollbackDeployment(ctx context.Context, namespace, name string, target app.RollbackTargetSpec) error {
+	_, err := d.client.RollbackDeployment(ctx, namespace, name, target.Revision, target.Image, target.Replicas)
 	return err
 }
 
@@ -67,15 +67,18 @@ func (m *Module) ConfigureFromEnv(getenv func(string) string) (bool, error) {
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/api/v1/k8s/clusters", m.handler.ListClusters)
-	router.GET("/api/v1/k8s/deployments", m.handler.ListDeployments)
-	router.GET("/api/v1/k8s/deployments/lookup", m.handler.GetDeployment)
-	router.POST("/api/v1/k8s/deployments", m.handler.UpsertDeployment)
-	router.GET("/api/v1/k8s/deployments/rollout-history", m.handler.GetRolloutHistory)
-	router.POST("/api/v1/k8s/deployments/snapshot", m.handler.CreateSnapshot)
-	router.POST("/api/v1/k8s/deployments/scale", m.handler.ScaleDeployment)
-	router.POST("/api/v1/k8s/deployments/rollback", m.handler.RollbackDeployment)
-	router.GET("/api/v1/k8s/pods", m.handler.ListPods)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.GET("/api/v1/k8s/clusters", readGuard, m.handler.ListClusters)
+	router.GET("/api/v1/k8s/deployments", readGuard, m.handler.ListDeployments)
+	router.GET("/api/v1/k8s/deployments/lookup", readGuard, m.handler.GetDeployment)
+	router.POST("/api/v1/k8s/deployments", writeGuard, m.handler.UpsertDeployment)
+	router.GET("/api/v1/k8s/deployments/rollout-history", readGuard, m.handler.GetRolloutHistory)
+	router.POST("/api/v1/k8s/deployments/snapshot", writeGuard, m.handler.CreateSnapshot)
+	router.POST("/api/v1/k8s/deployments/scale", writeGuard, m.handler.ScaleDeployment)
+	router.POST("/api/v1/k8s/deployments/rollback", writeGuard, m.handler.RollbackDeployment)
+	router.GET("/api/v1/k8s/pods", readGuard, m.handler.ListPods)
 }
 
 func (m *Module) RegisterCapabilities() error {

@@ -6,17 +6,72 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import re
 import time
 from collections import OrderedDict
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from app.chatops.models import ChatOpsAction, ChatOpsCardDTO, ChatOpsProvider
 
 DEFAULT_MAX_SKEW_SECONDS = 300
 DEFAULT_NONCE_CACHE_MAX_SIZE = 10_000
 _STRICT_UINT_RE = re.compile(r"^[0-9]{1,18}$")
+_MARKDOWN_ESCAPE_RE = re.compile(r"([\\`*_\[\]()#+\-!>|~<])")
+_DEFAULT_ALLOWED_CALLBACK_HOSTS: frozenset[str] = frozenset({"intermind.local"})
+_CALLBACK_ALLOWLIST_ENV = "INTERMIND_CHATOPS_ALLOWED_CALLBACK_HOSTS"
+
+
+def _escape_markdown(text: str) -> str:
+    """Escape untrusted Markdown control/link characters (M2-06)."""
+    cleaned = text.replace("\r", " ").replace("\n", " ")
+    return _MARKDOWN_ESCAPE_RE.sub(r"\\\1", cleaned)
+
+
+def _escape_slack_mrkdwn(text: str) -> str:
+    """Escape untrusted Slack mrkdwn special sequences (&, <, >, *, _, ~, `) (M2-06)."""
+    cleaned = text.replace("\r", " ").replace("\n", " ")
+    cleaned = cleaned.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    for ch in ("*", "_", "~", "`"):
+        cleaned = cleaned.replace(ch, f"\\{ch}")
+    return cleaned
+
+
+def _resolve_allowed_callback_hosts(
+    explicit_hosts: frozenset[str] | set[str] | None = None,
+) -> frozenset[str]:
+    if explicit_hosts is not None:
+        return frozenset(h.strip().lower() for h in explicit_hosts if h.strip())
+    raw_env = os.getenv(_CALLBACK_ALLOWLIST_ENV, "").strip()
+    if raw_env:
+        parsed = {h.strip().lower() for h in raw_env.split(",") if h.strip()}
+        if parsed:
+            return frozenset(parsed | _DEFAULT_ALLOWED_CALLBACK_HOSTS)
+    return _DEFAULT_ALLOWED_CALLBACK_HOSTS
+
+
+def validate_dingtalk_callback_url(
+    url: str,
+    *,
+    allowed_hosts: frozenset[str] | set[str] | None = None,
+) -> str:
+    """Validate DingTalk callbackUrl against strict HTTPS + host allowlist with no query injection."""
+    candidate = url.strip()
+    parsed = urlparse(candidate)
+    if parsed.scheme != "https":
+        raise ValueError("DingTalk callbackUrl must use https:// scheme")
+    if parsed.username or parsed.password:
+        raise ValueError("DingTalk callbackUrl must not include userinfo credentials")
+    host = (parsed.hostname or "").strip().lower()
+    allowed = _resolve_allowed_callback_hosts(allowed_hosts)
+    if not host or host not in allowed:
+        raise ValueError(
+            f"DingTalk callbackUrl host '{host or '<empty>'}' is not in allowed callback hosts"
+        )
+    if parsed.query or parsed.fragment:
+        raise ValueError("DingTalk callbackUrl must not contain pre-populated query or fragment parameters")
+    return candidate
 
 _ACTION_SPECS: dict[ChatOpsAction, tuple[str, str, str | None, int]] = {
     # action -> (label, feishu_type, slack_style, wecom_style)
@@ -205,13 +260,13 @@ def _build_action_payload(card: ChatOpsCardDTO, action: ChatOpsAction) -> dict[s
 
 def _build_markdown_body(card: ChatOpsCardDTO) -> str:
     lines = [
-        f"**Incident:** `{card.incident_id}` | **Severity:** `{card.severity.upper()}` | **Status:** `{card.status}`",
-        f"**Causal Summary:** {card.causal_summary}",
-        f"**Dual Provenance:** {_format_provenance(card)}",
-        f"**TNR Contract:** {_format_tnr_summary(card)}",
+        f"**Incident:** `{_escape_markdown(card.incident_id)}` | **Severity:** `{card.severity.upper()}` | **Status:** `{_escape_markdown(card.status)}`",
+        f"**Causal Summary:** {_escape_markdown(card.causal_summary)}",
+        f"**Dual Provenance:** {_escape_markdown(_format_provenance(card))}",
+        f"**TNR Contract:** {_escape_markdown(_format_tnr_summary(card))}",
     ]
     if card.confirmation_note:
-        lines.append(f"**Confirmation:** {card.confirmation_note}")
+        lines.append(f"**Confirmation:** {_escape_markdown(card.confirmation_note)}")
     return "\n".join(lines)
 
 
@@ -340,28 +395,35 @@ class DingTalkCardAdapter:
 
     provider: ChatOpsProvider = ChatOpsProvider.DINGTALK
 
+    def __init__(self, *, allowed_callback_hosts: frozenset[str] | set[str] | None = None) -> None:
+        self._allowed_callback_hosts = allowed_callback_hosts
+
     def build_card(self, card: ChatOpsCardDTO) -> dict[str, Any]:
-        base_url = (
+        raw_url = (
             card.callback_url
             or "https://intermind.local/api/v1/chatops/dingtalk/callback"
+        )
+        base_url = validate_dingtalk_callback_url(
+            raw_url,
+            allowed_hosts=self._allowed_callback_hosts,
         )
         btns: list[dict[str, str]] = []
         for action in card.actions:
             label, _, _, _ = _ACTION_SPECS[action]
             query = urlencode(_build_action_payload(card, action))
-            separator = "&" if "?" in base_url else "?"
             btns.append(
                 {
                     "title": label,
-                    "actionURL": f"{base_url}{separator}{query}",
+                    "actionURL": f"{base_url}?{query}",
                 }
             )
 
+        escaped_header = _escape_markdown(_format_card_header(card))
         return {
             "msgtype": "actionCard",
             "actionCard": {
                 "title": _format_card_header(card),
-                "text": f"### {_format_card_header(card)}\n\n{_build_markdown_body(card)}",
+                "text": f"### {escaped_header}\n\n{_build_markdown_body(card)}",
                 "btnOrientation": "1",
                 "btns": btns,
             },
@@ -385,17 +447,17 @@ class SlackCardAdapter:
             {
                 "type": "section",
                 "fields": [
-                    {"type": "mrkdwn", "text": f"*Incident:*\n`{card.incident_id}`"},
-                    {"type": "mrkdwn", "text": f"*Status:*\n`{card.status}`"},
+                    {"type": "mrkdwn", "text": f"*Incident:*\n`{_escape_slack_mrkdwn(card.incident_id)}`"},
+                    {"type": "mrkdwn", "text": f"*Status:*\n`{_escape_slack_mrkdwn(card.status)}`"},
                     {"type": "mrkdwn", "text": f"*Severity:*\n`{card.severity.upper()}`"},
-                    {"type": "mrkdwn", "text": f"*Capability:*\n`{card.capability}`"},
+                    {"type": "mrkdwn", "text": f"*Capability:*\n`{_escape_slack_mrkdwn(card.capability)}`"},
                 ],
             },
             {
                 "type": "section",
                 "text": {
                     "type": "mrkdwn",
-                    "text": f"*Causal Summary*\n{card.causal_summary}",
+                    "text": f"*Causal Summary*\n{_escape_slack_mrkdwn(card.causal_summary)}",
                 },
             },
             {
@@ -403,8 +465,8 @@ class SlackCardAdapter:
                 "text": {
                     "type": "mrkdwn",
                     "text": (
-                        f"*Dual Provenance:* {_format_provenance(card)}\n"
-                        f"*TNR Contract:* {_format_tnr_summary(card)}"
+                        f"*Dual Provenance:* {_escape_slack_mrkdwn(_format_provenance(card))}\n"
+                        f"*TNR Contract:* {_escape_slack_mrkdwn(_format_tnr_summary(card))}"
                     ),
                 },
             },
@@ -416,7 +478,7 @@ class SlackCardAdapter:
                     "elements": [
                         {
                             "type": "mrkdwn",
-                            "text": f":white_check_mark: {card.confirmation_note}",
+                            "text": f":white_check_mark: {_escape_slack_mrkdwn(card.confirmation_note)}",
                         }
                     ],
                 }

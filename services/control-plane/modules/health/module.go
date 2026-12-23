@@ -43,8 +43,10 @@ func (m *Module) WithDBPinger(ping func(context.Context) error) *Module {
 
 // RegisterRoutes attaches health and capability discovery endpoints to the Gin engine.
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.GET("/healthz", m.handler.Healthz)
-	router.GET("/api/v1/capabilities", m.handler.ListCapabilities)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+
+	router.GET("/healthz", readGuard, m.handler.Healthz)
+	router.GET("/api/v1/capabilities", readGuard, m.handler.ListCapabilities)
 }
 
 // RegisterCapabilities publishes health module capabilities to the MCP Hub.

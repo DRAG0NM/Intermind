@@ -16,7 +16,25 @@ const (
 	DefaultClusterID = "default"
 	// DefaultRegion is assigned when a topology node omits region.
 	DefaultRegion = "us-east-1"
+
+	// DefaultMaxHops is the default BFS expansion depth when omitted or non-positive.
+	DefaultMaxHops = 3
+	// MaxAllowedHops is the hard upper bound on BFS hop depth to prevent star-graph/unbounded traversal.
+	MaxAllowedHops = 8
+	// MaxReturnedNodes caps the number of nodes returned by any k-hop / blast-radius traversal.
+	MaxReturnedNodes = 500
 )
+
+// ClampMaxHops bounds requested traversal hops to [1, MaxAllowedHops], defaulting non-positive values to DefaultMaxHops.
+func ClampMaxHops(hops int) int {
+	if hops <= 0 {
+		return DefaultMaxHops
+	}
+	if hops > MaxAllowedHops {
+		return MaxAllowedHops
+	}
+	return hops
+}
 
 // NormalizeCluster fills default cluster_id and region values when omitted.
 func NormalizeCluster(clusterID, region string) (string, string) {
@@ -33,6 +51,17 @@ func NormalizeCluster(clusterID, region string) (string, string) {
 
 // ErrNodeNotFound is returned when a requested topology node does not exist in the workspace.
 var ErrNodeNotFound = errors.New("topology node not found")
+
+// FederatedClusterRecord represents a persisted cluster entry in cp.federated_clusters.
+type FederatedClusterRecord struct {
+	WorkspaceID contracts.WorkspaceID
+	ClusterID   string
+	Region      string
+	Provider    string
+	Status      string
+	NodeCount   int
+	UpdatedAt   time.Time
+}
 
 // TopologyNode represents a current-state objective entity in cp.topology_nodes.
 type TopologyNode struct {
@@ -174,17 +203,17 @@ func NewTopologyEdge(
 
 // BlastRadiusResult captures the k-hop neighborhood around a root entity.
 type BlastRadiusResult struct {
-	RootURN string
-	Hops    int
-	Nodes   []TopologyNode
-	Edges   []TopologyEdge
+	RootURN   string
+	Hops      int
+	Nodes     []TopologyNode
+	Edges     []TopologyEdge
+	Truncated bool
 }
 
-// ComputeKHopNeighbors computes an undirected k-hop BFS neighborhood around rootURN.
+// ComputeKHopNeighbors computes an undirected k-hop BFS neighborhood around rootURN
+// capped at MaxAllowedHops and MaxReturnedNodes.
 func ComputeKHopNeighbors(nodes []TopologyNode, edges []TopologyEdge, rootURN string, maxHops int) BlastRadiusResult {
-	if maxHops <= 0 {
-		maxHops = 1
-	}
+	maxHops = ClampMaxHops(maxHops)
 	nodeByURN := make(map[string]TopologyNode, len(nodes))
 	for _, n := range nodes {
 		nodeByURN[n.URN] = n
@@ -212,20 +241,19 @@ func ComputeKHopNeighbors(nodes []TopologyNode, edges []TopologyEdge, rootURN st
 }
 
 // ComputeKHopNeighborsIndexed computes an undirected k-hop BFS neighborhood using
-// caller-provided index lookups so queries only touch the reachable subgraph.
+// caller-provided index lookups, strictly bounded by MaxAllowedHops and MaxReturnedNodes.
 func ComputeKHopNeighborsIndexed(
 	rootURN string,
 	maxHops int,
 	getNode func(urn string) (TopologyNode, bool),
 	getIncidentEdges func(urn string) []TopologyEdge,
 ) BlastRadiusResult {
-	if maxHops <= 0 {
-		maxHops = 1
-	}
+	maxHops = ClampMaxHops(maxHops)
 
 	visitedNodes := map[string]int{rootURN: 0}
 	visitedEdges := make(map[string]TopologyEdge)
 	queue := []string{rootURN}
+	truncated := false
 
 	for len(queue) > 0 {
 		cur := queue[0]
@@ -235,15 +263,19 @@ func ComputeKHopNeighborsIndexed(
 			continue
 		}
 		for _, e := range getIncidentEdges(cur) {
-			visitedEdges[e.ID] = e
 			next := e.TargetURN
 			if next == cur {
 				next = e.SourceURN
 			}
 			if _, seen := visitedNodes[next]; !seen {
+				if len(visitedNodes) >= MaxReturnedNodes {
+					truncated = true
+					continue
+				}
 				visitedNodes[next] = depth + 1
 				queue = append(queue, next)
 			}
+			visitedEdges[e.ID] = e
 		}
 	}
 
@@ -262,10 +294,11 @@ func ComputeKHopNeighborsIndexed(
 	sort.Slice(outEdges, func(i, j int) bool { return outEdges[i].ID < outEdges[j].ID })
 
 	return BlastRadiusResult{
-		RootURN: rootURN,
-		Hops:    maxHops,
-		Nodes:   outNodes,
-		Edges:   outEdges,
+		RootURN:   rootURN,
+		Hops:      maxHops,
+		Nodes:     outNodes,
+		Edges:     outEdges,
+		Truncated: truncated,
 	}
 }
 
@@ -291,6 +324,8 @@ type CrossClusterHop struct {
 // FederatedBlastRadius captures multi-cluster impact propagation from a seed entity.
 type FederatedBlastRadius struct {
 	SeedURN          string            `json:"seed_urn"`
+	MaxHops          int               `json:"max_hops"`
+	Truncated        bool              `json:"truncated,omitempty"`
 	AffectedClusters []string          `json:"affected_clusters"`
 	CrossClusterHops []CrossClusterHop `json:"cross_cluster_hops"`
 	ImpactedEntities []TopologyNode    `json:"impacted_entities"`
@@ -331,7 +366,8 @@ func ComputeFederatedBlastRadius(
 	getNode func(urn string) (TopologyNode, bool),
 	getIncidentEdges func(urn string) []TopologyEdge,
 ) FederatedBlastRadius {
-	res := ComputeKHopNeighborsIndexed(seedURN, maxHops, getNode, getIncidentEdges)
+	clampedHops := ClampMaxHops(maxHops)
+	res := ComputeKHopNeighborsIndexed(seedURN, clampedHops, getNode, getIncidentEdges)
 
 	nodeByURN := make(map[string]TopologyNode, len(res.Nodes))
 	clusterSet := make(map[string]struct{})
@@ -385,6 +421,8 @@ func ComputeFederatedBlastRadius(
 
 	return FederatedBlastRadius{
 		SeedURN:          seedURN,
+		MaxHops:          clampedHops,
+		Truncated:        res.Truncated,
 		AffectedClusters: affectedClusters,
 		CrossClusterHops: crossHops,
 		ImpactedEntities: impacted,

@@ -965,7 +965,9 @@ version = "1.0.0"
 dependencies = [
  "chrono",
  "crc32fast",
+ "ed25519-dalek",
  "futures-util",
+ "hex",
  "prost 0.13.5",
  "quinn",
  "rcgen",
@@ -973,6 +975,7 @@ dependencies = [
  "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
@@ -1018,6 +1021,7 @@ name = "intermind-plugin-host"
 version = "1.1.0"
 dependencies = [
  "hex",
+ "hmac",
  "serde",
  "sha2 0.10.9",
  "thiserror 2.0.21",
@@ -2657,14 +2661,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "05d30290541f2d4242a162bbda76b8f2d8b1ac59eab3568ed6f2327d52c9b2c4"
 dependencies = [
  "leb128fmt",
- "wasmparser",
+ "wasmparser 0.228.0",
 ]
 
 [[package]]
 name = "wasmi"
-version = "0.45.0"
+version = "0.41.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "877340aa3fc4c9fe5fd73600fc67800de7bf7954e803e4ec60251f61abdd8bd1"
+checksum = "0abb8fac2aa4da3c1a2cbed279af49cd55174eabc6b31a1696dbcfba34b2d9e1"
 dependencies = [
  "arrayvec",
  "multi-stash",
@@ -2673,24 +2677,24 @@ dependencies = [
  "wasmi_collections",
  "wasmi_core",
  "wasmi_ir",
- "wasmparser",
+ "wasmparser 0.226.0",
  "wat",
 ]
 
 [[package]]
 name = "wasmi_collections"
-version = "0.45.0"
+version = "0.41.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72b2e17c923a55f438581639e76aab583452ac2b0a48462dd328b7ce2ce4242c"
+checksum = "851ede16bb0837aaa922de87f87db449865b674091cea4fb0d493d12d34d4d4d"
 dependencies = [
  "string-interner",
 ]
 
 [[package]]
 name = "wasmi_core"
-version = "0.45.0"
+version = "0.41.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c0b5b2456f258a01866d46e3e7d2862d80d599c273b5fa859218ca11a6b03636"
+checksum = "9ca2415ca8f7e9dc4032fa43dc8320dd7ef8f347bcb842df2ceefc9d546085a0"
 dependencies = [
  "downcast-rs",
  "libm",
@@ -2698,11 +2702,21 @@ dependencies = [
 
 [[package]]
 name = "wasmi_ir"
-version = "0.45.0"
+version = "0.41.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "368bd6ff29b5f6e16ff0fc3150c8d1d5ce43b4048c34b3bb2c7108f05fe04eb9"
+checksum = "a5c4744a9ee5fe8ad3b6b553f04cebb850eac00d07cdf1025310c7887ca9a193"
 dependencies = [
  "wasmi_core",
+]
+
+[[package]]
+name = "wasmparser"
+version = "0.226.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc28600dcb2ba68d7e5f1c3ba4195c2bddc918c0243fd702d0b6dbd05689b681"
+dependencies = [
+ "bitflags",
+ "indexmap 2.15.0",
 ]
 
 [[package]]

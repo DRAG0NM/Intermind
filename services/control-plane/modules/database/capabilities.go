@@ -60,11 +60,16 @@ func RegisterCapabilities(registry *kernel.CapabilityRegistry, svc *app.Service)
 		if err := json.Unmarshal([]byte(req.ArgumentsJSON), &args); err != nil {
 			return kernel.InvokeResponse{Status: "failed", ErrorCode: "INVALID_ARGUMENTS", ErrorMessage: err.Error()}, err
 		}
-		queries, err := svc.InspectActiveQueries(ctx, actorOrReqWS(actor, req), args.URN, args.Query)
+		res, err := svc.InspectActiveQueries(ctx, actorOrReqWS(actor, req), args.URN, args.Query)
 		if err != nil {
 			return kernel.InvokeResponse{Status: "denied", ErrorCode: "DB_ACTIVE_QUERIES_DENIED", ErrorMessage: err.Error()}, err
 		}
-		raw, err := json.Marshal(map[string]any{"count": len(queries), "queries": queries})
+		raw, err := json.Marshal(map[string]any{
+			"template":  res.Template,
+			"simulated": res.Simulated,
+			"count":     len(res.Queries),
+			"queries":   res.Queries,
+		})
 		if err != nil {
 			return kernel.InvokeResponse{Status: "failed", ErrorCode: "SERIALIZATION_FAILED", ErrorMessage: err.Error()}, err
 		}

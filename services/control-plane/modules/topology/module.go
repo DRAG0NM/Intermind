@@ -12,9 +12,10 @@ import (
 )
 
 type Module struct {
-	svc      *app.Service
-	handler  *topohttp.Handler
-	registry *kernel.CapabilityRegistry
+	svc         *app.Service
+	failoverSvc *app.FailoverService
+	handler     *topohttp.Handler
+	registry    *kernel.CapabilityRegistry
 }
 
 func New(db *gorm.DB, publisher kernel.EventPublisher, registry *kernel.CapabilityRegistry) *Module {
@@ -23,27 +24,51 @@ func New(db *gorm.DB, publisher kernel.EventPublisher, registry *kernel.Capabili
 		r = repo.NewRepository(db)
 	}
 	svc := app.NewService(r, publisher)
+	failoverSvc := app.NewFailoverService(nil, svc, publisher)
 	return &Module{
-		svc:      svc,
-		handler:  topohttp.NewHandler(svc),
-		registry: registry,
+		svc:         svc,
+		failoverSvc: failoverSvc,
+		handler:     topohttp.NewHandler(svc).WithFailoverService(failoverSvc),
+		registry:    registry,
 	}
 }
 
-// WithPGPool attaches a PostgreSQL pgxpool-backed topology repository enforcing FORCE RLS.
+// WithOutboxRelayActive suppresses duplicate direct publisher.Publish calls when the
+// control-plane OutboxRelay is draining cp.outbox_events asynchronously.
+func (m *Module) WithOutboxRelayActive(active bool) *Module {
+	m.svc.WithOutboxRelayActive(active)
+	return m
+}
+
+// WithOutboxStore binds a kernel.OutboxWriter for outbox-backed event delivery without double-publish.
+func (m *Module) WithOutboxStore(store kernel.OutboxWriter) *Module {
+	m.svc.WithOutboxStore(store)
+	return m
+}
+
+// WithPGPool attaches PostgreSQL pgxpool-backed topology and regional failover repositories enforcing FORCE RLS.
 func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
 	if pool != nil {
 		m.svc.WithRepository(repo.NewPGXRepository(pool))
+		m.svc.WithOutboxRelayActive(true)
+		m.failoverSvc.WithRepository(repo.NewPGXFailoverRepository(pool))
 	}
 	return m
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.POST("/api/v1/topology/nodes", m.handler.UpsertNode)
-	router.POST("/api/v1/topology/edges", m.handler.UpsertEdge)
-	router.GET("/api/v1/topology/neighbors", m.handler.GetNeighbors)
-	router.GET("/api/v1/topology/clusters", m.handler.ListClusters)
-	router.POST("/api/v1/topology/federated/blast-radius", m.handler.FederatedBlastRadius)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+	adminGuard := kernel.RequireRoles("admin")
+
+	router.POST("/api/v1/topology/nodes", writeGuard, m.handler.UpsertNode)
+	router.POST("/api/v1/topology/edges", writeGuard, m.handler.UpsertEdge)
+	router.GET("/api/v1/topology/neighbors", readGuard, m.handler.GetNeighbors)
+	router.GET("/api/v1/topology/clusters", readGuard, m.handler.ListClusters)
+	router.POST("/api/v1/topology/federated/blast-radius", writeGuard, m.handler.FederatedBlastRadius)
+	router.GET("/api/v1/topology/regions/leases", readGuard, m.handler.ListRegionLeases)
+	router.POST("/api/v1/topology/regions/leases/acquire", adminGuard, m.handler.AcquireRegionLease)
+	router.POST("/api/v1/topology/regions/failover", adminGuard, m.handler.TriggerRegionFailover)
 }
 
 func (m *Module) RegisterCapabilities() error {

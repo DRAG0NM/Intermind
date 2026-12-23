@@ -35,6 +35,7 @@ export interface ConnectSseOptions {
   lastEventId?: string;
   signal?: AbortSignal;
   locale?: string;
+  headers?: Record<string, string>;
   transport?: 'auto' | 'fetch' | 'eventsource';
   eventSourceFactory?: (url: string) => EventSource;
 }
@@ -230,6 +231,7 @@ export class IntermindAgUiClient {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
+      ...(options.headers ?? {}),
     };
     if (resumeId) {
       headers['Last-Event-ID'] = resumeId;

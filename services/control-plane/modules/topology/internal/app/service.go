@@ -55,8 +55,10 @@ type UpsertEdgeInput struct {
 }
 
 type Service struct {
-	repo      TopologyRepository
-	publisher kernel.EventPublisher
+	repo              TopologyRepository
+	publisher         kernel.EventPublisher
+	outboxStore       kernel.OutboxWriter
+	outboxRelayActive bool
 }
 
 func NewService(repo TopologyRepository, publisher kernel.EventPublisher) *Service {
@@ -70,6 +72,23 @@ func NewService(repo TopologyRepository, publisher kernel.EventPublisher) *Servi
 func (s *Service) WithRepository(repo TopologyRepository) *Service {
 	if repo != nil {
 		s.repo = repo
+	}
+	return s
+}
+
+// WithOutboxRelayActive suppresses duplicate direct publisher.Publish calls when an
+// asynchronous OutboxRelay is actively draining outbox records to NATS/EventPublisher.
+func (s *Service) WithOutboxRelayActive(active bool) *Service {
+	s.outboxRelayActive = active
+	return s
+}
+
+// WithOutboxStore binds an external kernel.OutboxWriter (e.g. InMemoryOutboxStore) and
+// marks outbox relay active so events are published once via the relay rather than double-published.
+func (s *Service) WithOutboxStore(store kernel.OutboxWriter) *Service {
+	if store != nil {
+		s.outboxStore = store
+		s.outboxRelayActive = true
 	}
 	return s
 }
@@ -130,7 +149,13 @@ func (s *Service) UpsertNode(ctx context.Context, in UpsertNodeInput) (domain.To
 	if err := s.repo.UpsertNodeWithOutbox(ctx, node, rec); err != nil {
 		return domain.TopologyNode{}, err
 	}
-	if s.publisher != nil {
+	if s.outboxStore != nil {
+		if err := s.outboxStore.Append(ctx, rec); err != nil {
+			return domain.TopologyNode{}, err
+		}
+	}
+	// Only publish directly when no OutboxRelay is active (prevents double-publish).
+	if s.publisher != nil && !s.outboxRelayActive {
 		if err := s.publisher.Publish(ctx, evt); err != nil {
 			return domain.TopologyNode{}, err
 		}
@@ -179,7 +204,13 @@ func (s *Service) UpsertEdge(ctx context.Context, in UpsertEdgeInput) (domain.To
 	if err := s.repo.UpsertEdgeWithOutbox(ctx, edge, rec); err != nil {
 		return domain.TopologyEdge{}, err
 	}
-	if s.publisher != nil {
+	if s.outboxStore != nil {
+		if err := s.outboxStore.Append(ctx, rec); err != nil {
+			return domain.TopologyEdge{}, err
+		}
+	}
+	// Only publish directly when no OutboxRelay is active (prevents double-publish).
+	if s.publisher != nil && !s.outboxRelayActive {
 		if err := s.publisher.Publish(ctx, evt); err != nil {
 			return domain.TopologyEdge{}, err
 		}
@@ -218,7 +249,8 @@ func (s *Service) ListClusters(ctx context.Context, ws contracts.WorkspaceID) ([
 	return domain.SummarizeClusters(nodes), nil
 }
 
-// GetFederatedBlastRadius computes multi-cluster blast-radius propagation from seedURN.
+// GetFederatedBlastRadius computes multi-cluster blast-radius propagation from seedURN
+// with hops strictly clamped to [1, domain.MaxAllowedHops] and nodes capped at domain.MaxReturnedNodes.
 func (s *Service) GetFederatedBlastRadius(ctx context.Context, ws contracts.WorkspaceID, seedURN string, maxHops int) (domain.FederatedBlastRadius, error) {
 	if err := ws.Validate(); err != nil {
 		return domain.FederatedBlastRadius{}, err
@@ -226,9 +258,7 @@ func (s *Service) GetFederatedBlastRadius(ctx context.Context, ws contracts.Work
 	if strings.TrimSpace(seedURN) == "" {
 		return domain.FederatedBlastRadius{}, errors.New("seed_urn is required")
 	}
-	if maxHops <= 0 {
-		maxHops = 2
-	}
+	maxHops = domain.ClampMaxHops(maxHops)
 	if fedRepo, ok := s.repo.(FederatedTopologyRepository); ok {
 		return fedRepo.GetFederatedBlastRadius(ctx, ws, seedURN, maxHops)
 	}
@@ -292,6 +322,7 @@ func (s *Service) GetNeighbors(ctx context.Context, ws contracts.WorkspaceID, ro
 	if err := ws.Validate(); err != nil {
 		return domain.BlastRadiusResult{}, err
 	}
+	hops = domain.ClampMaxHops(hops)
 	if indexed, ok := s.repo.(IndexedTopologyRepository); ok {
 		return indexed.GetNeighbors(ctx, ws, rootURN, hops)
 	}
@@ -310,6 +341,14 @@ func (s *Service) BatchGetNodesByURNs(ctx context.Context, ws contracts.Workspac
 		return []domain.TopologyNode{}, nil
 	}
 	return s.repo.BatchGetNodesByURNs(ctx, ws, urns)
+}
+
+// ListGraph returns all topology nodes and edges visible within ws.
+func (s *Service) ListGraph(ctx context.Context, ws contracts.WorkspaceID) ([]domain.TopologyNode, []domain.TopologyEdge, error) {
+	if err := ws.Validate(); err != nil {
+		return nil, nil, err
+	}
+	return s.repo.ListGraph(ctx, ws)
 }
 
 type wsGraphIndex struct {
@@ -419,13 +458,14 @@ func (m *memoryRepo) BatchGetNodesByURNs(_ context.Context, ws contracts.Workspa
 }
 
 func (m *memoryRepo) GetNeighbors(_ context.Context, ws contracts.WorkspaceID, rootURN string, hops int) (domain.BlastRadiusResult, error) {
+	hops = domain.ClampMaxHops(hops)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	g, ok := m.graphs[ws]
 	if !ok {
 		return domain.BlastRadiusResult{
 			RootURN: rootURN,
-			Hops:    max(hops, 1),
+			Hops:    hops,
 			Nodes:   []domain.TopologyNode{},
 			Edges:   []domain.TopologyEdge{},
 		}, nil
@@ -469,12 +509,14 @@ func (m *memoryRepo) ListClusters(_ context.Context, ws contracts.WorkspaceID) (
 }
 
 func (m *memoryRepo) GetFederatedBlastRadius(_ context.Context, ws contracts.WorkspaceID, seedURN string, maxHops int) (domain.FederatedBlastRadius, error) {
+	maxHops = domain.ClampMaxHops(maxHops)
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	g, ok := m.graphs[ws]
 	if !ok {
 		return domain.FederatedBlastRadius{
 			SeedURN:          seedURN,
+			MaxHops:          maxHops,
 			AffectedClusters: []string{},
 			CrossClusterHops: []domain.CrossClusterHop{},
 			ImpactedEntities: []domain.TopologyNode{},

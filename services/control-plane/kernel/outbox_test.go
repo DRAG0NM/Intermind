@@ -106,3 +106,54 @@ func TestOutboxRelayDeliversAfterTransientFailureAndIsIdempotent(t *testing.T) {
 		t.Fatalf("idempotent MarkPublished failed: %v", err)
 	}
 }
+
+func TestConcurrentOutboxRelaysNeverDoublePublish(t *testing.T) {
+	ctx := context.Background()
+	store := kernel.NewInMemoryOutboxStore().WithLeaseDuration(30 * time.Second)
+	pub := kernel.NewInMemoryEventPublisher()
+
+	for i := 0; i < 20; i++ {
+		evt, err := kernel.NewCloudEvent("ws_prod_01", "urn:intermind:cp:topology", "topology.entity.upserted.v1", "intermind.v1.ws_prod_01.topology.entity_upserted", map[string]any{"idx": i})
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, err := json.Marshal(evt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Append(ctx, kernel.OutboxRecord{
+			ID:           evt.ID,
+			WorkspaceID:  evt.WorkspaceID,
+			EventType:    evt.Type,
+			Subject:      evt.Subject,
+			AggregateURN: "urn:k8s:prod/svc/api",
+			Payload:      payload,
+			CreatedAt:    evt.Time,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	relayA := kernel.NewOutboxRelay(store, pub, 10, time.Second, 5*time.Second)
+	relayB := kernel.NewOutboxRelay(store, pub, 10, time.Second, 5*time.Second)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			_, _ = relayA.DispatchBatch(ctx)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 5; i++ {
+			_, _ = relayB.DispatchBatch(ctx)
+		}
+	}()
+	wg.Wait()
+
+	if got := len(pub.Events()); got != 20 {
+		t.Fatalf("expected exactly 20 published events across 2 concurrent relays (zero double-publish), got %d", got)
+	}
+}

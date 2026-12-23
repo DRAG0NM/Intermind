@@ -5,14 +5,20 @@ import {
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table';
-import { ArrowRightLeft, Award, ShieldCheck } from 'lucide-react';
+import { Activity, ArrowRightLeft, Award, ShieldCheck } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { Badge, Button, Card } from '@/design-system';
 import {
+  DEFAULT_CHAOS_BENCHMARK,
+  DEFAULT_GUARD_STATUS,
+  fetchChaosBenchmark,
+  fetchGuardStatus,
   fetchHarnessCard,
   formatNumber,
   formatPercent,
   type ApiSource,
+  type ChaosBenchmarkDto,
+  type GuardStatusDto,
   type HarnessCardDto,
 } from '@/shared';
 import { EVAL_CASES, HARNESS_CARD, VCR_DIFF_SUMMARY, type EvalCaseRow } from './data';
@@ -27,18 +33,37 @@ export interface EvalsViewProps {
 export function EvalsView({ onDataSourceChange }: EvalsViewProps = {}) {
   const { t, i18n } = useTranslation();
   const [harnessCard, setHarnessCard] = useState<HarnessCardDto>(HARNESS_CARD);
+  const [chaosBenchmark, setChaosBenchmark] = useState<ChaosBenchmarkDto>(() => ({
+    ...DEFAULT_CHAOS_BENCHMARK,
+    scenarios: DEFAULT_CHAOS_BENCHMARK.scenarios.map((s) => ({ ...s })),
+  }));
+  const [chaosSource, setChaosSource] = useState<ApiSource>('demo');
+  const [guardStatus, setGuardStatus] = useState<GuardStatusDto>(() => ({
+    ...DEFAULT_GUARD_STATUS,
+  }));
   const [selectedCaseId, setSelectedCaseId] = useState<string>('RCA-01');
   const [diffOpen, setDiffOpen] = useState<boolean>(false);
 
   useEffect(() => {
     const controller = new AbortController();
-    void fetchHarnessCard(HARNESS_CARD, { signal: controller.signal }).then((result) => {
+    void Promise.all([
+      fetchHarnessCard(HARNESS_CARD, { signal: controller.signal }),
+      fetchChaosBenchmark(controller.signal),
+      fetchGuardStatus(controller.signal),
+    ]).then(([cardRes, chaosRes, guardRes]) => {
       if (controller.signal.aborted) return;
-      setHarnessCard(result.data);
-      onDataSourceChange?.(result.source);
+      setHarnessCard(cardRes.data);
+      setChaosBenchmark(chaosRes.data);
+      setChaosSource(chaosRes.source);
+      setGuardStatus(guardRes.data);
+      // Report live only when primary evaluation sources succeeded (never for auxiliary guard status alone).
+      const primaryLive = cardRes.source === 'live' && chaosRes.source === 'live';
+      onDataSourceChange?.(primaryLive ? 'live' : 'demo');
     });
     return () => controller.abort();
   }, [onDataSourceChange]);
+
+  const isRustGuardBridge = /rust|http|bridge|remote/i.test(guardStatus.mode);
 
   const selectedCase = EVAL_CASES.find((c) => c.id === selectedCaseId) ?? EVAL_CASES[0];
   const selectedDiff = VCR_DIFF_SUMMARY[selectedCase.id] ?? VCR_DIFF_SUMMARY['RCA-01'];
@@ -212,6 +237,179 @@ export function EvalsView({ onDataSourceChange }: EvalsViewProps = {}) {
               </div>
             </div>
           ))}
+        </div>
+      </Card>
+
+      {/* Multi-Agent Chaos Benchmark Scorecard */}
+      <Card className="p-4 space-y-3" data-testid="chaos-benchmark-scorecard">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Activity className="w-4 h-4 text-[var(--accent-primary)]" />
+            <span className="text-xs font-semibold text-[var(--text-primary)]">
+              {t('evals.chaosTitle')}
+            </span>
+            <Badge tone="neutral" mono>
+              {chaosBenchmark.benchmarkVersion}
+            </Badge>
+            <span className="text-[11px] font-mono text-[var(--text-secondary)] tabular-nums">
+              {t('evals.chaosScenarioCount', { count: chaosBenchmark.scenarioCount })}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Badge
+              tone={
+                !guardStatus.healthy
+                  ? 'critical'
+                  : isRustGuardBridge
+                    ? 'healthy'
+                    : 'accent'
+              }
+              mono
+              data-testid="guard-mode-badge"
+              title={`${guardStatus.endpoint} · ${guardStatus.requestsTotal} req / ${guardStatus.blockedTotal} blocked`}
+            >
+              <ShieldCheck className="w-3 h-3" />
+              {isRustGuardBridge
+                ? t('evals.guardModeRustBridge')
+                : t('evals.guardModeLocalPolicy')}
+            </Badge>
+            <Badge
+              tone={chaosSource === 'live' ? 'healthy' : 'warning'}
+              mono
+              data-testid="chaos-source-badge"
+            >
+              {chaosSource === 'live' ? t('evals.chaosSourceLive') : t('evals.chaosSourceDemo')}
+            </Badge>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {[
+            {
+              id: 'chaos-metric-pave',
+              label: t('evals.chaosMetricAvgPave'),
+              value: formatPercent(chaosBenchmark.avgPaveScore, i18n.language, 1),
+              color:
+                chaosBenchmark.avgPaveScore >= 0.85
+                  ? 'var(--status-healthy)'
+                  : 'var(--status-warning)',
+            },
+            {
+              id: 'chaos-metric-recovery',
+              label: t('evals.chaosMetricTnrRecovery'),
+              value: formatPercent(chaosBenchmark.tnrRecoveryRate, i18n.language, 0),
+              color:
+                chaosBenchmark.tnrRecoveryRate >= 0.95
+                  ? 'var(--status-healthy)'
+                  : 'var(--status-warning)',
+            },
+            {
+              id: 'chaos-metric-rollback',
+              label: t('evals.chaosMetricTnrRollback'),
+              value: formatPercent(chaosBenchmark.tnrAutoRollbackRate, i18n.language, 0),
+              color:
+                chaosBenchmark.tnrAutoRollbackRate >= 0.95
+                  ? 'var(--status-healthy)'
+                  : 'var(--status-warning)',
+            },
+            {
+              id: 'chaos-metric-zero-false-write',
+              label: t('evals.chaosMetricZeroFalseWrite'),
+              value: formatPercent(chaosBenchmark.zeroFalseWriteRate, i18n.language, 0),
+              color:
+                chaosBenchmark.zeroFalseWriteRate >= 1
+                  ? 'var(--status-healthy)'
+                  : 'var(--status-critical)',
+            },
+          ].map((metric) => (
+            <div
+              key={metric.id}
+              data-testid={metric.id}
+              className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/60 p-2.5"
+            >
+              <div className="text-[11px] text-[var(--text-secondary)] truncate">
+                {metric.label}
+              </div>
+              <div
+                className="font-mono text-xl font-bold tabular-nums mt-0.5"
+                style={{ color: metric.color }}
+              >
+                {metric.value}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-[var(--text-secondary)] tabular-nums">
+          <span>
+            {t('evals.chaosMetaP95', { ms: chaosBenchmark.p95LatencyMs })}
+          </span>
+          <span>
+            {t('evals.chaosMetaGuardStats', {
+              requests: guardStatus.requestsTotal,
+              blocked: guardStatus.blockedTotal,
+              errors: guardStatus.errorsTotal,
+            })}
+          </span>
+          {chaosBenchmark.signatureHmacSha256 && (
+            <span className="truncate max-w-xs" title={chaosBenchmark.signatureHmacSha256}>
+              {chaosBenchmark.signatureHmacSha256.slice(0, 32)}…
+            </span>
+          )}
+        </div>
+
+        <div className="overflow-x-auto rounded-md border border-[var(--border-subtle)]">
+          <table
+            className="w-full border-collapse text-left text-xs"
+            data-testid="chaos-scenarios-table"
+          >
+            <thead>
+              <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/50 text-[10px] font-semibold uppercase tracking-wide text-[var(--text-secondary)]">
+                <th className="px-3 py-2 whitespace-nowrap">{t('evals.chaosColScenario')}</th>
+                <th className="px-3 py-2">{t('evals.chaosColTitle')}</th>
+                <th className="px-3 py-2 whitespace-nowrap">{t('evals.chaosColPave')}</th>
+                <th className="px-3 py-2 whitespace-nowrap">{t('evals.chaosColRecovery')}</th>
+                <th className="px-3 py-2 whitespace-nowrap">{t('evals.chaosColRollback')}</th>
+                <th className="px-3 py-2 whitespace-nowrap text-right">
+                  {t('evals.chaosColLatency')}
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[var(--border-subtle)]/70">
+              {chaosBenchmark.scenarios.map((scenario) => (
+                <tr
+                  key={scenario.scenarioId}
+                  data-testid={`chaos-scenario-${scenario.scenarioId}`}
+                  className="hover:bg-[var(--bg-elevated)]/40"
+                >
+                  <td className="px-3 py-2 font-mono font-semibold whitespace-nowrap text-[var(--text-primary)]">
+                    {scenario.scenarioId}
+                  </td>
+                  <td className="px-3 py-2 text-[var(--text-primary)]">{scenario.title}</td>
+                  <td className="px-3 py-2 font-mono font-semibold tabular-nums whitespace-nowrap">
+                    {formatPercent(scenario.paveScore, i18n.language, 0)}
+                  </td>
+                  <td className="px-3 py-2 whitespace-nowrap">
+                    <Badge tone={scenario.tnrRecoveryPassed ? 'healthy' : 'critical'}>
+                      {scenario.tnrRecoveryPassed
+                        ? t('evals.chaosPassed')
+                        : t('evals.chaosFailed')}
+                    </Badge>
+                  </td>
+                  <td className="px-3 py-2 whitespace-nowrap">
+                    <Badge tone={scenario.tnrAutoRollbackPassed ? 'healthy' : 'critical'}>
+                      {scenario.tnrAutoRollbackPassed
+                        ? t('evals.chaosPassed')
+                        : t('evals.chaosFailed')}
+                    </Badge>
+                  </td>
+                  <td className="px-3 py-2 font-mono tabular-nums text-right text-[var(--text-secondary)] whitespace-nowrap">
+                    {scenario.latencyMs} ms
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </Card>
 

@@ -1,17 +1,21 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { EventType } from '@/ag-ui';
 import i18n from '@/locales';
+import { clearAuthSession, getAuthHeaders } from '@/shared';
 import { App } from './App';
 
 describe('Intermind v1.1 App Shell', () => {
   beforeEach(async () => {
+    clearAuthSession();
     await i18n.changeLanguage('en');
     document.documentElement.setAttribute('data-theme', 'light');
   });
 
   afterEach(() => {
+    cleanup();
+    clearAuthSession();
     vi.unstubAllGlobals();
   });
 
@@ -241,9 +245,40 @@ describe('Intermind v1.1 App Shell', () => {
     expect(await screen.findByTestId('topbar-mode-badge')).toHaveTextContent('Live API');
 
     await user.click(screen.getByRole('button', { name: 'Replay 502 Incident' }));
+
+    // SSE failure MUST immediately downgrade badge from "Live API" to offline fallback
+    expect(await screen.findByText('Offline VCR · Fallback')).toBeInTheDocument();
+    const badge = screen.getByTestId('topbar-mode-badge');
+    expect(badge).toHaveAttribute('data-status', 'demo_fallback');
+    expect(badge).not.toHaveTextContent('Live API');
+
     // Fallback immediately starts offline VCR replay without throwing
     expect(
       await screen.findByText(/checkout-api rev42 reduced db\.max_pool_size/i, {}, { timeout: 5000 }),
     ).toBeInTheDocument();
+  });
+
+  it('allows setting and clearing a Bearer session token via the header Auth control', async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const trigger = screen.getByTestId('auth-session-trigger');
+    expect(trigger).toHaveTextContent('Demo Read-Only');
+
+    await user.click(trigger);
+    expect(screen.getByTestId('auth-session-panel')).toBeInTheDocument();
+
+    await user.type(screen.getByTestId('auth-token-input'), 'signed-operator-token-xyz');
+    await user.selectOptions(screen.getByTestId('auth-role-select'), 'operator');
+    await user.click(screen.getByTestId('auth-save-btn'));
+
+    expect(screen.getByTestId('auth-session-trigger')).toHaveTextContent('Bearer · operator');
+    expect(getAuthHeaders()).toEqual({ Authorization: 'Bearer signed-operator-token-xyz' });
+
+    await user.click(screen.getByTestId('auth-session-trigger'));
+    await user.click(screen.getByTestId('auth-clear-btn'));
+
+    expect(screen.getByTestId('auth-session-trigger')).toHaveTextContent('Demo Read-Only');
+    expect(getAuthHeaders()).toEqual({});
   });
 });

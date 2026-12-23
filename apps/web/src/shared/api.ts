@@ -1,4 +1,5 @@
 import type { IncidentSummary } from './types';
+import { getAuthHeaders } from './auth';
 
 export type ApiSource = 'live' | 'demo';
 
@@ -15,6 +16,7 @@ export type WriteApiResult<T> =
       data: T;
       source: ApiSource;
       simulated: boolean;
+      status?: number;
       error?: undefined;
     }
   | {
@@ -22,8 +24,19 @@ export type WriteApiResult<T> =
       data: null;
       source: ApiSource;
       simulated: false;
+      status?: number;
       error: string;
     };
+
+class HttpRequestError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpRequestError';
+    this.status = status;
+  }
+}
 
 export interface ApiRequestOptions {
   harnessUrl?: string;
@@ -47,7 +60,7 @@ export interface HarnessHealthDto {
 export interface FederatedClusterDto {
   id: string;
   region: string;
-  status: 'healthy' | 'degraded' | 'offline';
+  status: 'healthy' | 'degraded' | 'offline' | 'unknown';
   nodeCount: number;
   crossClusterLinksHealthy: number;
   crossClusterLinksTotal: number;
@@ -242,14 +255,93 @@ interface BackendHarnessCardEnvelope {
 
 export type TnrActionMode = 'approve' | 'dry_run' | 'reject';
 
+export interface TnrProposalRequest {
+  txnId?: string;
+  capability: string;
+  targetVersion: string;
+  idempotencyKey?: string;
+  args?: Record<string, unknown>;
+  reason?: string;
+}
+
+export interface TnrProposalResponse {
+  incidentId: string;
+  proposalId: string;
+  txnId: string;
+  capability: string;
+  targetVersion: string;
+  status: string;
+  simulated: boolean;
+}
+
+interface BackendTnrProposalDto {
+  incidentId?: string;
+  incident_id?: string;
+  proposalId?: string;
+  proposal_id?: string;
+  txnId?: string;
+  txn_id?: string;
+  capability?: string;
+  targetVersion?: string;
+  target_version?: string;
+  status?: string;
+  simulated?: boolean;
+}
+
+export interface TnrApprovalRequest {
+  txnId: string;
+  proposalId?: string;
+  capability: string;
+  targetVersion: string;
+  args?: Record<string, unknown>;
+  ttlSeconds?: number;
+}
+
+export interface TnrApprovalResponse {
+  incidentId: string;
+  txnId: string;
+  proposalId?: string;
+  workspaceId?: string;
+  capability: string;
+  targetVersion: string;
+  argsHash?: string;
+  approvedBy?: string;
+  approvalToken: string;
+  simulated: boolean;
+}
+
+interface BackendTnrApprovalDto {
+  incidentId?: string;
+  incident_id?: string;
+  txnId?: string;
+  txn_id?: string;
+  proposalId?: string;
+  proposal_id?: string;
+  workspaceId?: string;
+  workspace_id?: string;
+  capability?: string;
+  targetVersion?: string;
+  target_version?: string;
+  argsHash?: string;
+  args_hash?: string;
+  approvedBy?: string;
+  approved_by?: string;
+  approvalToken?: string;
+  approval_token?: string;
+  simulated?: boolean;
+}
+
 export interface TnrActionRequest {
   action: string;
   target: string;
   mode: TnrActionMode;
   txnId?: string;
+  proposalId?: string;
+  approvalToken?: string;
   idempotencyKey?: string;
   snapshotId?: string;
   observationWindowSec?: number;
+  args?: Record<string, unknown>;
 }
 
 export interface TnrInvariantCheck {
@@ -266,6 +358,9 @@ export interface TnrActionResponse {
   rollbackReady: boolean;
   snapshotId: string;
   simulated: boolean;
+  incidentMitigated: boolean;
+  txnId?: string;
+  approvedBy?: string;
   simulatedErrorRate?: string;
   invariants: TnrInvariantCheck[];
   message: string;
@@ -281,11 +376,19 @@ interface BackendTnrInvariantDto {
 
 interface BackendTnrResultDto {
   txn_id?: string;
+  txnId?: string;
   state?: string;
   dry_run?: boolean;
+  dryRun?: boolean;
   pre_snapshot_id?: string | null;
   snapshot_id?: string | null;
   invariant_results?: BackendTnrInvariantDto[];
+  invariants?: BackendTnrInvariantDto[];
+  approved_by?: string | null;
+  approvedBy?: string | null;
+  simulated?: boolean;
+  incident_mitigated?: boolean;
+  incidentMitigated?: boolean;
   error_message?: string | null;
   error_code?: string | null;
 }
@@ -327,6 +430,220 @@ export interface SleepConsolidationResponse {
   message: string;
 }
 
+export type RegionHealthState = 'active' | 'degraded' | 'draining' | 'fenced';
+
+export interface RegionLeaseDto {
+  workspaceId: string;
+  region: string;
+  leaderInstanceId: string;
+  leaseTokenFingerprint: string;
+  leaseToken?: string;
+  epoch: number;
+  healthState: RegionHealthState;
+  failoverCount: number;
+  expiresAt: string;
+}
+
+interface RawRegionLeaseDto {
+  workspaceId?: string;
+  workspace_id?: string;
+  region?: string;
+  leaderInstanceId?: string;
+  leader_instance_id?: string;
+  leaseTokenFingerprint?: string;
+  lease_token_fingerprint?: string;
+  leaseToken?: string;
+  lease_token?: string;
+  epoch?: number;
+  healthState?: string;
+  health_state?: string;
+  failoverCount?: number;
+  failover_count?: number;
+  expiresAt?: string;
+  expires_at?: string;
+}
+
+export interface RegionRerouteTargetDto {
+  urn: string;
+  entityKind: string;
+  name: string;
+  clusterId: string;
+  sourceRegion: string;
+  targetRegion: string;
+  action: string;
+}
+
+interface RawRegionRerouteTargetDto {
+  urn?: string;
+  entity_kind?: string;
+  entityKind?: string;
+  name?: string;
+  cluster_id?: string;
+  clusterId?: string;
+  source_region?: string;
+  sourceRegion?: string;
+  target_region?: string;
+  targetRegion?: string;
+  action?: string;
+}
+
+export interface RegionFailoverRequest {
+  sourceRegion: string;
+  targetRegion: string;
+  targetInstanceId?: string;
+  dryRun: boolean;
+  reason?: string;
+  workspaceId?: string;
+  leaseToken?: string;
+  expectedEpoch?: number;
+  idempotencyKey?: string;
+  forceFence?: boolean;
+}
+
+export interface RegionFailoverResponse {
+  sourceRegion: string;
+  targetRegion: string;
+  dryRun: boolean;
+  previousEpoch: number;
+  nextEpoch: number;
+  newEpoch: number;
+  fencedLeaseTokenFingerprint: string;
+  fencedLeaseToken?: string;
+  newLeaderInstanceId: string;
+  targetLease?: RegionLeaseDto;
+  sourceLease?: RegionLeaseDto;
+  impactedClusters: string[];
+  impactedServices: string[];
+  rerouteTargets: RegionRerouteTargetDto[];
+  dataPlaneSwitched: boolean;
+  controlPlaneLeaseOnly: boolean;
+  estimatedCutoverMs: number;
+  status: 'preview' | 'completed' | 'simulated';
+  simulated: boolean;
+  message: string;
+}
+
+interface RawRegionFailoverResponse {
+  sourceRegion?: string;
+  source_region?: string;
+  targetRegion?: string;
+  target_region?: string;
+  dryRun?: boolean;
+  dry_run?: boolean;
+  previousEpoch?: number;
+  previous_epoch?: number;
+  newEpoch?: number;
+  new_epoch?: number;
+  nextEpoch?: number;
+  next_epoch?: number;
+  epoch?: number;
+  targetLease?: RawRegionLeaseDto;
+  target_lease?: RawRegionLeaseDto;
+  sourceLease?: RawRegionLeaseDto;
+  source_lease?: RawRegionLeaseDto;
+  fencedLeaseTokenFingerprint?: string;
+  fenced_lease_token_fingerprint?: string;
+  fencedLeaseToken?: string;
+  fenced_lease_token?: string;
+  leaseToken?: string;
+  lease_token?: string;
+  newLeaderInstanceId?: string;
+  new_leader_instance_id?: string;
+  leaderInstanceId?: string;
+  leader_instance_id?: string;
+  impactedClusters?: string[];
+  impacted_clusters?: string[];
+  impactedServices?: string[];
+  impacted_services?: string[];
+  rerouteTargets?: RawRegionRerouteTargetDto[];
+  reroute_targets?: RawRegionRerouteTargetDto[];
+  dataPlaneSwitched?: boolean;
+  data_plane_switched?: boolean;
+  controlPlaneLeaseOnly?: boolean;
+  control_plane_lease_only?: boolean;
+  estimatedCutoverMs?: number;
+  estimated_cutover_ms?: number;
+  status?: string;
+  message?: string;
+}
+
+export interface ChaosScenarioResultDto {
+  scenarioId: string;
+  title: string;
+  paveScore: number;
+  tnrRecoveryPassed: boolean;
+  tnrAutoRollbackPassed: boolean;
+  latencyMs: number;
+}
+
+export interface ChaosBenchmarkDto {
+  benchmarkVersion: string;
+  scenarioCount: number;
+  avgPaveScore: number;
+  tnrRecoveryRate: number;
+  tnrAutoRollbackRate: number;
+  zeroFalseWriteRate: number;
+  p95LatencyMs: number;
+  signatureHmacSha256: string;
+  scenarios: ChaosScenarioResultDto[];
+}
+
+interface RawChaosScenarioResultDto {
+  scenarioId?: string;
+  scenario_id?: string;
+  title?: string;
+  paveScore?: number;
+  pave_score?: number;
+  tnrRecoveryPassed?: boolean;
+  tnr_recovery_passed?: boolean;
+  tnrAutoRollbackPassed?: boolean;
+  tnr_auto_rollback_passed?: boolean;
+  latencyMs?: number;
+  latency_ms?: number;
+}
+
+interface RawChaosBenchmarkDto {
+  benchmarkVersion?: string;
+  benchmark_version?: string;
+  scenarioCount?: number;
+  scenario_count?: number;
+  avgPaveScore?: number;
+  avg_pave_score?: number;
+  tnrRecoveryRate?: number;
+  tnr_recovery_rate?: number;
+  tnrAutoRollbackRate?: number;
+  tnr_auto_rollback_rate?: number;
+  zeroFalseWriteRate?: number;
+  zero_false_write_rate?: number;
+  p95LatencyMs?: number;
+  p95_latency_ms?: number;
+  signatureHmacSha256?: string;
+  signature_hmac_sha256?: string;
+  scenarios?: RawChaosScenarioResultDto[];
+  benchmark?: RawChaosBenchmarkDto;
+}
+
+export interface GuardStatusDto {
+  mode: string;
+  endpoint: string;
+  healthy: boolean;
+  requestsTotal: number;
+  blockedTotal: number;
+  errorsTotal: number;
+}
+
+interface RawGuardStatusDto {
+  mode?: string;
+  endpoint?: string;
+  healthy?: boolean;
+  requestsTotal?: number;
+  requests_total?: number;
+  blockedTotal?: number;
+  blocked_total?: number;
+  errorsTotal?: number;
+  errors_total?: number;
+}
+
 interface BackendSleepReportDto {
   run_id?: string;
   started_at?: string;
@@ -354,40 +671,26 @@ interface BackendIncidentDto {
   status?: string;
 }
 
-interface EnvLike {
-  VITE_HARNESS_URL?: string;
-  VITE_HARNESS_API_URL?: string;
-  VITE_CONTROL_PLANE_URL?: string;
-  VITE_DEMO_MODE?: string;
-}
-
-function readEnv(): EnvLike {
-  const meta = import.meta as unknown as { env?: EnvLike };
-  return meta?.env ?? {};
-}
-
 export function isHarnessUrlConfigured(): boolean {
-  const env = readEnv();
-  return Boolean(env.VITE_HARNESS_URL || env.VITE_HARNESS_API_URL);
+  return Boolean(import.meta.env.VITE_HARNESS_URL || import.meta.env.VITE_HARNESS_API_URL);
 }
 
 export function getHarnessBaseUrl(override?: string): string {
-  const env = readEnv();
-  return (override || env.VITE_HARNESS_URL || env.VITE_HARNESS_API_URL || 'http://localhost:8000').replace(
-    /\/+$/,
-    '',
-  );
+  const configured =
+    import.meta.env.VITE_HARNESS_URL ||
+    import.meta.env.VITE_HARNESS_API_URL ||
+    'http://localhost:8000';
+  return (override || configured).replace(/\/+$/, '');
 }
 
 export function getControlPlaneBaseUrl(override?: string): string {
-  const env = readEnv();
-  return (override || env.VITE_CONTROL_PLANE_URL || 'http://localhost:8080').replace(/\/+$/, '');
+  const configured = import.meta.env.VITE_CONTROL_PLANE_URL || 'http://localhost:8080';
+  return (override || configured).replace(/\/+$/, '');
 }
 
 export function isForceDemoMode(override?: boolean): boolean {
   if (typeof override === 'boolean') return override;
-  const env = readEnv();
-  return env.VITE_DEMO_MODE === 'true';
+  return import.meta.env.VITE_DEMO_MODE === 'true';
 }
 
 export function getHarnessStreamUrl(incidentId: string, override?: string): string {
@@ -466,7 +769,10 @@ export async function fetchMetricsStatus(
   try {
     const response = await fetchImpl(url, {
       method: 'GET',
-      headers: { Accept: 'text/plain' },
+      headers: {
+        Accept: 'text/plain',
+        ...getAuthHeaders(),
+      },
       signal: controller.signal,
     });
     return response.ok ? 'online' : 'offline';
@@ -509,12 +815,33 @@ async function fetchJsonWithTimeout<T>(
       headers: {
         Accept: 'application/json',
         ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+        ...getAuthHeaders(),
         ...(init.headers ?? {}),
       },
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status} from ${url}`);
+      let detail = `HTTP ${response.status} from ${url}`;
+      try {
+        const errBody = (await response.json()) as {
+          message?: string;
+          detail?: string | { message?: string };
+        };
+        const msg =
+          typeof errBody?.message === 'string'
+            ? errBody.message
+            : typeof errBody?.detail === 'string'
+              ? errBody.detail
+              : typeof errBody?.detail?.message === 'string'
+                ? errBody.detail.message
+                : '';
+        if (msg) {
+          detail = `HTTP ${response.status}: ${msg}`;
+        }
+      } catch {
+        // Ignore non-JSON error bodies.
+      }
+      throw new HttpRequestError(response.status, detail);
     }
     return (await response.json()) as T;
   } finally {
@@ -561,18 +888,25 @@ async function postWriteStrict<T>(
   }
   try {
     const data = await runLive();
+    const isBackendSimulated =
+      typeof data === 'object' &&
+      data !== null &&
+      'simulated' in data &&
+      (data as { simulated?: unknown }).simulated === true;
     return {
       ok: true,
       data,
       source: 'live',
-      simulated: false,
+      simulated: isBackendSimulated,
     };
   } catch (err) {
+    const status = err instanceof HttpRequestError ? err.status : undefined;
     return {
       ok: false,
       data: null,
-      source: 'demo',
+      source: 'live',
       simulated: false,
+      ...(status !== undefined ? { status } : {}),
       error: err instanceof Error ? err.message : String(err),
     };
   }
@@ -819,6 +1153,7 @@ export function buildOfflineTnrResponse(payload: TnrActionRequest): TnrActionRes
       rollbackReady: true,
       snapshotId,
       simulated: true,
+      incidentMitigated: false,
       invariants: [],
       message: 'Simulated Demo · Rejected · Strict read-only guard preserved',
     };
@@ -831,6 +1166,7 @@ export function buildOfflineTnrResponse(payload: TnrActionRequest): TnrActionRes
       rollbackReady: true,
       snapshotId,
       simulated: true,
+      incidentMitigated: false,
       simulatedErrorRate: '0.2%',
       invariants: [
         { name: 'http_5xx_rate', target: '< 1.0%', actual: '0.2%', passed: true },
@@ -847,6 +1183,7 @@ export function buildOfflineTnrResponse(payload: TnrActionRequest): TnrActionRes
     rollbackReady: true,
     snapshotId,
     simulated: true,
+    incidentMitigated: false,
     simulatedErrorRate: '0.2%',
     invariants: [
       { name: 'http_5xx_rate', target: '< 1.0%', actual: '0.3%', passed: true },
@@ -861,30 +1198,47 @@ function mapBackendTnrResult(
   raw: BackendTnrResultDto,
   payload: TnrActionRequest,
 ): TnrActionResponse {
-  const invariants: TnrInvariantCheck[] = Array.isArray(raw.invariant_results)
-    ? raw.invariant_results.map((item) => ({
-        name: item.metric ?? 'unknown_metric',
-        target: `${item.op ?? ''} ${item.threshold ?? ''}`.trim(),
-        actual: item.observed === null || item.observed === undefined ? 'n/a' : String(item.observed),
-        passed: Boolean(item.passed),
-      }))
-    : [];
+  const rawInvariants = Array.isArray(raw.invariant_results)
+    ? raw.invariant_results
+    : Array.isArray(raw.invariants)
+      ? raw.invariants
+      : [];
+  const invariants: TnrInvariantCheck[] = rawInvariants.map((item) => ({
+    name: item.metric ?? 'unknown_metric',
+    target: `${item.op ?? ''} ${item.threshold ?? ''}`.trim(),
+    actual: item.observed === null || item.observed === undefined ? 'n/a' : String(item.observed),
+    passed: Boolean(item.passed),
+  }));
 
   const invariantsVerified =
     invariants.length > 0 && invariants.every((item) => item.passed);
   const snapshotId = raw.pre_snapshot_id ?? raw.snapshot_id ?? payload.snapshotId ?? 'snap_auto';
   const state = raw.state ?? '';
+  const txnId = raw.txn_id ?? raw.txnId ?? payload.txnId;
+  const approvedBy = raw.approved_by ?? raw.approvedBy ?? undefined;
+  const backendSimulated = raw.simulated === true;
+  const incidentMitigated =
+    typeof raw.incidentMitigated === 'boolean'
+      ? raw.incidentMitigated
+      : typeof raw.incident_mitigated === 'boolean'
+        ? raw.incident_mitigated
+        : !backendSimulated && state === 'succeeded';
 
   if (state === 'succeeded') {
     return {
-      status: 'approved',
+      status: backendSimulated || !incidentMitigated ? 'simulated' : 'approved',
       mode: payload.mode,
       invariantsVerified,
       rollbackReady: Boolean(raw.pre_snapshot_id ?? raw.snapshot_id),
       snapshotId,
-      simulated: false,
+      simulated: backendSimulated,
+      incidentMitigated,
+      ...(txnId ? { txnId } : {}),
+      ...(approvedBy ? { approvedBy } : {}),
       invariants,
-      message: `Live API · TNR ${raw.txn_id ?? ''} succeeded`,
+      message: backendSimulated
+        ? `Live API (Simulated) · TNR ${txnId ?? ''} ran in simulated mode (incident not mitigated)`
+        : `Live API · TNR ${txnId ?? ''} succeeded`,
     };
   }
   if (state === 'dry_run_ok') {
@@ -894,9 +1248,12 @@ function mapBackendTnrResult(
       invariantsVerified,
       rollbackReady: Boolean(raw.pre_snapshot_id ?? raw.snapshot_id ?? payload.snapshotId),
       snapshotId,
-      simulated: false,
+      simulated: backendSimulated,
+      incidentMitigated: false,
+      ...(txnId ? { txnId } : {}),
+      ...(approvedBy ? { approvedBy } : {}),
       invariants,
-      message: `Live API · Dry-run verified (${raw.txn_id ?? 'dry-run'})`,
+      message: `Live API · Dry-run verified (${txnId ?? 'dry-run'})`,
     };
   }
   return {
@@ -905,19 +1262,152 @@ function mapBackendTnrResult(
     invariantsVerified: false,
     rollbackReady: state === 'rolled_back',
     snapshotId,
-    simulated: false,
+    simulated: backendSimulated,
+    incidentMitigated: false,
+    ...(txnId ? { txnId } : {}),
+    ...(approvedBy ? { approvedBy } : {}),
     invariants,
     message: raw.error_message ?? `Live API · TNR finished in state "${state || 'unknown'}"`,
   };
 }
 
-export function postInvestigationTnr(
-  investigationId: string,
+export function createTnrProposal(
+  incidentId: string,
+  payload: TnrProposalRequest,
+  signal?: AbortSignal,
+  options: ApiRequestOptions = {},
+): Promise<WriteApiResult<TnrProposalResponse>> {
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
+  const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/incidents/${encodeURIComponent(
+    incidentId,
+  )}/tnr/proposals`;
+  const body = {
+    capability: payload.capability,
+    targetVersion: payload.targetVersion,
+    ...(payload.txnId ? { txnId: payload.txnId } : {}),
+    ...(payload.idempotencyKey ? { idempotencyKey: payload.idempotencyKey } : {}),
+    ...(payload.args ? { args: payload.args } : {}),
+    ...(payload.reason ? { reason: payload.reason } : {}),
+  };
+
+  return postWriteStrict<TnrProposalResponse>(
+    async () => {
+      const raw = await fetchJsonWithTimeout<BackendTnrProposalDto>(
+        url,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+        mergedOptions,
+      );
+      const txnId = raw.txnId ?? raw.txn_id ?? payload.txnId ?? `tnr_${incidentId}_01`;
+      return {
+        incidentId: raw.incidentId ?? raw.incident_id ?? incidentId,
+        proposalId: raw.proposalId ?? raw.proposal_id ?? txnId,
+        txnId,
+        capability: raw.capability ?? payload.capability,
+        targetVersion: raw.targetVersion ?? raw.target_version ?? payload.targetVersion,
+        status: raw.status ?? 'pending_approval',
+        simulated: raw.simulated === true,
+      };
+    },
+    () => ({
+      incidentId,
+      proposalId: payload.txnId ?? `prop_${incidentId}_demo`,
+      txnId: payload.txnId ?? `tnr_${incidentId}_demo`,
+      capability: payload.capability,
+      targetVersion: payload.targetVersion,
+      status: 'pending_approval',
+      simulated: true,
+    }),
+    mergedOptions,
+  );
+}
+
+export function approveTnrProposal(
+  incidentId: string,
+  payload: TnrApprovalRequest,
+  signal?: AbortSignal,
+  options: ApiRequestOptions = {},
+): Promise<WriteApiResult<TnrApprovalResponse>> {
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
+  const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/incidents/${encodeURIComponent(
+    incidentId,
+  )}/tnr/approvals`;
+  const body = {
+    txnId: payload.txnId,
+    capability: payload.capability,
+    targetVersion: payload.targetVersion,
+    ...(payload.proposalId ? { proposalId: payload.proposalId } : {}),
+    ...(payload.args ? { args: payload.args } : {}),
+    ...(typeof payload.ttlSeconds === 'number' ? { ttlSeconds: payload.ttlSeconds } : {}),
+  };
+
+  return postWriteStrict<TnrApprovalResponse>(
+    async () => {
+      const raw = await fetchJsonWithTimeout<BackendTnrApprovalDto>(
+        url,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+        mergedOptions,
+      );
+      const approvalToken = raw.approvalToken ?? raw.approval_token ?? '';
+      if (!approvalToken) {
+        throw new Error('Malformed TNR approval response: missing approvalToken');
+      }
+      return {
+        incidentId: raw.incidentId ?? raw.incident_id ?? incidentId,
+        txnId: raw.txnId ?? raw.txn_id ?? payload.txnId,
+        ...(raw.proposalId ?? raw.proposal_id ?? payload.proposalId
+          ? { proposalId: raw.proposalId ?? raw.proposal_id ?? payload.proposalId }
+          : {}),
+        ...(raw.workspaceId ?? raw.workspace_id
+          ? { workspaceId: raw.workspaceId ?? raw.workspace_id }
+          : {}),
+        capability: raw.capability ?? payload.capability,
+        targetVersion: raw.targetVersion ?? raw.target_version ?? payload.targetVersion,
+        ...(raw.argsHash ?? raw.args_hash ? { argsHash: raw.argsHash ?? raw.args_hash } : {}),
+        ...(raw.approvedBy ?? raw.approved_by
+          ? { approvedBy: raw.approvedBy ?? raw.approved_by }
+          : {}),
+        approvalToken,
+        simulated: raw.simulated === true,
+      };
+    },
+    () => ({
+      incidentId,
+      txnId: payload.txnId,
+      ...(payload.proposalId ? { proposalId: payload.proposalId } : {}),
+      capability: payload.capability,
+      targetVersion: payload.targetVersion,
+      approvedBy: 'demo-operator',
+      approvalToken: `demo_approval_${payload.txnId}`,
+      simulated: true,
+    }),
+    mergedOptions,
+  );
+}
+
+export function executeTnrAction(
+  incidentId: string,
   payload: TnrActionRequest,
+  signal?: AbortSignal,
   options: ApiRequestOptions = {},
 ): Promise<WriteApiResult<TnrActionResponse>> {
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
   if (payload.mode === 'reject') {
-    const simulated = isForceDemoMode(options.demoMode);
+    const simulated = isForceDemoMode(mergedOptions.demoMode);
     return Promise.resolve({
       ok: true,
       source: simulated ? 'demo' : 'live',
@@ -929,20 +1419,25 @@ export function postInvestigationTnr(
         rollbackReady: true,
         snapshotId: payload.snapshotId ?? 'snap_auto',
         simulated,
+        incidentMitigated: false,
         invariants: [],
         message: 'Rejected locally · No TNR mutation sent to backend',
       },
     });
   }
 
-  const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/investigations/${encodeURIComponent(
-    investigationId,
+  const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/investigations/${encodeURIComponent(
+    incidentId,
   )}/tnr`;
   const fastapiBody = {
     dryRun: payload.mode === 'dry_run',
     capability: payload.action,
     targetVersion: payload.target,
+    ...(payload.txnId ? { txnId: payload.txnId } : {}),
+    ...(payload.proposalId ? { proposalId: payload.proposalId } : {}),
     ...(payload.idempotencyKey ? { idempotencyKey: payload.idempotencyKey } : {}),
+    ...(payload.approvalToken ? { approvalToken: payload.approvalToken } : {}),
+    ...(payload.args ? { args: payload.args } : {}),
   };
 
   return postWriteStrict<TnrActionResponse>(
@@ -953,13 +1448,21 @@ export function postInvestigationTnr(
           method: 'POST',
           body: JSON.stringify(fastapiBody),
         },
-        options,
+        mergedOptions,
       );
       return mapBackendTnrResult(raw, payload);
     },
     () => buildOfflineTnrResponse(payload),
-    options,
+    mergedOptions,
   );
+}
+
+export function postInvestigationTnr(
+  investigationId: string,
+  payload: TnrActionRequest,
+  options: ApiRequestOptions = {},
+): Promise<WriteApiResult<TnrActionResponse>> {
+  return executeTnrAction(investigationId, payload, options.signal, options);
 }
 
 export function fetchCapabilities(
@@ -986,10 +1489,14 @@ export function fetchCapabilities(
 }
 
 function normalizeClusterStatus(raw?: string): FederatedClusterDto['status'] {
-  const lower = (raw ?? 'healthy').toLowerCase();
+  const lower = (raw ?? '').trim().toLowerCase();
+  if (!lower) return 'unknown';
+  if (lower === 'healthy' || lower === 'active' || lower === 'online' || lower === 'ok') {
+    return 'healthy';
+  }
   if (lower === 'degraded' || lower === 'warning') return 'degraded';
   if (lower === 'offline' || lower === 'critical' || lower === 'down') return 'offline';
-  return 'healthy';
+  return 'unknown';
 }
 
 function mapFederatedCluster(raw: RawFederatedClusterDto, idx: number): FederatedClusterDto {
@@ -1162,5 +1669,502 @@ export function postSleepConsolidation(
         'Simulated Demo · Previewed 19 consolidated facts, 2 resolved contradictions, 3 SOP drafts (no backend write).',
     }),
     options,
+  );
+}
+
+export const DEFAULT_REGION_LEASES: RegionLeaseDto[] = [
+  {
+    workspaceId: '01944000-0000-7000-8000-000000000001',
+    region: 'us-east-1',
+    leaderInstanceId: 'cp-us-east-01',
+    leaseTokenFingerprint: 'fp_us_e1_ep14',
+    epoch: 14,
+    healthState: 'active',
+    failoverCount: 1,
+    expiresAt: '2026-12-22T12:05:00Z',
+  },
+  {
+    workspaceId: '01944000-0000-7000-8000-000000000001',
+    region: 'eu-west-1',
+    leaderInstanceId: 'cp-eu-west-02',
+    leaseTokenFingerprint: 'fp_eu_w1_ep11',
+    epoch: 11,
+    healthState: 'active',
+    failoverCount: 0,
+    expiresAt: '2026-12-22T12:05:00Z',
+  },
+  {
+    workspaceId: '01944000-0000-7000-8000-000000000001',
+    region: 'ap-southeast-1',
+    leaderInstanceId: 'cp-ap-sg-03',
+    leaseTokenFingerprint: 'fp_ap_sg_ep09',
+    epoch: 9,
+    healthState: 'degraded',
+    failoverCount: 2,
+    expiresAt: '2026-12-22T12:04:15Z',
+  },
+];
+
+const REGION_IMPACTED_SERVICES: Record<string, string[]> = {
+  'us-east-1': ['orders-worker', 'nginx-edge-02', 'intermind-memory-db'],
+  'eu-west-1': ['payments-gateway', 'checkout-pg-replica-01', 'nginx-internal-01'],
+  'ap-southeast-1': ['checkout-api', 'pgbouncer-checkout', 'nginx-edge-01'],
+};
+
+function normalizeRegionHealthState(raw?: string): RegionHealthState {
+  const lower = (raw ?? 'active').toLowerCase();
+  if (lower === 'degraded') return 'degraded';
+  if (lower === 'draining') return 'draining';
+  if (lower === 'fenced') return 'fenced';
+  return 'active';
+}
+
+function mapRegionLease(raw: RawRegionLeaseDto, idx: number): RegionLeaseDto {
+  const epochVal = Number(raw.epoch ?? 1);
+  const failoverVal = Number(raw.failoverCount ?? raw.failover_count ?? 0);
+  const rawToken = raw.leaseToken ?? raw.lease_token;
+  return {
+    workspaceId:
+      raw.workspaceId ?? raw.workspace_id ?? '01944000-0000-7000-8000-000000000001',
+    region: raw.region ?? `region-${idx + 1}`,
+    leaderInstanceId: raw.leaderInstanceId ?? raw.leader_instance_id ?? `cp-leader-${idx + 1}`,
+    leaseTokenFingerprint:
+      raw.leaseTokenFingerprint ?? raw.lease_token_fingerprint ?? 'redacted',
+    ...(rawToken ? { leaseToken: rawToken } : {}),
+    epoch: Number.isFinite(epochVal) ? epochVal : 1,
+    healthState: normalizeRegionHealthState(raw.healthState ?? raw.health_state),
+    failoverCount: Number.isFinite(failoverVal) ? failoverVal : 0,
+    expiresAt: raw.expiresAt ?? raw.expires_at ?? '2026-12-22T12:05:00Z',
+  };
+}
+
+export function fetchRegionLeases(
+  signal?: AbortSignal,
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<RegionLeaseDto[]>> {
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
+  const url = `${getControlPlaneBaseUrl(mergedOptions.controlPlaneUrl)}/api/v1/topology/regions/leases`;
+  return requestWithFallback(
+    async () => {
+      const payload = await fetchJsonWithTimeout<
+        RawRegionLeaseDto[] | { leases?: RawRegionLeaseDto[]; regions?: RawRegionLeaseDto[] }
+      >(url, { method: 'GET' }, mergedOptions);
+      if (Array.isArray(payload)) {
+        return payload.map(mapRegionLease);
+      }
+      if (payload && Array.isArray(payload.leases)) {
+        return payload.leases.map(mapRegionLease);
+      }
+      if (payload && Array.isArray(payload.regions)) {
+        return payload.regions.map(mapRegionLease);
+      }
+      throw new Error('Malformed region leases response from Control Plane');
+    },
+    () => DEFAULT_REGION_LEASES.map((lease) => ({ ...lease })),
+    mergedOptions,
+  );
+}
+
+function buildOfflineRegionFailoverResponse(
+  payload: RegionFailoverRequest,
+): RegionFailoverResponse {
+  const sourceLease = DEFAULT_REGION_LEASES.find((l) => l.region === payload.sourceRegion);
+  const targetLease = DEFAULT_REGION_LEASES.find((l) => l.region === payload.targetRegion);
+  const baseEpoch = Math.max(
+    payload.expectedEpoch ?? 0,
+    sourceLease?.epoch ?? 10,
+    targetLease?.epoch ?? 10,
+  );
+  const nextEpoch = baseEpoch + 1;
+  const targetLeader =
+    payload.targetInstanceId ??
+    targetLease?.leaderInstanceId ??
+    `cp-${payload.targetRegion.replace(/[^a-z0-9]/gi, '-')}-01`;
+  const impactedServices = REGION_IMPACTED_SERVICES[payload.sourceRegion] ?? [
+    `${payload.sourceRegion}-gateway`,
+    `${payload.sourceRegion}-workload-mesh`,
+  ];
+
+  return {
+    sourceRegion: payload.sourceRegion,
+    targetRegion: payload.targetRegion,
+    dryRun: true,
+    previousEpoch: baseEpoch,
+    nextEpoch,
+    newEpoch: nextEpoch,
+    fencedLeaseTokenFingerprint: sourceLease?.leaseTokenFingerprint ?? 'redacted',
+    newLeaderInstanceId: targetLeader,
+    impactedClusters: [`prod-${payload.sourceRegion}`],
+    impactedServices,
+    rerouteTargets: impactedServices.map((svc) => ({
+      urn: `urn:service:demo:${payload.sourceRegion}/${svc}`,
+      entityKind: 'service',
+      name: svc,
+      clusterId: `prod-${payload.sourceRegion}`,
+      sourceRegion: payload.sourceRegion,
+      targetRegion: payload.targetRegion,
+      action: 'reroute_traffic',
+    })),
+    dataPlaneSwitched: false,
+    controlPlaneLeaseOnly: true,
+    estimatedCutoverMs: payload.sourceRegion === 'ap-southeast-1' ? 340 : 210,
+    status: 'preview',
+    simulated: true,
+    message: `Offline Preview · Fencing ${payload.sourceRegion} at epoch #${nextEpoch} → ${payload.targetRegion} (no mutation)`,
+  };
+}
+
+function mapRerouteTarget(raw: RawRegionRerouteTargetDto): RegionRerouteTargetDto {
+  return {
+    urn: raw.urn ?? '',
+    entityKind: raw.entity_kind ?? raw.entityKind ?? 'service',
+    name: raw.name ?? raw.urn ?? 'unknown',
+    clusterId: raw.cluster_id ?? raw.clusterId ?? 'default',
+    sourceRegion: raw.source_region ?? raw.sourceRegion ?? '',
+    targetRegion: raw.target_region ?? raw.targetRegion ?? '',
+    action: raw.action ?? 'reroute_traffic',
+  };
+}
+
+function mapRegionFailoverResponse(
+  raw: RawRegionFailoverResponse,
+  payload: RegionFailoverRequest,
+): RegionFailoverResponse {
+  const targetLeaseRaw = raw.target_lease ?? raw.targetLease;
+  const sourceLeaseRaw = raw.source_lease ?? raw.sourceLease;
+  const targetLease = targetLeaseRaw ? mapRegionLease(targetLeaseRaw, 0) : undefined;
+  const sourceLease = sourceLeaseRaw ? mapRegionLease(sourceLeaseRaw, 1) : undefined;
+
+  const prevEpochVal = Number(
+    raw.previous_epoch ?? raw.previousEpoch ?? sourceLease?.epoch ?? payload.expectedEpoch ?? 0,
+  );
+  const newEpochVal = Number(
+    raw.new_epoch ??
+      raw.newEpoch ??
+      raw.next_epoch ??
+      raw.nextEpoch ??
+      raw.epoch ??
+      targetLease?.epoch ??
+      prevEpochVal + 1,
+  );
+  const cutoverVal = Number(raw.estimated_cutover_ms ?? raw.estimatedCutoverMs ?? 0);
+  const rerouteTargets = Array.isArray(raw.reroute_targets)
+    ? raw.reroute_targets.map(mapRerouteTarget)
+    : Array.isArray(raw.rerouteTargets)
+      ? raw.rerouteTargets.map(mapRerouteTarget)
+      : [];
+  const impactedServices = Array.isArray(raw.impacted_services)
+    ? raw.impacted_services
+    : Array.isArray(raw.impactedServices)
+      ? raw.impactedServices
+      : rerouteTargets.map((item) => item.name || item.urn);
+  const impactedClusters = Array.isArray(raw.impacted_clusters)
+    ? raw.impacted_clusters
+    : Array.isArray(raw.impactedClusters)
+      ? raw.impactedClusters
+      : [];
+  const dryRun =
+    typeof raw.dry_run === 'boolean'
+      ? raw.dry_run
+      : typeof raw.dryRun === 'boolean'
+        ? raw.dryRun
+        : payload.dryRun;
+  const dataPlaneSwitched = Boolean(raw.data_plane_switched ?? raw.dataPlaneSwitched ?? false);
+  const controlPlaneLeaseOnly =
+    typeof raw.control_plane_lease_only === 'boolean'
+      ? raw.control_plane_lease_only
+      : typeof raw.controlPlaneLeaseOnly === 'boolean'
+        ? raw.controlPlaneLeaseOnly
+        : !dataPlaneSwitched;
+  const newLeaderInstanceId =
+    targetLease?.leaderInstanceId ??
+    raw.new_leader_instance_id ??
+    raw.newLeaderInstanceId ??
+    raw.leader_instance_id ??
+    raw.leaderInstanceId ??
+    payload.targetInstanceId ??
+    `cp-${payload.targetRegion}`;
+  const fencedFingerprint =
+    sourceLease?.leaseTokenFingerprint ??
+    raw.fenced_lease_token_fingerprint ??
+    raw.fencedLeaseTokenFingerprint ??
+    raw.fenced_lease_token ??
+    raw.fencedLeaseToken ??
+    'redacted';
+
+  return {
+    sourceRegion: raw.source_region ?? raw.sourceRegion ?? payload.sourceRegion,
+    targetRegion: raw.target_region ?? raw.targetRegion ?? payload.targetRegion,
+    dryRun,
+    previousEpoch: Number.isFinite(prevEpochVal) ? prevEpochVal : 0,
+    nextEpoch: Number.isFinite(newEpochVal) ? newEpochVal : 1,
+    newEpoch: Number.isFinite(newEpochVal) ? newEpochVal : 1,
+    fencedLeaseTokenFingerprint: fencedFingerprint,
+    ...(raw.fenced_lease_token ?? raw.fencedLeaseToken
+      ? { fencedLeaseToken: raw.fenced_lease_token ?? raw.fencedLeaseToken }
+      : {}),
+    newLeaderInstanceId,
+    ...(targetLease ? { targetLease } : {}),
+    ...(sourceLease ? { sourceLease } : {}),
+    impactedClusters,
+    impactedServices,
+    rerouteTargets,
+    dataPlaneSwitched,
+    controlPlaneLeaseOnly,
+    estimatedCutoverMs: Number.isFinite(cutoverVal) ? cutoverVal : 0,
+    status: dryRun ? 'preview' : 'completed',
+    simulated: false,
+    message:
+      raw.message ??
+      (dryRun
+        ? `Live Dry-Run · Next epoch #${newEpochVal} (${payload.sourceRegion} → ${payload.targetRegion})`
+        : `Live Failover · Committed epoch #${newEpochVal} (${payload.sourceRegion} → ${payload.targetRegion})`),
+  };
+}
+
+export async function triggerRegionFailover(
+  payload: RegionFailoverRequest,
+  signal?: AbortSignal,
+  options: ApiRequestOptions = {},
+): Promise<WriteApiResult<RegionFailoverResponse>> {
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
+  const demoActive = isForceDemoMode(mergedOptions.demoMode);
+
+  // Explicit offline preview is allowed ONLY when dryRun is true AND demo mode is active.
+  if (demoActive) {
+    if (payload.dryRun) {
+      return {
+        ok: true,
+        data: buildOfflineRegionFailoverResponse(payload),
+        source: 'demo',
+        simulated: true,
+      };
+    }
+    return {
+      ok: false,
+      data: null,
+      source: 'demo',
+      simulated: false,
+      status: 403,
+      error: 'Live region failover is disabled in Demo Mode; authenticate against Control Plane.',
+    };
+  }
+
+  const url = `${getControlPlaneBaseUrl(mergedOptions.controlPlaneUrl)}/api/v1/topology/regions/failover`;
+  const canonicalBody: Record<string, unknown> = {
+    source_region: payload.sourceRegion,
+    target_region: payload.targetRegion,
+    dry_run: payload.dryRun,
+  };
+  if (payload.targetInstanceId) canonicalBody.target_instance_id = payload.targetInstanceId;
+  if (payload.reason) canonicalBody.reason = payload.reason;
+  if (payload.leaseToken) canonicalBody.lease_token = payload.leaseToken;
+  if (typeof payload.expectedEpoch === 'number') {
+    canonicalBody.expected_epoch = payload.expectedEpoch;
+  }
+  if (payload.idempotencyKey) canonicalBody.idempotency_key = payload.idempotencyKey;
+  if (typeof payload.forceFence === 'boolean') canonicalBody.force_fence = payload.forceFence;
+
+  try {
+    const raw = await fetchJsonWithTimeout<RawRegionFailoverResponse>(
+      url,
+      {
+        method: 'POST',
+        body: JSON.stringify(canonicalBody),
+      },
+      mergedOptions,
+    );
+    return {
+      ok: true,
+      data: mapRegionFailoverResponse(raw, payload),
+      source: 'live',
+      simulated: false,
+      status: 200,
+    };
+  } catch (err) {
+    // NEVER silently fall back to fake demo success on HTTP 4xx/5xx or failed live write!
+    const status = err instanceof HttpRequestError ? err.status : undefined;
+    return {
+      ok: false,
+      data: null,
+      source: 'live',
+      simulated: false,
+      ...(status !== undefined ? { status } : {}),
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+export const DEFAULT_CHAOS_BENCHMARK: ChaosBenchmarkDto = {
+  benchmarkVersion: 'v1.4.0-chaos-lab',
+  scenarioCount: 5,
+  avgPaveScore: 0.926,
+  tnrRecoveryRate: 1,
+  tnrAutoRollbackRate: 1,
+  zeroFalseWriteRate: 1,
+  p95LatencyMs: 1840,
+  signatureHmacSha256:
+    'hmac-sha256:9f4c2e1b8a7d063e5c41f29a8d3e7b10c6a4f8d2e1b9a0c7d3f5e2a1b4c8d9e0',
+  scenarios: [
+    {
+      scenarioId: 'chaos-01-checkout-502-pool-exhaustion',
+      title: 'Checkout 502 Spike — Rollout Pool Cut & Unindexed Query Saturation',
+      paveScore: 0.94,
+      tnrRecoveryPassed: true,
+      tnrAutoRollbackPassed: true,
+      latencyMs: 1420,
+    },
+    {
+      scenarioId: 'chaos-02-slow-sql-lock-contention',
+      title: 'Checkout Latency Spike — Long-Running Migration Lock Contention',
+      paveScore: 0.91,
+      tnrRecoveryPassed: true,
+      tnrAutoRollbackPassed: true,
+      latencyMs: 1680,
+    },
+    {
+      scenarioId: 'chaos-03-k8s-oom-crashloop',
+      title: 'Kubernetes OOMKilled CrashLoopBackOff — Pricing Worker Memory Leak',
+      paveScore: 0.93,
+      tnrRecoveryPassed: true,
+      tnrAutoRollbackPassed: true,
+      latencyMs: 1310,
+    },
+    {
+      scenarioId: 'chaos-04-tls-cert-expiry',
+      title: 'Edge 503 Handshake Failures — SPIFFE/TLS Leaf Certificate Near Expiry',
+      paveScore: 0.96,
+      tnrRecoveryPassed: true,
+      tnrAutoRollbackPassed: true,
+      latencyMs: 1150,
+    },
+    {
+      scenarioId: 'chaos-05-gateway-packet-loss',
+      title: 'Synthetic Tunnel Packet Loss — QUIC Stream Isolation vs TCP HoL Failover',
+      paveScore: 0.89,
+      tnrRecoveryPassed: true,
+      tnrAutoRollbackPassed: true,
+      latencyMs: 1840,
+    },
+  ],
+};
+
+function mapChaosScenario(raw: RawChaosScenarioResultDto, idx: number): ChaosScenarioResultDto {
+  const paveVal = Number(raw.paveScore ?? raw.pave_score ?? 0);
+  const latencyVal = Number(raw.latencyMs ?? raw.latency_ms ?? 0);
+  return {
+    scenarioId: raw.scenarioId ?? raw.scenario_id ?? `chaos-0${idx + 1}`,
+    title: raw.title ?? `Chaos Scenario ${idx + 1}`,
+    paveScore: Number.isFinite(paveVal) ? paveVal : 0,
+    tnrRecoveryPassed: Boolean(raw.tnrRecoveryPassed ?? raw.tnr_recovery_passed),
+    tnrAutoRollbackPassed: Boolean(raw.tnrAutoRollbackPassed ?? raw.tnr_auto_rollback_passed),
+    latencyMs: Number.isFinite(latencyVal) ? latencyVal : 0,
+  };
+}
+
+function mapChaosBenchmark(raw: RawChaosBenchmarkDto): ChaosBenchmarkDto {
+  const inner = raw.benchmark && typeof raw.benchmark === 'object' ? raw.benchmark : raw;
+  if (!Array.isArray(inner.scenarios)) {
+    throw new Error('Malformed chaos benchmark response from Harness API');
+  }
+  const scenarios = inner.scenarios.map(mapChaosScenario);
+  const avgPave = Number(inner.avgPaveScore ?? inner.avg_pave_score ?? 0);
+  const tnrRecovery = Number(inner.tnrRecoveryRate ?? inner.tnr_recovery_rate ?? 0);
+  const tnrRollback = Number(inner.tnrAutoRollbackRate ?? inner.tnr_auto_rollback_rate ?? 0);
+  const zeroFalse = Number(inner.zeroFalseWriteRate ?? inner.zero_false_write_rate ?? 0);
+  const p95 = Number(inner.p95LatencyMs ?? inner.p95_latency_ms ?? 0);
+  const count = Number(inner.scenarioCount ?? inner.scenario_count ?? scenarios.length);
+
+  return {
+    benchmarkVersion: inner.benchmarkVersion ?? inner.benchmark_version ?? 'v1.4.0',
+    scenarioCount: Number.isFinite(count) ? count : scenarios.length,
+    avgPaveScore: Number.isFinite(avgPave) ? avgPave : 0,
+    tnrRecoveryRate: Number.isFinite(tnrRecovery) ? tnrRecovery : 0,
+    tnrAutoRollbackRate: Number.isFinite(tnrRollback) ? tnrRollback : 0,
+    zeroFalseWriteRate: Number.isFinite(zeroFalse) ? zeroFalse : 0,
+    p95LatencyMs: Number.isFinite(p95) ? p95 : 0,
+    signatureHmacSha256: inner.signatureHmacSha256 ?? inner.signature_hmac_sha256 ?? '',
+    scenarios,
+  };
+}
+
+export function fetchChaosBenchmark(
+  signal?: AbortSignal,
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<ChaosBenchmarkDto>> {
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
+  const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/evals/chaos-benchmark`;
+  return requestWithFallback(
+    async () => {
+      const raw = await fetchJsonWithTimeout<RawChaosBenchmarkDto>(
+        url,
+        { method: 'GET' },
+        mergedOptions,
+      );
+      return mapChaosBenchmark(raw);
+    },
+    () => ({
+      ...DEFAULT_CHAOS_BENCHMARK,
+      scenarios: DEFAULT_CHAOS_BENCHMARK.scenarios.map((item) => ({ ...item })),
+    }),
+    mergedOptions,
+  );
+}
+
+export const DEFAULT_GUARD_STATUS: GuardStatusDto = {
+  mode: 'local_policy',
+  endpoint: 'local://in-process-ast-policy',
+  healthy: true,
+  requestsTotal: 1284,
+  blockedTotal: 37,
+  errorsTotal: 0,
+};
+
+function mapGuardStatus(raw: RawGuardStatusDto): GuardStatusDto {
+  if (!raw || typeof raw.mode !== 'string') {
+    throw new Error('Malformed guard status response from Harness API');
+  }
+  const reqVal = Number(raw.requestsTotal ?? raw.requests_total ?? 0);
+  const blockedVal = Number(raw.blockedTotal ?? raw.blocked_total ?? 0);
+  const errVal = Number(raw.errorsTotal ?? raw.errors_total ?? 0);
+  return {
+    mode: raw.mode,
+    endpoint: typeof raw.endpoint === 'string' ? raw.endpoint : 'local://in-process-ast-policy',
+    healthy: Boolean(raw.healthy),
+    requestsTotal: Number.isFinite(reqVal) ? reqVal : 0,
+    blockedTotal: Number.isFinite(blockedVal) ? blockedVal : 0,
+    errorsTotal: Number.isFinite(errVal) ? errVal : 0,
+  };
+}
+
+export function fetchGuardStatus(
+  signal?: AbortSignal,
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<GuardStatusDto>> {
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    signal: signal ?? options.signal,
+  };
+  const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/guard/status`;
+  return requestWithFallback(
+    async () => {
+      const raw = await fetchJsonWithTimeout<RawGuardStatusDto>(
+        url,
+        { method: 'GET' },
+        mergedOptions,
+      );
+      return mapGuardStatus(raw);
+    },
+    () => ({ ...DEFAULT_GUARD_STATUS }),
+    mergedOptions,
   );
 }

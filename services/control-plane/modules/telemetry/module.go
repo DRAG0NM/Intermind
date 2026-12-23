@@ -30,8 +30,11 @@ func New(db *gorm.DB, publisher kernel.EventPublisher, registry *kernel.Capabili
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
-	router.POST("/api/v1/telemetry/alerts", m.handler.IngestAlert)
-	router.GET("/api/v1/telemetry/alerts", m.handler.QueryAlerts)
+	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
+	writeGuard := kernel.RequireRoles("operator", "admin")
+
+	router.POST("/api/v1/telemetry/alerts", writeGuard, m.handler.IngestAlert)
+	router.GET("/api/v1/telemetry/alerts", readGuard, m.handler.QueryAlerts)
 }
 
 func (m *Module) RegisterCapabilities() error {

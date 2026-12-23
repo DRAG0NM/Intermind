@@ -4,6 +4,7 @@ package http
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/bytedance/sonic"
@@ -130,16 +131,25 @@ func (h *Handler) InspectPool(c *gin.Context) {
 
 func (h *Handler) ActiveQueries(c *gin.Context) {
 	var req struct {
-		URN   string `json:"urn"`
-		Query string `json:"query"`
+		URN      string `json:"urn"`
+		Template string `json:"template"`
+		Query    string `json:"query"`
 	}
 	if err := sonic.ConfigDefault.NewDecoder(c.Request.Body).Decode(&req); err != nil {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "INVALID_BODY", "message": err.Error()})
 		return
 	}
-	queries, err := h.svc.InspectActiveQueries(c.Request.Context(), workspaceFromGin(c), req.URN, req.Query)
+	probe := strings.TrimSpace(req.Template)
+	if probe == "" {
+		probe = req.Query
+	}
+	res, err := h.svc.InspectActiveQueries(c.Request.Context(), workspaceFromGin(c), req.URN, probe)
 	if errors.Is(err, app.ErrInstanceNotFound) {
 		writeJSON(c, http.StatusNotFound, gin.H{"error_code": "DB_NOT_FOUND", "message": err.Error()})
+		return
+	}
+	if errors.Is(err, app.ErrArbitrarySQLForbidden) {
+		writeJSON(c, http.StatusForbidden, gin.H{"error_code": "DB_ARBITRARY_SQL_FORBIDDEN", "message": err.Error()})
 		return
 	}
 	if errors.Is(err, app.ErrMutatingQueryForbidden) {
@@ -150,7 +160,12 @@ func (h *Handler) ActiveQueries(c *gin.Context) {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "DB_ACTIVE_QUERIES_FAILED", "message": err.Error()})
 		return
 	}
-	writeJSON(c, http.StatusOK, gin.H{"queries": queries, "count": len(queries)})
+	writeJSON(c, http.StatusOK, gin.H{
+		"template":  res.Template,
+		"simulated": res.Simulated,
+		"queries":   res.Queries,
+		"count":     len(res.Queries),
+	})
 }
 
 func (h *Handler) RedisInfo(c *gin.Context) {
@@ -186,6 +201,10 @@ func workspaceFromGin(c *gin.Context) contracts.WorkspaceID {
 }
 
 func toDTO(d domain.DBInstance) instanceDTO {
+	credRef := d.CredentialRef
+	if domain.ValidateCredentialRef(credRef) != nil {
+		credRef = "[redacted]"
+	}
 	return instanceDTO{
 		ID:              d.ID,
 		WorkspaceID:     d.WorkspaceID.String(),
@@ -195,7 +214,7 @@ func toDTO(d domain.DBInstance) instanceDTO {
 		Host:            d.Host,
 		Port:            d.Port,
 		DatabaseName:    d.DatabaseName,
-		CredentialRef:   d.CredentialRef,
+		CredentialRef:   credRef,
 		PoolMaxConns:    d.PoolMaxConns,
 		PoolActiveConns: d.PoolActiveConns,
 		PoolIdleConns:   d.PoolIdleConns,

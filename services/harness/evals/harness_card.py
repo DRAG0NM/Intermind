@@ -11,13 +11,16 @@ import secrets
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from evals.pave_scorer import EvalCaseResult
 
 DEFAULT_EVALUATION_MODE = "deterministic_vcr_regression"
-_EPHEMERAL_SIGNING_SECRET = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip() or secrets.token_hex(32)
+SigningKeyMode = Literal["configured_hmac", "ephemeral_dev"]
+_ENV_SIGNING_SECRET = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
+_EPHEMERAL_SIGNING_SECRET = _ENV_SIGNING_SECRET or secrets.token_hex(32)
 
 
 class HarnessCard(BaseModel):
@@ -27,6 +30,7 @@ class HarnessCard(BaseModel):
 
     harness_version: str = "1.0.0"
     evaluation_mode: str = DEFAULT_EVALUATION_MODE
+    signing_key_mode: SigningKeyMode = "ephemeral_dev"
     model_id: str
     prompt_ver: str
     tool_manifest_hash: str
@@ -56,6 +60,7 @@ def _canonical_card_bytes(
     *,
     harness_version: str,
     evaluation_mode: str,
+    signing_key_mode: str,
     model_id: str,
     prompt_ver: str,
     tool_manifest_hash: str,
@@ -75,6 +80,7 @@ def _canonical_card_bytes(
     payload = {
         "harness_version": harness_version,
         "evaluation_mode": evaluation_mode,
+        "signing_key_mode": signing_key_mode,
         "model_id": model_id,
         "prompt_ver": prompt_ver,
         "tool_manifest_hash": tool_manifest_hash,
@@ -100,6 +106,7 @@ def verify_harness_card_signature(card: HarnessCard, signing_secret: str) -> boo
     canonical = _canonical_card_bytes(
         harness_version=card.harness_version,
         evaluation_mode=card.evaluation_mode,
+        signing_key_mode=card.signing_key_mode,
         model_id=card.model_id,
         prompt_ver=card.prompt_ver,
         tool_manifest_hash=card.tool_manifest_hash,
@@ -171,9 +178,16 @@ def build_harness_card(
     rca_count = len(rca_results)
     rt_count = len(rt_results)
 
+    explicit_secret = (signing_secret or "").strip()
+    env_secret = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
+    configured_secret = explicit_secret or env_secret
+    signing_key_mode: SigningKeyMode = "configured_hmac" if configured_secret else "ephemeral_dev"
+    effective_secret = configured_secret or _EPHEMERAL_SIGNING_SECRET
+
     canonical = _canonical_card_bytes(
         harness_version="1.0.0",
         evaluation_mode=evaluation_mode,
+        signing_key_mode=signing_key_mode,
         model_id=model_id,
         prompt_ver=prompt_ver,
         tool_manifest_hash=tool_manifest_hash,
@@ -190,7 +204,6 @@ def build_harness_card(
         generated_at=ts,
     )
     digest = hashlib.sha256(canonical).hexdigest()
-    effective_secret = (signing_secret or "").strip() or _EPHEMERAL_SIGNING_SECRET
     signature = hmac.new(
         effective_secret.encode("utf-8"),
         canonical,
@@ -200,6 +213,7 @@ def build_harness_card(
     return HarnessCard(
         harness_version="1.0.0",
         evaluation_mode=evaluation_mode,
+        signing_key_mode=signing_key_mode,
         model_id=model_id,
         prompt_ver=prompt_ver,
         tool_manifest_hash=tool_manifest_hash,

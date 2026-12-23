@@ -2,6 +2,7 @@
 
 pub mod builtin_plugins;
 pub mod sandbox;
+pub mod trust;
 pub mod wit_contract;
 
 pub use builtin_plugins::{
@@ -13,6 +14,10 @@ pub use sandbox::{
     sha256_hex, CompiledPlugin, PluginError, PluginExecutionResult, PluginHost, SandboxLimits,
     DEFAULT_FUEL_BUDGET, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS,
     DEFAULT_MAX_WASM_STACK_BYTES, MAX_MODULE_BYTES,
+};
+pub use trust::{
+    compute_envelope_hmac_sha256_hex, PluginHostMetrics, PluginMetricsSnapshot, PluginTrustPolicy,
+    SignedPluginEnvelope,
 };
 pub use wit_contract::{
     PluginManifest, WitContract, WitContractError, WitInterface, WitOperation, WitWorld,
@@ -704,5 +709,330 @@ mod tests {
                 "expected `{op_name}` median < 5ms, got {median:?}"
             );
         }
+    }
+
+    fn build_signed_wit_envelope(
+        name: &str,
+        world: &str,
+        op: WitOperation,
+        wat: &str,
+        key_id: &str,
+        secret: &[u8],
+    ) -> SignedPluginEnvelope {
+        let manifest = PluginManifest {
+            name: name.to_string(),
+            version: "1.4.0".to_string(),
+            wit_package: "intermind:plugin@1.1.0".to_string(),
+            world: world.to_string(),
+            operations: vec![op.export_name().to_string()],
+            imports: Vec::new(),
+            sha256: None,
+        };
+        SignedPluginEnvelope::sign(manifest, wat.as_bytes().to_vec(), key_id, secret)
+    }
+
+    #[test]
+    fn signed_plugin_envelope_verifies_and_updates_metrics_across_all_3_wit_ops() {
+        let contract = WitContract::load_repo_contract().expect("load WIT contract");
+        let secret = b"intermind-plugin-hmac-signing-key-v140";
+        let key_id = "release-hmac-k1";
+
+        let env_norm = build_signed_wit_envelope(
+            "alert-normalizer-signed",
+            "l1-alert-plugin",
+            WitOperation::NormalizeAlert,
+            JSON_ALERT_NORMALIZER_WAT,
+            key_id,
+            secret,
+        );
+        let env_anom = build_signed_wit_envelope(
+            "anomaly-scorer-signed",
+            "l1-anomaly-plugin",
+            WitOperation::ScoreAnomaly,
+            JSON_ANOMALY_SCORER_WAT,
+            key_id,
+            secret,
+        );
+        let env_redact = build_signed_wit_envelope(
+            "custom-redactor-signed",
+            "l1-redactor-plugin",
+            WitOperation::RedactCustom,
+            JSON_CUSTOM_REDACTOR_WAT,
+            key_id,
+            secret,
+        );
+
+        let policy = PluginTrustPolicy::new()
+            .with_hmac_key(key_id, secret.to_vec())
+            .with_allowed_digest(&env_norm.sha256_hex)
+            .with_allowed_digest(&env_anom.sha256_hex)
+            .with_allowed_digest(&env_redact.sha256_hex);
+
+        let host = PluginHost::with_trust_policy(SandboxLimits::default(), policy)
+            .expect("host with trust policy");
+
+        assert_eq!(host.metrics_snapshot(), PluginMetricsSnapshot::default());
+
+        // 1. normalize_alert
+        assert_eq!(
+            contract.validate_envelope_manifest(&env_norm).unwrap(),
+            vec![WitOperation::NormalizeAlert]
+        );
+        let res_norm = host
+            .invoke_signed_wit(
+                &env_norm,
+                &contract,
+                WitOperation::NormalizeAlert,
+                r#"{"service":"edge-gw","severity":"CRITICAL"}"#,
+            )
+            .expect("signed normalize_alert must succeed");
+        assert!(res_norm.output.contains(r#""severity":"critical""#));
+
+        let snap1 = host.metrics_snapshot();
+        assert_eq!(snap1.invocations_total, 1);
+        assert_eq!(snap1.denied_total, 0);
+        assert_eq!(snap1.fuel_consumed_total, res_norm.fuel_consumed);
+        assert!(snap1.fuel_consumed_total > 0);
+
+        // 2. score_anomaly
+        assert_eq!(
+            contract.validate_envelope_manifest(&env_anom).unwrap(),
+            vec![WitOperation::ScoreAnomaly]
+        );
+        let res_anom = host
+            .invoke_signed_wit(
+                &env_anom,
+                &contract,
+                WitOperation::ScoreAnomaly,
+                r#"{"metric_name":"cpu_pct","value":95,"baseline_mean":50,"baseline_stddev":10}"#,
+            )
+            .expect("signed score_anomaly must succeed");
+        assert!(res_anom.output.contains(r#""is_anomalous":true"#));
+
+        let snap2 = host.metrics_snapshot();
+        assert_eq!(snap2.invocations_total, 2);
+        assert_eq!(snap2.denied_total, 0);
+        assert_eq!(
+            snap2.fuel_consumed_total,
+            res_norm.fuel_consumed + res_anom.fuel_consumed
+        );
+
+        // 3. redact_custom
+        assert_eq!(
+            contract.validate_envelope_manifest(&env_redact).unwrap(),
+            vec![WitOperation::RedactCustom]
+        );
+        let res_redact = host
+            .invoke_signed_wit(
+                &env_redact,
+                &contract,
+                WitOperation::RedactCustom,
+                r#"Authorization: Bearer secret_token_xyz api=sk-prod987654321"#,
+            )
+            .expect("signed redact_custom must succeed");
+        assert!(res_redact.output.contains("[REDACTED_BEARER]"));
+        assert!(res_redact.output.contains("[REDACTED_SK]"));
+
+        let snap3 = host.metrics_snapshot();
+        assert_eq!(snap3.invocations_total, 3);
+        assert_eq!(snap3.denied_total, 0);
+        assert_eq!(
+            snap3.fuel_consumed_total,
+            res_norm.fuel_consumed + res_anom.fuel_consumed + res_redact.fuel_consumed
+        );
+        assert!(snap3.last_exec_us <= 5_000_000);
+    }
+
+    #[test]
+    fn signed_plugin_rejects_tampered_wasm_bytes_and_bad_hmac_and_tracks_denials() {
+        let contract = WitContract::load_repo_contract().expect("load WIT contract");
+        let secret = b"intermind-plugin-hmac-signing-key-v140";
+        let key_id = "release-hmac-k1";
+
+        let valid_env = build_signed_wit_envelope(
+            "alert-normalizer-signed",
+            "l1-alert-plugin",
+            WitOperation::NormalizeAlert,
+            JSON_ALERT_NORMALIZER_WAT,
+            key_id,
+            secret,
+        );
+
+        let policy = PluginTrustPolicy::new().with_hmac_key(key_id, secret.to_vec());
+        let host = PluginHost::with_trust_policy(SandboxLimits::default(), policy)
+            .expect("host with trust policy");
+
+        // Tamper raw WASM/WAT bytes -> DigestMismatch + denied_total incremented.
+        let mut tampered_bytes = valid_env.clone();
+        tampered_bytes.wasm_bytes.push(b' ');
+        let err = host
+            .invoke_signed_wit(
+                &tampered_bytes,
+                &contract,
+                WitOperation::NormalizeAlert,
+                "{}",
+            )
+            .expect_err("tampered wasm bytes must be rejected");
+        assert!(matches!(err, PluginError::DigestMismatch { .. }));
+        assert_eq!(host.metrics().denied_total(), 1);
+        assert_eq!(host.metrics().invocations_total(), 0);
+
+        // Tamper manifest after signing (without re-signing) -> SignatureInvalid.
+        let mut tampered_manifest = valid_env.clone();
+        tampered_manifest.manifest.version = "9.9.9-evil".to_string();
+        let err = host
+            .invoke_signed_wit(
+                &tampered_manifest,
+                &contract,
+                WitOperation::NormalizeAlert,
+                "{}",
+            )
+            .expect_err("tampered manifest must fail HMAC verification");
+        assert!(matches!(err, PluginError::SignatureInvalid { .. }));
+        assert_eq!(host.metrics().denied_total(), 2);
+
+        // Unknown signer key_id -> UntrustedSigner.
+        let rogue_env = build_signed_wit_envelope(
+            "alert-normalizer-rogue",
+            "l1-alert-plugin",
+            WitOperation::NormalizeAlert,
+            JSON_ALERT_NORMALIZER_WAT,
+            "unknown-key",
+            b"rogue-secret",
+        );
+        let err = host
+            .invoke_signed_wit(&rogue_env, &contract, WitOperation::NormalizeAlert, "{}")
+            .expect_err("untrusted signer must be rejected");
+        assert!(matches!(
+            err,
+            PluginError::UntrustedSigner { ref key_id } if key_id == "unknown-key"
+        ));
+        assert_eq!(host.metrics().denied_total(), 3);
+        assert_eq!(host.metrics().invocations_total(), 0);
+    }
+
+    #[test]
+    fn revoked_digest_and_unlisted_digest_are_rejected_even_when_validly_signed() {
+        let contract = WitContract::load_repo_contract().expect("load WIT contract");
+        let secret = b"intermind-plugin-hmac-signing-key-v140";
+        let key_id = "release-hmac-k1";
+
+        let env_norm = build_signed_wit_envelope(
+            "alert-normalizer-revoked",
+            "l1-alert-plugin",
+            WitOperation::NormalizeAlert,
+            JSON_ALERT_NORMALIZER_WAT,
+            key_id,
+            secret,
+        );
+        let env_anom = build_signed_wit_envelope(
+            "anomaly-scorer-unlisted",
+            "l1-anomaly-plugin",
+            WitOperation::ScoreAnomaly,
+            JSON_ANOMALY_SCORER_WAT,
+            key_id,
+            secret,
+        );
+
+        // Revocation must override both valid HMAC signature and allow-list membership.
+        let policy = PluginTrustPolicy::new()
+            .with_hmac_key(key_id, secret.to_vec())
+            .with_allowed_digest(&env_norm.sha256_hex)
+            .with_revoked_digest(&env_norm.sha256_hex);
+
+        assert!(policy.is_revoked(&env_norm.sha256_hex));
+        assert!(!policy.is_digest_permitted(&env_norm.sha256_hex));
+
+        let host = PluginHost::with_trust_policy(SandboxLimits::default(), policy)
+            .expect("host with trust policy");
+
+        let revoked_err = host
+            .invoke_signed_wit(&env_norm, &contract, WitOperation::NormalizeAlert, "{}")
+            .expect_err("revoked plugin must be rejected");
+        assert!(matches!(
+            revoked_err,
+            PluginError::RevokedPlugin { ref digest, .. } if digest == &env_norm.sha256_hex
+        ));
+        assert_eq!(host.metrics().denied_total(), 1);
+
+        // Digest not in non-empty allow-list -> UntrustedDigest.
+        let unlisted_err = host
+            .invoke_signed_wit(&env_anom, &contract, WitOperation::ScoreAnomaly, "{}")
+            .expect_err("unlisted plugin digest must be rejected");
+        assert!(matches!(
+            unlisted_err,
+            PluginError::UntrustedDigest { ref digest, .. } if digest == &env_anom.sha256_hex
+        ));
+        assert_eq!(host.metrics().denied_total(), 2);
+        assert_eq!(host.metrics().invocations_total(), 0);
+    }
+
+    #[test]
+    fn strict_trust_policy_host_rejects_unsigned_compile_and_invoke_paths() {
+        let contract = WitContract::load_repo_contract().expect("load WIT contract");
+        let secret = b"intermind-strict-hmac-key";
+        let key_id = "strict-k1";
+
+        let policy = PluginTrustPolicy::new().with_hmac_key(key_id, secret.to_vec());
+        let strict_host = PluginHost::new_strict(policy.clone()).expect("strict host");
+        assert!(strict_host.require_signed());
+
+        // Unsigned compile_bytes MUST fail-closed with UnsignedPluginRejected.
+        let err = match strict_host.compile_bytes("unsigned", JSON_ALERT_NORMALIZER_WAT.as_bytes())
+        {
+            Ok(_) => panic!("strict host must reject unsigned compile_bytes"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, PluginError::UnsignedPluginRejected { ref plugin } if plugin == "unsigned"),
+            "expected UnsignedPluginRejected, got {err:?}"
+        );
+
+        // Unsigned compile_wat MUST fail-closed with UnsignedPluginRejected.
+        let err = match strict_host.compile_wat("unsigned-wat", ALERT_SEVERITY_SCORER_WAT) {
+            Ok(_) => panic!("strict host must reject unsigned compile_wat"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, PluginError::UnsignedPluginRejected { .. }));
+
+        // Unsigned invoke_json_bytes MUST fail-closed with UnsignedPluginRejected.
+        let err = strict_host
+            .invoke_json_bytes(
+                JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+                "normalize_alert",
+                r#"{"severity":"info"}"#,
+            )
+            .expect_err("strict host must reject unsigned invoke_json_bytes");
+        assert!(matches!(err, PluginError::UnsignedPluginRejected { .. }));
+        assert_eq!(strict_host.metrics().denied_total(), 3);
+
+        // Host created via with_trust_policy also enforces strict signed mode.
+        let policy_host =
+            PluginHost::with_trust_policy(SandboxLimits::default(), policy).expect("policy host");
+        assert!(policy_host.require_signed());
+        assert!(matches!(
+            policy_host.compile_bytes("raw", JSON_ALERT_NORMALIZER_WAT.as_bytes()),
+            Err(PluginError::UnsignedPluginRejected { .. })
+        ));
+
+        // Signed envelope still succeeds cleanly on strict host.
+        let env = build_signed_wit_envelope(
+            "alert-normalizer-strict-ok",
+            "l1-alert-plugin",
+            WitOperation::NormalizeAlert,
+            JSON_ALERT_NORMALIZER_WAT,
+            key_id,
+            secret,
+        );
+        let res = strict_host
+            .invoke_signed_wit(
+                &env,
+                &contract,
+                WitOperation::NormalizeAlert,
+                r#"{"service":"api","severity":"CRITICAL"}"#,
+            )
+            .expect("verified signed envelope must succeed on strict host");
+        assert!(res.output.contains(r#""severity":"critical""#));
+        assert_eq!(strict_host.metrics().invocations_total(), 1);
     }
 }

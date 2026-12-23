@@ -11,20 +11,27 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
+// ErrOutboxClaimLost is returned when MarkPublished or MarkFailed cannot update
+// the expected row because its claim lease expired or it was already published.
+var ErrOutboxClaimLost = errors.New("outbox claim lease lost or record already published")
+
 // OutboxRecord mirrors a row written atomically to cp.outbox_events inside a
 // domain database transaction before asynchronous NATS JetStream relay.
 type OutboxRecord struct {
-	ID           string
-	WorkspaceID  contracts.WorkspaceID
-	EventType    string
-	Subject      string
-	AggregateURN string
-	Payload      json.RawMessage
-	CreatedAt    time.Time
-	PublishedAt  *time.Time
-	Attempts     int
-	LastError    string
-	NextRetryAt  time.Time
+	ID             string
+	WorkspaceID    contracts.WorkspaceID
+	EventType      string
+	Subject        string
+	AggregateURN   string
+	Payload        json.RawMessage
+	CreatedAt      time.Time
+	PublishedAt    *time.Time
+	Attempts       int
+	AttemptCount   int
+	LastError      string
+	NextRetryAt    time.Time
+	ClaimOwner     string
+	ClaimExpiresAt *time.Time
 }
 
 // OutboxWriter is the port for appending outbox records inside the caller's
@@ -136,13 +143,19 @@ func (r *OutboxRelay) DispatchBatch(ctx context.Context) (RelayStats, error) {
 		stats.Attempted++
 		evt, err := decodeOutboxEvent(rec)
 		if err != nil {
-			attempts := rec.Attempts + 1
+			attempts := rec.Attempts
+			if attempts <= 0 {
+				attempts = 1
+			}
 			_ = r.store.MarkFailed(ctx, rec.ID, err.Error(), now.Add(r.backoffFor(attempts)), attempts)
 			stats.Failed++
 			continue
 		}
 		if err := r.publisher.Publish(ctx, evt); err != nil {
-			attempts := rec.Attempts + 1
+			attempts := rec.Attempts
+			if attempts <= 0 {
+				attempts = 1
+			}
 			_ = r.store.MarkFailed(ctx, rec.ID, err.Error(), now.Add(r.backoffFor(attempts)), attempts)
 			stats.Failed++
 			continue
@@ -195,16 +208,32 @@ func decodeOutboxEvent(rec OutboxRecord) (CloudEvent, error) {
 	return evt, nil
 }
 
-// InMemoryOutboxStore is a thread-safe OutboxStore for unit tests and local operation.
+// InMemoryOutboxStore is a thread-safe OutboxStore for unit tests and local operation
+// with two-phase claim leases preventing concurrent relay double-publish.
 type InMemoryOutboxStore struct {
-	mu      sync.Mutex
-	order   []string
-	records map[string]OutboxRecord
+	mu            sync.Mutex
+	order         []string
+	records       map[string]OutboxRecord
+	leaseDuration time.Duration
+	claimSeq      uint64
 }
 
 // NewInMemoryOutboxStore creates an empty InMemoryOutboxStore.
 func NewInMemoryOutboxStore() *InMemoryOutboxStore {
-	return &InMemoryOutboxStore{records: make(map[string]OutboxRecord)}
+	return &InMemoryOutboxStore{
+		records:       make(map[string]OutboxRecord),
+		leaseDuration: 30 * time.Second,
+	}
+}
+
+// WithLeaseDuration sets the claim lease duration for concurrent relay isolation.
+func (s *InMemoryOutboxStore) WithLeaseDuration(d time.Duration) *InMemoryOutboxStore {
+	if d > 0 {
+		s.mu.Lock()
+		s.leaseDuration = d
+		s.mu.Unlock()
+	}
+	return s
 }
 
 func (s *InMemoryOutboxStore) Append(_ context.Context, record OutboxRecord) error {
@@ -226,6 +255,17 @@ func (s *InMemoryOutboxStore) Append(_ context.Context, record OutboxRecord) err
 func (s *InMemoryOutboxStore) ListUnpublished(_ context.Context, now time.Time, limit int) ([]OutboxRecord, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	leaseDur := s.leaseDuration
+	if leaseDur <= 0 {
+		leaseDur = 30 * time.Second
+	}
+	s.claimSeq++
+	owner := fmt.Sprintf("mem-relay-%d", s.claimSeq)
+	expires := now.UTC().Add(leaseDur)
+
 	out := make([]OutboxRecord, 0)
 	for _, id := range s.order {
 		rec := s.records[id]
@@ -235,6 +275,15 @@ func (s *InMemoryOutboxStore) ListUnpublished(_ context.Context, now time.Time, 
 		if !rec.NextRetryAt.IsZero() && rec.NextRetryAt.After(now) {
 			continue
 		}
+		if rec.ClaimExpiresAt != nil && rec.ClaimExpiresAt.After(now) {
+			continue
+		}
+		expCopy := expires
+		rec.ClaimOwner = owner
+		rec.ClaimExpiresAt = &expCopy
+		rec.AttemptCount++
+		rec.Attempts = rec.AttemptCount
+		s.records[id] = rec
 		out = append(out, rec)
 		if limit > 0 && len(out) >= limit {
 			break
@@ -256,6 +305,8 @@ func (s *InMemoryOutboxStore) MarkPublished(_ context.Context, id string, publis
 	ts := publishedAt.UTC()
 	rec.PublishedAt = &ts
 	rec.LastError = ""
+	rec.ClaimOwner = ""
+	rec.ClaimExpiresAt = nil
 	s.records[id] = rec
 	return nil
 }
@@ -270,6 +321,11 @@ func (s *InMemoryOutboxStore) MarkFailed(_ context.Context, id string, errMsg st
 	rec.LastError = errMsg
 	rec.NextRetryAt = nextRetryAt.UTC()
 	rec.Attempts = attempts
+	if attempts > rec.AttemptCount {
+		rec.AttemptCount = attempts
+	}
+	rec.ClaimOwner = ""
+	rec.ClaimExpiresAt = nil
 	s.records[id] = rec
 	return nil
 }

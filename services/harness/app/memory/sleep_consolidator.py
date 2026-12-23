@@ -158,7 +158,7 @@ class SleepConsolidationWorker:
         min_recurrence: int = 1,
         dry_run: bool = False,
         run_id: str | None = None,
-        untrusted_input: bool = False,
+        untrusted_input: bool = True,
         actor_id: str | None = None,
     ) -> SleepConsolidationReport:
         """Run one offline consolidation pass over resolved L2 episodes.
@@ -312,7 +312,6 @@ class SleepConsolidationWorker:
                     written_id = stored.id
             elif verdict.decision == MemTXDecision.REDACT:
                 facts_redacted += 1
-                facts_promoted += 1
                 to_store = verdict.sanitized_fact or candidate
                 if not dry_run:
                     stored = await self._store.project_topology_entity_upserted(

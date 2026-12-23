@@ -340,13 +340,19 @@ async def test_sleep_consolidator_enforces_memtx_skills_and_negative_lessons() -
         ),
     ]
 
-    report = await worker.consolidate(str(WS_A), episodes, min_recurrence=1)
+    # Default untrusted_input=True MUST quarantine episodes and block skill promotion (M2-05).
+    untrusted_report = await worker.consolidate(str(WS_A), episodes, min_recurrence=1, dry_run=True)
+    assert untrusted_report.facts_promoted == 0
+    assert untrusted_report.skills_promoted == 0
+
+    # Trusted internal offline worker explicitly opts into untrusted_input=False.
+    report = await worker.consolidate(str(WS_A), episodes, min_recurrence=1, untrusted_input=False)
     assert report.db_role == "sleep_worker_role"
     assert report.episodes_processed == 5  # WS_B excluded
     assert report.facts_blocked == 1
     assert report.facts_quarantined == 1
     assert report.facts_redacted == 1
-    assert report.facts_promoted >= 3
+    assert report.facts_promoted == 2  # Redacted facts counted separately in facts_redacted (M2-05)
     assert report.skills_promoted == 1
     assert promoted_skills[0].skill_slug == "verify-checkout-pool-headroom"
     assert promoted_skills[0].readonly_only is True
