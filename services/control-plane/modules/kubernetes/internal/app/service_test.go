@@ -545,3 +545,145 @@ func TestKubernetesWorkspaceNamespaceAuthorizationBinding(t *testing.T) {
 		t.Fatalf("expected bound namespace live rollback to succeed, res=%+v drv=%+v err=%v", rbRes, drv, err)
 	}
 }
+
+func TestKubernetesRolloutHistoryTrimmedOnRepeatedMutations(t *testing.T) {
+	ctx := context.Background()
+	svc := app.NewService(nil)
+	ws := contracts.WorkspaceID("ws_k8s_hist")
+	svc.AllowWorkspaceNamespace(ws, "checkout")
+	urn := "urn:k8s:prod/checkout/deployment/history"
+
+	// Repeated upserts beyond MaxRolloutHistory must succeed and cap history.
+	totalUpserts := domain.MaxRolloutHistory + 5
+	var cur domain.Deployment
+	var err error
+	for i := 1; i <= totalUpserts; i++ {
+		cur, err = svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
+			WorkspaceID:       ws,
+			URN:               urn,
+			Cluster:           "prod",
+			Namespace:         "checkout",
+			Name:              "history",
+			Image:             fmt.Sprintf("registry.local/api:v%d", i),
+			Replicas:          2,
+			AvailableReplicas: 2,
+			Status:            domain.StatusHealthy,
+		})
+		if err != nil {
+			t.Fatalf("upsert %d failed: %v", i, err)
+		}
+		if len(cur.RolloutHistory) > domain.MaxRolloutHistory {
+			t.Fatalf("upsert %d: history len %d exceeds MaxRolloutHistory %d", i, len(cur.RolloutHistory), domain.MaxRolloutHistory)
+		}
+	}
+	if len(cur.RolloutHistory) != domain.MaxRolloutHistory {
+		t.Fatalf("expected history len %d after upserts, got %d", domain.MaxRolloutHistory, len(cur.RolloutHistory))
+	}
+	if cur.RolloutHistory[0].Revision != int64(totalUpserts-domain.MaxRolloutHistory+1) {
+		t.Fatalf("expected oldest retained upsert revision %d, got %d", totalUpserts-domain.MaxRolloutHistory+1, cur.RolloutHistory[0].Revision)
+	}
+
+	// Scale mutations must also keep RolloutHistory capped at MaxRolloutHistory.
+	for i := 1; i <= 5; i++ {
+		snap, err := svc.CreateSnapshot(ctx, ws, urn)
+		if err != nil {
+			t.Fatalf("snapshot for scale %d failed: %v", i, err)
+		}
+		res, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+			WorkspaceID:    ws,
+			URN:            urn,
+			TargetReplicas: int32(2 + i),
+			IdempotencyKey: fmt.Sprintf("hist-scale-%d", i),
+			TargetVersion:  cur.VersionTag(),
+			PreSnapshotID:  snap.SnapshotID,
+		})
+		if err != nil {
+			t.Fatalf("scale %d failed: %v", i, err)
+		}
+		cur = res.Deployment
+		if len(cur.RolloutHistory) != domain.MaxRolloutHistory {
+			t.Fatalf("scale %d: expected history len %d, got %d", i, domain.MaxRolloutHistory, len(cur.RolloutHistory))
+		}
+	}
+
+	// Rollback mutation must also keep RolloutHistory capped at MaxRolloutHistory.
+	snap, err := svc.CreateSnapshot(ctx, ws, urn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetRev := cur.RolloutHistory[len(cur.RolloutHistory)-2].Revision
+	rbRes, err := svc.RollbackDeployment(ctx, app.RollbackInput{
+		WorkspaceID:    ws,
+		URN:            urn,
+		TargetRevision: targetRev,
+		IdempotencyKey: "hist-rollback-1",
+		TargetVersion:  cur.VersionTag(),
+		PreSnapshotID:  snap.SnapshotID,
+	})
+	if err != nil {
+		t.Fatalf("rollback failed: %v", err)
+	}
+	cur = rbRes.Deployment
+	if len(cur.RolloutHistory) != domain.MaxRolloutHistory {
+		t.Fatalf("rollback: expected history len %d, got %d", domain.MaxRolloutHistory, len(cur.RolloutHistory))
+	}
+	expectedNewest := int64(totalUpserts + 6)
+	if cur.RolloutHistory[len(cur.RolloutHistory)-1].Revision != expectedNewest {
+		t.Fatalf("expected newest revision %d, got %d", expectedNewest, cur.RolloutHistory[len(cur.RolloutHistory)-1].Revision)
+	}
+	if cur.RolloutHistory[0].Revision != expectedNewest-int64(domain.MaxRolloutHistory)+1 {
+		t.Fatalf("expected oldest retained revision %d, got %d", expectedNewest-int64(domain.MaxRolloutHistory)+1, cur.RolloutHistory[0].Revision)
+	}
+}
+
+func TestKubernetesMemoryRepoFIFOEviction(t *testing.T) {
+	ctx := context.Background()
+	svc := app.NewService(nil).WithMaxInMemoryDeployments(3)
+	ws1 := contracts.WorkspaceID("ws_k8s_evict_1")
+	ws2 := contracts.WorkspaceID("ws_k8s_evict_2")
+
+	seedDeployment(t, svc, ws1, "urn:k8s:prod/checkout/deployment/1", 1)
+	seedDeployment(t, svc, ws2, "urn:k8s:prod/checkout/deployment/2", 1)
+	seedDeployment(t, svc, ws1, "urn:k8s:prod/checkout/deployment/3", 1)
+
+	// Updating an existing deployment must not double-count or evict the oldest entry.
+	seedDeployment(t, svc, ws1, "urn:k8s:prod/checkout/deployment/1", 2)
+	if _, err := svc.GetDeployment(ctx, ws1, "urn:k8s:prod/checkout/deployment/1"); err != nil {
+		t.Fatalf("expected updated deployment 1 to remain present: %v", err)
+	}
+	if _, err := svc.GetDeployment(ctx, ws2, "urn:k8s:prod/checkout/deployment/2"); err != nil {
+		t.Fatalf("expected deployment 2 to remain present after updating 1: %v", err)
+	}
+
+	// Inserting 4th distinct deployment evicts oldest (ws1/1).
+	seedDeployment(t, svc, ws2, "urn:k8s:prod/checkout/deployment/4", 1)
+	if _, err := svc.GetDeployment(ctx, ws1, "urn:k8s:prod/checkout/deployment/1"); !errors.Is(err, app.ErrDeploymentNotFound) {
+		t.Fatalf("expected oldest deployment ws1/1 to be evicted, got err=%v", err)
+	}
+	for _, tc := range []struct {
+		ws  contracts.WorkspaceID
+		urn string
+	}{
+		{ws2, "urn:k8s:prod/checkout/deployment/2"},
+		{ws1, "urn:k8s:prod/checkout/deployment/3"},
+		{ws2, "urn:k8s:prod/checkout/deployment/4"},
+	} {
+		if _, err := svc.GetDeployment(ctx, tc.ws, tc.urn); err != nil {
+			t.Fatalf("expected %s/%s to remain present: %v", tc.ws, tc.urn, err)
+		}
+	}
+
+	// Inserting 5th distinct deployment evicts ws2/2.
+	seedDeployment(t, svc, ws1, "urn:k8s:prod/checkout/deployment/5", 1)
+	if _, err := svc.GetDeployment(ctx, ws2, "urn:k8s:prod/checkout/deployment/2"); !errors.Is(err, app.ErrDeploymentNotFound) {
+		t.Fatalf("expected ws2/2 to be evicted, got err=%v", err)
+	}
+	ws1List, err := svc.ListDeployments(ctx, ws1)
+	if err != nil || len(ws1List) != 2 {
+		t.Fatalf("expected 2 deployments in ws1, got len=%d err=%v", len(ws1List), err)
+	}
+	ws2List, err := svc.ListDeployments(ctx, ws2)
+	if err != nil || len(ws2List) != 1 {
+		t.Fatalf("expected 1 deployment in ws2, got len=%d err=%v", len(ws2List), err)
+	}
+}

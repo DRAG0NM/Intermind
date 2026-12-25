@@ -76,6 +76,11 @@ type ConfigSnapshot struct {
 	CapturedAt     time.Time             `json:"captured_at"`
 }
 
+const (
+	MaxBackendsPerUpstream = 128
+	MaxVHostsPerUpstream   = 128
+)
+
 type NginxUpstream struct {
 	ID             string
 	WorkspaceID    contracts.WorkspaceID
@@ -118,6 +123,22 @@ func NewNginxUpstream(
 	}
 	if strings.TrimSpace(name) == "" {
 		return NginxUpstream{}, errors.New("nginx upstream name is required")
+	}
+	if len(backends) > MaxBackendsPerUpstream {
+		return NginxUpstream{}, fmt.Errorf("nginx backends count %d exceeds maximum %d", len(backends), MaxBackendsPerUpstream)
+	}
+	for i, b := range backends {
+		if b.Weight < 0 || b.ActiveConns < 0 || b.FailCount < 0 {
+			return NginxUpstream{}, fmt.Errorf("nginx backend[%d] has negative weight, active_conns, or fail_count", i)
+		}
+	}
+	if len(vhosts) > MaxVHostsPerUpstream {
+		return NginxUpstream{}, fmt.Errorf("nginx vhosts count %d exceeds maximum %d", len(vhosts), MaxVHostsPerUpstream)
+	}
+	for i, vh := range vhosts {
+		if vh.ListenPort < 0 || vh.ListenPort > 65535 {
+			return NginxUpstream{}, fmt.Errorf("nginx vhost[%d] listen_port %d must be between 0 and 65535", i, vh.ListenPort)
+		}
 	}
 	if status == "" {
 		status = StatusHealthy

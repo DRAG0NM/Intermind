@@ -90,12 +90,29 @@ _STOPWORDS: frozenset[str] = frozenset(
 def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
     if not a or not b or len(a) != len(b):
         return 0.0
-    dot = sum(float(x) * float(y) for x, y in zip(a, b, strict=True))
-    norm_a = math.sqrt(sum(float(x) * float(x) for x in a))
-    norm_b = math.sqrt(sum(float(y) * float(y) for y in b))
-    if norm_a == 0.0 or norm_b == 0.0:
+    dot = 0.0
+    sum_sq_a = 0.0
+    sum_sq_b = 0.0
+    for x, y in zip(a, b, strict=True):
+        fx = float(x)
+        fy = float(y)
+        if not math.isfinite(fx) or not math.isfinite(fy):
+            return 0.0
+        dot += fx * fy
+        sum_sq_a += fx * fx
+        sum_sq_b += fy * fy
+    norm_a = math.sqrt(sum_sq_a)
+    norm_b = math.sqrt(sum_sq_b)
+    if (
+        not math.isfinite(dot)
+        or not math.isfinite(norm_a)
+        or not math.isfinite(norm_b)
+        or norm_a == 0.0
+        or norm_b == 0.0
+    ):
         return 0.0
-    return dot / (norm_a * norm_b)
+    result = dot / (norm_a * norm_b)
+    return result if math.isfinite(result) else 0.0
 
 
 _TOKEN_EMBED_CACHE: dict[tuple[str, int], tuple[int, float]] = {}

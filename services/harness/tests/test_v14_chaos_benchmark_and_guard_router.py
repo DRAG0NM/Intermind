@@ -346,15 +346,15 @@ async def test_guard_router_live_rust_server() -> None:
 async def test_run_chaos_benchmark_all_5_yaml_scenarios_and_hmac_signature() -> None:
     secret = "v14-chaos-benchmark-signing-secret"
     scenarios, source = load_chaos_scenarios()
-    assert len(scenarios) == 5
+    assert len(scenarios) == 6
 
     scorecard = await run_chaos_benchmark(signing_secret=secret)
     assert isinstance(scorecard, ChaosBenchmarkScorecard)
     assert scorecard.evaluation_mode == "chaos_lab_multi_agent"
     assert scorecard.signing_key_mode == "configured_hmac"
     assert scorecard.scenarios_source == source
-    assert scorecard.scenario_count == 5
-    assert scorecard.passed_count == 5
+    assert scorecard.scenario_count == 6
+    assert scorecard.passed_count == 6
     assert scorecard.all_passed is True
     assert scorecard.avg_pave_score >= 0.95
     assert scorecard.min_pave_score >= 0.95
@@ -393,7 +393,7 @@ async def test_run_chaos_benchmark_all_5_yaml_scenarios_and_hmac_signature() -> 
         signing_secret=secret,
     )
     assert fallback_card.scenarios_source == "embedded_fallback"
-    assert fallback_card.scenario_count == 5
+    assert fallback_card.scenario_count == 6
     assert fallback_card.all_passed is True
     assert verify_chaos_scorecard_signature(fallback_card, secret) is True
 
@@ -439,7 +439,8 @@ async def test_api_guard_status_and_chaos_benchmark_etag_304() -> None:
         assert "max-age=300" in r_bench_1.headers.get("cache-control", "")
 
         scorecard = ChaosBenchmarkScorecard.model_validate(r_bench_1.json())
-        assert scorecard.scenario_count == 5
+        assert scorecard.scenario_count == 6
+        assert scorecard.passed_count == 6
         assert scorecard.all_passed is True
         assert scorecard.avg_pave_score >= 0.95
         assert verify_chaos_scorecard_signature(scorecard, eval_secret) is True

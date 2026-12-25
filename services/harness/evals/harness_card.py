@@ -18,7 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from evals.pave_scorer import EvalCaseResult
 
 DEFAULT_EVALUATION_MODE = "deterministic_vcr_regression"
-PLATFORM_VERSION = "1.15.0"
+PLATFORM_VERSION = "1.16.0"
 SigningKeyMode = Literal["configured_hmac", "ephemeral_dev"]
 _ENV_SIGNING_SECRET = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
 _EPHEMERAL_SIGNING_SECRET = _ENV_SIGNING_SECRET or secrets.token_hex(32)

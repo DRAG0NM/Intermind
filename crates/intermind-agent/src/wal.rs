@@ -21,7 +21,8 @@ pub const WAL_MAGIC: [u8; 4] = *b"IMWL";
 pub const DEFAULT_MAX_SEGMENT_BYTES: u64 = 32 * 1024; // 32 KiB
 const HEADER_LEN: usize = 4 + 8 + 4; // magic + seq + payload_len
 const TRAILER_LEN: usize = 4; // crc32
-const MAX_RECORD_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum accepted single-record payload size (16 MiB), matching the wire frame limit.
+pub const MAX_WAL_RECORD_BYTES: usize = crate::protocol::MAX_FRAME_PAYLOAD_BYTES;
 const SEG_PREFIX: &str = "seg-";
 const SEG_SUFFIX: &str = ".wal";
 const ACK_FILE_NAME: &str = "ack.cursor";
@@ -32,8 +33,8 @@ const LOCK_FILE_NAME: &str = ".wal.lock";
 pub enum WalError {
     #[error("wal io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("wal record payload {0} exceeds maximum {1}")]
-    RecordTooLarge(usize, usize),
+    #[error("wal record payload {size} exceeds maximum {limit}")]
+    RecordTooLarge { size: usize, limit: usize },
     #[error("invalid ack cursor file format")]
     InvalidAckCursor,
     #[error("wal sequence number overflow")]
@@ -310,19 +311,19 @@ impl DiskWal {
 
     /// Append a frame payload to disk and return its monotonic sequence number.
     pub fn append(&mut self, payload: &[u8]) -> Result<u64, WalError> {
-        if payload.len() > MAX_RECORD_PAYLOAD_BYTES {
-            return Err(WalError::RecordTooLarge(
-                payload.len(),
-                MAX_RECORD_PAYLOAD_BYTES,
-            ));
+        if payload.len() > MAX_WAL_RECORD_BYTES {
+            return Err(WalError::RecordTooLarge {
+                size: payload.len(),
+                limit: MAX_WAL_RECORD_BYTES,
+            });
         }
 
         let record_bytes = (HEADER_LEN + payload.len() + TRAILER_LEN) as u64;
         if self.config.max_bytes > 0 && record_bytes > self.config.max_bytes {
-            return Err(WalError::RecordTooLarge(
-                record_bytes as usize,
-                self.config.max_bytes as usize,
-            ));
+            return Err(WalError::RecordTooLarge {
+                size: record_bytes as usize,
+                limit: self.config.max_bytes as usize,
+            });
         }
 
         let seg_limit = self.effective_max_segment_bytes(record_bytes);
@@ -597,7 +598,7 @@ fn scan_records(file: &mut File) -> Result<(Vec<WalRecord>, u64, u64), WalError>
 
         let seq = u64::from_be_bytes(header[4..12].try_into().unwrap());
         let len = u32::from_be_bytes(header[12..16].try_into().unwrap()) as usize;
-        if len > MAX_RECORD_PAYLOAD_BYTES {
+        if len > MAX_WAL_RECORD_BYTES {
             return Ok((records, offset, file_len - offset));
         }
 
@@ -973,5 +974,49 @@ mod tests {
         assert_eq!(final_records.len(), 3);
         assert_eq!(final_records[2].seq, 3);
         assert_eq!(final_records[2].payload, b"clean-after-recovery");
+    }
+
+    #[test]
+    fn wal_append_rejects_oversized_payload_without_mutating_state() {
+        let dir = tempdir().unwrap();
+        let mut cfg = WalConfig::new(dir.path());
+        cfg.max_bytes = 0;
+        let mut wal = DiskWal::open(cfg).unwrap();
+
+        let s1 = wal.append(b"initial-valid").unwrap();
+        assert_eq!(s1, 1);
+        let next_before = wal.next_seq();
+        let last_before = wal.last_appended_seq();
+        let bytes_before = wal.bytes_on_disk();
+        let file_len_before = fs::metadata(wal.wal_file_path()).unwrap().len();
+
+        let oversized = vec![0u8; MAX_WAL_RECORD_BYTES + 1];
+        let err = wal
+            .append(&oversized)
+            .expect_err("oversized payload must be rejected");
+        assert!(
+            matches!(
+                err,
+                WalError::RecordTooLarge { size, limit }
+                    if size == MAX_WAL_RECORD_BYTES + 1 && limit == MAX_WAL_RECORD_BYTES
+            ),
+            "expected WalError::RecordTooLarge with exact size/limit, got {err:?}"
+        );
+
+        assert_eq!(wal.next_seq(), next_before);
+        assert_eq!(wal.last_appended_seq(), last_before);
+        assert_eq!(wal.bytes_on_disk(), bytes_before);
+        assert_eq!(
+            fs::metadata(wal.wal_file_path()).unwrap().len(),
+            file_len_before
+        );
+
+        let replayed = wal.replay_unacked().unwrap();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].seq, 1);
+        assert_eq!(replayed[0].payload, b"initial-valid");
+
+        let s2 = wal.append(b"after-reject").unwrap();
+        assert_eq!(s2, 2);
     }
 }

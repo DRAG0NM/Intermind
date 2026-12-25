@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from typing import Any, Mapping, Sequence
 from uuid import UUID
@@ -31,6 +32,9 @@ def normalize_incident_severity(raw_severity: str) -> str:
     return _SEVERITY_MAP.get(raw_severity.strip().lower(), "p2")
 
 
+DEFAULT_MAX_INCIDENTS = 4096
+
+
 class IncidentService:
     """Creates and correlates incident episodes with Singleflight alert deduplication."""
 
@@ -39,13 +43,35 @@ class IncidentService:
         *,
         dedup_window: timedelta = timedelta(minutes=15),
         pg_repo: Any | None = None,
+        max_incidents: int = DEFAULT_MAX_INCIDENTS,
     ) -> None:
+        if isinstance(max_incidents, bool) or max_incidents < 1:
+            raise ValueError("max_incidents must be >= 1")
         self._dedup_window = dedup_window
         self._pg_repo = pg_repo
+        self._max_incidents = max_incidents
         self._lock = asyncio.Lock()
-        self._incidents_by_id: dict[str, IncidentDTO] = {}
+        self._incidents_by_id: OrderedDict[str, IncidentDTO] = OrderedDict()
         self._active_by_fingerprint: dict[str, tuple[str, datetime]] = {}
         self._inflight: dict[str, asyncio.Future[IncidentDTO]] = {}
+
+    def _store_incident_locked(
+        self,
+        incident: IncidentDTO,
+        last_seen: datetime,
+    ) -> None:
+        """Insert or update an incident while enforcing max_incidents FIFO/LRU cap."""
+        incident_id = incident.incident_id
+        if incident_id in self._incidents_by_id:
+            self._incidents_by_id.move_to_end(incident_id)
+        else:
+            while len(self._incidents_by_id) >= self._max_incidents:
+                evicted_id, evicted = self._incidents_by_id.popitem(last=False)
+                active = self._active_by_fingerprint.get(evicted.fingerprint)
+                if active is not None and active[0] == evicted_id:
+                    del self._active_by_fingerprint[evicted.fingerprint]
+        self._incidents_by_id[incident_id] = incident
+        self._active_by_fingerprint[incident.fingerprint] = (incident_id, last_seen)
 
     @property
     def pg_repo(self) -> Any | None:
@@ -207,14 +233,10 @@ class IncidentService:
                 symptom_key=symptom_key or title,
                 prefetch=prefetch,
             )
-            async with self._lock:
-                self._incidents_by_id[incident.incident_id] = incident
-                self._active_by_fingerprint[fingerprint] = (
-                    incident.incident_id,
-                    started_utc,
-                )
             if self._pg_repo is not None:
                 await self._pg_repo.upsert_incident(incident)
+            async with self._lock:
+                self._store_incident_locked(incident, started_utc)
             leader_future.set_result(incident)
             return incident
         except BaseException as exc:
@@ -232,11 +254,7 @@ class IncidentService:
 
     def register_incident(self, incident: IncidentDTO) -> IncidentDTO:
         """Store or replace an incident episode in the in-memory index."""
-        self._incidents_by_id[incident.incident_id] = incident
-        self._active_by_fingerprint[incident.fingerprint] = (
-            incident.incident_id,
-            incident.started_at,
-        )
+        self._store_incident_locked(incident, incident.started_at)
         return incident
 
     def update_status(self, incident_id: str, status: str) -> IncidentDTO | None:

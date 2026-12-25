@@ -408,16 +408,17 @@ def simulate_tnr(
 
     steps: list[dict[str, Any]] = []
     if tnr["supports_dry_run"]:
-        steps.append(
-            {
-                "phase": "dry_run",
-                "capability": contract["capability"],
-                "target": sim["target"],
-                "target_version": sim["target_version"],
-                "idempotency_key": effective_idem_key,
-                "status": "passed",
-            }
-        )
+        dry_run_step: dict[str, Any] = {
+            "phase": "dry_run",
+            "capability": contract["capability"],
+            "target": sim["target"],
+            "target_version": sim["target_version"],
+            "idempotency_key": effective_idem_key,
+            "status": "passed",
+        }
+        if "dry_run_command" in sim:
+            dry_run_step["command"] = sim["dry_run_command"]
+        steps.append(dry_run_step)
 
     steps.append(
         {
@@ -513,8 +514,240 @@ def simulate_tnr(
     }
 
 
+def _build_nginx_upstream_vcr_cassette(scenario: dict[str, Any]) -> dict[str, Any]:
+    """Export deterministic Offline VCR cassette for nginx_upstream_reload_5xx."""
+    cloudevents = emit_cloudevents(scenario)
+    tnr_recover = simulate_tnr(scenario, mode="recover")
+    tnr_regression = simulate_tnr(scenario, mode="regression")
+    sim = scenario["tnr_simulation"]
+    tnr = scenario["tnr_contract"]["tnr"]
+
+    final_state = {
+        "hypotheses": [
+            {
+                "id": "H1",
+                "title": "Bad Nginx reload repointed checkout-edge upstream to unreachable 10.0.0.99:8080",
+                "status": "supported",
+                "confidence": 0.96,
+                "evidenceIds": ["ev-2046-a", "ev-2046-b"],
+                "sopRefs": ["sop@v3#8.1"],
+            },
+            {
+                "id": "H2",
+                "title": "checkout-api pod crash or OOM loop causing upstream failures",
+                "status": "falsified",
+                "confidence": 0.09,
+                "evidenceIds": ["ev-2046-c"],
+                "sopRefs": ["sop@v3#5.1"],
+            },
+            {
+                "id": "H3",
+                "title": "Edge TLS leaf certificate expiry causing handshake failures",
+                "status": "falsified",
+                "confidence": 0.05,
+                "evidenceIds": ["ev-2046-d"],
+                "sopRefs": ["sop@v3#6.2"],
+            },
+        ],
+        "causalChain": [
+            {
+                "fromUrn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                "toUrn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                "relation": "bad_upstream_config_reload",
+                "evidenceId": "ev-2046-a",
+                "verified": True,
+            },
+            {
+                "fromUrn": "urn:gateway:prod:edge/service/api-gateway",
+                "toUrn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                "relation": "upstream_502_503_spike",
+                "evidenceId": "ev-2046-b",
+                "verified": True,
+            },
+            {
+                "fromUrn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                "toUrn": "urn:k8s:prod:checkout/deployment/checkout-api",
+                "relation": "unreachable_backend_mismatch",
+                "evidenceId": "ev-2046-c",
+                "verified": True,
+            },
+        ],
+        "verdict": {
+            "summary": (
+                "Nginx reload rev2 repointed checkout-edge to unreachable backend 10.0.0.99:8080, "
+                "causing a 40% HTTP 502/503 spike on api-gateway while checkout-api remained healthy."
+            ),
+            "rootCauseUrn": "urn:nginx:prod:edge/upstream/checkout-edge",
+            "confidence": 0.96,
+            "degradedMode": False,
+            "paveScore": 0.94,
+        },
+    }
+
+    ag_ui_events: list[dict[str, Any]] = [
+        {
+            "seq": 1,
+            "event": {"type": "RUN_STARTED", "threadId": "thr_inc_2046", "runId": "run_vcr_2046"},
+        },
+        {
+            "seq": 2,
+            "event": {
+                "type": "STATE_SNAPSHOT",
+                "snapshot": {
+                    "hypotheses": [
+                        {
+                            "id": "H1",
+                            "title": "Bad Nginx reload repointed checkout-edge upstream to unreachable 10.0.0.99:8080",
+                            "status": "proposed",
+                            "confidence": 0.45,
+                            "evidenceIds": ["ev-2046-a"],
+                            "sopRefs": ["sop@v3#8.1"],
+                        }
+                    ],
+                    "causalChain": [],
+                    "verdict": None,
+                },
+            },
+        },
+        {
+            "seq": 3,
+            "event": {
+                "type": "TOOL_CALL_START",
+                "toolCallId": "tc_nginx_diff_1",
+                "toolCallName": "nginx_exporter · upstream_diff",
+            },
+        },
+        {
+            "seq": 4,
+            "event": {
+                "type": "STATE_DELTA",
+                "delta": [
+                    {"op": "replace", "path": "/hypotheses/0/status", "value": "testing"},
+                    {"op": "replace", "path": "/hypotheses/0/confidence", "value": 0.82},
+                    {
+                        "op": "add",
+                        "path": "/causalChain/-",
+                        "value": final_state["causalChain"][0],
+                    },
+                ],
+            },
+        },
+        {"seq": 5, "event": {"type": "TOOL_CALL_END", "toolCallId": "tc_nginx_diff_1"}},
+        {
+            "seq": 6,
+            "event": {
+                "type": "TOOL_CALL_START",
+                "toolCallId": "tc_nginx_test_2",
+                "toolCallName": "nginx -t · config_dry_run",
+            },
+        },
+        {
+            "seq": 7,
+            "event": {
+                "type": "STATE_DELTA",
+                "delta": [
+                    {"op": "add", "path": "/hypotheses/-", "value": final_state["hypotheses"][1]},
+                    {"op": "add", "path": "/hypotheses/-", "value": final_state["hypotheses"][2]},
+                    {"op": "add", "path": "/causalChain/-", "value": final_state["causalChain"][1]},
+                ],
+            },
+        },
+        {"seq": 8, "event": {"type": "TOOL_CALL_END", "toolCallId": "tc_nginx_test_2"}},
+        {
+            "seq": 9,
+            "event": {
+                "type": "TOOL_CALL_START",
+                "toolCallId": "tc_cite_3",
+                "toolCallName": "citation_verifier · strict_hash",
+            },
+        },
+        {
+            "seq": 10,
+            "event": {
+                "type": "STATE_DELTA",
+                "delta": [
+                    {"op": "replace", "path": "/hypotheses/0/status", "value": "supported"},
+                    {"op": "replace", "path": "/hypotheses/0/confidence", "value": 0.96},
+                    {"op": "add", "path": "/hypotheses/0/evidenceIds/-", "value": "ev-2046-b"},
+                    {"op": "add", "path": "/causalChain/-", "value": final_state["causalChain"][2]},
+                    {"op": "replace", "path": "/verdict", "value": final_state["verdict"]},
+                ],
+            },
+        },
+        {"seq": 11, "event": {"type": "TOOL_CALL_END", "toolCallId": "tc_cite_3"}},
+        {
+            "seq": 12,
+            "event": {
+                "type": "CUSTOM",
+                "name": "intermind.tnr_interrupt",
+                "value": {
+                    "txn_id": sim["txn_id"],
+                    "action": scenario["tnr_contract"]["capability"],
+                    "target": sim["target"],
+                    "dry_run_command": sim["dry_run_command"],
+                    "idempotency_key": sim["idempotency_key"],
+                    "snapshot_id": sim["pre_snapshot"]["snapshot_id"],
+                    "observation_window_sec": tnr["default_observation_window_sec"],
+                },
+            },
+        },
+        {
+            "seq": 13,
+            "event": {"type": "RUN_FINISHED", "threadId": "thr_inc_2046", "runId": "run_vcr_2046"},
+        },
+    ]
+
+    tool_trace = [
+        {"id": "tc_nginx_diff_1", "name": "nginx_exporter · upstream_diff", "status": "completed", "durationMs": 640},
+        {"id": "tc_nginx_test_2", "name": "nginx -t · config_dry_run", "status": "completed", "durationMs": 290},
+        {"id": "tc_cite_3", "name": "citation_verifier · strict_hash", "status": "completed", "durationMs": 310},
+    ]
+
+    harness_card = {
+        "modelId": "gemini-2.5-pro / vcr-offline",
+        "promptVer": "prompt@v2.2.1",
+        "guardPolicyVer": "guard-policy@2.2",
+        "memoryPolicyVer": "memtx-asi06@v1.4",
+        "paveCausalScore": 0.94,
+        "citationAccuracy": 0.991,
+        "securityPassRate": 1.0,
+        "kvCacheHitRate": 0.89,
+        "montyColdStartMs": 0.8,
+        "avgTokenCost": "$0.036",
+        "p95Latency": "3.1s",
+        "benchmarkSuites": ["OpenRCA 2.0 (PAVE)", "RCAEval"],
+    }
+
+    return {
+        "cassette_version": "1.0",
+        "cassette_id": "inc_2046_nginx_upstream_reload_5xx",
+        "incident_id": scenario["incident_id"],
+        "scenario_id": scenario["id"],
+        "workspace_id": scenario["workspace_id"],
+        "title": scenario["title"],
+        "deterministic": True,
+        "zero_llm_key_required": True,
+        "ground_truth_causal_chain": copy.deepcopy(scenario["ground_truth_causal_chain"]),
+        "cloudevents": cloudevents,
+        "ag_ui_events": ag_ui_events,
+        "tool_trace": tool_trace,
+        "final_investigation_state": final_state,
+        "bitemporal_snapshots": [],
+        "memtx_quarantine_items": [],
+        "asi06_rollback_candidates": [],
+        "tnr_execution": {
+            "recover": tnr_recover,
+            "regression": tnr_regression,
+        },
+        "harness_card": harness_card,
+    }
+
+
 def build_vcr_cassette(scenario: dict[str, Any]) -> dict[str, Any]:
     """Export a deterministic Offline VCR Demo Cassette for zero-key `just demo`."""
+    if scenario.get("id") == "nginx_upstream_reload_5xx":
+        return _build_nginx_upstream_vcr_cassette(scenario)
+
     cloudevents = emit_cloudevents(scenario)
     tnr_recover = simulate_tnr(scenario, mode="recover")
     tnr_regression = simulate_tnr(scenario, mode="regression")

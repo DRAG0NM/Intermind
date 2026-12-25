@@ -19,6 +19,8 @@ import (
 )
 
 const (
+	// DefaultMaxInMemoryDeployments caps the in-memory Kubernetes deployment store to prevent OOM.
+	DefaultMaxInMemoryDeployments = 2048
 	// DefaultMaxSnapshots caps in-memory PreSnapshots to prevent OOM (M2-09).
 	DefaultMaxSnapshots = 2048
 	// DefaultMaxIdempotencyEntries caps in-memory idempotency cache entries to prevent OOM (M2-09).
@@ -141,7 +143,7 @@ type Service struct {
 
 func NewService(repo DeploymentRepository) *Service {
 	if repo == nil {
-		repo = newMemoryRepo()
+		repo = newMemoryRepo(DefaultMaxInMemoryDeployments)
 	}
 	return &Service{
 		repo:              repo,
@@ -151,6 +153,14 @@ func NewService(repo DeploymentRepository) *Service {
 		idempotent:        make(map[string]idempotencyEntry),
 		allowedNamespaces: make(map[contracts.WorkspaceID]map[string]struct{}),
 	}
+}
+
+// WithMaxInMemoryDeployments overrides the bounded deployment limit when using the in-memory repository.
+func (s *Service) WithMaxInMemoryDeployments(maxDeployments int) *Service {
+	if mr, ok := s.repo.(*memoryRepo); ok && maxDeployments > 0 {
+		mr.setMaxDeployments(maxDeployments)
+	}
+	return s
 }
 
 // WithCapacityLimits overrides bounded snapshot and idempotency map capacities.
@@ -401,7 +411,7 @@ func (s *Service) UpsertDeployment(ctx context.Context, in UpsertDeploymentInput
 		version = existing.Version + 1
 		revision = existing.Revision + 1
 		history = append(history, existing.RolloutHistory...)
-		history = append(history, domain.RolloutRevision{
+		history = domain.AppendRolloutRevision(history, domain.RolloutRevision{
 			Revision:   revision,
 			Image:      in.Image,
 			Replicas:   in.Replicas,
@@ -663,7 +673,7 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 	} else {
 		dep.Status = domain.StatusHealthy
 	}
-	dep.RolloutHistory = append(dep.RolloutHistory, domain.RolloutRevision{
+	dep.RolloutHistory = domain.AppendRolloutRevision(dep.RolloutHistory, domain.RolloutRevision{
 		Revision:   dep.Revision,
 		Image:      dep.Image,
 		Replicas:   dep.Replicas,
@@ -767,7 +777,7 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 	} else {
 		dep.Status = domain.StatusHealthy
 	}
-	dep.RolloutHistory = append(dep.RolloutHistory, domain.RolloutRevision{
+	dep.RolloutHistory = domain.AppendRolloutRevision(dep.RolloutHistory, domain.RolloutRevision{
 		Revision:   dep.Revision,
 		Image:      dep.Image,
 		Replicas:   dep.Replicas,
@@ -806,13 +816,58 @@ func idemCacheKey(ws contracts.WorkspaceID, op, key string) string {
 	return ws.String() + "|" + op + "|" + key
 }
 
-type memoryRepo struct {
-	mu   sync.RWMutex
-	deps map[contracts.WorkspaceID]map[string]domain.Deployment
+type deploymentOrderKey struct {
+	ws  contracts.WorkspaceID
+	urn string
 }
 
-func newMemoryRepo() *memoryRepo {
-	return &memoryRepo{deps: make(map[contracts.WorkspaceID]map[string]domain.Deployment)}
+type memoryRepo struct {
+	mu             sync.RWMutex
+	maxDeployments int
+	totalCount     int
+	order          []deploymentOrderKey
+	deps           map[contracts.WorkspaceID]map[string]domain.Deployment
+}
+
+func newMemoryRepo(maxDeployments int) *memoryRepo {
+	if maxDeployments <= 0 {
+		maxDeployments = DefaultMaxInMemoryDeployments
+	}
+	return &memoryRepo{
+		maxDeployments: maxDeployments,
+		deps:           make(map[contracts.WorkspaceID]map[string]domain.Deployment),
+	}
+}
+
+func (m *memoryRepo) setMaxDeployments(maxDeployments int) {
+	if maxDeployments <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxDeployments = maxDeployments
+	m.evictExcessLocked()
+}
+
+func (m *memoryRepo) evictExcessLocked() {
+	limit := m.maxDeployments
+	if limit <= 0 {
+		limit = DefaultMaxInMemoryDeployments
+	}
+	for m.totalCount > limit && len(m.order) > 0 {
+		oldest := m.order[0]
+		m.order[0] = deploymentOrderKey{}
+		m.order = m.order[1:]
+		if wsMap, ok := m.deps[oldest.ws]; ok {
+			if _, exists := wsMap[oldest.urn]; exists {
+				delete(wsMap, oldest.urn)
+				m.totalCount--
+				if len(wsMap) == 0 {
+					delete(m.deps, oldest.ws)
+				}
+			}
+		}
+	}
 }
 
 func (m *memoryRepo) Upsert(_ context.Context, dep domain.Deployment) error {
@@ -823,7 +878,12 @@ func (m *memoryRepo) Upsert(_ context.Context, dep domain.Deployment) error {
 		wsMap = make(map[string]domain.Deployment)
 		m.deps[dep.WorkspaceID] = wsMap
 	}
+	if _, exists := wsMap[dep.URN]; !exists {
+		m.order = append(m.order, deploymentOrderKey{ws: dep.WorkspaceID, urn: dep.URN})
+		m.totalCount++
+	}
 	wsMap[dep.URN] = dep
+	m.evictExcessLocked()
 	return nil
 }
 

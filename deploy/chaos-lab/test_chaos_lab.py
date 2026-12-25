@@ -20,14 +20,15 @@ EXPECTED_SCENARIOS = [
     "03_k8s_oom_crashloop.yaml",
     "04_tls_cert_expiry.yaml",
     "05_gateway_packet_loss.yaml",
+    "06_nginx_upstream_reload_5xx.yaml",
 ]
 
 
-def test_all_five_scenarios_present_and_loadable() -> None:
+def test_all_six_scenarios_present_and_loadable() -> None:
     actual_files = sorted(p.name for p in runner.SCENARIOS_DIR.glob("*.yaml"))
     assert actual_files == EXPECTED_SCENARIOS
     scenarios = runner.load_all_scenarios()
-    assert len(scenarios) == 5
+    assert len(scenarios) == 6
 
 
 @pytest.mark.parametrize("filename", EXPECTED_SCENARIOS)
@@ -168,3 +169,58 @@ def test_minimal_yaml_fallback_matches_all_scenarios() -> None:
         path = runner.SCENARIOS_DIR / filename
         via_fallback = runner._minimal_yaml_load(path.read_text(encoding="utf-8"))
         assert via_fallback == runner.load_scenario(path)
+
+
+def test_scenario_06_nginx_upstream_reload_5xx_and_vcr_export(tmp_path: pathlib.Path) -> None:
+    sc6 = runner.load_scenario(runner.SCENARIOS_DIR / "06_nginx_upstream_reload_5xx.yaml")
+    assert sc6["id"] == "nginx_upstream_reload_5xx"
+    assert sc6["incident_id"] == "INC-2046"
+    assert sc6["fault_category"] == "nginx_upstream_reload_5xx"
+    assert sc6["tnr_contract"]["capability"] == "nginx.reload_config"
+    assert sc6["tnr_contract"]["tnr"]["supports_dry_run"] is True
+    assert sc6["tnr_contract"]["tnr"]["pre_snapshot_tool"] == "nginx.config_snapshot"
+    assert sc6["tnr_contract"]["tnr"]["rollback_tool"] == "nginx.config_restore"
+    invariant_metrics = {c["metric"] for c in sc6["tnr_contract"]["tnr"]["invariant_checks"]}
+    assert invariant_metrics == {"http_5xx_rate", "worker_healthy"}
+
+    recover = runner.simulate_tnr(sc6, mode="recover")
+    assert recover["status"] == "committed"
+    assert recover["rollback_triggered"] is False
+    dry_run_step = next(s for s in recover["steps"] if s["phase"] == "dry_run")
+    assert dry_run_step["command"] == "nginx -t"
+    assert recover["final_state"]["http_5xx_rate"] < 0.01
+    assert recover["final_state"]["worker_healthy"] == 1.0
+
+    regression = runner.simulate_tnr(sc6, mode="regression")
+    assert regression["status"] == "rolled_back"
+    assert regression["rollback_triggered"] is True
+    assert regression["restored_snapshot_id"] == "snap_nginx_checkout_edge_v2_0904z"
+    assert regression["final_state"] == sc6["tnr_simulation"]["pre_snapshot"]["state"]
+
+    out_file = tmp_path / "inc_2046_nginx_upstream_reload_5xx.json"
+    runner.export_vcr_cassette(sc6, out_file)
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["cassette_id"] == "inc_2046_nginx_upstream_reload_5xx"
+    assert payload["scenario_id"] == "nginx_upstream_reload_5xx"
+    assert payload["incident_id"] == "INC-2046"
+    assert payload["deterministic"] is True
+    assert payload["zero_llm_key_required"] is True
+    assert len(payload["cloudevents"]) == 5
+    for ev in payload["cloudevents"]:
+        runner.validate_cloudevent(ev)
+    ag_ui = payload["ag_ui_events"]
+    assert [e["seq"] for e in ag_ui] == list(range(1, len(ag_ui) + 1))
+    assert ag_ui[0]["event"]["type"] == "RUN_STARTED"
+    assert ag_ui[-1]["event"]["type"] == "RUN_FINISHED"
+    custom = [e["event"] for e in ag_ui if e["event"]["type"] == "CUSTOM"]
+    assert any(
+        ce["name"] == "intermind.tnr_interrupt" and ce["value"]["dry_run_command"] == "nginx -t"
+        for ce in custom
+    )
+    assert payload["tnr_execution"]["recover"]["status"] == "committed"
+    assert payload["tnr_execution"]["regression"]["status"] == "rolled_back"
+    assert payload["harness_card"]["paveCausalScore"] >= 0.8
+
+    out_file_2 = tmp_path / "inc_2046_nginx_upstream_reload_5xx_second.json"
+    runner.export_vcr_cassette(sc6, out_file_2)
+    assert out_file.read_text(encoding="utf-8") == out_file_2.read_text(encoding="utf-8")

@@ -625,3 +625,164 @@ exit 1
 		t.Fatalf("expected exact pre-existing diskV1 restored on disk, got %q", string(got))
 	}
 }
+
+func TestNginxConfigSnippetSizeCapServiceAndHTTP(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_nginx_cap")
+	svc := app.NewService(nil)
+	urn := "urn:nginx:prod/upstream/cap"
+
+	oversized := strings.Repeat("a", app.MaxConfigSnippetBytes+1)
+	exact := strings.Repeat("b", app.MaxConfigSnippetBytes)
+
+	// Service: UpsertUpstream rejects oversized, allows exact limit.
+	if _, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
+		WorkspaceID:   ws,
+		URN:           urn,
+		Name:          "cap",
+		ConfigSnippet: oversized,
+	}); !errors.Is(err, app.ErrConfigSnippetTooLarge) {
+		t.Fatalf("expected ErrConfigSnippetTooLarge on UpsertUpstream, got %v", err)
+	}
+	u, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
+		WorkspaceID:   ws,
+		URN:           urn,
+		Name:          "cap",
+		ConfigSnippet: exact,
+	})
+	if err != nil {
+		t.Fatalf("expected exact MaxConfigSnippetBytes on UpsertUpstream to succeed, got %v", err)
+	}
+
+	// Service: TestConfig rejects oversized, allows exact limit.
+	if _, err := svc.TestConfig(ctx, ws, urn, oversized); !errors.Is(err, app.ErrConfigSnippetTooLarge) {
+		t.Fatalf("expected ErrConfigSnippetTooLarge on TestConfig, got %v", err)
+	}
+	if res, err := svc.TestConfig(ctx, ws, urn, exact); err != nil || !res.Passed {
+		t.Fatalf("expected exact MaxConfigSnippetBytes on TestConfig to pass, res=%+v err=%v", res, err)
+	}
+
+	// Service: ReloadConfig rejects oversized.
+	snap, err := svc.CreateSnapshot(ctx, ws, urn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReloadConfig(ctx, app.ReloadInput{
+		WorkspaceID:    ws,
+		URN:            urn,
+		ConfigSnippet:  oversized,
+		IdempotencyKey: "k-too-big",
+		TargetVersion:  u.VersionTag(),
+		PreSnapshotID:  snap.SnapshotID,
+	}); !errors.Is(err, app.ErrConfigSnippetTooLarge) {
+		t.Fatalf("expected ErrConfigSnippetTooLarge on ReloadConfig, got %v", err)
+	}
+
+	// HTTP: all three snippet-accepting endpoints return 413 NGINX_CONFIG_SNIPPET_TOO_LARGE.
+	gin.SetMode(gin.TestMode)
+	secret := []byte("nginx-snippet-cap-secret-32bytes")
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	mod := nginx.New(nil, reg)
+	router := gin.New()
+	router.Use(kernel.WorkspaceActorMiddleware(secret, true))
+	mod.RegisterRoutes(router)
+
+	tok, err := kernel.MintSignedToken(secret, kernel.SignedTokenClaims{
+		WorkspaceID: ws,
+		ActorID:     "ops-cap",
+		Roles:       []string{"operator"},
+		Exp:         time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path string, payload map[string]any) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	for _, tc := range []struct {
+		path    string
+		payload map[string]any
+	}{
+		{"/api/v1/nginx/upstreams", map[string]any{"urn": urn, "name": "cap", "config_snippet": oversized}},
+		{"/api/v1/nginx/config/test", map[string]any{"urn": urn, "config_snippet": oversized}},
+		{"/api/v1/nginx/config/reload", map[string]any{"urn": urn, "config_snippet": oversized, "idempotency_key": "k1", "target_version": "v1"}},
+	} {
+		w := post(tc.path, tc.payload)
+		if w.Code != http.StatusRequestEntityTooLarge || !bytes.Contains(w.Body.Bytes(), []byte("NGINX_CONFIG_SNIPPET_TOO_LARGE")) {
+			t.Fatalf("expected 413 NGINX_CONFIG_SNIPPET_TOO_LARGE on %s, got %d: %s", tc.path, w.Code, w.Body.String())
+		}
+	}
+}
+
+func TestNginxMemoryRepoAndActiveSnippetsFIFOEviction(t *testing.T) {
+	ctx := context.Background()
+	svc := app.NewService(nil).WithMaxInMemoryUpstreams(3)
+	ws1 := contracts.WorkspaceID("ws_nginx_evict_1")
+	ws2 := contracts.WorkspaceID("ws_nginx_evict_2")
+
+	upsert := func(ws contracts.WorkspaceID, urn, name, snippet string) {
+		t.Helper()
+		if _, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
+			WorkspaceID:   ws,
+			URN:           urn,
+			Name:          name,
+			ConfigSnippet: snippet,
+		}); err != nil {
+			t.Fatalf("UpsertUpstream(%s, %s) failed: %v", ws, urn, err)
+		}
+	}
+
+	upsert(ws1, "urn:nginx:prod/upstream/1", "u1", "upstream u1 { server 10.0.0.1:80; }")
+	upsert(ws2, "urn:nginx:prod/upstream/2", "u2", "upstream u2 { server 10.0.0.2:80; }")
+	upsert(ws1, "urn:nginx:prod/upstream/3", "u3", "upstream u3 { server 10.0.0.3:80; }")
+
+	// Updating u1 must not double-count or evict oldest.
+	upsert(ws1, "urn:nginx:prod/upstream/1", "u1", "upstream u1 { server 10.0.0.11:80; }")
+	if _, err := svc.GetUpstream(ctx, ws1, "urn:nginx:prod/upstream/1"); err != nil {
+		t.Fatalf("expected updated u1 to remain present: %v", err)
+	}
+	if _, err := svc.GetUpstream(ctx, ws2, "urn:nginx:prod/upstream/2"); err != nil {
+		t.Fatalf("expected u2 to remain present after updating u1: %v", err)
+	}
+
+	// Inserting 4th distinct upstream evicts ws1/1 from both memoryRepo and activeSnippets.
+	upsert(ws2, "urn:nginx:prod/upstream/4", "u4", "upstream u4 { server 10.0.0.4:80; }")
+	if _, err := svc.GetUpstream(ctx, ws1, "urn:nginx:prod/upstream/1"); !errors.Is(err, app.ErrUpstreamNotFound) {
+		t.Fatalf("expected oldest ws1/1 to be evicted, got err=%v", err)
+	}
+	// Re-adding ws1/1 without a snippet confirms its previous activeSnippet was evicted.
+	upsert(ws1, "urn:nginx:prod/upstream/1", "u1", "")
+	snap1, err := svc.CreateSnapshot(ctx, ws1, "urn:nginx:prod/upstream/1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap1.ConfigSnippet != "" {
+		t.Fatalf("expected evicted ws1/1 active snippet to be empty after eviction, got %q", snap1.ConfigSnippet)
+	}
+
+	// Retained upstreams u3 and u4 still keep their active snippets.
+	snap3, err := svc.CreateSnapshot(ctx, ws1, "urn:nginx:prod/upstream/3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap3.ConfigSnippet != "upstream u3 { server 10.0.0.3:80; }" {
+		t.Fatalf("expected u3 active snippet retained, got %q", snap3.ConfigSnippet)
+	}
+	snap4, err := svc.CreateSnapshot(ctx, ws2, "urn:nginx:prod/upstream/4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if snap4.ConfigSnippet != "upstream u4 { server 10.0.0.4:80; }" {
+		t.Fatalf("expected u4 active snippet retained, got %q", snap4.ConfigSnippet)
+	}
+}

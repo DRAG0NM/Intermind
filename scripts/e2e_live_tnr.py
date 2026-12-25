@@ -153,6 +153,50 @@ def http_request(
     return status, parsed
 
 
+def _http_get_text(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> tuple[int, str, str]:
+    """Perform an HTTP GET and return (status_code, content_type, text_body)."""
+    req_headers = dict(headers or {})
+    req_headers.setdefault("Accept", "text/plain; version=0.0.4, text/plain;q=0.9, */*;q=0.1")
+    req = urllib.request.Request(url, headers=req_headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            content_type = resp.headers.get("Content-Type", "")
+            status = int(resp.status)
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        content_type = exc.headers.get("Content-Type", "") if exc.headers else ""
+        status = int(exc.code)
+    return status, content_type, raw
+
+
+def _verify_prometheus_metrics(
+    url: str,
+    *,
+    expected_metric: str,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+    label: str = "",
+) -> None:
+    """Verify a live Prometheus /metrics endpoint returns 200 text/plain with expected metric."""
+    st, content_type, body = _http_get_text(url, headers=headers, timeout=timeout)
+    target = label or url
+    _assert(st == 200, f"{target} returned HTTP {st}: {body[:300]}")
+    _assert(
+        "text/plain" in content_type.lower(),
+        f"{target} expected text/plain Content-Type, got {content_type!r}",
+    )
+    _assert(
+        expected_metric in body,
+        f"{target} missing expected metric {expected_metric!r}: {body[:300]}",
+    )
+
+
 def read_sse_stream(
     url: str,
     *,
@@ -1382,6 +1426,26 @@ def run_e2e(args: argparse.Namespace) -> int:
             "rollback_triggered": res_c["rollbackTriggered"],
             "byte_for_byte_restored": True,
         }
+
+    # 5. Verify live Prometheus /metrics endpoints on Go Control Plane and Python Harness.
+    # Pass admin Bearer token (operator-bob) cleanly for strict production deployments.
+    # Note: Harness checks INTERMIND_METRICS_TOKEN when configured and ignores extra Authorization headers otherwise.
+    _verify_prometheus_metrics(
+        f"{cp_url}/metrics",
+        expected_metric="intermind_cp_http_requests_total",
+        headers=bob_headers,
+        timeout=timeout,
+        label="Go Control Plane /metrics",
+    )
+    _verify_prometheus_metrics(
+        f"{harness_url}/metrics",
+        expected_metric="intermind_http_requests_total",
+        headers=bob_headers,
+        timeout=timeout,
+        label="Python Harness /metrics",
+    )
+    summary["cp_metrics_verified"] = True
+    summary["harness_metrics_verified"] = True
 
     print(json.dumps(summary, indent=2))
     return 0

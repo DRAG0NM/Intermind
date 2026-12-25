@@ -96,6 +96,10 @@ func (h *Handler) UpsertUpstream(c *gin.Context) {
 		ConfigSnippet: req.ConfigSnippet,
 		Status:        domain.UpstreamStatus(req.Status),
 	})
+	if errors.Is(err, app.ErrConfigSnippetTooLarge) {
+		writeJSON(c, http.StatusRequestEntityTooLarge, gin.H{"error_code": "NGINX_CONFIG_SNIPPET_TOO_LARGE", "message": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "NGINX_UPSERT_FAILED", "message": err.Error()})
 		return
@@ -124,6 +128,10 @@ func (h *Handler) TestConfig(c *gin.Context) {
 	res, err := h.svc.TestConfig(c.Request.Context(), workspaceFromGin(c), req.URN, req.ConfigSnippet)
 	if errors.Is(err, app.ErrUpstreamNotFound) {
 		writeJSON(c, http.StatusNotFound, gin.H{"error_code": "NGINX_NOT_FOUND", "message": err.Error()})
+		return
+	}
+	if errors.Is(err, app.ErrConfigSnippetTooLarge) {
+		writeJSON(c, http.StatusRequestEntityTooLarge, gin.H{"error_code": "NGINX_CONFIG_SNIPPET_TOO_LARGE", "message": err.Error()})
 		return
 	}
 	if err != nil {
@@ -189,6 +197,10 @@ func (h *Handler) ReloadConfig(c *gin.Context) {
 	}
 	if errors.Is(err, app.ErrSnapshotInvalid) {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "TNR_SNAPSHOT_INVALID", "message": err.Error()})
+		return
+	}
+	if errors.Is(err, app.ErrConfigSnippetTooLarge) {
+		writeJSON(c, http.StatusRequestEntityTooLarge, gin.H{"error_code": "NGINX_CONFIG_SNIPPET_TOO_LARGE", "message": err.Error()})
 		return
 	}
 	if err != nil {

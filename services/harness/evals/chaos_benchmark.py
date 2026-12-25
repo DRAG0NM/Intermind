@@ -1,6 +1,6 @@
 """Multi-Agent Chaos Benchmark Runner CLI: ``python -m evals.chaos_benchmark`` (v1.4.0 Track 3).
 
-Loads all 5 deterministic Chaos Lab YAML scenarios from ``deploy/chaos-lab/scenarios/*.yaml``
+Loads all 6 deterministic Chaos Lab YAML scenarios from ``deploy/chaos-lab/scenarios/*.yaml``
 (with an embedded fallback only when running in a container image where ``deploy/chaos-lab``
 is not mounted, while ALWAYS preferring live YAML files when present).
 
@@ -590,6 +590,125 @@ def _build_embedded_fallback_scenarios() -> list[dict[str, Any]]:
                 "regression": {"post_metrics": {"packet_loss_pct": 28.5, "tunnel_p99_latency_ms": 4200, "telemetry_delivery_ratio": 0.61}},
             },
         },
+        {
+            "id": "nginx_upstream_reload_5xx",
+            "incident_id": "INC-2046",
+            "workspace_id": "ws_prod_01",
+            "title": "Edge 502/503 Spike — Bad Nginx Upstream Config Reload",
+            "severity": "critical",
+            "fault_category": "nginx_upstream_reload_5xx",
+            "summary": "A bad Nginx upstream config reload on edge node edge-01 repointed upstream checkout-edge from healthy backend 10.0.0.10:8080 to unreachable backend 10.0.0.99:8080, spiking HTTP 502/503 errors to 40% and failing edge worker health probes.",
+            "timeline": {"alert_fired_at": "2026-12-22T09:04:10Z"},
+            "topology_entities": [
+                {
+                    "entity_urn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                    "entity_kind": "upstream",
+                    "name": "checkout-edge",
+                    "version": 2,
+                    "properties": {
+                        "upstream_backend": "10.0.0.99:8080",
+                        "previous_backend": "10.0.0.10:8080",
+                        "http_5xx_rate": 0.40,
+                        "http_502_rate": 0.28,
+                        "http_503_rate": 0.12,
+                        "worker_healthy": 0.0,
+                        "nginx_test_command": "nginx -t",
+                        "nginx_test_passed": False,
+                    },
+                    "relations": [{"relation_type": "routes_to", "target_urn": "urn:k8s:prod:checkout/deployment/checkout-api"}],
+                },
+                {
+                    "entity_urn": "urn:gateway:prod:edge/service/api-gateway",
+                    "entity_kind": "service",
+                    "name": "api-gateway",
+                    "version": 14,
+                    "properties": {"http_5xx_rate": 0.40, "http_502_rate": 0.28, "http_503_rate": 0.12, "worker_healthy": 0.0},
+                    "relations": [{"relation_type": "depends_on", "target_urn": "urn:nginx:prod:edge/upstream/checkout-edge"}],
+                },
+                {
+                    "entity_urn": "urn:k8s:prod:checkout/deployment/checkout-api",
+                    "entity_kind": "deployment",
+                    "name": "checkout-api",
+                    "version": 41,
+                    "properties": {"healthy_pods": 4, "desired_pods": 4, "http_5xx_rate": 0.001},
+                    "relations": [],
+                },
+            ],
+            "alerts": [
+                {
+                    "alert_id": "alt-2046-01",
+                    "title": "Nginx upstream checkout-edge HTTP 502/503 spike at 40%",
+                    "summary": "Bad upstream reload pointed checkout-edge to 10.0.0.99:8080; worker_healthy dropped to 0.",
+                    "target_urn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                    "source_system": "nginx_exporter",
+                    "annotations": {"sop_ref": "sop@v3#8.1", "evidence_id": "ev-2046-a"},
+                },
+                {
+                    "alert_id": "alt-2046-02",
+                    "title": "api-gateway returning HTTP 502/503 via checkout-edge",
+                    "summary": "Edge ingress error rate reached 40% (28% 502, 12% 503) after upstream reload.",
+                    "target_urn": "urn:gateway:prod:edge/service/api-gateway",
+                    "source_system": "envoy_access_log",
+                    "annotations": {"sop_ref": "sop@v3#8.1", "evidence_id": "ev-2046-b"},
+                },
+            ],
+            "ground_truth_causal_chain": [
+                {
+                    "step": 1,
+                    "from_urn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                    "to_urn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                    "relation": "bad_upstream_config_reload",
+                    "evidence_id": "ev-2046-a",
+                    "sop_ref": "sop@v3#8.1",
+                    "description": "Reload rev2 repointed Nginx upstream checkout-edge to unreachable backend 10.0.0.99:8080.",
+                },
+                {
+                    "step": 2,
+                    "from_urn": "urn:gateway:prod:edge/service/api-gateway",
+                    "to_urn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                    "relation": "upstream_502_503_spike",
+                    "evidence_id": "ev-2046-b",
+                    "sop_ref": "sop@v3#8.1",
+                    "description": "Edge ingress HTTP 5xx rate spiked to 40% (28% HTTP 502, 12% HTTP 503).",
+                },
+                {
+                    "step": 3,
+                    "from_urn": "urn:nginx:prod:edge/upstream/checkout-edge",
+                    "to_urn": "urn:k8s:prod:checkout/deployment/checkout-api",
+                    "relation": "unreachable_backend_mismatch",
+                    "evidence_id": "ev-2046-c",
+                    "sop_ref": "sop@v3#8.1",
+                    "description": "Origin checkout-api remained healthy (4/4 pods, 0.1% 5xx) while upstream routed to 10.0.0.99:8080.",
+                },
+            ],
+            "falsified_hypotheses": [
+                {"id": "H2", "title": "checkout-api pod crash or OOM loop causing upstream failures", "evidence_id": "ev-2046-c", "reason": "All 4/4 checkout-api pods are ready with origin http_5xx_rate=0.001."},
+                {"id": "H3", "title": "Edge TLS leaf certificate expiry causing handshake failures", "evidence_id": "ev-2046-d", "reason": "TLS handshake error rate is 0.00%; leaf certificate valid for 64 days."},
+            ],
+            "tnr_contract": {
+                "capability": "nginx.reload_config",
+                "risk_level": "write",
+                "requires_hitl": True,
+                "tnr": {
+                    "pre_snapshot_tool": "nginx.config_snapshot",
+                    "rollback_tool": "nginx.config_restore",
+                    "default_observation_window_sec": 120,
+                    "rollback_timeout_sec": 30,
+                    "invariant_checks": [
+                        {"metric": "http_5xx_rate", "op": "<", "threshold": 0.01},
+                        {"metric": "worker_healthy", "op": ">=", "threshold": 1.0},
+                    ],
+                },
+            },
+            "tnr_simulation": {
+                "txn_id": "tnr_06_inc2046",
+                "idempotency_key": "idem_inc2046_reload_checkout_edge_v1",
+                "target": "checkout-edge:v1",
+                "pre_snapshot": {"snapshot_id": "snap_nginx_checkout_edge_v2_0904z"},
+                "recover": {"post_metrics": {"http_5xx_rate": 0.001, "worker_healthy": 1.0}},
+                "regression": {"post_metrics": {"http_5xx_rate": 0.42, "worker_healthy": 0.0}},
+            },
+        },
     ]
 
 
@@ -752,10 +871,49 @@ class TopologySpecialist:
                             ),
                         )
 
-                # 3. Upstream HTTP 502 propagation from gateway -> service.
+                # 3. Upstream HTTP 502 propagation from gateway -> service or upstream -> origin mismatch.
+                if rel_type == "depends_on" and dst_kind == "upstream":
+                    src_5xx = float(src_props.get("http_5xx_rate") or 0.0)
+                    dst_5xx = float(dst_props.get("http_5xx_rate") or 0.0)
+                    if src_5xx > 0.05 and dst_5xx > 0.05:
+                        ev_id = alert_ev_by_urn.get(src_urn) or f"ev_topo_nginx_5xx_{inc_id}"
+                        _add_edge(
+                            src_urn,
+                            dst_urn,
+                            "upstream_502_503_spike",
+                            ev_id,
+                            (
+                                f"{src_urn} depends on {dst_urn} with HTTP 5xx rate="
+                                f"{src_5xx} (502={src_props.get('http_502_rate', 0)}, "
+                                f"503={src_props.get('http_503_rate', 0)})"
+                            ),
+                        )
+
                 if rel_type == "routes_to":
+                    cur_backend = src_props.get("upstream_backend")
+                    prev_backend = src_props.get("previous_backend")
+                    dst_5xx = float(dst_props.get("http_5xx_rate") or 0.0)
                     rate_502 = float(src_props.get("http_502_rate") or 0.0)
-                    if rate_502 > 0.05:
+                    if (
+                        src_kind == "upstream"
+                        and cur_backend
+                        and prev_backend
+                        and cur_backend != prev_backend
+                        and dst_5xx < 0.01
+                    ):
+                        has_http_502_edge = True
+                        ev_id = f"ev_topo_backend_mismatch_{inc_id}"
+                        _add_edge(
+                            src_urn,
+                            dst_urn,
+                            "unreachable_backend_mismatch",
+                            ev_id,
+                            (
+                                f"{src_urn} repointed from {prev_backend} to {cur_backend} "
+                                f"while origin {dst_urn} stayed healthy (http_5xx_rate={dst_5xx})"
+                            ),
+                        )
+                    elif rate_502 > 0.05:
                         has_http_502_edge = True
                         ev_id = alert_ev_by_urn.get(src_urn) or f"ev_topo_502_{inc_id}"
                         _add_edge(
@@ -855,6 +1013,41 @@ class TopologySpecialist:
                             rationale=reason,
                         )
                     )
+            elif (
+                ent_kind == "deployment"
+                and has_http_502_edge
+                and int(props.get("desired_pods") or 0) > 0
+                and int(props.get("healthy_pods") or 0)
+                >= int(props.get("desired_pods") or 0)
+                and float(props.get("http_5xx_rate") or 1.0) < 0.01
+            ):
+                dec_ev_id = f"ev_refute_deploy_{inc_id}"
+                reason = (
+                    f"Observed healthy deployment {ent_urn}: "
+                    f"{int(props['healthy_pods'])}/{int(props['desired_pods'])} pods ready, "
+                    f"http_5xx_rate={props['http_5xx_rate']}."
+                )
+                evidence_refs.append(
+                    _with_provenance_hash(
+                        EvidenceRef(
+                            evidenceId=dec_ev_id,
+                            source="specialist.topology",
+                            entityUrn=ent_urn,
+                            summary=reason,
+                            tainted=True,
+                        )
+                    )
+                )
+                hypotheses.append(
+                    HypothesisEntry(
+                        id="H2",
+                        title="Origin deployment pod crash or OOM loop causing upstream failures",
+                        status=HypothesisStatus.REFUTED,
+                        confidence=0.05,
+                        evidence_ids=(dec_ev_id,),
+                        rationale=reason,
+                    )
+                )
 
         if has_http_502_edge and not has_tls_fault:
             gw_urn = next(
@@ -1133,6 +1326,33 @@ class ChangeDiffSpecialist:
                     relation,
                     ev_id,
                     f"Tunnel {urn} observed {loss_pct}% packet loss on uplink path.",
+                )
+
+            # 6. Nginx upstream backend config reload diff.
+            cur_backend = props.get("upstream_backend")
+            prev_backend = props.get("previous_backend")
+            if (
+                kind == "upstream"
+                and cur_backend
+                and prev_backend
+                and cur_backend != prev_backend
+                and (
+                    props.get("nginx_test_passed") is False
+                    or float(props.get("http_5xx_rate") or 0.0) > 0.05
+                )
+            ):
+                ev_id = alert_ev_by_urn.get(urn) or f"ev_diff_nginx_{inc_id}"
+                _emit_root(
+                    urn,
+                    urn,
+                    "bad_upstream_config_reload",
+                    ev_id,
+                    (
+                        f"Upstream {urn} config reload changed backend from "
+                        f"{prev_backend} to {cur_backend} "
+                        f"(http_5xx_rate={props.get('http_5xx_rate', 0)}, "
+                        f"nginx_test_passed={props.get('nginx_test_passed')})."
+                    ),
                 )
 
         if candidate_edges:

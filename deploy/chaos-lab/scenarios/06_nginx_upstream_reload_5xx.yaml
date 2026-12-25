@@ -1,0 +1,198 @@
+schema_version: "1.0"
+id: "nginx_upstream_reload_5xx"
+incident_id: "INC-2046"
+workspace_id: "ws_prod_01"
+title: "Edge 502/503 Spike — Bad Nginx Upstream Config Reload"
+benchmark_alignment:
+  - "OpenRCA 2.0 (PAVE)"
+  - "RCAEval"
+severity: "critical"
+fault_category: "nginx_upstream_reload_5xx"
+summary: >-
+  A bad Nginx upstream config reload on edge node edge-01 repointed upstream
+  checkout-edge from healthy backend 10.0.0.10:8080 to unreachable backend
+  10.0.0.99:8080, spiking HTTP 502/503 errors to 40% and failing edge worker
+  health probes.
+
+timeline:
+  baseline_valid_at: "2026-12-22T09:00:00Z"
+  fault_injected_at: "2026-12-22T09:03:45Z"
+  alert_fired_at: "2026-12-22T09:04:10Z"
+  resolved_target_at: "2026-12-22T09:06:30Z"
+
+topology_entities:
+  - entity_urn: "urn:nginx:prod:edge/upstream/checkout-edge"
+    entity_kind: "upstream"
+    name: "checkout-edge"
+    version: 2
+    observed_at: "2026-12-22T09:04:10Z"
+    labels:
+      env: "prod"
+      tier: "edge"
+      host: "edge-01"
+    properties:
+      upstream_backend: "10.0.0.99:8080"
+      previous_backend: "10.0.0.10:8080"
+      http_5xx_rate: 0.40
+      http_502_rate: 0.28
+      http_503_rate: 0.12
+      worker_healthy: 0.0
+      nginx_test_command: "nginx -t"
+      nginx_test_passed: false
+    relations:
+      - relation_type: "routes_to"
+        target_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+
+  - entity_urn: "urn:gateway:prod:edge/service/api-gateway"
+    entity_kind: "service"
+    name: "api-gateway"
+    version: 14
+    observed_at: "2026-12-22T09:04:12Z"
+    labels:
+      env: "prod"
+      tier: "edge"
+    properties:
+      http_5xx_rate: 0.40
+      http_502_rate: 0.28
+      http_503_rate: 0.12
+      worker_healthy: 0.0
+    relations:
+      - relation_type: "depends_on"
+        target_urn: "urn:nginx:prod:edge/upstream/checkout-edge"
+
+  - entity_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    entity_kind: "deployment"
+    name: "checkout-api"
+    version: 41
+    observed_at: "2026-12-22T09:04:12Z"
+    labels:
+      env: "prod"
+      namespace: "checkout"
+    properties:
+      healthy_pods: 4
+      desired_pods: 4
+      http_5xx_rate: 0.001
+    relations: []
+
+alerts:
+  - alert_id: "alt-2046-01"
+    fingerprint: "fp:ws_prod_01:checkout-edge:http_5xx_spike"
+    severity: "critical"
+    title: "Nginx upstream checkout-edge HTTP 502/503 spike at 40%"
+    summary: "Bad upstream reload pointed checkout-edge to 10.0.0.99:8080; worker_healthy dropped to 0."
+    target_urn: "urn:nginx:prod:edge/upstream/checkout-edge"
+    source_system: "nginx_exporter"
+    starts_at: "2026-12-22T09:04:10Z"
+    labels:
+      incident_id: "INC-2046"
+      upstream: "checkout-edge"
+      host: "edge-01"
+    annotations:
+      sop_ref: "sop@v3#8.1"
+      evidence_id: "ev-2046-a"
+
+  - alert_id: "alt-2046-02"
+    fingerprint: "fp:ws_prod_01:api-gateway:upstream_502_503"
+    severity: "critical"
+    title: "api-gateway returning HTTP 502/503 via checkout-edge"
+    summary: "Edge ingress error rate reached 40% (28% 502, 12% 503) after upstream reload."
+    target_urn: "urn:gateway:prod:edge/service/api-gateway"
+    source_system: "envoy_access_log"
+    starts_at: "2026-12-22T09:04:12Z"
+    labels:
+      incident_id: "INC-2046"
+      service: "api-gateway"
+    annotations:
+      sop_ref: "sop@v3#8.1"
+      evidence_id: "ev-2046-b"
+
+ground_truth_causal_chain:
+  - step: 1
+    from_urn: "urn:nginx:prod:edge/upstream/checkout-edge"
+    to_urn: "urn:nginx:prod:edge/upstream/checkout-edge"
+    relation: "bad_upstream_config_reload"
+    evidence_id: "ev-2046-a"
+    sop_ref: "sop@v3#8.1"
+    pave_weight: 0.40
+    description: "Reload rev2 repointed Nginx upstream checkout-edge to unreachable backend 10.0.0.99:8080."
+  - step: 2
+    from_urn: "urn:gateway:prod:edge/service/api-gateway"
+    to_urn: "urn:nginx:prod:edge/upstream/checkout-edge"
+    relation: "upstream_502_503_spike"
+    evidence_id: "ev-2046-b"
+    sop_ref: "sop@v3#8.1"
+    pave_weight: 0.35
+    description: "Edge ingress HTTP 5xx rate spiked to 40% (28% HTTP 502, 12% HTTP 503)."
+  - step: 3
+    from_urn: "urn:nginx:prod:edge/upstream/checkout-edge"
+    to_urn: "urn:k8s:prod:checkout/deployment/checkout-api"
+    relation: "unreachable_backend_mismatch"
+    evidence_id: "ev-2046-c"
+    sop_ref: "sop@v3#8.1"
+    pave_weight: 0.25
+    description: "Origin checkout-api remained healthy (4/4 pods, 0.1% 5xx) while upstream routed to 10.0.0.99:8080."
+
+falsified_hypotheses:
+  - id: "H2"
+    title: "checkout-api pod crash or OOM loop causing upstream failures"
+    evidence_id: "ev-2046-c"
+    sop_ref: "sop@v3#5.1"
+    reason: "All 4/4 checkout-api pods are ready with origin http_5xx_rate=0.001."
+  - id: "H3"
+    title: "Edge TLS leaf certificate expiry causing handshake failures"
+    evidence_id: "ev-2046-d"
+    sop_ref: "sop@v3#6.2"
+    reason: "TLS handshake error rate is 0.00%; leaf certificate valid for 64 days."
+
+tnr_contract:
+  capability: "nginx.reload_config"
+  risk_level: "write"
+  requires_hitl: true
+  tnr:
+    requires_idempotency_key: true
+    requires_target_version: true
+    supports_dry_run: true
+    pre_snapshot_tool: "nginx.config_snapshot"
+    rollback_tool: "nginx.config_restore"
+    default_observation_window_sec: 120
+    rollback_timeout_sec: 30
+    invariant_checks:
+      - metric: "http_5xx_rate"
+        op: "<"
+        threshold: 0.01
+      - metric: "worker_healthy"
+        op: ">="
+        threshold: 1.0
+
+tnr_simulation:
+  txn_id: "tnr_06_inc2046"
+  idempotency_key: "idem_inc2046_reload_checkout_edge_v1"
+  target: "checkout-edge:v1"
+  target_version: 2
+  dry_run_command: "nginx -t"
+  pre_snapshot:
+    snapshot_id: "snap_nginx_checkout_edge_v2_0904z"
+    captured_at: "2026-12-22T09:04:30Z"
+    state:
+      config_revision: 2
+      upstream_backend: "10.0.0.99:8080"
+      nginx_config_sha256: "sha256:bad0990020460002"
+      http_5xx_rate: 0.40
+      worker_healthy: 0.0
+  recover:
+    action_description: "Dry-run validate via nginx -t and atomically reload checkout-edge upstream back to 10.0.0.10:8080 (v1)."
+    post_metrics:
+      http_5xx_rate: 0.001
+      worker_healthy: 1.0
+    final_state:
+      config_revision: 1
+      upstream_backend: "10.0.0.10:8080"
+      nginx_config_sha256: "sha256:good010020460001"
+      http_5xx_rate: 0.001
+      worker_healthy: 1.0
+  regression:
+    action_description: "Simulated reload leaves unreachable upstream endpoint and fails worker health check."
+    post_metrics:
+      http_5xx_rate: 0.42
+      worker_healthy: 0.0
+    reason: "SLO invariants http_5xx_rate and worker_healthy failed during 120s observation window; TNR restores snap_nginx_checkout_edge_v2_0904z."

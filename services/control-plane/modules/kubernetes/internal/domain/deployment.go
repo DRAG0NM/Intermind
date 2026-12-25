@@ -125,7 +125,12 @@ type Deployment struct {
 	UpdatedAt         time.Time
 }
 
-const MaxReplicas int32 = 1000
+const (
+	MaxReplicas          int32 = 1000
+	MaxDeploymentLabels        = 64
+	MaxPodsPerDeployment       = 512
+	MaxRolloutHistory          = 64
+)
 
 // NewDeployment constructs a Deployment while enforcing all domain invariants.
 func NewDeployment(
@@ -187,6 +192,16 @@ func NewDeployment(
 	}
 	if updatedAt.IsZero() {
 		updatedAt = time.Now().UTC()
+	}
+
+	if len(labels) > MaxDeploymentLabels {
+		return Deployment{}, fmt.Errorf("deployment labels count %d exceeds maximum %d", len(labels), MaxDeploymentLabels)
+	}
+	if len(history) > MaxRolloutHistory {
+		return Deployment{}, fmt.Errorf("deployment rollout history count %d exceeds maximum %d", len(history), MaxRolloutHistory)
+	}
+	if len(pods) > MaxPodsPerDeployment {
+		return Deployment{}, fmt.Errorf("deployment pods count %d exceeds maximum %d", len(pods), MaxPodsPerDeployment)
 	}
 
 	var copiedLabels map[string]string
@@ -357,6 +372,18 @@ func ValidateRollbackGuards(dep Deployment, targetRevision int64, idempotencyKey
 		},
 	}
 	return rev, diff, nil
+}
+
+// AppendRolloutRevision appends rev to history and trims oldest entries so
+// len(history) never exceeds MaxRolloutHistory.
+func AppendRolloutRevision(history []RolloutRevision, rev RolloutRevision) []RolloutRevision {
+	next := append(history, rev)
+	if len(next) > MaxRolloutHistory {
+		trimmed := make([]RolloutRevision, MaxRolloutHistory)
+		copy(trimmed, next[len(next)-MaxRolloutHistory:])
+		return trimmed
+	}
+	return next
 }
 
 func deriveStatus(replicas, available int32) DeploymentStatus {

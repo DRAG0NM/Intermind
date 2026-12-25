@@ -31,6 +31,8 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default maximum concurrent HTTP bridge requests.
 const DEFAULT_HTTP_MAX_CONCURRENCY: usize = 64;
+/// Maximum number of HTTP request headers accepted per request (RFC 9112 DoS bound).
+const MAX_HTTP_HEADERS: usize = 64;
 
 #[derive(Default)]
 struct GuardMetrics {
@@ -510,7 +512,7 @@ impl HttpResponse {
 
     async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> std::io::Result<()> {
         let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
             self.status_code,
             self.reason_phrase,
             self.content_type,
@@ -557,6 +559,27 @@ fn verify_bearer_auth(expected_token: &[u8], auth_header: Option<&str>) -> bool 
         return false;
     }
     constant_time_eq(provided.as_bytes(), expected_token)
+}
+
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
 }
 
 async fn read_http_request<R: AsyncRead + Unpin>(
@@ -607,16 +630,33 @@ async fn read_http_request<R: AsyncRead + Unpin>(
     let request_line = lines.next().ok_or_else(|| {
         HttpResponse::error(400, "Bad Request", "missing HTTP request line")
     })?;
-    let mut parts = request_line.split_whitespace();
+    if request_line.contains('\r') || request_line.contains('\n') {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "stray CR or LF in HTTP request line",
+        ));
+    }
+    let mut parts = request_line.split(' ');
     let method = parts
         .next()
-        .ok_or_else(|| HttpResponse::error(400, "Bad Request", "missing HTTP method"))?;
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control()))
+        .ok_or_else(|| HttpResponse::error(400, "Bad Request", "invalid or missing HTTP method"))?;
     let raw_target = parts
         .next()
-        .ok_or_else(|| HttpResponse::error(400, "Bad Request", "missing HTTP target"))?;
+        .filter(|s| !s.is_empty() && !s.bytes().any(|b| b.is_ascii_control()))
+        .ok_or_else(|| HttpResponse::error(400, "Bad Request", "invalid or missing HTTP target"))?;
     let version = parts
         .next()
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| HttpResponse::error(400, "Bad Request", "missing HTTP version"))?;
+    if parts.next().is_some() {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "unexpected extra tokens in HTTP request line",
+        ));
+    }
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(HttpResponse::error(
             505,
@@ -631,16 +671,39 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         .unwrap_or(raw_target)
         .to_string();
 
+    let mut header_count: usize = 0;
     let mut content_length: Option<usize> = None;
     let mut authorization: Option<String> = None;
     for line in lines {
+        if line.contains('\r') || line.contains('\n') {
+            return Err(HttpResponse::error(
+                400,
+                "Bad Request",
+                "stray CR or LF in HTTP header line",
+            ));
+        }
         if line.is_empty() {
             continue;
+        }
+        header_count += 1;
+        if header_count > MAX_HTTP_HEADERS {
+            return Err(HttpResponse::error(
+                431,
+                "Request Header Fields Too Large",
+                format!("HTTP request exceeds maximum of {MAX_HTTP_HEADERS} headers"),
+            ));
         }
         let (name, value) = line.split_once(':').ok_or_else(|| {
             HttpResponse::error(400, "Bad Request", "malformed HTTP header line")
         })?;
-        let name_lc = name.trim().to_ascii_lowercase();
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(HttpResponse::error(
+                400,
+                "Bad Request",
+                "invalid HTTP header name",
+            ));
+        }
+        let name_lc = name.to_ascii_lowercase();
         let val = value.trim();
         if name_lc == "transfer-encoding" {
             return Err(HttpResponse::error(
@@ -660,18 +723,23 @@ async fn read_http_request<R: AsyncRead + Unpin>(
             authorization = Some(val.to_string());
         }
         if name_lc == "content-length" {
+            if content_length.is_some() {
+                return Err(HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "duplicate Content-Length header",
+                ));
+            }
+            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(HttpResponse::error(
+                    400,
+                    "Bad Request",
+                    "invalid Content-Length header",
+                ));
+            }
             let parsed = val.parse::<usize>().map_err(|_| {
                 HttpResponse::error(400, "Bad Request", "invalid Content-Length header")
             })?;
-            if let Some(prev) = content_length {
-                if prev != parsed {
-                    return Err(HttpResponse::error(
-                        400,
-                        "Bad Request",
-                        "conflicting Content-Length headers",
-                    ));
-                }
-            }
             content_length = Some(parsed);
         }
     }
@@ -2049,5 +2117,81 @@ mod tests {
         // RAII drop guard must decrement inflight counter back to 0 once idle.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(metrics.inflight_requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn http_parser_rejects_smuggling_and_writes_security_headers() {
+        async fn parse_err_status(raw: &[u8]) -> u16 {
+            let mut cursor = std::io::Cursor::new(raw);
+            let err = read_http_request(&mut cursor)
+                .await
+                .err()
+                .expect("expected HTTP parse error");
+            err.status_code
+        }
+
+        // Extra request-line tokens -> 400.
+        assert_eq!(
+            parse_err_status(b"POST /v1/guard/shell HTTP/1.1 EXTRA\r\nHost: 127.0.0.1\r\n\r\n").await,
+            400
+        );
+
+        // Whitespace before colon in header name -> 400.
+        assert_eq!(
+            parse_err_status(
+                b"POST /v1/guard/shell HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length : 2\r\n\r\n{}"
+            )
+            .await,
+            400
+        );
+
+        // Signed Content-Length -> 400.
+        assert_eq!(
+            parse_err_status(
+                b"POST /v1/guard/shell HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: +2\r\n\r\n{}"
+            )
+            .await,
+            400
+        );
+
+        // Duplicate Content-Length (even identical values) -> 400.
+        assert_eq!(
+            parse_err_status(
+                b"POST /v1/guard/shell HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"
+            )
+            .await,
+            400
+        );
+
+        // Bare LF smuggling inside headers -> 400.
+        assert_eq!(
+            parse_err_status(
+                b"POST /v1/guard/shell HTTP/1.1\r\nHost: 127.0.0.1\nContent-Length: 2\r\n\r\n{}"
+            )
+            .await,
+            400
+        );
+
+        // Exceeding MAX_HTTP_HEADERS (65 headers) -> 431.
+        let mut too_many = String::from("GET /healthz HTTP/1.1\r\n");
+        for i in 0..=MAX_HTTP_HEADERS {
+            too_many.push_str(&format!("X-Test-{i}: val\r\n"));
+        }
+        too_many.push_str("\r\n");
+        assert_eq!(parse_err_status(too_many.as_bytes()).await, 431);
+
+        // Response wire bytes include Cache-Control: no-store and X-Content-Type-Options: nosniff.
+        let resp = HttpResponse::json(200, "OK", &serde_json::json!({ "status": "ok" }));
+        let mut wire = Vec::new();
+        resp.write_to(&mut wire).await.expect("write response");
+        let wire_str = String::from_utf8(wire).expect("utf8 wire response");
+        assert!(
+            wire_str.contains("\r\nCache-Control: no-store\r\n"),
+            "missing Cache-Control header in:\n{wire_str}"
+        );
+        assert!(
+            wire_str.contains("\r\nX-Content-Type-Options: nosniff\r\n"),
+            "missing X-Content-Type-Options header in:\n{wire_str}"
+        );
     }
 }

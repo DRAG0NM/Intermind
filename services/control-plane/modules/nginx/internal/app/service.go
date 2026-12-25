@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"sort"
@@ -19,6 +20,10 @@ import (
 )
 
 const (
+	// DefaultMaxInMemoryUpstreams caps the in-memory Nginx upstream store to prevent OOM.
+	DefaultMaxInMemoryUpstreams = 2048
+	// MaxConfigSnippetBytes caps the maximum byte length accepted for an nginx config snippet.
+	MaxConfigSnippetBytes = 256 * 1024
 	// DefaultMaxSnapshots caps stored pre-reload snapshots to prevent unbounded memory growth.
 	DefaultMaxSnapshots = 2048
 	// DefaultMaxIdempotencyEntries caps stored idempotency entries to prevent unbounded memory growth.
@@ -33,6 +38,7 @@ var (
 	ErrSnapshotInvalid        = domain.ErrSnapshotInvalid
 	ErrIdempotencyConflict    = domain.ErrIdempotencyConflict
 	ErrClientTestFlagRejected = domain.ErrClientTestFlagRejected
+	ErrConfigSnippetTooLarge  = errors.New("nginx config_snippet exceeds maximum byte limit")
 )
 
 type UpstreamRepository interface {
@@ -112,32 +118,71 @@ type TLSInspector interface {
 }
 
 type Service struct {
-	repo           UpstreamRepository
-	configTester   ConfigTester
-	configReloader ConfigReloader
-	tlsInspector   TLSInspector
-	opMu           sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
-	mu             sync.RWMutex
-	maxSnapshots   int
-	maxIdempotent  int
-	snapshotOrder  []string
-	snapshots      map[string]domain.ConfigSnapshot
-	activeSnippets map[string]string
-	idemOrder      []string
-	idempotent     map[string]idempotencyEntry
+	repo               UpstreamRepository
+	configTester       ConfigTester
+	configReloader     ConfigReloader
+	tlsInspector       TLSInspector
+	opMu               sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu                 sync.RWMutex
+	maxSnapshots       int
+	maxIdempotent      int
+	maxActiveSnippets  int
+	snapshotOrder      []string
+	snapshots          map[string]domain.ConfigSnapshot
+	activeSnippetOrder []string
+	activeSnippets     map[string]string
+	idemOrder          []string
+	idempotent         map[string]idempotencyEntry
 }
 
 func NewService(repo UpstreamRepository) *Service {
 	if repo == nil {
-		repo = newMemoryRepo()
+		repo = newMemoryRepo(DefaultMaxInMemoryUpstreams)
 	}
 	return &Service{
-		repo:           repo,
-		maxSnapshots:   DefaultMaxSnapshots,
-		maxIdempotent:  DefaultMaxIdempotencyEntries,
-		snapshots:      make(map[string]domain.ConfigSnapshot),
-		activeSnippets: make(map[string]string),
-		idempotent:     make(map[string]idempotencyEntry),
+		repo:              repo,
+		maxSnapshots:      DefaultMaxSnapshots,
+		maxIdempotent:     DefaultMaxIdempotencyEntries,
+		maxActiveSnippets: DefaultMaxInMemoryUpstreams,
+		snapshots:         make(map[string]domain.ConfigSnapshot),
+		activeSnippets:    make(map[string]string),
+		idempotent:        make(map[string]idempotencyEntry),
+	}
+}
+
+// WithMaxInMemoryUpstreams overrides the bounded upstream and active snippet limits.
+func (s *Service) WithMaxInMemoryUpstreams(maxUpstreams int) *Service {
+	if maxUpstreams <= 0 {
+		return s
+	}
+	if mr, ok := s.repo.(*memoryRepo); ok {
+		mr.setMaxUpstreams(maxUpstreams)
+	}
+	s.mu.Lock()
+	s.maxActiveSnippets = maxUpstreams
+	s.evictActiveSnippetsLocked()
+	s.mu.Unlock()
+	return s
+}
+
+func (s *Service) storeActiveSnippetLocked(key, snippet string) {
+	if _, exists := s.activeSnippets[key]; !exists {
+		s.activeSnippetOrder = append(s.activeSnippetOrder, key)
+	}
+	s.activeSnippets[key] = snippet
+	s.evictActiveSnippetsLocked()
+}
+
+func (s *Service) evictActiveSnippetsLocked() {
+	limit := s.maxActiveSnippets
+	if limit <= 0 {
+		limit = DefaultMaxInMemoryUpstreams
+	}
+	for len(s.activeSnippets) > limit && len(s.activeSnippetOrder) > 0 {
+		oldest := s.activeSnippetOrder[0]
+		s.activeSnippetOrder[0] = ""
+		s.activeSnippetOrder = s.activeSnippetOrder[1:]
+		delete(s.activeSnippets, oldest)
 	}
 }
 
@@ -175,6 +220,9 @@ func (s *Service) WithTLSInspector(inspector TLSInspector) *Service {
 func (s *Service) UpsertUpstream(ctx context.Context, in UpsertUpstreamInput) (domain.NginxUpstream, error) {
 	if in.LastTestPassed {
 		return domain.NginxUpstream{}, ErrClientTestFlagRejected
+	}
+	if len(in.ConfigSnippet) > MaxConfigSnippetBytes {
+		return domain.NginxUpstream{}, ErrConfigSnippetTooLarge
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -216,7 +264,7 @@ func (s *Service) UpsertUpstream(ctx context.Context, in UpsertUpstreamInput) (d
 	}
 	if strings.TrimSpace(in.ConfigSnippet) != "" {
 		s.mu.Lock()
-		s.activeSnippets[upstreamKey(in.WorkspaceID, u.URN)] = in.ConfigSnippet
+		s.storeActiveSnippetLocked(upstreamKey(in.WorkspaceID, u.URN), in.ConfigSnippet)
 		s.mu.Unlock()
 	}
 	return u, nil
@@ -280,6 +328,9 @@ func (s *Service) InspectCertificates(ctx context.Context, ws contracts.Workspac
 // TestConfig validates a proposed nginx config snippet WITHOUT mutating the active
 // upstream's ConfigHash, preserving pre-reload snapshot immutability.
 func (s *Service) TestConfig(ctx context.Context, ws contracts.WorkspaceID, urn string, snippet string) (ConfigTestResult, error) {
+	if len(snippet) > MaxConfigSnippetBytes {
+		return ConfigTestResult{}, ErrConfigSnippetTooLarge
+	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -371,6 +422,9 @@ func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, 
 func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResult, error) {
 	if err := in.WorkspaceID.Validate(); err != nil {
 		return ReloadResult{}, err
+	}
+	if len(in.ConfigSnippet) > MaxConfigSnippetBytes {
+		return ReloadResult{}, ErrConfigSnippetTooLarge
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
@@ -476,7 +530,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 			sum := sha256.Sum256([]byte(effectiveSnippet))
 			u.ConfigHash = hex.EncodeToString(sum[:])
 			s.mu.Lock()
-			s.activeSnippets[upstreamKey(in.WorkspaceID, u.URN)] = effectiveSnippet
+			s.storeActiveSnippetLocked(upstreamKey(in.WorkspaceID, u.URN), effectiveSnippet)
 			s.mu.Unlock()
 		}
 		u.Version++
@@ -530,13 +584,58 @@ func upstreamKey(ws contracts.WorkspaceID, urn string) string {
 	return ws.String() + "|" + urn
 }
 
-type memoryRepo struct {
-	mu    sync.RWMutex
-	items map[contracts.WorkspaceID]map[string]domain.NginxUpstream
+type upstreamOrderKey struct {
+	ws  contracts.WorkspaceID
+	urn string
 }
 
-func newMemoryRepo() *memoryRepo {
-	return &memoryRepo{items: make(map[contracts.WorkspaceID]map[string]domain.NginxUpstream)}
+type memoryRepo struct {
+	mu           sync.RWMutex
+	maxUpstreams int
+	totalCount   int
+	order        []upstreamOrderKey
+	items        map[contracts.WorkspaceID]map[string]domain.NginxUpstream
+}
+
+func newMemoryRepo(maxUpstreams int) *memoryRepo {
+	if maxUpstreams <= 0 {
+		maxUpstreams = DefaultMaxInMemoryUpstreams
+	}
+	return &memoryRepo{
+		maxUpstreams: maxUpstreams,
+		items:        make(map[contracts.WorkspaceID]map[string]domain.NginxUpstream),
+	}
+}
+
+func (m *memoryRepo) setMaxUpstreams(maxUpstreams int) {
+	if maxUpstreams <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxUpstreams = maxUpstreams
+	m.evictExcessLocked()
+}
+
+func (m *memoryRepo) evictExcessLocked() {
+	limit := m.maxUpstreams
+	if limit <= 0 {
+		limit = DefaultMaxInMemoryUpstreams
+	}
+	for m.totalCount > limit && len(m.order) > 0 {
+		oldest := m.order[0]
+		m.order[0] = upstreamOrderKey{}
+		m.order = m.order[1:]
+		if wsMap, ok := m.items[oldest.ws]; ok {
+			if _, exists := wsMap[oldest.urn]; exists {
+				delete(wsMap, oldest.urn)
+				m.totalCount--
+				if len(wsMap) == 0 {
+					delete(m.items, oldest.ws)
+				}
+			}
+		}
+	}
 }
 
 func (m *memoryRepo) Upsert(_ context.Context, u domain.NginxUpstream) error {
@@ -547,7 +646,12 @@ func (m *memoryRepo) Upsert(_ context.Context, u domain.NginxUpstream) error {
 		wsMap = make(map[string]domain.NginxUpstream)
 		m.items[u.WorkspaceID] = wsMap
 	}
+	if _, exists := wsMap[u.URN]; !exists {
+		m.order = append(m.order, upstreamOrderKey{ws: u.WorkspaceID, urn: u.URN})
+		m.totalCount++
+	}
 	wsMap[u.URN] = u
+	m.evictExcessLocked()
 	return nil
 }
 

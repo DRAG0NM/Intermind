@@ -12,7 +12,9 @@ and ``ZeroLLMReportBuilder`` emits a deterministic diagnostic bundle with zero L
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from datetime import datetime, timezone
+import math
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -22,6 +24,18 @@ from app.shared.types import ErrorCode
 
 ExecutionMode = Literal["llm", "zero_llm"]
 BudgetLevel = Literal["workspace", "env", "workflow", "daily"]
+
+MAX_TRACKED_SCOPES = 4096
+MAX_TRACKED_DAYS = 90
+
+
+def _touch_bounded(mapping: OrderedDict[str, Any], key: str, limit: int) -> None:
+    """Move an existing key to MRU position or evict oldest entries to respect limit."""
+    if key in mapping:
+        mapping.move_to_end(key)
+        return
+    while len(mapping) >= limit:
+        mapping.popitem(last=False)
 
 
 class CircuitBreakerPolicy(BaseModel):
@@ -76,12 +90,12 @@ class CostCircuitBreaker:
 
     def __init__(self, policy: CircuitBreakerPolicy | None = None) -> None:
         self._policy = policy or CircuitBreakerPolicy()
-        self._workspace_spend: dict[str, float] = {}
-        self._workspace_tokens: dict[str, int] = {}
-        self._env_spend: dict[str, float] = {}
-        self._workflow_spend: dict[str, float] = {}
-        self._workflow_tokens: dict[str, int] = {}
-        self._daily_spend: dict[str, float] = {}
+        self._workspace_spend: OrderedDict[str, float] = OrderedDict()
+        self._workspace_tokens: OrderedDict[str, int] = OrderedDict()
+        self._env_spend: OrderedDict[str, float] = OrderedDict()
+        self._workflow_spend: OrderedDict[str, float] = OrderedDict()
+        self._workflow_tokens: OrderedDict[str, int] = OrderedDict()
+        self._daily_spend: OrderedDict[str, float] = OrderedDict()
 
     @property
     def policy(self) -> CircuitBreakerPolicy:
@@ -98,17 +112,34 @@ class CostCircuitBreaker:
         day_key: str | None = None,
     ) -> None:
         """Record actual token/USD consumption across all 4 FinOps scopes."""
+        if (
+            isinstance(cost_usd, bool)
+            or not isinstance(cost_usd, (int, float))
+            or not math.isfinite(cost_usd)
+        ):
+            raise ValueError("cost_usd must be a finite number")
+        if isinstance(tokens, bool) or not isinstance(tokens, int):
+            raise ValueError("tokens must be an integer")
+
+        cost = max(0.0, float(cost_usd))
+        tok = max(0, tokens)
         day = day_key or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         ws = workspace_id.strip().lower()
         env_key = env.strip().lower()
         wf_key = f"{ws}:{workflow.strip().lower()}"
 
-        self._workspace_spend[ws] = self._workspace_spend.get(ws, 0.0) + max(0.0, cost_usd)
-        self._workspace_tokens[ws] = self._workspace_tokens.get(ws, 0) + max(0, tokens)
-        self._env_spend[env_key] = self._env_spend.get(env_key, 0.0) + max(0.0, cost_usd)
-        self._workflow_spend[wf_key] = self._workflow_spend.get(wf_key, 0.0) + max(0.0, cost_usd)
-        self._workflow_tokens[wf_key] = self._workflow_tokens.get(wf_key, 0) + max(0, tokens)
-        self._daily_spend[day] = self._daily_spend.get(day, 0.0) + max(0.0, cost_usd)
+        _touch_bounded(self._workspace_spend, ws, MAX_TRACKED_SCOPES)
+        self._workspace_spend[ws] = self._workspace_spend.get(ws, 0.0) + cost
+        _touch_bounded(self._workspace_tokens, ws, MAX_TRACKED_SCOPES)
+        self._workspace_tokens[ws] = self._workspace_tokens.get(ws, 0) + tok
+        _touch_bounded(self._env_spend, env_key, MAX_TRACKED_SCOPES)
+        self._env_spend[env_key] = self._env_spend.get(env_key, 0.0) + cost
+        _touch_bounded(self._workflow_spend, wf_key, MAX_TRACKED_SCOPES)
+        self._workflow_spend[wf_key] = self._workflow_spend.get(wf_key, 0.0) + cost
+        _touch_bounded(self._workflow_tokens, wf_key, MAX_TRACKED_SCOPES)
+        self._workflow_tokens[wf_key] = self._workflow_tokens.get(wf_key, 0) + tok
+        _touch_bounded(self._daily_spend, day, MAX_TRACKED_DAYS)
+        self._daily_spend[day] = self._daily_spend.get(day, 0.0) + cost
 
     def evaluate(
         self,
@@ -125,6 +156,58 @@ class CostCircuitBreaker:
         ws = workspace_id.strip().lower()
         env_key = env.strip().lower()
         wf_key = f"{ws}:{workflow.strip().lower()}"
+
+        invalid_cost = (
+            isinstance(estimated_cost_usd, bool)
+            or not isinstance(estimated_cost_usd, (int, float))
+            or not math.isfinite(estimated_cost_usd)
+            or estimated_cost_usd < 0.0
+        )
+        invalid_tokens = (
+            isinstance(estimated_tokens, bool)
+            or not isinstance(estimated_tokens, int)
+            or estimated_tokens < 0
+        )
+        if invalid_cost or invalid_tokens:
+            remaining = {
+                "workspace": round(
+                    max(
+                        0.0,
+                        self._policy.workspace_budget_usd
+                        - self._workspace_spend.get(ws, 0.0),
+                    ),
+                    6,
+                ),
+                "env": round(
+                    max(
+                        0.0,
+                        self._policy.env_budget_usd - self._env_spend.get(env_key, 0.0),
+                    ),
+                    6,
+                ),
+                "workflow": round(
+                    max(
+                        0.0,
+                        self._policy.workflow_budget_usd
+                        - self._workflow_spend.get(wf_key, 0.0),
+                    ),
+                    6,
+                ),
+                "daily": round(
+                    max(
+                        0.0,
+                        self._policy.daily_budget_usd - self._daily_spend.get(day, 0.0),
+                    ),
+                    6,
+                ),
+            }
+            return CircuitBreakerDecision(
+                mode="zero_llm",
+                tripped_level="workspace",
+                error_code=ErrorCode.HARNESS_BUDGET_EXCEEDED,
+                reason="Invalid or non-finite estimated budget input (fail-closed)",
+                remaining_budgets_usd=remaining,
+            )
 
         ws_used = self._workspace_spend.get(ws, 0.0) + max(0.0, estimated_cost_usd)
         ws_tok = self._workspace_tokens.get(ws, 0) + max(0, estimated_tokens)
