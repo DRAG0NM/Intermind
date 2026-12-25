@@ -17,6 +17,7 @@ import {
   getHarnessStreamUrl,
   isForceDemoMode,
   isHarnessUrlConfigured,
+  subscribeAuthSession,
   type ApiSource,
   type IncidentSummary,
   type NavRouteId,
@@ -79,6 +80,7 @@ function IntermindWorkspace() {
   const [incidents, setIncidents] = useState<IncidentSummary[]>(ACTIVE_INCIDENTS);
   const [dataMode, setDataMode] = useState<ApiSource>('demo');
   const [connectionStatus, setConnectionStatus] = useState<ConnectionBadgeStatus>('demo');
+  const [authRevision, setAuthRevision] = useState(0);
 
   const [investigationState, setInvestigationState] = useState<InvestigationState>(
     INC_2041_INITIAL_STATE,
@@ -147,6 +149,12 @@ function IntermindWorkspace() {
   }, []);
 
   useEffect(() => {
+    return subscribeAuthSession(() => {
+      setAuthRevision((prev) => prev + 1);
+    });
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     void fetchIncidents(ACTIVE_INCIDENTS, { signal: controller.signal }).then((result) => {
       if (controller.signal.aborted) return;
@@ -155,7 +163,7 @@ function IntermindWorkspace() {
       setConnectionStatus(result.source === 'live' ? 'live' : 'demo');
     });
     return () => controller.abort();
-  }, []);
+  }, [authRevision]);
 
   const stopActiveStream = useCallback(() => {
     stopReplayRef.current?.();

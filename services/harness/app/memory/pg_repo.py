@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import math
+import time
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -175,6 +176,7 @@ class PgBiTemporalRepository:
         max_scan_tuples: int = DEFAULT_HNSW_MAX_SCAN_TUPLES,
         min_size: int = 1,
         max_size: int = 10,
+        revision_ttl_sec: float = 1.0,
     ) -> None:
         if max_scan_tuples <= 0:
             raise ValueError("max_scan_tuples must be positive")
@@ -185,14 +187,62 @@ class PgBiTemporalRepository:
         self._max_size = max_size
         self._owns_pool = False
         self._ws_revisions: dict[str, int] = defaultdict(int)
+        self._revision_ttl_sec = max(0.0, float(revision_ttl_sec))
+        self._db_revision_cache: dict[str, tuple[float, tuple[int, float, float]]] = {}
 
     def revision(self, workspace_id: str | UUID) -> int:
-        """Return monotonic write revision for a workspace (used by HippoRAG graph cache)."""
+        """Return local monotonic write revision for a workspace."""
         canonical_ws = _validate_workspace_id(str(workspace_id))
         return self._ws_revisions.get(canonical_ws, 0)
 
+    async def fetch_db_revision(
+        self,
+        workspace_id: str | UUID,
+        *,
+        bypass_ttl: bool = False,
+    ) -> tuple[int, float, float]:
+        """Query PostgreSQL for cross-worker workspace revision with a lightweight 1s local TTL (M3-12).
+
+        Uses ``SELECT COUNT(*), COALESCE(EXTRACT(EPOCH FROM MAX(recorded_at)), 0),
+        COALESCE(EXTRACT(EPOCH FROM MAX(invalidated_at)), 0) FROM harness.bi_temporal_facts``
+        under ``SET LOCAL app.current_workspace_id`` so multi-worker ``HippoRAGRetriever``
+        instances observe writes and rollbacks committed by other workers cleanly.
+        """
+        canonical_ws = _validate_workspace_id(str(workspace_id))
+        if self._pool is None:
+            return (self._ws_revisions.get(canonical_ws, 0), 0.0, 0.0)
+
+        now = time.monotonic()
+        if not bypass_ttl and self._revision_ttl_sec > 0.0:
+            cached = self._db_revision_cache.get(canonical_ws)
+            if cached is not None and (now - cached[0]) < self._revision_ttl_sec:
+                return cached[1]
+
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await self._set_local_workspace(cur, canonical_ws)
+                    await cur.execute(
+                        "SELECT COUNT(*), "
+                        "       COALESCE(EXTRACT(EPOCH FROM MAX(recorded_at)), 0), "
+                        "       COALESCE(EXTRACT(EPOCH FROM MAX(invalidated_at)), 0) "
+                        "FROM harness.bi_temporal_facts "
+                        "WHERE workspace_id = %s",
+                        (canonical_ws,),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        token = (0, 0.0, 0.0)
+                    else:
+                        token = (int(row[0]), float(row[1]), float(row[2]))
+
+        self._db_revision_cache[canonical_ws] = (time.monotonic(), token)
+        return token
+
     def _bump_revision(self, canonical_ws: str) -> None:
         self._ws_revisions[canonical_ws] += 1
+        self._db_revision_cache.pop(canonical_ws, None)
 
     async def open(self) -> None:
         """Open the psycopg AsyncConnectionPool if initialized with database_url."""

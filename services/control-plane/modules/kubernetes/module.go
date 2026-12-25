@@ -10,9 +10,13 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/app"
 	k8shttp "github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/http"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/repo"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"gorm.io/gorm"
 )
+
+// EnvKubeAllowedNamespaces re-exports the workspace-to-namespace binding env var (H3-02).
+const EnvKubeAllowedNamespaces = app.EnvKubeAllowedNamespaces
 
 type kubeClusterDriver struct {
 	client *adapter.KubeRESTClient
@@ -53,6 +57,12 @@ func (m *Module) WithClusterDriver(driver app.ClusterDriver) *Module {
 	return m
 }
 
+// AllowWorkspaceNamespace explicitly authorizes a Kubernetes namespace for workspaceID (H3-02).
+func (m *Module) AllowWorkspaceNamespace(workspaceID contracts.WorkspaceID, namespace string) *Module {
+	m.svc.AllowWorkspaceNamespace(workspaceID, namespace)
+	return m
+}
+
 // WithPGPool attaches a PostgreSQL pgxpool-backed Kubernetes snapshot repository enforcing FORCE RLS.
 func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
 	if pool != nil {
@@ -61,9 +71,12 @@ func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
 	return m
 }
 
-// ConfigureFromEnv attaches a live KubeRESTClient when KUBE_API_URL is set.
+// ConfigureFromEnv parses KUBE_ALLOWED_NAMESPACES and attaches a live KubeRESTClient when KUBE_API_URL is set.
 // It returns (false, nil) when KUBE_API_URL is unset (simulator mode).
 func (m *Module) ConfigureFromEnv(getenv func(string) string) (bool, error) {
+	if err := m.svc.ConfigureAllowedNamespacesFromEnv(getenv); err != nil {
+		return false, err
+	}
 	client, err := adapter.NewKubeRESTClientFromEnv(getenv)
 	if err != nil {
 		return false, err

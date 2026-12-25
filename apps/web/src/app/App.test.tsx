@@ -1,22 +1,30 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { EventType } from '@/ag-ui';
-import i18n from '@/locales';
-import { clearAuthSession, getAuthHeaders } from '@/shared';
+import i18n, { LOCALE_STORAGE_KEY, switchLocale } from '@/locales';
+import { clearAuthSession, getAuthHeaders, isAuthenticated } from '@/shared';
 import { App } from './App';
 import { ErrorBoundary } from './ErrorBoundary';
 
 describe('Intermind v1.1 App Shell', () => {
   beforeEach(async () => {
     clearAuthSession();
-    await i18n.changeLanguage('en');
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
+    await switchLocale('en', { persist: false });
     document.documentElement.setAttribute('data-theme', 'light');
+    // Keep unit tests hermetic against any local process listening on localhost:8000;
+    // live-API tests explicitly override fetch with vi.stubGlobal('fetch', ...).
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockRejectedValue(new TypeError('offline in unit test')) as unknown as typeof fetch,
+    );
   });
 
   afterEach(() => {
     cleanup();
     clearAuthSession();
+    window.localStorage.removeItem(LOCALE_STORAGE_KEY);
     vi.unstubAllGlobals();
   });
 
@@ -85,8 +93,8 @@ describe('Intermind v1.1 App Shell', () => {
 
     const langSelect = screen.getByLabelText('Language switcher');
     await user.selectOptions(langSelect, 'pseudo');
-    expect(i18n.language).toBe('pseudo');
-    expect(screen.getByText(/Pŕöď/)).toBeInTheDocument();
+    await waitFor(() => expect(i18n.language).toBe('pseudo'));
+    expect(await screen.findByText(/Pŕöď/)).toBeInTheDocument();
   });
 
   it('supports switching to Japanese (ja) and French (fr) locales', async () => {
@@ -95,14 +103,14 @@ describe('Intermind v1.1 App Shell', () => {
 
     const langSelect = screen.getByLabelText('Language switcher');
     await user.selectOptions(langSelect, 'ja');
-    expect(i18n.language).toBe('ja');
-    expect(screen.getByText('エンティティ因果・影響範囲キャンバス')).toBeInTheDocument();
-    expect(screen.getByText('承認して実行')).toBeInTheDocument();
+    await waitFor(() => expect(i18n.language).toBe('ja'));
+    expect(await screen.findByText('エンティティ因果・影響範囲キャンバス')).toBeInTheDocument();
+    expect(await screen.findByText('承認して実行')).toBeInTheDocument();
 
     await user.selectOptions(langSelect, 'fr');
-    expect(i18n.language).toBe('fr');
-    expect(screen.getByText("Graphe causal et rayon d'impact")).toBeInTheDocument();
-    expect(screen.getByText('Approuver & exécuter')).toBeInTheDocument();
+    await waitFor(() => expect(i18n.language).toBe('fr'));
+    expect(await screen.findByText("Graphe causal et rayon d'impact")).toBeInTheDocument();
+    expect(await screen.findByText('Approuver & exécuter')).toBeInTheDocument();
   });
 
   it('consumes live AG-UI SSE stream frames on Replay when Harness API is live and updates UI state', async () => {
@@ -280,6 +288,63 @@ describe('Intermind v1.1 App Shell', () => {
     await user.click(screen.getByTestId('auth-clear-btn'));
 
     expect(screen.getByTestId('auth-session-trigger')).toHaveTextContent('Demo Read-Only');
+    expect(getAuthHeaders()).toEqual({});
+  });
+
+  it('re-triggers live fetch when Bearer token is set and clears token on HTTP 401 (M3-09)', async () => {
+    const fetchMock = vi.fn().mockImplementation(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const headers = (init?.headers ?? {}) as Record<string, string>;
+      const auth = headers.Authorization ?? '';
+      if (auth === 'Bearer valid-live-token') {
+        return new Response(
+          JSON.stringify({
+            incidents: [
+              {
+                incident_id: 'INC-7777',
+                severity: 'p1',
+                title: 'Authenticated Live Incident',
+                primary_urn: 'urn:k8s:prod:checkout/deployment/checkout-api',
+                alert_codes: ['HTTP_5XX_SPIKE'],
+                status: 'investigating',
+              },
+            ],
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ message: 'Invalid token' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' },
+      });
+    });
+
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(screen.getByTestId('topbar-mode-badge')).toHaveTextContent('Demo Mode · Offline VCR');
+
+    // Setting a valid Bearer token immediately reloads live incidents via subscribeAuthSession
+    await user.click(screen.getByTestId('auth-session-trigger'));
+    await user.type(screen.getByTestId('auth-token-input'), 'valid-live-token');
+    await user.selectOptions(screen.getByTestId('auth-role-select'), 'operator');
+    await user.click(screen.getByTestId('auth-save-btn'));
+
+    expect(await screen.findByText('Authenticated Live Incident')).toBeInTheDocument();
+    expect(screen.getByTestId('topbar-mode-badge')).toHaveTextContent('Live API');
+    expect(screen.getByTestId('auth-session-trigger')).toHaveTextContent('Bearer · operator');
+
+    // Setting an expired/invalid Bearer token triggers 401 -> token is cleared automatically
+    await user.click(screen.getByTestId('auth-session-trigger'));
+    const input = screen.getByTestId('auth-token-input');
+    await user.clear(input);
+    await user.type(input, 'expired-invalid-token');
+    await user.click(screen.getByTestId('auth-save-btn'));
+
+    await waitFor(() => expect(isAuthenticated()).toBe(false));
+    expect(screen.getByTestId('auth-session-trigger')).toHaveTextContent('Demo Read-Only');
+    expect(screen.getByTestId('topbar-mode-badge')).toHaveTextContent('Demo Mode · Offline VCR');
     expect(getAuthHeaders()).toEqual({});
   });
 

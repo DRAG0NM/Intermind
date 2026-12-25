@@ -1,5 +1,5 @@
 import type { IncidentSummary } from './types';
-import { getAuthHeaders } from './auth';
+import { clearAuthSession, getAuthHeaders } from './auth';
 
 export type ApiSource = 'live' | 'demo';
 
@@ -45,6 +45,8 @@ export interface ApiRequestOptions {
   timeoutMs?: number;
   fetchFn?: typeof fetch;
   signal?: AbortSignal;
+  /** Optional per-request Bearer token override (e.g. independent TNR approver). Never persisted. */
+  authToken?: string;
 }
 
 export interface HarnessHealthDto {
@@ -62,9 +64,9 @@ export interface FederatedClusterDto {
   region: string;
   status: 'healthy' | 'degraded' | 'offline' | 'unknown';
   nodeCount: number;
-  crossClusterLinksHealthy: number;
-  crossClusterLinksTotal: number;
-  avgRttMs: number;
+  crossClusterLinksHealthy: number | null;
+  crossClusterLinksTotal: number | null;
+  avgRttMs: number | null;
   transport?: 'quic' | 'yamux' | string;
 }
 
@@ -767,15 +769,29 @@ export async function fetchMetricsStatus(
   }
 
   try {
+    const authHeaders = getAuthHeaders();
+    const usedSessionToken = Boolean(authHeaders.Authorization);
     const response = await fetchImpl(url, {
       method: 'GET',
       headers: {
         Accept: 'text/plain',
-        ...getAuthHeaders(),
+        ...authHeaders,
       },
       signal: controller.signal,
     });
-    return response.ok ? 'online' : 'offline';
+    if (response.status === 401 && usedSessionToken) {
+      clearAuthSession();
+      return 'offline';
+    }
+    if (!response.ok) {
+      return 'offline';
+    }
+    const contentType = response.headers?.get?.('content-type') ?? '';
+    if (!contentType.toLowerCase().includes('text/plain')) {
+      return 'offline';
+    }
+    const body = typeof response.text === 'function' ? await response.text() : '';
+    return body.includes('intermind_http_requests_total') ? 'online' : 'offline';
   } catch {
     return 'offline';
   } finally {
@@ -810,17 +826,27 @@ async function fetchJsonWithTimeout<T>(
   }
 
   try {
+    const customToken = options.authToken?.trim();
+    const sessionAuthHeaders = customToken ? {} : getAuthHeaders();
+    const usedSessionToken = !customToken && Boolean(sessionAuthHeaders.Authorization);
+    const overrideAuthHeaders: Record<string, string> = customToken
+      ? { Authorization: `Bearer ${customToken}` }
+      : {};
     const response = await fetchImpl(url, {
       ...init,
       headers: {
         Accept: 'application/json',
         ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-        ...getAuthHeaders(),
+        ...sessionAuthHeaders,
+        ...overrideAuthHeaders,
         ...(init.headers ?? {}),
       },
       signal: controller.signal,
     });
     if (!response.ok) {
+      if (response.status === 401 && usedSessionToken) {
+        clearAuthSession();
+      }
       let detail = `HTTP ${response.status} from ${url}`;
       try {
         const errBody = (await response.json()) as {
@@ -1499,20 +1525,31 @@ function normalizeClusterStatus(raw?: string): FederatedClusterDto['status'] {
   return 'unknown';
 }
 
+function parseOptionalFiniteNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 function mapFederatedCluster(raw: RawFederatedClusterDto, idx: number): FederatedClusterDto {
   const id = raw.id ?? raw.cluster_id ?? raw.name ?? `cluster-${idx + 1}`;
   const nodeCount = Number(raw.nodeCount ?? raw.node_count ?? 0);
-  const linksHealthy = Number(raw.crossClusterLinksHealthy ?? raw.cross_cluster_links_healthy ?? 0);
-  const linksTotal = Number(raw.crossClusterLinksTotal ?? raw.cross_cluster_links_total ?? linksHealthy);
-  const avgRttMs = Number(raw.avgRttMs ?? raw.avg_rtt_ms ?? 0);
+  const linksHealthy = parseOptionalFiniteNumber(
+    raw.crossClusterLinksHealthy ?? raw.cross_cluster_links_healthy,
+  );
+  const linksTotalRaw = parseOptionalFiniteNumber(
+    raw.crossClusterLinksTotal ?? raw.cross_cluster_links_total,
+  );
+  const linksTotal = linksTotalRaw ?? linksHealthy;
+  const avgRttMs = parseOptionalFiniteNumber(raw.avgRttMs ?? raw.avg_rtt_ms);
   return {
     id,
     region: raw.region ?? 'unknown',
     status: normalizeClusterStatus(raw.status),
     nodeCount: Number.isFinite(nodeCount) ? nodeCount : 0,
-    crossClusterLinksHealthy: Number.isFinite(linksHealthy) ? linksHealthy : 0,
-    crossClusterLinksTotal: Number.isFinite(linksTotal) ? linksTotal : 0,
-    avgRttMs: Number.isFinite(avgRttMs) ? avgRttMs : 0,
+    crossClusterLinksHealthy: linksHealthy,
+    crossClusterLinksTotal: linksTotal,
+    avgRttMs,
     ...(raw.transport ? { transport: raw.transport } : {}),
   };
 }

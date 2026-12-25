@@ -21,9 +21,9 @@ const (
 	CloudEventSignatureExtension = "im_event_sig"
 )
 
-// SignCloudEvent computes the canonical HMAC-SHA256 signature over
-// (id, workspace_id, source, type, time, data_sha256) and writes it to
-// ev.Extensions["im_event_sig"].
+// SignCloudEvent computes the canonical v2 HMAC-SHA256 signature over
+// ["v2", id, workspace_id, source, type, subject, specversion, datacontenttype, time_utc_us, data_sha256]
+// and writes it to ev.Extensions["im_event_sig"].
 func SignCloudEvent(ev *CloudEvent, secret []byte) {
 	if ev == nil || len(secret) == 0 {
 		return
@@ -39,7 +39,7 @@ func SignCloudEvent(ev *CloudEvent, secret []byte) {
 }
 
 // VerifyCloudEventSignature validates ev.Extensions["im_event_sig"] in constant time
-// against the canonical (id, workspace_id, source, type, time, data_sha256) HMAC-SHA256.
+// against the canonical v2 HMAC-SHA256 payload.
 func VerifyCloudEventSignature(ev CloudEvent, secret []byte) bool {
 	if len(secret) == 0 || len(ev.Extensions) == 0 {
 		return false
@@ -55,29 +55,48 @@ func VerifyCloudEventSignature(ev CloudEvent, secret []byte) bool {
 	return hmac.Equal([]byte(provided), []byte(expected))
 }
 
-func computeCloudEventSignature(ev CloudEvent, secret []byte) (string, bool) {
+// CanonicalCloudEventPayload returns the canonical v2 JSON array bytes, the compact
+// sorted-key UTF-8 data SHA-256 hex digest, and the UTC microsecond timestamp string.
+func CanonicalCloudEventPayload(ev CloudEvent) (payload []byte, dataSHA256 string, timeUTCUs string, err error) {
 	dataBytes, err := canonicalJSONBytes(ev.Data)
 	if err != nil {
-		return "", false
+		return nil, "", "", fmt.Errorf("canonicalize cloudevent data: %w", err)
 	}
 	dataDigest := sha256.Sum256(dataBytes)
-	dataSHA256 := hex.EncodeToString(dataDigest[:])
+	dataSHA256 = hex.EncodeToString(dataDigest[:])
 
-	ts := ""
 	if !ev.Time.IsZero() {
-		ts = ev.Time.UTC().Format(time.RFC3339Nano)
+		timeUTCUs = ev.Time.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.000000Z")
 	}
-	canonical := fmt.Sprintf(
-		"%s|%s|%s|%s|%s|%s",
+
+	canonicalFields := []string{
+		"v2",
 		ev.ID,
 		ev.WorkspaceID.String(),
 		ev.Source,
 		ev.Type,
-		ts,
+		ev.Subject,
+		ev.SpecVersion,
+		ev.DataContentType,
+		timeUTCUs,
 		dataSHA256,
-	)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(canonicalFields); err != nil {
+		return nil, "", "", fmt.Errorf("encode canonical cloudevent payload: %w", err)
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), dataSHA256, timeUTCUs, nil
+}
+
+func computeCloudEventSignature(ev CloudEvent, secret []byte) (string, bool) {
+	canonical, _, _, err := CanonicalCloudEventPayload(ev)
+	if err != nil {
+		return "", false
+	}
 	mac := hmac.New(sha256.New, secret)
-	mac.Write([]byte(canonical))
+	mac.Write(canonical)
 	return hex.EncodeToString(mac.Sum(nil)), true
 }
 

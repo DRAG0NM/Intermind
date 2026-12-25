@@ -431,3 +431,118 @@ func TestInMemoryFailoverRepoConcurrentElectionRaceSafe(t *testing.T) {
 		t.Fatalf("expected %d ErrLeaseHeldByOther contenders, got %d", contenders-1, heldErr)
 	}
 }
+
+func TestFailoverRoutesEventsThroughOutboxWithoutDoublePublish(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("11111111-1111-1111-1111-111111111111")
+
+	pub := kernel.NewInMemoryEventPublisher()
+	outbox := kernel.NewInMemoryOutboxStore()
+	topoSvc := app.NewService(nil, pub).WithOutboxStore(outbox)
+	failoverRepo := repo.NewInMemoryFailoverRepo()
+	failoverSvc := app.NewFailoverService(failoverRepo, topoSvc, pub).WithOutboxStore(outbox)
+
+	lease, err := failoverSvc.AcquireLease(ctx, domain.AcquireLeaseRequest{
+		WorkspaceID:      ws,
+		Region:           "us-east-1",
+		LeaderInstanceID: "cp-us-1",
+		TTL:              45 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := failoverSvc.TriggerRegionFailover(ctx, domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     "us-east-1",
+		TargetRegion:     "eu-west-1",
+		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    lease.Epoch,
+		LeaseToken:       lease.LeaseToken,
+		IdempotencyKey:   "fo-outbox-1",
+	})
+	if err != nil || res.NewEpoch != 2 {
+		t.Fatalf("failover failed: res=%+v err=%v", res, err)
+	}
+
+	// Direct publisher MUST have 0 events before OutboxRelay runs (no double-publish).
+	if len(pub.Events()) != 0 {
+		t.Fatalf("expected 0 direct publishes when outboxStore is configured, got %d", len(pub.Events()))
+	}
+
+	relay := kernel.NewOutboxRelay(outbox, pub, 10, time.Second, 5*time.Second)
+	stats, err := relay.DispatchBatch(ctx)
+	if err != nil || stats.Published != 1 {
+		t.Fatalf("expected OutboxRelay to publish 1 region.failover event, got stats=%+v err=%v", stats, err)
+	}
+	if len(pub.Events()) != 1 || pub.Events()[0].Type != app.EventTypeRegionFailover {
+		t.Fatalf("unexpected relayed failover event: %+v", pub.Events())
+	}
+}
+
+func TestFailoverConcurrentTwoServicesSharingRepoNeverDoubleExecute(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("11111111-1111-1111-1111-111111111111")
+	sharedRepo := repo.NewInMemoryFailoverRepo()
+
+	svcA := app.NewFailoverService(sharedRepo, nil, nil)
+	svcB := app.NewFailoverService(sharedRepo, nil, nil)
+
+	lease, err := svcA.AcquireLease(ctx, domain.AcquireLeaseRequest{
+		WorkspaceID:      ws,
+		Region:           "us-east-1",
+		LeaderInstanceID: "cp-us-1",
+		TTL:              45 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Two concurrent services sharing the same repository execute the SAME idempotency_key:
+	// exactly one performs the transition (replayed=false) and the other replays (replayed=true), both epoch 2.
+	req := domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     "us-east-1",
+		TargetRegion:     "eu-west-1",
+		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    lease.Epoch,
+		LeaseToken:       lease.LeaseToken,
+		IdempotencyKey:   "shared-concurrent-idem-1",
+	}
+
+	var (
+		wg       sync.WaitGroup
+		resA     domain.FailoverResult
+		resB     domain.FailoverResult
+		errA     error
+		errB     error
+		startCh  = make(chan struct{})
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-startCh
+		resA, errA = svcA.TriggerRegionFailover(ctx, req)
+	}()
+	go func() {
+		defer wg.Done()
+		<-startCh
+		resB, errB = svcB.TriggerRegionFailover(ctx, req)
+	}()
+	close(startCh)
+	wg.Wait()
+
+	if errA != nil || errB != nil {
+		t.Fatalf("unexpected errors: errA=%v errB=%v", errA, errB)
+	}
+	if resA.NewEpoch != 2 || resB.NewEpoch != 2 {
+		t.Fatalf("expected both results at epoch 2 (single execution), got A=%d B=%d", resA.NewEpoch, resB.NewEpoch)
+	}
+	if resA.Replayed == resB.Replayed {
+		t.Fatalf("expected exactly one fresh execution and one replay, got A.Replayed=%v B.Replayed=%v", resA.Replayed, resB.Replayed)
+	}
+	finalTarget, err := sharedRepo.GetLease(ctx, ws, "eu-west-1")
+	if err != nil || finalTarget.FailoverCount != 1 || finalTarget.Epoch != 2 {
+		t.Fatalf("expected failover_count=1 epoch=2, got %+v err=%v", finalTarget, err)
+	}
+}

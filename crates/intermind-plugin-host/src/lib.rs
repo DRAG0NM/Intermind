@@ -24,6 +24,7 @@ pub use wit_contract::{
 };
 
 #[cfg(test)]
+#[allow(deprecated)]
 mod tests {
     use std::time::Duration;
 
@@ -1034,5 +1035,33 @@ mod tests {
             .expect("verified signed envelope must succeed on strict host");
         assert!(res.output.contains(r#""severity":"critical""#));
         assert_eq!(strict_host.metrics().invocations_total(), 1);
+
+        // One-shot production-safe `invoke_json_signed` enforces strict trust policy.
+        let signed_policy = PluginTrustPolicy::new().with_hmac_key(key_id, secret.to_vec());
+        let signed_ok = PluginHost::invoke_json_signed(
+            &env,
+            signed_policy,
+            Some(&contract),
+            "normalize_alert",
+            r#"{"service":"api","severity":"CRITICAL"}"#,
+            None,
+        )
+        .expect("invoke_json_signed must succeed for valid signed envelope");
+        assert!(signed_ok.output.contains(r#""severity":"critical""#));
+
+        // Tampered envelope must be rejected by `invoke_json_signed`.
+        let mut tampered = env.clone();
+        tampered.wasm_bytes.push(b' ');
+        let signed_policy_2 = PluginTrustPolicy::new().with_hmac_key(key_id, secret.to_vec());
+        let err = PluginHost::invoke_json_signed(
+            &tampered,
+            signed_policy_2,
+            Some(&contract),
+            "normalize_alert",
+            "{}",
+            None,
+        )
+        .expect_err("invoke_json_signed must reject tampered envelope");
+        assert!(matches!(err, PluginError::DigestMismatch { .. }));
     }
 }

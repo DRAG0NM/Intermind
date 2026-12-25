@@ -1,0 +1,49 @@
+{
+  "schema_version": "v2",
+  "description": "Cross-language canonical HMAC-SHA256 CloudEvent signing golden vectors shared by Go control-plane and Python harness (C3-01 / M3-01).",
+  "canonical_format": {
+    "algorithm": "HMAC-SHA256",
+    "time_format": "RFC3339 UTC truncated to microseconds: YYYY-MM-DDTHH:MM:SS.ffffffZ",
+    "data_digest": "SHA-256 hex of compact sorted-key UTF-8 JSON (no whitespace)",
+    "payload_array": [
+      "v2",
+      "id",
+      "workspace_id",
+      "source",
+      "type",
+      "subject",
+      "specversion",
+      "datacontenttype",
+      "time_utc_us",
+      "data_sha256"
+    ]
+  },
+  "vectors": [
+    {
+      "name": "topology_entity_updated_nanosecond_truncated",
+      "secret": "intermind-golden-test-secret-32b",
+      "event": {
+        "specversion": "1.0",
+        "id": "evt_golden_01",
+        "source": "urn:intermind:control-plane:topology",
+        "type": "intermind.topology.entity.updated",
+        "subject": "urn:k8s:prod:checkout/deployment/checkout-api",
+        "datacontenttype": "application/json",
+        "time": "2026-12-23T04:41:32.677989466Z",
+        "workspaceid": "01944000-0000-7000-8000-000000000001",
+        "data": {
+          "entity_urn": "urn:k8s:prod:checkout/deployment/checkout-api",
+          "replicas": 3,
+          "nested": {
+            "b": 2,
+            "a": 1
+          }
+        }
+      },
+      "expected_time_utc_us": "2026-12-23T04:41:32.677989Z",
+      "expected_data_sha256": "cc9fae726f3966d34f19bff108da43fc3523347d5af1e05784d9c7e3f90d92d4",
+      "expected_canonical_payload": "[\"v2\",\"evt_golden_01\",\"01944000-0000-7000-8000-000000000001\",\"urn:intermind:control-plane:topology\",\"intermind.topology.entity.updated\",\"urn:k8s:prod:checkout/deployment/checkout-api\",\"1.0\",\"application/json\",\"2026-12-23T04:41:32.677989Z\",\"cc9fae726f3966d34f19bff108da43fc3523347d5af1e05784d9c7e3f90d92d4\"]",
+      "expected_hmac_sha256": "84ecbf75088f96203b8330e9302778f1d4062fefc8ffd7f13bbba5c822f12e47"
+    }
+  ]
+}

@@ -43,6 +43,7 @@ from app.investigation.orchestrator import InvestigationOrchestrator, Investigat
 from app.investigation.pg_tnr_store import (
     PgTNRLedgerStore,
     TNRLedgerClaim,
+    TNRLedgerLeaseLostError,
     TNRProposalRecord,
 )
 from app.investigation.tnr_saga import (
@@ -95,6 +96,7 @@ __all__ = [
     "TNRExecutor",
     "TNRExecutorMode",
     "TNRLedgerClaim",
+    "TNRLedgerLeaseLostError",
     "TNRProposalRecord",
     "TNRSagaResult",
     "TNRSagaRunner",

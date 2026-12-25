@@ -52,8 +52,27 @@ jobs:
       - name: Validate dev compose profile
         run: docker compose -f deploy/compose/docker-compose.yml --profile dev config --quiet
 
-      - name: Validate full compose profile
-        run: docker compose -f deploy/compose/docker-compose.yml --profile full config --quiet
+      - name: Verify strict full compose overlay enforces required secrets (H3-03)
+        run: |
+          if docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.full.yml --profile full config --quiet 2>/dev/null; then
+            echo "ERROR: --profile full overlay MUST reject missing required secrets!"
+            exit 1
+          fi
+
+      - name: Validate full compose profile with explicit non-default secrets
+        env:
+          INTERMIND_CP_DB_PASSWORD: ci_dummy_cp_db_password_32bytes_ok
+          INTERMIND_HARNESS_DB_PASSWORD: ci_dummy_harness_db_password_ok
+          INTERMIND_NATS_TOKEN: ci_dummy_nats_token_32bytes_ok
+          INTERMIND_AUTH_SECRET: ci_dummy_auth_secret_32bytes_minimum_ok
+          INTERMIND_GUARD_HMAC_KEY: ci_dummy_guard_hmac_key_32bytes_ok
+          INTERMIND_GUARD_API_TOKEN: ci_dummy_guard_api_token_32bytes_ok
+          INTERMIND_EVENT_SIGNING_SECRET: ci_dummy_event_signing_secret_ok
+          INTERMIND_COMPLIANCE_HMAC_KEY: ci_dummy_compliance_hmac_key_ok
+          INTERMIND_CONSOLE_CHAIN_KEY: ci_dummy_console_chain_key_32bytes
+        run: |
+          docker compose -f deploy/compose/docker-compose.yml --profile full config --quiet
+          docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.full.yml --profile full config --quiet
 
   rust-workspace:
     name: Rust Workspace (1.85)
@@ -179,6 +198,9 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Audit high/critical dependencies (M3-14)
+        run: pnpm audit --audit-level=high
+
       - name: Typecheck
         run: pnpm typecheck
 
@@ -252,19 +274,19 @@ jobs:
             -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
             -c "SELECT count(*) FROM pgbouncer.get_auth('postgres')" | grep -qx '0'
 
-      - name: Apply all 9 Go cp.* migrations as cp_role and verify FORCE RLS
+      - name: Apply all 10 Go cp.* migrations (00001..00010) as cp_role and verify FORCE RLS
         env:
           PGPASSWORD: ci_cp_password
         run: |
           set -euo pipefail
           count=0
-          for f in services/control-plane/migrations/0000*.sql; do
+          for f in services/control-plane/migrations/[0-9][0-9][0-9][0-9][0-9]_*.sql; do
             echo "Applying Go migration: $f"
             awk '/^-- \+goose Down/{exit} {print}' "$f" | \
               psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U cp_role -d intermind
             count=$((count + 1))
           done
-          test "$count" -eq 9
+          test "$count" -eq 10
 
           # Verify every table and partition in cp schema has ENABLE + FORCE RLS
           missing_rls=$(PGPASSWORD=ci_postgres_password psql -v ON_ERROR_STOP=1 -At \
@@ -277,7 +299,7 @@ jobs:
             -h 127.0.0.1 -p 5432 -U postgres -d intermind \
             -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'cp' AND c.relkind IN ('r', 'p');")
           echo "Total cp.* tables/partitions with FORCE RLS: ${cp_tables}"
-          test "$cp_tables" -ge 21
+          test "$cp_tables" -ge 22
 
       - name: Run Go live PG 17 integration tests as cp_role (0 skipped)
         working-directory: services/control-plane
@@ -296,14 +318,14 @@ jobs:
         working-directory: services/harness
         run: uv sync --frozen --dev
 
-      - name: Apply all 4 Python Alembic migrations (0001..0004) as harness_role
+      - name: Apply all 5 Python Alembic migrations (0001..0005) as harness_role
         working-directory: services/harness
         env:
           INTERMIND_HARNESS_DATABASE_URL: postgresql+psycopg://harness_role:ci_harness_password@127.0.0.1:5432/intermind
         run: |
           set -euo pipefail
           uv run alembic upgrade head
-          uv run alembic current | grep -q "0004_tnr_ledger_and_incidents"
+          uv run alembic current | grep -q "0005_tnr_lease_fencing"
 
       - name: Run Python live PG 17 integration tests as harness_role (0 skipped)
         working-directory: services/harness

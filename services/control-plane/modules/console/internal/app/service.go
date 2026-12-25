@@ -38,6 +38,18 @@ type SessionRepository interface {
 	ListByWorkspace(ctx context.Context, ws contracts.WorkspaceID) ([]domain.ConsoleSession, error)
 }
 
+// AtomicSessionUpdater serializes read-modify-write mutations on a single console session
+// (for PostgreSQL via SELECT ... FOR UPDATE under FORCE RLS) so concurrent Exec calls
+// never lose transcript entries or fork the HMAC chain (M3-02).
+type AtomicSessionUpdater interface {
+	UpdateSessionAtomic(
+		ctx context.Context,
+		ws contracts.WorkspaceID,
+		sessionID string,
+		mutate func(sess *domain.ConsoleSession) error,
+	) (domain.ConsoleSession, error)
+}
+
 type CreateSessionInput struct {
 	WorkspaceID contracts.WorkspaceID
 	TargetURN   string
@@ -251,38 +263,70 @@ func (s *Service) ExecuteCommand(ctx context.Context, ws contracts.WorkspaceID, 
 			}
 		}
 	}
-	now := time.Now().UTC()
-	if !decision.Allowed {
-		sess.BlockedAttempts++
-		sess.AppendKeyedEntry(s.chainKey, "blocked", fmt.Sprintf("%s [reason=%s]", command, decision.Reason), now)
+	var output string
+	applyMutation := func(cur *domain.ConsoleSession) error {
+		if cur.Status != domain.StatusActive {
+			return ErrSessionClosed
+		}
+		now := time.Now().UTC()
+		if !decision.Allowed {
+			cur.BlockedAttempts++
+			cur.AppendKeyedEntry(s.chainKey, "blocked", fmt.Sprintf("%s [reason=%s]", command, decision.Reason), now)
+			return nil
+		}
+		cur.AppendKeyedEntry(s.chainKey, "input", command, now)
+		output = fmt.Sprintf("[simulated:readonly:%s] ok target=%s", cur.Kind, cur.TargetURN)
+		cur.AppendKeyedEntry(s.chainKey, "output", output, now.Add(time.Millisecond))
+		return nil
+	}
+
+	var updated domain.ConsoleSession
+	if updater, ok := s.repo.(AtomicSessionUpdater); ok {
+		updated, err = updater.UpdateSessionAtomic(ctx, ws, sessionID, applyMutation)
+		if err != nil {
+			return ExecResult{}, err
+		}
+	} else {
+		if err := applyMutation(&sess); err != nil {
+			return ExecResult{}, err
+		}
 		if err := s.repo.Save(ctx, sess); err != nil {
 			return ExecResult{}, err
 		}
+		updated = sess
+	}
+
+	if !decision.Allowed {
 		return ExecResult{
-			SessionID:      sess.ID,
+			SessionID:      updated.ID,
 			Decision:       decision,
-			TranscriptHash: sess.TranscriptHash,
-			EntryCount:     len(sess.Entries),
+			TranscriptHash: updated.TranscriptHash,
+			EntryCount:     len(updated.Entries),
 		}, fmt.Errorf("%w: %s", ErrCommandBlocked, decision.Reason)
 	}
 
-	sess.AppendKeyedEntry(s.chainKey, "input", command, now)
-	output := fmt.Sprintf("[simulated:readonly:%s] ok target=%s", sess.Kind, sess.TargetURN)
-	sess.AppendKeyedEntry(s.chainKey, "output", output, now.Add(time.Millisecond))
-	if err := s.repo.Save(ctx, sess); err != nil {
-		return ExecResult{}, err
-	}
 	return ExecResult{
-		SessionID:      sess.ID,
+		SessionID:      updated.ID,
 		Decision:       decision,
 		Output:         output,
 		Simulated:      true,
-		TranscriptHash: sess.TranscriptHash,
-		EntryCount:     len(sess.Entries),
+		TranscriptHash: updated.TranscriptHash,
+		EntryCount:     len(updated.Entries),
 	}, nil
 }
 
 func (s *Service) CloseSession(ctx context.Context, ws contracts.WorkspaceID, sessionID string) (domain.ConsoleSession, error) {
+	if err := ws.Validate(); err != nil {
+		return domain.ConsoleSession{}, err
+	}
+	if updater, ok := s.repo.(AtomicSessionUpdater); ok {
+		return updater.UpdateSessionAtomic(ctx, ws, sessionID, func(cur *domain.ConsoleSession) error {
+			now := time.Now().UTC()
+			cur.Status = domain.StatusClosed
+			cur.ClosedAt = &now
+			return nil
+		})
+	}
 	sess, err := s.GetSession(ctx, ws, sessionID)
 	if err != nil {
 		return domain.ConsoleSession{}, err
@@ -365,6 +409,19 @@ func (m *memoryRepo) evictExcessLocked() {
 	}
 }
 
+func cloneConsoleSession(s domain.ConsoleSession) domain.ConsoleSession {
+	cp := s
+	if len(s.Entries) > 0 {
+		cp.Entries = make([]domain.TranscriptEntry, len(s.Entries))
+		copy(cp.Entries, s.Entries)
+	}
+	if s.ClosedAt != nil {
+		t := *s.ClosedAt
+		cp.ClosedAt = &t
+	}
+	return cp
+}
+
 func (m *memoryRepo) Save(_ context.Context, s domain.ConsoleSession) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -377,9 +434,36 @@ func (m *memoryRepo) Save(_ context.Context, s domain.ConsoleSession) error {
 		m.order = append(m.order, sessionOrderKey{ws: s.WorkspaceID, id: s.ID})
 		m.totalCount++
 	}
-	wsMap[s.ID] = s
+	wsMap[s.ID] = cloneConsoleSession(s)
 	m.evictExcessLocked()
 	return nil
+}
+
+func (m *memoryRepo) UpdateSessionAtomic(
+	_ context.Context,
+	ws contracts.WorkspaceID,
+	sessionID string,
+	mutate func(sess *domain.ConsoleSession) error,
+) (domain.ConsoleSession, error) {
+	if mutate == nil {
+		return domain.ConsoleSession{}, errors.New("console session mutate callback is nil")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	wsMap, ok := m.items[ws]
+	if !ok {
+		return domain.ConsoleSession{}, ErrSessionNotFound
+	}
+	existing, found := wsMap[sessionID]
+	if !found {
+		return domain.ConsoleSession{}, ErrSessionNotFound
+	}
+	sess := cloneConsoleSession(existing)
+	if err := mutate(&sess); err != nil {
+		return domain.ConsoleSession{}, err
+	}
+	wsMap[sessionID] = cloneConsoleSession(sess)
+	return sess, nil
 }
 
 func (m *memoryRepo) GetByID(_ context.Context, ws contracts.WorkspaceID, id string) (domain.ConsoleSession, error) {
@@ -387,7 +471,7 @@ func (m *memoryRepo) GetByID(_ context.Context, ws contracts.WorkspaceID, id str
 	defer m.mu.RUnlock()
 	if wsMap, ok := m.items[ws]; ok {
 		if s, found := wsMap[id]; found {
-			return s, nil
+			return cloneConsoleSession(s), nil
 		}
 	}
 	return domain.ConsoleSession{}, ErrSessionNotFound
@@ -399,7 +483,7 @@ func (m *memoryRepo) ListByWorkspace(_ context.Context, ws contracts.WorkspaceID
 	wsMap := m.items[ws]
 	out := make([]domain.ConsoleSession, 0, len(wsMap))
 	for _, s := range wsMap {
-		out = append(out, s)
+		out = append(out, cloneConsoleSession(s))
 	}
 	return out, nil
 }

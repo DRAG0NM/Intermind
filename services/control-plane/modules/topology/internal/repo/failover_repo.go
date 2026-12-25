@@ -25,19 +25,27 @@ type FailoverRepository interface {
 
 var _ FailoverRepository = (*InMemoryFailoverRepo)(nil)
 
+type memFailoverIdem struct {
+	fingerprint string
+	sourceLease domain.RegionLease
+	targetLease domain.RegionLease
+}
+
 // InMemoryFailoverRepo is a thread-safe in-memory FailoverRepository used in tests and
 // local runs when PostgreSQL is not configured.
 type InMemoryFailoverRepo struct {
-	mu     sync.RWMutex
-	leases map[contracts.WorkspaceID]map[string]domain.RegionLease
-	nowFn  func() time.Time
+	mu         sync.RWMutex
+	leases     map[contracts.WorkspaceID]map[string]domain.RegionLease
+	executions map[string]memFailoverIdem
+	nowFn      func() time.Time
 }
 
 // NewInMemoryFailoverRepo constructs a thread-safe InMemoryFailoverRepo.
 func NewInMemoryFailoverRepo() *InMemoryFailoverRepo {
 	return &InMemoryFailoverRepo{
-		leases: make(map[contracts.WorkspaceID]map[string]domain.RegionLease),
-		nowFn:  func() time.Time { return time.Now().UTC() },
+		leases:     make(map[contracts.WorkspaceID]map[string]domain.RegionLease),
+		executions: make(map[string]memFailoverIdem),
+		nowFn:      func() time.Time { return time.Now().UTC() },
 	}
 }
 
@@ -186,28 +194,51 @@ func (r *InMemoryFailoverRepo) ListLeases(_ context.Context, ws contracts.Worksp
 	return out, nil
 }
 
-// ExecuteFailover atomically fences the source region (rotating/invalidating its token)
-// and promotes the target region with a strictly monotonic epoch, fresh CSPRNG token, and incremented failover_count.
+// ExecuteFailover atomically validates expected_epoch/lease_token/idempotency_key,
+// fences the source region (rotating/invalidating its token), and promotes the target
+// region with a strictly monotonic epoch, fresh CSPRNG token, and incremented failover_count.
 func (r *InMemoryFailoverRepo) ExecuteFailover(
+	ctx context.Context,
+	req domain.TriggerFailoverRequest,
+	newLeaseToken string,
+) (domain.RegionLease, domain.RegionLease, error) {
+	src, dst, _, err := r.ExecuteFailoverAtomic(ctx, req, newLeaseToken)
+	return src, dst, err
+}
+
+// ExecuteFailoverAtomic enforces idempotency, expected_epoch, and lease_token atomically under r.mu.
+func (r *InMemoryFailoverRepo) ExecuteFailoverAtomic(
 	_ context.Context,
 	req domain.TriggerFailoverRequest,
 	_ string,
-) (domain.RegionLease, domain.RegionLease, error) {
+) (domain.RegionLease, domain.RegionLease, bool, error) {
 	norm, err := req.ValidateAndNormalize()
 	if err != nil {
-		return domain.RegionLease{}, domain.RegionLease{}, err
+		return domain.RegionLease{}, domain.RegionLease{}, false, err
 	}
 	targetToken, err := generateLeaseToken()
 	if err != nil {
-		return domain.RegionLease{}, domain.RegionLease{}, err
+		return domain.RegionLease{}, domain.RegionLease{}, false, err
 	}
 	fencedToken, err := generateLeaseToken()
 	if err != nil {
-		return domain.RegionLease{}, domain.RegionLease{}, err
+		return domain.RegionLease{}, domain.RegionLease{}, false, err
 	}
+	reqFP := domain.FailoverRequestFingerprint(norm)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	var idemKey string
+	if norm.IdempotencyKey != "" {
+		idemKey = norm.WorkspaceID.String() + "|" + norm.IdempotencyKey
+		if prev, exists := r.executions[idemKey]; exists {
+			if prev.fingerprint != reqFP {
+				return domain.RegionLease{}, domain.RegionLease{}, false, fmt.Errorf("%w: key %q", domain.ErrIdempotencyConflict, norm.IdempotencyKey)
+			}
+			return prev.sourceLease, prev.targetLease, true, nil
+		}
+	}
 
 	now := r.nowUTC()
 	wsMap, ok := r.leases[norm.WorkspaceID]
@@ -217,7 +248,32 @@ func (r *InMemoryFailoverRepo) ExecuteFailover(
 	}
 
 	srcLease, srcExists := wsMap[norm.SourceRegion]
-	if !srcExists {
+	if srcExists {
+		if norm.ExpectedEpoch < 1 || norm.ExpectedEpoch != srcLease.Epoch {
+			return domain.RegionLease{}, domain.RegionLease{}, false, fmt.Errorf("%w: expected %d, current source epoch is %d", domain.ErrEpochMismatch, norm.ExpectedEpoch, srcLease.Epoch)
+		}
+		if srcLease.HealthState == domain.RegionHealthFenced {
+			if !norm.ForceFence {
+				return domain.RegionLease{}, domain.RegionLease{}, false, fmt.Errorf("%w: source region %q is already fenced", domain.ErrFailoverAuthRequired, norm.SourceRegion)
+			}
+		} else if !srcLease.IsExpired(now) {
+			if !norm.ForceFence && !srcLease.MatchesToken(norm.LeaseToken) {
+				return domain.RegionLease{}, domain.RegionLease{}, false, domain.ErrFailoverAuthRequired
+			}
+		}
+		srcLease.HealthState = domain.RegionHealthFenced
+		srcLease.LeaseToken = "fenced_" + fencedToken
+		if srcLease.ExpiresAt.After(now) {
+			srcLease.ExpiresAt = now
+		}
+		srcLease.UpdatedAt = now
+	} else {
+		if norm.ExpectedEpoch != 0 {
+			return domain.RegionLease{}, domain.RegionLease{}, false, fmt.Errorf("%w: source region %q has no lease (expected_epoch=%d)", domain.ErrEpochMismatch, norm.SourceRegion, norm.ExpectedEpoch)
+		}
+		if !norm.ForceFence {
+			return domain.RegionLease{}, domain.RegionLease{}, false, domain.ErrFailoverAuthRequired
+		}
 		srcLease = domain.RegionLease{
 			WorkspaceID:      norm.WorkspaceID,
 			Region:           norm.SourceRegion,
@@ -230,13 +286,6 @@ func (r *InMemoryFailoverRepo) ExecuteFailover(
 			ExpiresAt:        now,
 			UpdatedAt:        now,
 		}
-	} else {
-		srcLease.HealthState = domain.RegionHealthFenced
-		srcLease.LeaseToken = "fenced_" + fencedToken
-		if srcLease.ExpiresAt.After(now) {
-			srcLease.ExpiresAt = now
-		}
-		srcLease.UpdatedAt = now
 	}
 	wsMap[norm.SourceRegion] = srcLease
 
@@ -262,7 +311,18 @@ func (r *InMemoryFailoverRepo) ExecuteFailover(
 	}
 	wsMap[norm.TargetRegion] = targetLease
 
-	return srcLease, targetLease, nil
+	if idemKey != "" {
+		if r.executions == nil {
+			r.executions = make(map[string]memFailoverIdem)
+		}
+		r.executions[idemKey] = memFailoverIdem{
+			fingerprint: reqFP,
+			sourceLease: srcLease,
+			targetLease: targetLease,
+		}
+	}
+
+	return srcLease, targetLease, false, nil
 }
 
 // VerifyFencingToken verifies that leaseToken and minEpoch remain authoritative for (ws, region).

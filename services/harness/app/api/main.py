@@ -602,6 +602,14 @@ async def _stream_live_investigation_events(
             alert_codes=("HTTP_5XX_SPIKE",),
             prefetch=prefetch,
         )
+        # H3-08: Immediately register synthesized live SSE incident so GET /api/v1/incidents
+        # and POST /api/v1/incidents/{id}/tnr/proposals see it right away (never 404).
+        app_state.incident_service.register_incident(incident)
+        pg_inc_repo = getattr(app_state, "incident_pg_repo", None) or getattr(
+            app_state.incident_service, "pg_repo", None
+        )
+        if pg_inc_repo is not None:
+            await pg_inc_repo.upsert_incident(incident)
 
     raw_prefetch_ev = EvidenceRef(
         evidenceId=f"ev_prefetch_{incident_id}",
@@ -836,8 +844,9 @@ def create_app(
     metrics: IntermindMetricsRegistry | None = None,
     guard_router: GuardEnforcementRouter | None = None,
     tnr_executor: TNRExecutor | None = None,
+    sse_heartbeat_interval_sec: float | None = None,
 ) -> FastAPI:
-    """Create and configure the hardened Intermind v1.6 Harness FastAPI application."""
+    """Create and configure the hardened Intermind v1.7 Harness FastAPI application."""
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
@@ -1054,7 +1063,7 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.6.0",
+        version="1.7.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -1089,7 +1098,20 @@ def create_app(
     fastapi_app.state.events_worker_task = None
     fastapi_app.state.events_worker_active = False
     fastapi_app.state.monty_pool_warm = False
-    fastapi_app.state.sse_replay_cache: OrderedDict[tuple[str, str, str], list[tuple[int, BaseEvent]]] = OrderedDict()
+    env_hb_raw = os.getenv("INTERMIND_SSE_HEARTBEAT_SEC", "").strip()
+    if sse_heartbeat_interval_sec is not None:
+        effective_hb_sec = max(0.01, float(sse_heartbeat_interval_sec))
+    elif env_hb_raw:
+        try:
+            effective_hb_sec = max(0.01, float(env_hb_raw))
+        except ValueError:
+            effective_hb_sec = 15.0
+    else:
+        effective_hb_sec = 15.0
+    fastapi_app.state.sse_heartbeat_interval_sec = effective_hb_sec
+    fastapi_app.state.sse_replay_cache: OrderedDict[
+        tuple[str, str, str, str], list[tuple[int, BaseEvent]]
+    ] = OrderedDict()
     # Lazy in-memory caches for expensive eval endpoints (H-15).
     fastapi_app.state.eval_cache_lock = asyncio.Lock()
     fastapi_app.state.harness_card_cache = None
@@ -1101,7 +1123,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.6.0",
+            "version": "1.7.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1581,6 +1603,20 @@ def create_app(
                     "message": "No pending TNR proposal found; create a proposal first via /tnr/proposals",
                 },
             )
+        if (
+            pending.requested_by
+            and pending.requested_by.strip().lower() == principal.actor_id.strip().lower()
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": ErrorCode.TNR_SELF_APPROVAL_FORBIDDEN.value,
+                    "message": (
+                        f"IM_TNR_SELF_APPROVAL_FORBIDDEN: actor '{principal.actor_id}' "
+                        "cannot approve their own TNR proposal"
+                    ),
+                },
+            )
         args_hash = compute_args_hash(body.args) if body.args is not None else pending.args_hash
         try:
             token = registry.approve(
@@ -1954,15 +1990,20 @@ def create_app(
         body: RunAgentInput,
         request: Request,
         workspace_id: str,
+        actor_id: str,
         *,
         monty_code: str | None = None,
     ) -> StreamingResponse:
         encoder = EventEncoder(accept=request.headers.get("accept"))
         last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
-        cache_key = (workspace_id, incident_id, body.run_id)
-        replay_cache: OrderedDict[tuple[str, str, str], list[tuple[int, BaseEvent]]] = (
-            fastapi_app.state.sse_replay_cache
-        )
+        # M3-06: Scope replay cache strictly by (workspace_id, actor_id, incident_id, run_id)
+        # so another actor in the same workspace cannot hijack or overwrite a replay buffer.
+        normalized_actor = actor_id.strip().lower()
+        cache_key = (workspace_id, normalized_actor, incident_id, body.run_id)
+        replay_cache: OrderedDict[
+            tuple[str, str, str, str], list[tuple[int, BaseEvent]]
+        ] = fastapi_app.state.sse_replay_cache
+        heartbeat_sec: float = float(fastapi_app.state.sse_heartbeat_interval_sec)
 
         async def event_gen() -> AsyncIterator[str]:
             if fastapi_app.state.offline_vcr_demo:
@@ -1982,17 +2023,45 @@ def create_app(
                 return
 
             recorded: list[tuple[int, BaseEvent]] = []
-            async for seq, event in _stream_live_investigation_events(
+            stream_iter = _stream_live_investigation_events(
                 incident_id=incident_id,
                 body=body,
                 workspace_id=workspace_id,
                 app_state=fastapi_app.state,
                 monty_code=monty_code,
-            ):
-                recorded.append((seq, event))
-                if seq <= last_event_id:
-                    continue
-                yield f"id: {seq}\n{encoder.encode(event)}"
+            )
+            next_task: asyncio.Task[tuple[int, BaseEvent]] | None = None
+            try:
+                while True:
+                    next_task = asyncio.create_task(stream_iter.__anext__())
+                    while not next_task.done():
+                        done, _ = await asyncio.wait(
+                            {next_task},
+                            timeout=heartbeat_sec,
+                        )
+                        if not done:
+                            # M3-06: Lightweight SSE comment heartbeat during long runs.
+                            yield ": heartbeat\n\n"
+                    try:
+                        seq, event = next_task.result()
+                    except StopAsyncIteration:
+                        break
+                    finally:
+                        next_task = None
+                    recorded.append((seq, event))
+                    if seq <= last_event_id:
+                        continue
+                    yield f"id: {seq}\n{encoder.encode(event)}"
+            finally:
+                if next_task is not None and not next_task.done():
+                    next_task.cancel()
+                    try:
+                        await next_task
+                    except (asyncio.CancelledError, StopAsyncIteration):
+                        pass
+                aclose = getattr(stream_iter, "aclose", None)
+                if callable(aclose):
+                    await aclose()
 
             if recorded:
                 replay_cache[cache_key] = recorded
@@ -2044,6 +2113,7 @@ def create_app(
             body,
             request,
             principal.workspace_id,
+            principal.actor_id,
             monty_code=monty_code,
         )
 
@@ -2063,6 +2133,7 @@ def create_app(
             body,
             request,
             principal.workspace_id,
+            principal.actor_id,
         )
 
     return fastapi_app

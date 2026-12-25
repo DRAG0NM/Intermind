@@ -72,9 +72,36 @@ func TestBuildGuardClientFromEnv(t *testing.T) {
 	if _, err := buildGuardClientFromEnv(func(string) string { return "http://127.0.0.1:50051" }); err == nil {
 		t.Fatal("expected error for unsupported guard scheme")
 	}
-	c, err = buildGuardClientFromEnv(func(string) string { return "tcp://127.0.0.1:50051" })
+
+	var gotAuthHeader string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuthHeader = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"allowed":true,"reason":"ok"}`))
+	}))
+	defer srv.Close()
+
+	addr := "tcp://" + srv.Listener.Addr().String()
+	env := map[string]string{
+		kernel.GuardAddrEnvVar:     addr,
+		kernel.GuardAPITokenEnvVar: "prod-guard-bearer-token-9f8a7b6c",
+	}
+	c, err = buildGuardClientFromEnv(func(k string) string { return env[k] })
 	if err != nil || c == nil {
 		t.Fatalf("expected guard client for valid tcp address, got %v err=%v", c, err)
+	}
+	dec, err := c.CheckShell(context.Background(), "ps aux")
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expected CheckShell to succeed, got dec=%+v err=%v", dec, err)
+	}
+	if gotAuthHeader != "Bearer prod-guard-bearer-token-9f8a7b6c" {
+		t.Fatalf("expected Authorization Bearer token forwarded via WithAPIToken, got %q", gotAuthHeader)
+	}
+}
+
+func TestRunMigrateOnlyRequiresDatabaseURL(t *testing.T) {
+	if err := runMigrateOnly(context.Background(), func(string) string { return "" }); err == nil {
+		t.Fatal("expected runMigrateOnly to fail when DATABASE_URL is unset")
 	}
 }
 
@@ -353,6 +380,16 @@ func TestValidateProductionConfigFailClosed(t *testing.T) {
 	makeEnv := func(m map[string]string) func(string) string {
 		return func(k string) string { return m[k] }
 	}
+	validBase := func() map[string]string {
+		return map[string]string{
+			kernel.IntermindEnvVar:             "production",
+			kernel.DatabaseURLEnvVar:           "postgres://user:pass@127.0.0.1:5432/intermind",
+			kernel.IntermindAuthSecretEnvVar:   "a9f3e7b1c4d8026f5e1a9c3b7d4e8f02",
+			compliance.ComplianceHMACKeyEnvVar: "b8e2d6a0f3c7195e4d0b8a2c6f3e7d19",
+			kernel.EventSigningSecretEnvVar:    "c7d1e5f9a2b6084d3c9a7f1b5e2d6c08",
+			console.ConsoleChainKeyEnvVar:      "d6c0f4e8b1a5973c2b8f6e0a4d1c5b97",
+		}
+	}
 
 	// Production missing all required keys -> refused.
 	if err := ValidateProductionConfig(makeEnv(map[string]string{
@@ -361,41 +398,47 @@ func TestValidateProductionConfigFailClosed(t *testing.T) {
 		t.Fatal("expected production config without required keys to fail")
 	}
 
-	// Production missing DATABASE_URL -> refused.
-	if err := ValidateProductionConfig(makeEnv(map[string]string{
-		kernel.IntermindEnvVar:             "production",
-		kernel.IntermindAuthSecretEnvVar:   "prod-auth-secret",
-		compliance.ComplianceHMACKeyEnvVar: "prod-compliance-key",
-	})); err == nil {
-		t.Fatal("expected production config missing DATABASE_URL to fail")
+	// Each required key missing individually -> refused.
+	for _, key := range []string{
+		kernel.DatabaseURLEnvVar,
+		kernel.IntermindAuthSecretEnvVar,
+		compliance.ComplianceHMACKeyEnvVar,
+		kernel.EventSigningSecretEnvVar,
+		console.ConsoleChainKeyEnvVar,
+	} {
+		env := validBase()
+		delete(env, key)
+		if err := ValidateProductionConfig(makeEnv(env)); err == nil {
+			t.Fatalf("expected production config missing %s to fail", key)
+		}
 	}
 
-	// Production missing auth secret -> refused.
-	if err := ValidateProductionConfig(makeEnv(map[string]string{
-		kernel.IntermindEnvVar:             "production",
-		kernel.DatabaseURLEnvVar:           "postgres://user:pass@127.0.0.1:5432/intermind",
-		compliance.ComplianceHMACKeyEnvVar: "prod-compliance-key",
-	})); err == nil {
-		t.Fatal("expected production config missing INTERMIND_AUTH_SECRET to fail")
+	// Placeholder dev secrets (case-insensitive) MUST be rejected across all secret keys (H3-03).
+	badSecretValues := []string{
+		"dev_only_local_auth_secret_override_me",
+		"DEV_ONLY_LOCAL_SIGNING_KEY_123456",
+		"some_prefix_OVERRIDE_ME_suffix_99",
+		"too-short-15byt",
+	}
+	for _, key := range []string{
+		kernel.IntermindAuthSecretEnvVar,
+		compliance.ComplianceHMACKeyEnvVar,
+		kernel.EventSigningSecretEnvVar,
+		console.ConsoleChainKeyEnvVar,
+		kernel.GuardAPITokenEnvVar,
+	} {
+		for _, badVal := range badSecretValues {
+			env := validBase()
+			env[key] = badVal
+			if err := ValidateProductionConfig(makeEnv(env)); err == nil {
+				t.Fatalf("expected production config with %s=%q to be rejected", key, badVal)
+			}
+		}
 	}
 
-	// Production missing INTERMIND_COMPLIANCE_HMAC_KEY -> refused.
-	if err := ValidateProductionConfig(makeEnv(map[string]string{
-		kernel.IntermindEnvVar:           "production",
-		kernel.DatabaseURLEnvVar:         "postgres://user:pass@127.0.0.1:5432/intermind",
-		kernel.IntermindAuthSecretEnvVar: "prod-auth-secret",
-	})); err == nil {
-		t.Fatal("expected production config missing INTERMIND_COMPLIANCE_HMAC_KEY to fail")
-	}
-
-	// Production with all required keys passes.
-	if err := ValidateProductionConfig(makeEnv(map[string]string{
-		kernel.IntermindEnvVar:             "production",
-		kernel.DatabaseURLEnvVar:           "postgres://user:pass@127.0.0.1:5432/intermind",
-		kernel.IntermindAuthSecretEnvVar:   "prod-auth-secret",
-		compliance.ComplianceHMACKeyEnvVar: "prod-compliance-key",
-	})); err != nil {
-		t.Fatalf("expected valid production config to pass, got %v", err)
+	// Production with all required strong random secrets passes.
+	if err := ValidateProductionConfig(makeEnv(validBase())); err != nil {
+		t.Fatalf("expected valid production config with strong secrets to pass, got %v", err)
 	}
 }
 
@@ -455,7 +498,7 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
 		t.Fatalf("decode /livez response: %v", err)
 	}
-	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.6.0" {
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.7.0" {
 		t.Fatalf("unexpected /livez payload: %+v", livezResp)
 	}
 

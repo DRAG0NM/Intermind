@@ -37,12 +37,21 @@ func New(db *gorm.DB, publisher kernel.EventPublisher, registry *kernel.Capabili
 // control-plane OutboxRelay is draining cp.outbox_events asynchronously.
 func (m *Module) WithOutboxRelayActive(active bool) *Module {
 	m.svc.WithOutboxRelayActive(active)
+	m.failoverSvc.WithOutboxRelayActive(active)
 	return m
 }
 
 // WithOutboxStore binds a kernel.OutboxWriter for outbox-backed event delivery without double-publish.
 func (m *Module) WithOutboxStore(store kernel.OutboxWriter) *Module {
 	m.svc.WithOutboxStore(store)
+	m.failoverSvc.WithOutboxStore(store)
+	return m
+}
+
+// WithFailoverOutboxStore binds a kernel.OutboxWriter for regional failover events without
+// duplicating topology node/edge writes that PGXRepository already records in-transaction (H3-04).
+func (m *Module) WithFailoverOutboxStore(store kernel.OutboxWriter) *Module {
+	m.failoverSvc.WithOutboxStore(store)
 	return m
 }
 

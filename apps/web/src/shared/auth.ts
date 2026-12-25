@@ -12,6 +12,14 @@ export interface AuthSessionInput {
   actorRole?: ActorRole;
 }
 
+export interface SetAuthSessionOptions {
+  /**
+   * Persist session to sessionStorage across page reloads.
+   * Defaults to false (strictly in-memory only) to prevent plaintext Bearer token exposure in Web Storage (M3-09).
+   */
+  persistInSession?: boolean;
+}
+
 export type AuthSessionListener = (session: AuthSession) => void;
 
 const STORAGE_KEY = 'intermind.auth.session.v1';
@@ -47,6 +55,17 @@ function readPersistedSession(): AuthSession {
     return { token, workspaceId, actorRole };
   } catch {
     return { ...DEFAULT_SESSION };
+  }
+}
+
+function clearPersistedSession(): void {
+  if (typeof globalThis === 'undefined' || !('sessionStorage' in globalThis)) {
+    return;
+  }
+  try {
+    globalThis.sessionStorage.removeItem(STORAGE_KEY);
+  } catch {
+    // Ignore storage quota or sandboxed browser errors.
   }
 }
 
@@ -93,7 +112,10 @@ export function getAuthHeaders(): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
 }
 
-export function setAuthSession(input: AuthSessionInput): AuthSession {
+export function setAuthSession(
+  input: AuthSessionInput,
+  options?: SetAuthSessionOptions,
+): AuthSession {
   const nextToken =
     input.token === undefined
       ? currentSession.token
@@ -114,14 +136,18 @@ export function setAuthSession(input: AuthSessionInput): AuthSession {
     workspaceId: nextWorkspaceId,
     actorRole: nextRole,
   };
-  persistSession(currentSession);
+  if (options?.persistInSession === true) {
+    persistSession(currentSession);
+  } else {
+    clearPersistedSession();
+  }
   notifyListeners();
   return { ...currentSession };
 }
 
 export function clearAuthSession(): AuthSession {
   currentSession = { ...DEFAULT_SESSION };
-  persistSession(currentSession);
+  clearPersistedSession();
   notifyListeners();
   return { ...currentSession };
 }

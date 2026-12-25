@@ -129,6 +129,10 @@ func (h *Handler) UpsertDeployment(c *gin.Context) {
 		Labels:            req.Labels,
 		Pods:              req.Pods,
 	})
+	if errors.Is(err, app.ErrNamespaceNotAuthorized) {
+		writeJSON(c, http.StatusForbidden, gin.H{"error_code": "K8S_NAMESPACE_NOT_AUTHORIZED", "message": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "K8S_UPSERT_FAILED", "message": err.Error()})
 		return
@@ -203,6 +207,10 @@ func (h *Handler) ScaleDeployment(c *gin.Context) {
 		writeJSON(c, http.StatusNotFound, gin.H{"error_code": "K8S_NOT_FOUND", "message": err.Error()})
 		return
 	}
+	if errors.Is(err, app.ErrNamespaceNotAuthorized) {
+		writeJSON(c, http.StatusForbidden, gin.H{"error_code": "K8S_NAMESPACE_NOT_AUTHORIZED", "message": err.Error()})
+		return
+	}
 	if errors.Is(err, app.ErrTargetMismatch) {
 		writeJSON(c, http.StatusForbidden, gin.H{"error_code": "K8S_TARGET_MISMATCH", "message": err.Error()})
 		return
@@ -253,6 +261,10 @@ func (h *Handler) RollbackDeployment(c *gin.Context) {
 	})
 	if errors.Is(err, app.ErrDeploymentNotFound) || errors.Is(err, app.ErrRevisionNotFound) {
 		writeJSON(c, http.StatusNotFound, gin.H{"error_code": "K8S_NOT_FOUND", "message": err.Error()})
+		return
+	}
+	if errors.Is(err, app.ErrNamespaceNotAuthorized) {
+		writeJSON(c, http.StatusForbidden, gin.H{"error_code": "K8S_NAMESPACE_NOT_AUTHORIZED", "message": err.Error()})
 		return
 	}
 	if errors.Is(err, app.ErrTargetMismatch) {

@@ -32,6 +32,7 @@ export type {
   AuthSession,
   AuthSessionInput,
   AuthSessionListener,
+  SetAuthSessionOptions,
 } from './auth';
 export {
   DEFAULT_CHAOS_BENCHMARK,

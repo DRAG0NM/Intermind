@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -211,5 +213,45 @@ func TestConsoleBoundedInMemorySessionsEvictsOldest(t *testing.T) {
 	}
 	if _, err := svc.GetSession(ctx, "ws_bound_console", ids[4]); err != nil {
 		t.Fatalf("expected newest session %q to remain, got err=%v", ids[4], err)
+	}
+}
+
+func TestConsoleConcurrentExecPreservesAllTranscriptEntries(t *testing.T) {
+	ctx := context.Background()
+	key := []byte("console-concurrent-hmac-key-32by")
+	svc := app.NewService(nil).WithChainKey(key)
+
+	sess, err := svc.CreateSession(ctx, app.CreateSessionInput{
+		WorkspaceID: "ws_conc_console",
+		TargetURN:   "urn:host:prod/node/web-01",
+		ActorID:     "alice",
+		Kind:        domain.KindSSHReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 20
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			if _, err := svc.ExecuteCommand(ctx, "ws_conc_console", sess.ID, fmt.Sprintf("echo item-%d", idx)); err != nil {
+				t.Errorf("concurrent exec %d failed: %v", idx, err)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	verify, err := svc.VerifySessionIntegrity(ctx, "ws_conc_console", sess.ID)
+	if err != nil {
+		t.Fatalf("VerifySessionIntegrity failed: %v", err)
+	}
+	if !verify.Valid || verify.EntryCount != workers*2 {
+		t.Fatalf("expected valid chain with %d entries (zero lost updates), got %+v", workers*2, verify)
 	}
 }

@@ -1,15 +1,17 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Loader2, ShieldAlert, Sparkles } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import type { TnrInterruptPayload, ToolTraceStep, Verdict } from '@/ag-ui';
 import { Badge, Button, Card } from '@/design-system';
 import {
   approveTnrProposal,
+  createTnrProposal,
   executeTnrAction,
   formatPercent,
   type ApiSource,
   type TnrActionMode,
   type TnrActionResponse,
+  type TnrProposalResponse,
 } from '@/shared';
 
 export interface RightHarnessPanelProps {
@@ -41,25 +43,93 @@ export function RightHarnessPanel({
   const [tnrResult, setTnrResult] = useState<TnrActionResponse | null>(null);
   const [tnrSource, setTnrSource] = useState<ApiSource>('demo');
   const [tnrError, setTnrError] = useState<string | null>(null);
+  const [pendingProposal, setPendingProposal] = useState<TnrProposalResponse | null>(null);
+  const [approverToken, setApproverToken] = useState('');
 
+  useEffect(() => {
+    setPendingProposal(null);
+    setApproverToken('');
+    setTnrError(null);
+  }, [incidentId, interrupt.txn_id]);
+
+  // Step 1 (live mode): create a server-tracked TNR proposal before approval (H3-08).
+  const handleCreateProposal = async () => {
+    setSubmitting(true);
+    setTnrError(null);
+    try {
+      const proposalRes = await createTnrProposal(
+        incidentId,
+        {
+          txnId: interrupt.txn_id,
+          capability: interrupt.action,
+          targetVersion: interrupt.target,
+        },
+        undefined,
+        { demoMode: false },
+      );
+      if (!proposalRes.ok) {
+        setTnrError(proposalRes.error);
+        return;
+      }
+      setPendingProposal(proposalRes.data);
+      setTnrSource(proposalRes.source);
+      onDataSourceChange?.(proposalRes.source);
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  // Step 2 (live mode) or single-step demo/dry-run/reject execution.
   const handleTnrAction = async (mode: TnrActionMode) => {
     setSubmitting(true);
     setTnrError(null);
     try {
       const demoMode = dataMode === 'demo';
       let approvalToken: string | undefined;
+      let effectiveTxnId = interrupt.txn_id;
 
-      // Two-step HITL approval flow in live mode: request single-use approvalToken before execution.
+      if (mode === 'reject') {
+        setPendingProposal(null);
+        setApproverToken('');
+      }
+
+      // Live approve requires an existing proposal created via /tnr/proposals first (H3-08).
       if (!demoMode && mode === 'approve') {
+        let activeProposal = pendingProposal;
+        if (!activeProposal) {
+          const proposalRes = await createTnrProposal(
+            incidentId,
+            {
+              txnId: interrupt.txn_id,
+              capability: interrupt.action,
+              targetVersion: interrupt.target,
+            },
+            undefined,
+            { demoMode: false },
+          );
+          if (!proposalRes.ok) {
+            setTnrError(proposalRes.error);
+            return;
+          }
+          activeProposal = proposalRes.data;
+          setPendingProposal(activeProposal);
+        }
+
+        effectiveTxnId = activeProposal.txnId;
+        const overrideToken = approverToken.trim() || undefined;
         const approvalRes = await approveTnrProposal(
           incidentId,
           {
-            txnId: interrupt.txn_id,
-            capability: interrupt.action,
-            targetVersion: interrupt.target,
+            txnId: activeProposal.txnId,
+            proposalId: activeProposal.proposalId,
+            capability: activeProposal.capability,
+            targetVersion: activeProposal.targetVersion,
           },
           undefined,
-          { demoMode: false },
+          {
+            demoMode: false,
+            ...(overrideToken ? { authToken: overrideToken } : {}),
+          },
         );
         if (!approvalRes.ok) {
           setTnrError(approvalRes.error);
@@ -74,7 +144,7 @@ export function RightHarnessPanel({
           action: interrupt.action,
           target: interrupt.target,
           mode,
-          txnId: interrupt.txn_id,
+          txnId: effectiveTxnId,
           approvalToken,
           idempotencyKey: interrupt.idempotency_key,
           snapshotId: interrupt.snapshot_id,
@@ -90,6 +160,10 @@ export function RightHarnessPanel({
         return;
       }
 
+      if (mode === 'approve') {
+        setPendingProposal(null);
+        setApproverToken('');
+      }
       setTnrResult(result.data);
       setTnrSource(result.source);
       setDecision(result.data.status);
@@ -210,6 +284,51 @@ export function RightHarnessPanel({
             </div>
           </div>
 
+          {pendingProposal && dataMode === 'live' && (
+            <div
+              data-testid="tnr-proposal-pending"
+              className="rounded border border-[var(--status-warning)]/40 bg-[var(--status-warning-soft,var(--accent-primary-soft))]/40 p-2 space-y-1.5 text-[11px]"
+            >
+              <div className="flex items-center justify-between gap-1.5">
+                <span className="font-medium text-[var(--text-primary)]">
+                  {t('investigate.hitlProposalPending', { id: pendingProposal.proposalId })}
+                </span>
+                <Badge tone="warning" mono data-testid="tnr-proposal-id">
+                  {pendingProposal.proposalId}
+                </Badge>
+              </div>
+              <label className="block space-y-1">
+                <span className="text-[10px] text-[var(--text-secondary)]">
+                  {t('investigate.hitlApproverTokenLabel')}
+                </span>
+                <input
+                  type="password"
+                  data-testid="tnr-approver-token-input"
+                  value={approverToken}
+                  onChange={(e) => setApproverToken(e.target.value)}
+                  placeholder={t('investigate.hitlApproverTokenPlaceholder')}
+                  autoComplete="off"
+                  className="w-full h-7 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </label>
+              <div className="flex justify-end">
+                <Button
+                  variant="ghost"
+                  size="xs"
+                  data-testid="tnr-cancel-proposal-btn"
+                  disabled={submitting}
+                  onClick={() => {
+                    setPendingProposal(null);
+                    setApproverToken('');
+                    setTnrError(null);
+                  }}
+                >
+                  {t('investigate.hitlCancelProposal')}
+                </Button>
+              </div>
+            </div>
+          )}
+
           {tnrError && (
             <div
               role="alert"
@@ -272,15 +391,29 @@ export function RightHarnessPanel({
           )}
 
           <div className="flex items-center gap-1.5">
-            <Button
-              variant="primary"
-              size="sm"
-              className="flex-1"
-              disabled={submitting}
-              onClick={() => void handleTnrAction('approve')}
-            >
-              {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlApprove')}
-            </Button>
+            {dataMode === 'live' && !pendingProposal ? (
+              <Button
+                variant="primary"
+                size="sm"
+                className="flex-1"
+                data-testid="tnr-propose-btn"
+                disabled={submitting}
+                onClick={() => void handleCreateProposal()}
+              >
+                {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlPropose')}
+              </Button>
+            ) : (
+              <Button
+                variant="primary"
+                size="sm"
+                className="flex-1"
+                data-testid="tnr-approve-execute-btn"
+                disabled={submitting}
+                onClick={() => void handleTnrAction('approve')}
+              >
+                {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlApprove')}
+              </Button>
+            )}
             <Button
               variant="secondary"
               size="sm"

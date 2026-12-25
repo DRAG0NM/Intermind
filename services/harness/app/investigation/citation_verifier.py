@@ -14,11 +14,47 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 from collections.abc import Mapping, Sequence
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.shared.types import CausalEdge, EvidenceRef
+
+_EXPLICIT_URN_RE = re.compile(r"urn:[a-z0-9][a-z0-9._:/-]*", re.IGNORECASE)
+_STRUCTURED_IDENT_RE = re.compile(
+    r"(?<![a-z0-9._/-])[a-z0-9][a-z0-9._-]*[a-z0-9](?![a-z0-9._/-])",
+    re.IGNORECASE,
+)
+_GENERIC_IDENTIFIERS: frozenset[str] = frozenset(
+    {
+        "api",
+        "app",
+        "svc",
+        "service",
+        "db",
+        "pod",
+        "node",
+        "web",
+        "net",
+        "out",
+        "err",
+        "log",
+        "logs",
+        "prod",
+        "stage",
+        "staging",
+        "dev",
+        "test",
+        "default",
+        "cluster",
+        "deployment",
+        "ingress",
+        "upstream",
+        "primary",
+        "replica",
+    }
+)
 
 
 def compute_evidence_provenance_hash(ref: EvidenceRef) -> str:
@@ -61,29 +97,64 @@ def _extract_entity_slug(urn: str) -> str:
     return slug.strip()
 
 
+def _extract_explicit_urns(text: str) -> set[str]:
+    """Extract normalized explicit ``urn:...`` identifiers from evidence summary text."""
+    return {m.group(0).rstrip(".,;:)\"']").lower() for m in _EXPLICIT_URN_RE.finditer(text)}
+
+
+def _extract_structured_identifiers(text: str) -> set[str]:
+    """Extract complete boundary-delimited structured service/entity identifiers (M3-05).
+
+    Never performs loose substring matching: e.g. ``"api"`` or ``"out"`` will NOT
+    match inside ``"checkout-api"`` or ``"timeout"``.
+    """
+    tokens: set[str] = set()
+    for match in _STRUCTURED_IDENT_RE.finditer(text.lower()):
+        tok = match.group(0).strip("._-")
+        if not tok:
+            continue
+        tokens.add(tok)
+        tokens.add(tok.replace("_", "-"))
+    return tokens
+
+
 def _evidence_grounds_edge(edge: CausalEdge, ref: EvidenceRef) -> bool:
-    """Verify that cited evidence actually references edge.from_urn or edge.to_urn (H2-11)."""
+    """Verify that cited evidence strictly grounds edge.from_urn or edge.to_urn (H2-11, M3-05).
+
+    An edge endpoint is grounded if and only if:
+    1. It exactly matches ``ref.entity_urn`` or an explicit ``urn:...`` present in ``ref.summary``, OR
+    2. Its non-generic structured terminal service/entity identifier exactly matches a
+       complete boundary-delimited identifier token in ``ref.summary`` (no loose substring matching).
+    """
     ref_urn = ref.entity_urn.strip().lower()
-    ref_summary = ref.summary.strip().lower()
-    ref_summary_norm = ref_summary.replace("_", "-")
-    ref_urn_norm = ref_urn.replace("_", "-")
+    ref_summary = ref.summary.strip()
+    summary_urns = _extract_explicit_urns(ref_summary)
+    summary_idents = _extract_structured_identifiers(ref_summary)
 
     for endpoint in (edge.from_urn, edge.to_urn):
         ep_lower = endpoint.strip().lower()
         if not ep_lower:
             continue
-        if ep_lower == ref_urn or ep_lower in ref_summary:
+        # 1. Exact URN match against ref.entity_urn or explicit URN in summary.
+        if ep_lower == ref_urn or ep_lower in summary_urns:
             return True
+
+        # 2. Exact structured identifier token match (non-generic, whole-token only).
         slug = _extract_entity_slug(ep_lower)
-        if len(slug) >= 3:
-            slug_norm = slug.replace("_", "-")
-            if (
-                slug in ref_urn
-                or slug in ref_summary
-                or slug_norm in ref_urn_norm
-                or slug_norm in ref_summary_norm
-            ):
-                return True
+        slug_norm = slug.replace("_", "-")
+        is_specific_ident = (
+            len(slug_norm) >= 4
+            and slug_norm not in _GENERIC_IDENTIFIERS
+            and (
+                "-" in slug_norm
+                or "_" in slug
+                or "." in slug_norm
+                or any(ch.isdigit() for ch in slug_norm)
+                or len(slug_norm) >= 6
+            )
+        )
+        if is_specific_ident and (slug in summary_idents or slug_norm in summary_idents):
+            return True
     return False
 
 
@@ -146,6 +217,10 @@ class CitationVerifier:
                 if caller_ref.source != auth_ref.source:
                     tamper_reasons.append(
                         f"source mismatch (caller='{caller_ref.source}' != auth='{auth_ref.source}')"
+                    )
+                if caller_ref.entity_urn.strip().lower() != auth_ref.entity_urn.strip().lower():
+                    tamper_reasons.append(
+                        f"entity_urn mismatch (caller='{caller_ref.entity_urn}' != auth='{auth_ref.entity_urn}')"
                     )
                 if auth_ref.tainted and not caller_ref.tainted:
                     tamper_reasons.append("spoofed tainted=False for tainted authoritative record")

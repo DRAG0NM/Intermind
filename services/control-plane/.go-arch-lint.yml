@@ -32,6 +32,8 @@ vendors:
 components:
   contracts:
     in: pkg/contracts/**
+  migrations:
+    in: migrations/**
   kernel:
     in: kernel/**
   mod_domain:
@@ -122,6 +124,7 @@ deps:
   cmd_server:
     mayDependOn:
       - kernel
+      - migrations
       - mod_entry
     canUse:
       - gin

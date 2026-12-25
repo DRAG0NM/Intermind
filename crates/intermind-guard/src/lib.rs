@@ -995,4 +995,297 @@ mod tests {
         assert!(!overlap_res.redacted_text.contains("prefix_"));
         assert!(overlap_res.entries.iter().any(|e| e.category == "hmac_secret"));
     }
+
+    // -----------------------------------------------------------------------
+    // Round-3 Audit Regression Tests: H3-09, H3-10, M3-07, L3-02
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sql_blocks_h3_09_xml_adminpack_replication_wait_and_show_where_pocs() {
+        let policy = load_repo_policy();
+
+        // H3-09: Dynamic SQL / XML / adminpack / large object / replication / MySQL wait functions
+        for (stmt, dialect) in [
+            (
+                "SELECT query_to_xml('SELECT nextval(''audit_seq'')', true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT query_to_xml('SELECT pg_read_file(''/etc/passwd'')', true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT pg_catalog.query_to_xmlschema('SELECT 1', true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT query_to_xml_and_xmlschema('SELECT 1', true, true, '')",
+                "postgres",
+            ),
+            ("SELECT table_to_xml('users', true, true, '')", "postgres"),
+            (
+                "SELECT table_to_xmlschema('users', true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT table_to_xml_and_xmlschema('users', true, true, '')",
+                "postgres",
+            ),
+            ("SELECT database_to_xml(true, true, '')", "postgres"),
+            ("SELECT database_to_xmlschema(true, true, '')", "postgres"),
+            (
+                "SELECT database_to_xml_and_xmlschema(true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT schema_to_xml('public', true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT schema_to_xmlschema('public', true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT schema_to_xml_and_xmlschema('public', true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT cursor_to_xml('c', 1, true, true, '')",
+                "postgres",
+            ),
+            (
+                "SELECT cursor_to_xmlschema('c', true, true, '')",
+                "postgres",
+            ),
+            ("SELECT pg_file_read('/etc/passwd')", "postgres"),
+            (
+                "SELECT pg_file_write('/tmp/pwn', 'data', false)",
+                "postgres",
+            ),
+            ("SELECT pg_file_rename('/tmp/a', '/tmp/b')", "postgres"),
+            ("SELECT pg_file_unlink('/tmp/a')", "postgres"),
+            ("SELECT lo_get(12345)", "postgres"),
+            ("SELECT pg_log_backend_memory_contexts(1234)", "postgres"),
+            ("SELECT pg_create_restore_point('rp1')", "postgres"),
+            ("SELECT pg_promote()", "postgres"),
+            (
+                "SELECT pg_replication_slot_advance('s1', '0/1')",
+                "postgres",
+            ),
+            (
+                "SELECT pg_create_logical_replication_slot('s1', 'test_decoding')",
+                "postgres",
+            ),
+            (
+                "SELECT pg_create_physical_replication_slot('s1')",
+                "postgres",
+            ),
+            ("SELECT master_pos_wait('binlog.000001', 100)", "mysql"),
+            ("SELECT source_pos_wait('binlog.000001', 100)", "mysql"),
+            ("SELECT wait_for_executed_gtid_set('uuid:1', 5)", "mysql"),
+            (
+                "SELECT wait_until_sql_thread_after_gtids('uuid:1', 5)",
+                "mysql",
+            ),
+            // M3-07: SHOW ... WHERE <expr> traversal
+            ("SHOW STATUS WHERE SLEEP(5)=0", "mysql"),
+            ("SHOW TABLES WHERE GET_LOCK('x', 1)=1", "mysql"),
+            ("SHOW VARIABLES WHERE SLEEP(5)=0", "mysql"),
+            ("SHOW COLUMNS FROM users WHERE SLEEP(5)=0", "mysql"),
+        ] {
+            let res = validate_sql(stmt, dialect, true, &policy.sql);
+            assert!(
+                !res.allowed,
+                "expected H3-09/M3-07 SQL PoC to be blocked ({dialect}): {stmt}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SQL_FORBIDDEN_FUNCTION"),
+                "expected SQL_FORBIDDEN_FUNCTION for ({dialect}) {stmt}, got {:?}",
+                res.violations
+            );
+        }
+
+        // Benign SHOW statements without forbidden functions still pass.
+        for (stmt, dialect) in [
+            ("SHOW STATUS LIKE 'Threads%'", "mysql"),
+            ("SHOW TABLES", "mysql"),
+            ("SHOW VARIABLES LIKE 'max_connections'", "mysql"),
+            ("SHOW COLUMNS FROM users", "mysql"),
+        ] {
+            let res = validate_sql(stmt, dialect, true, &policy.sql);
+            assert!(
+                res.allowed,
+                "expected benign SHOW to pass ({dialect}): {stmt}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn shell_blocks_h3_10_sensitive_paths_recursive_grep_and_var_expanded_flags() {
+        let policy = load_repo_policy();
+
+        for cmd in [
+            // Expanded sensitive paths (H3-10)
+            "cat /etc/shadow.bak",
+            "cat /etc/shadow~",
+            "cat /etc/shadow.old",
+            "cat /etc/shadow-",
+            "cat /etc/gshadow.bak",
+            "cat /etc/gshadow~",
+            "cat /etc/passwd.bak",
+            "cat /etc/passwd.old",
+            "cat /etc/passwd~",
+            "cat /etc/passwd-",
+            "cat /etc/ssh/sshd_config",
+            "cat /etc/ssh/ssh_config",
+            "ls /etc/ssh/",
+            "cat ~/.docker/config.json",
+            "cat /root/.docker/config.json",
+            "cat ~/.npmrc",
+            "cat /home/app/.npmrc",
+            "cat ~/.pypirc",
+            "cat ~/.git-credentials",
+            "cat ~/.config/gcloud/credentials.db",
+            "cat ~/.azure/accessTokens.json",
+            "cat ~/.kube/cache/discovery",
+            "cat ~/.aws/sso/cache/token.json",
+            // Tightened recursive grep (H3-10)
+            "grep -R -a password",
+            "grep -r -e password",
+            "grep --recursive secret",
+            "grep -d recurse password",
+            "grep --directories=recurse password",
+            "grep -R password .",
+            "grep -R password ..",
+            "grep -r password logs/app.log",
+            "grep -R password /",
+            "grep -R password /etc",
+            "grep -R password /var",
+            "grep -R password /var/run",
+            "grep -R password /run",
+            "grep -R password /root",
+            "grep -R password /proc",
+            "grep -R password /sys",
+            "grep -R password /home",
+            "grep -R password ~",
+            "grep -R password /var/log/../../etc/shadow",
+            "grep -R password /var/log/*",
+            "grep -R password $LOGDIR",
+            // Variable-expanded option arguments in ps, ss, journalctl (H3-10 / M3-07)
+            "x=eww; ps \"$x\" -p 1",
+            "ps $x -p 1",
+            "ps ${x} -p 1",
+            "x=-K; ss \"$x\"",
+            "ss $x",
+            "ss ${x}",
+            "x=--vacuum-time=1s; journalctl \"$x\"",
+            "journalctl $x",
+            "journalctl ${x}",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                !res.allowed,
+                "expected H3-10/M3-07 shell PoC to be blocked: {cmd}, got {res:?}"
+            );
+        }
+
+        // Safe recursive grep on explicit log paths must pass.
+        for cmd in [
+            "grep -r error /var/log/nginx",
+            "grep -R timeout /var/log/syslog",
+            "grep --recursive panic /tmp/intermind/diag.log",
+            "journalctl -u nginx --grep='error$'",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                res.allowed,
+                "expected safe command to pass: {cmd}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_fixes_l3_02_placeholder_idempotency_non_ascii_and_short_creds() {
+        let policy = load_repo_policy();
+        let redactor = Redactor::with_known_secrets(
+            b"session-key-l302".to_vec(),
+            policy.redaction,
+            &["超级机密密码", "пароль_секрет"],
+        );
+
+        // Already valid <SECRET:[0-9a-f]{16}> must NEVER be re-redacted into a nested placeholder.
+        let valid_ph = "<SECRET:0123456789abcdef>";
+        for sample in [
+            valid_ph.to_string(),
+            format!("token blob: {valid_ph} ok"),
+            format!("Authorization: Bearer {valid_ph}"),
+            format!("password={valid_ph}"),
+            format!("prefix{valid_ph}suffix"),
+        ] {
+            let res = redactor.redact(&sample);
+            assert!(
+                !res.contains_secrets,
+                "valid placeholder must not be re-redacted in '{sample}': {res:?}"
+            );
+            assert_eq!(res.redacted_text, sample);
+            assert!(
+                !res.redacted_text.contains("<SECRET:<SECRET:"),
+                "nested placeholder produced: {}",
+                res.redacted_text
+            );
+        }
+
+        // Non-ASCII known secrets redacted cleanly and idempotently on second pass.
+        let non_ascii_log = "用户登录失败 超级机密密码 и пароль_секрет 结束";
+        let first = redactor.redact(non_ascii_log);
+        assert!(first.contains_secrets);
+        assert!(!first.redacted_text.contains("超级机密密码"));
+        assert!(!first.redacted_text.contains("пароль_секрет"));
+        let second = redactor.redact(&first.redacted_text);
+        assert!(
+            !second.contains_secrets,
+            "second pass must be idempotent: {second:?}"
+        );
+        assert_eq!(second.redacted_text, first.redacted_text);
+
+        // Detect pass=, password_hint=, and short credentials cleanly.
+        for (input, secret) in [
+            ("pass=abc", "abc"),
+            ("pass=12", "12"),
+            ("pwd=xy", "xy"),
+            ("db_pass=s3c", "s3c"),
+            ("password_hint=mycat", "mycat"),
+            (r#"{"password_hint":"first_pet"}"#, "first_pet"),
+            ("password=密码", "密码"),
+        ] {
+            let res = redactor.redact(input);
+            assert!(res.contains_secrets, "expected secret detected in: {input}");
+            assert!(
+                !res.redacted_text.contains(secret),
+                "expected '{secret}' redacted from '{input}', got '{}'",
+                res.redacted_text
+            );
+            // Second pass must remain idempotent.
+            let again = redactor.redact(&res.redacted_text);
+            assert!(
+                !again.contains_secrets,
+                "second pass re-redacted '{}': {again:?}",
+                res.redacted_text
+            );
+            assert_eq!(again.redacted_text, res.redacted_text);
+        }
+
+        // Benign identifiers containing 'pass' substring must NOT false-positive.
+        let benign = "bypass=true compass=north passed=10";
+        let benign_res = redactor.redact(benign);
+        assert!(
+            !benign_res.contains_secrets,
+            "benign text should not be redacted: {benign_res:?}"
+        );
+        assert_eq!(benign_res.redacted_text, benign);
+    }
 }

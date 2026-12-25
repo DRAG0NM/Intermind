@@ -27,11 +27,14 @@ from app.investigation.public import (
     InvariantCheck,
     PgTNRLedgerStore,
     TNRContract,
+    TNRLedgerLeaseLostError,
+    TNRSagaResult,
     TNRSagaRunner,
     TNRState,
     compute_args_hash,
 )
 from app.memory.public import (
+    HippoRAGRetriever,
     PgBiTemporalRepository,
     SleepConsolidationWorker,
     TemporalRollbackService,
@@ -640,3 +643,165 @@ async def test_pg17_sleep_worker_records_sleep_run_row() -> None:
                     assert row[3] == 1
     finally:
         await repo.close()
+
+
+async def test_pg17_tnr_stale_owner_cannot_overwrite_after_lease_expiry() -> None:
+    """H3-07: After worker A's lease expires and worker B reclaims with lease_epoch+1, stale worker A raises TNRLedgerLeaseLostError."""
+    ws_a = str(uuid4())
+    idem_key = f"idem_fence_{uuid4().hex[:10]}"
+    fingerprint = f"fp_{uuid4().hex[:10]}"
+
+    store_a = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-A",
+        lease_seconds=2.0,
+        min_size=1,
+        max_size=4,
+    )
+    store_b = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-B",
+        lease_seconds=30.0,
+        min_size=1,
+        max_size=4,
+    )
+    await store_a.open()
+    await store_b.open()
+    try:
+        claim_a = await store_a.claim_or_load(
+            workspace_id=ws_a,
+            idempotency_key=idem_key,
+            request_fingerprint=fingerprint,
+            txn_id="tnr_fence_1",
+            simulated=False,
+        )
+        assert claim_a.acquired is True
+        assert claim_a.lease_epoch == 1
+
+        # Simulate worker A stalling past lease expiry.
+        pool_a = store_a._require_pool()
+        async with pool_a.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "UPDATE harness.tnr_ledger "
+                        "SET lease_expires_at = NOW() - INTERVAL '5 seconds' "
+                        "WHERE workspace_id = %s AND idempotency_key = %s",
+                        (ws_a, idem_key),
+                    )
+
+        # Worker B reclaims the expired lease with monotonically incremented lease_epoch.
+        claim_b = await store_b.claim_or_load(
+            workspace_id=ws_a,
+            idempotency_key=idem_key,
+            request_fingerprint=fingerprint,
+            txn_id="tnr_fence_1",
+            simulated=False,
+        )
+        assert claim_b.acquired is True
+        assert claim_b.lease_epoch == claim_a.lease_epoch + 1
+
+        stale_result_a = TNRSagaResult(
+            txn_id="tnr_fence_1",
+            workspace_id=ws_a,
+            capability="k8s.rollout_rollback",
+            idempotency_key=idem_key,
+            target_version="checkout-api:rev41",
+            state=TNRState.ROLLED_BACK,
+            rollback_triggered=True,
+            reason="stale worker A result",
+            simulated=False,
+        )
+        with pytest.raises(TNRLedgerLeaseLostError):
+            await store_a.complete_entry(
+                workspace_id=ws_a,
+                idempotency_key=idem_key,
+                result=stale_result_a,
+                lease_epoch=claim_a.lease_epoch,
+            )
+
+        # Worker B completes cleanly with its authoritative epoch.
+        authoritative_result_b = TNRSagaResult(
+            txn_id="tnr_fence_1",
+            workspace_id=ws_a,
+            capability="k8s.rollout_rollback",
+            idempotency_key=idem_key,
+            target_version="checkout-api:rev41",
+            state=TNRState.SUCCEEDED,
+            rollback_triggered=False,
+            reason="authoritative worker B result",
+            simulated=False,
+        )
+        await store_b.complete_entry(
+            workspace_id=ws_a,
+            idempotency_key=idem_key,
+            result=authoritative_result_b,
+            lease_epoch=claim_b.lease_epoch,
+        )
+
+        # Subsequent load returns worker B's authoritative result (never stale A).
+        loaded = await store_a.claim_or_load(
+            workspace_id=ws_a,
+            idempotency_key=idem_key,
+            request_fingerprint=fingerprint,
+            txn_id="tnr_fence_1",
+            simulated=False,
+        )
+        assert loaded.acquired is False
+        assert loaded.existing_result is not None
+        assert loaded.existing_result.state == TNRState.SUCCEEDED
+        assert loaded.existing_result.reason == "authoritative worker B result"
+    finally:
+        await store_a.close()
+        await store_b.close()
+
+
+async def test_pg17_cross_worker_hipporag_db_revision_invalidates_cache() -> None:
+    """M3-12: Multi-worker HippoRAGRetriever sees facts written by another worker via DB-backed revision."""
+    ws_a = str(uuid4())
+    urn_1 = f"urn:k8s:prod:checkout/deployment/mw-a-{uuid4().hex[:8]}"
+    urn_2 = f"urn:pg:prod:checkout/cluster/mw-db-{uuid4().hex[:8]}"
+    repo_writer = PgBiTemporalRepository(database_url=_PG_URL, min_size=1, max_size=4, revision_ttl_sec=0.0)
+    repo_reader = PgBiTemporalRepository(database_url=_PG_URL, min_size=1, max_size=4, revision_ttl_sec=0.0)
+    await repo_writer.open()
+    await repo_reader.open()
+    try:
+        hippo = HippoRAGRetriever(repo_reader)
+        await repo_writer.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn_1,
+            fact_key="depends_on",
+            fact_value={"target_urn": urn_2},
+            summary_text=f"{urn_1} depends on {urn_2}",
+            valid_from=T_0000,
+            provenance_hash=f"sha256:mw1_{uuid4().hex[:8]}",
+        )
+        first = await hippo.retrieve(
+            workspace_id=ws_a,
+            query_embedding=[1.0, 0.0, 0.0, 0.0],
+            seed_entities=[urn_1],
+            limit=5,
+        )
+        assert len(first) == 1
+
+        # Second write happens on repo_writer (separate worker instance); repo_reader MUST see it!
+        await repo_writer.upsert_fact(
+            workspace_id=ws_a,
+            entity_urn=urn_2,
+            fact_key="db.max_pool_size",
+            fact_value={"value": 250},
+            summary_text=f"{urn_2} pool capacity 250",
+            valid_from=T_0441,
+            provenance_hash=f"sha256:mw2_{uuid4().hex[:8]}",
+        )
+        second = await hippo.retrieve(
+            workspace_id=ws_a,
+            query_embedding=[1.0, 0.0, 0.0, 0.0],
+            seed_entities=[urn_1],
+            limit=5,
+        )
+        assert {item.fact.entity_urn for item in second} == {urn_1, urn_2}
+    finally:
+        await repo_writer.close()
+        await repo_reader.close()

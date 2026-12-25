@@ -19,7 +19,7 @@ pub use ebpf_bundle::{
     sign_ebpf_bundle, validate_elf64_bpf_header, EbpfBackendSelection, EbpfBundleError,
     EbpfBundleVerifier, EbpfBytecodeManifest, EbpfLoaderPipeline, SignedEbpfBundle,
     VerifiedEbpfBundle, DEFAULT_MAX_ELF_BYTES, ELF64_HEADER_SIZE, ELFCLASS64, ELFDATA2LSB,
-    ELF_MAGIC, EM_BPF, ET_REL,
+    ELF_MAGIC, EM_BPF, ET_REL, MIN_ELF64_BPF_BYTES,
 };
 pub use ebpf_probe::{
     AyaRingEvent, AyaRingEventDecoder, DependencyEdge, EbpfProbeBackend, ProbeError,

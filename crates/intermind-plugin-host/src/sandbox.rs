@@ -676,18 +676,48 @@ impl PluginHost {
         self.call_json(&plugin, func_name, input_json)
     }
 
-    /// Compile and invoke raw WASM/WAT bytes via the linear-memory JSON ABI
-    /// (`alloc(len) -> ptr`, `memory`, `<func_name>(ptr, len) -> (out_ptr << 32) | out_len`).
+    /// Production-safe one-shot JSON ABI invocation that enforces `PluginHost::new_strict` /
+    /// `PluginHost::with_trust_policy` verification over a `SignedPluginEnvelope` and optional `WitContract`.
+    pub fn invoke_json_signed(
+        envelope: &SignedPluginEnvelope,
+        policy: PluginTrustPolicy,
+        contract: Option<&WitContract>,
+        func_name: &str,
+        input_json: &str,
+        limits: Option<SandboxLimits>,
+    ) -> Result<PluginExecutionResult<String>, PluginError> {
+        let host = match limits {
+            Some(lim) => Self::with_trust_policy(lim, policy)?,
+            None => Self::new_strict(policy)?,
+        };
+        let plugin = host.compile_signed_envelope(envelope, contract)?;
+        host.call_json(&plugin, func_name, input_json)
+    }
+
+    /// **Unsigned dev/test helper only.** Compile and invoke raw WASM/WAT bytes via the
+    /// linear-memory JSON ABI without enforcing a `PluginTrustPolicy`.
+    ///
+    /// Production callers MUST use [`PluginHost::new_strict`] or [`PluginHost::invoke_json_signed`].
+    #[deprecated(
+        note = "unsigned dev/test helper only; production callers must use PluginHost::new_strict(policy) or PluginHost::invoke_json_signed"
+    )]
     pub fn invoke_json(
         wasm_bytes: &[u8],
         func_name: &str,
         input_json: &str,
         limits: &SandboxLimits,
     ) -> Result<PluginExecutionResult<String>, PluginError> {
+        #[allow(deprecated)]
         Self::invoke_json_with_digest(wasm_bytes, func_name, input_json, None, limits)
     }
 
-    /// Same as `invoke_json`, with optional SHA-256 hex digest verification before compilation.
+    /// **Unsigned dev/test helper only.** Same as `invoke_json`, with optional SHA-256 hex digest
+    /// verification before compilation (does NOT enforce HMAC signing or `PluginTrustPolicy`).
+    ///
+    /// Production callers MUST use [`PluginHost::new_strict`] or [`PluginHost::invoke_json_signed`].
+    #[deprecated(
+        note = "unsigned dev/test helper only; production callers must use PluginHost::new_strict(policy) or PluginHost::invoke_json_signed"
+    )]
     pub fn invoke_json_with_digest(
         wasm_bytes: &[u8],
         func_name: &str,

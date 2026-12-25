@@ -4,8 +4,9 @@ use std::sync::OnceLock;
 use sqlparser::ast::{
     Array, Distinct, Expr, FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments,
     GroupByExpr, JoinConstraint, JoinOperator, JsonPathElem, ListAggOnOverflow, NamedWindowExpr,
-    Query, SelectItem, SetExpr, Statement, Subscript, TableFactor, TableVersion, TopQuantity,
-    Value, WindowFrameBound, WindowSpec, WindowType,
+    Query, SelectItem, SetExpr, ShowStatementFilter, ShowStatementFilterPosition,
+    ShowStatementOptions, Statement, Subscript, TableFactor, TableVersion, TopQuantity, Value,
+    WindowFrameBound, WindowSpec, WindowType,
 };
 use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -40,7 +41,37 @@ fn blocked_functions() -> &'static HashSet<&'static str> {
             "lo_export",
             "lo_unlink",
             "lo_put",
+            "lo_get",
             "lo_from_bytea",
+            "query_to_xml",
+            "query_to_xmlschema",
+            "query_to_xml_and_xmlschema",
+            "table_to_xml",
+            "table_to_xmlschema",
+            "table_to_xml_and_xmlschema",
+            "database_to_xml",
+            "database_to_xmlschema",
+            "database_to_xml_and_xmlschema",
+            "schema_to_xml",
+            "schema_to_xmlschema",
+            "schema_to_xml_and_xmlschema",
+            "cursor_to_xml",
+            "cursor_to_xmlschema",
+            "cursor_to_xml_and_xmlschema",
+            "pg_file_read",
+            "pg_file_write",
+            "pg_file_rename",
+            "pg_file_unlink",
+            "pg_log_backend_memory_contexts",
+            "pg_create_restore_point",
+            "pg_promote",
+            "pg_replication_slot_advance",
+            "pg_create_logical_replication_slot",
+            "pg_create_physical_replication_slot",
+            "master_pos_wait",
+            "source_pos_wait",
+            "wait_for_executed_gtid_set",
+            "wait_until_sql_thread_after_gtids",
             "pg_sleep",
             "pg_sleep_for",
             "pg_sleep_until",
@@ -412,7 +443,46 @@ fn check_readonly_statement(
             }
             check_readonly_statement(statement, policy, violations);
         }
+        Statement::ShowTables { show_options, .. }
+        | Statement::ShowColumns { show_options, .. }
+        | Statement::ShowDatabases { show_options, .. }
+        | Statement::ShowSchemas { show_options, .. }
+        | Statement::ShowViews { show_options, .. } => {
+            check_show_options_readonly(show_options, violations);
+        }
+        Statement::ShowStatus { filter, .. }
+        | Statement::ShowVariables { filter, .. }
+        | Statement::ShowFunctions { filter, .. }
+        | Statement::ShowCollation { filter, .. } => {
+            check_show_filter_readonly(filter, violations);
+        }
         _ => {}
+    }
+}
+
+fn check_show_options_readonly(
+    opts: &ShowStatementOptions,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if let Some(limit_expr) = &opts.limit {
+        check_expr_readonly(limit_expr, violations);
+    }
+    if let Some(pos) = &opts.filter_position {
+        let filter = match pos {
+            ShowStatementFilterPosition::Infix(f) | ShowStatementFilterPosition::Suffix(f) => f,
+        };
+        if let ShowStatementFilter::Where(expr) = filter {
+            check_expr_readonly(expr, violations);
+        }
+    }
+}
+
+fn check_show_filter_readonly(
+    filter: &Option<ShowStatementFilter>,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if let Some(ShowStatementFilter::Where(expr)) = filter {
+        check_expr_readonly(expr, violations);
     }
 }
 
@@ -1123,6 +1193,7 @@ fn statement_kind(stmt: &Statement) -> &'static str {
         Statement::Query(_) => "SELECT",
         Statement::Explain { .. } => "EXPLAIN",
         Statement::ShowVariable { .. }
+        | Statement::ShowVariables { .. }
         | Statement::ShowTables { .. }
         | Statement::ShowColumns { .. }
         | Statement::ShowCreate { .. }

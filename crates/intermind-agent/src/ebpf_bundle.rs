@@ -27,6 +27,9 @@ pub const DEFAULT_MAX_ELF_BYTES: usize = 4 * 1024 * 1024;
 /// Minimum ELF64 file header size in bytes.
 pub const ELF64_HEADER_SIZE: usize = 64;
 
+/// Minimum non-stub ELF64 BPF object size in bytes (header + at least one section/program table).
+pub const MIN_ELF64_BPF_BYTES: usize = 128;
+
 /// Standard ELF magic prefix `\x7fELF`.
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
@@ -104,6 +107,11 @@ pub enum EbpfBundleError {
     RevokedDigest { digest: String },
     #[error("invalid ELF64 BPF header: {0}")]
     InvalidElfHeader(String),
+    #[error("eBPF bundle target_arch `{target_arch}` does not match host arch `{host_arch}`")]
+    IncompatibleArch {
+        host_arch: String,
+        target_arch: String,
+    },
     #[error("host kernel incompatible with eBPF bundle: {reason}")]
     IncompatibleKernel { reason: String },
     #[error(
@@ -239,10 +247,25 @@ impl EbpfBundleVerifier {
                 "program_name must not be empty".to_string(),
             ));
         }
+        if manifest.target_arch.trim().is_empty() {
+            return Err(EbpfBundleError::InvalidManifestField(
+                "target_arch must not be empty".to_string(),
+            ));
+        }
         if manifest.expires_at_unix < manifest.issued_at_unix {
             return Err(EbpfBundleError::InvalidManifestField(
                 "expires_at_unix must be >= issued_at_unix".to_string(),
             ));
+        }
+
+        // Validate target_arch against host architecture (reject mismatched architectures).
+        let host_arch = canonical_arch(std::env::consts::ARCH);
+        let target_arch = canonical_arch(&manifest.target_arch);
+        if target_arch != host_arch {
+            return Err(EbpfBundleError::IncompatibleArch {
+                host_arch,
+                target_arch: manifest.target_arch.clone(),
+            });
         }
 
         // 2. Check validity window [issued_at_unix, expires_at_unix].
@@ -413,11 +436,21 @@ impl EbpfLoaderPipeline {
             .verifier
             .verify_and_accept(signed_bundle, &self.capabilities, now_unix)
         {
-            Ok(verified) => EbpfBackendSelection::VerifiedAyaCore {
-                bundle_id: verified.manifest.bundle_id,
-                elf_sha256: verified.elf_sha256_hex,
-                version: verified.manifest.version,
-            },
+            Ok(verified) => {
+                if cfg!(feature = "ebpf-aya") {
+                    EbpfBackendSelection::VerifiedAyaCore {
+                        bundle_id: verified.manifest.bundle_id,
+                        elf_sha256: verified.elf_sha256_hex,
+                        version: verified.manifest.version,
+                    }
+                } else {
+                    EbpfBackendSelection::ProcNetFallback {
+                        reason:
+                            "ebpf-aya feature not enabled; bundle verified, falling back to /proc/net"
+                                .to_string(),
+                    }
+                }
+            }
             Err(err) => EbpfBackendSelection::ProcNetFallback {
                 reason: format!("eBPF bundle verification failed: {err}"),
             },
@@ -428,23 +461,19 @@ impl EbpfLoaderPipeline {
 /// Structural validator for ELF64 little-endian relocatable Linux BPF bytecode objects.
 ///
 /// Enforces:
-/// - Minimum 64-byte ELF64 header and non-empty payload (`len > 64`)
+/// - Minimum 128-byte non-stub ELF64 object size (`len >= 128`)
 /// - Magic `\x7fELF` (`bytes[0..4]`)
 /// - `EI_CLASS = ELFCLASS64 (2)` (`bytes[4]`)
 /// - `EI_DATA = ELFDATA2LSB (1)` (`bytes[5]`)
 /// - `e_type = ET_REL (1)` (`bytes[16..18]` LE)
 /// - `e_machine = EM_BPF (247)` (`bytes[18..20]` LE)
+/// - At least one valid in-bounds section header (`e_shoff >= 64`) or program header (`e_phoff >= 64`) table
 pub fn validate_elf64_bpf_header(bytes: &[u8]) -> Result<(), EbpfBundleError> {
-    if bytes.len() < ELF64_HEADER_SIZE {
+    if bytes.len() < MIN_ELF64_BPF_BYTES {
         return Err(EbpfBundleError::InvalidElfHeader(format!(
-            "buffer too short ({} bytes, minimum {ELF64_HEADER_SIZE}-byte ELF64 header)",
+            "buffer too short ({} bytes, minimum {MIN_ELF64_BPF_BYTES}-byte non-stub ELF64 BPF object)",
             bytes.len()
         )));
-    }
-    if bytes.len() == ELF64_HEADER_SIZE {
-        return Err(EbpfBundleError::InvalidElfHeader(
-            "ELF64 header has empty bytecode payload".to_string(),
-        ));
     }
     if bytes[0..4] != ELF_MAGIC {
         return Err(EbpfBundleError::InvalidElfHeader(format!(
@@ -476,7 +505,64 @@ pub fn validate_elf64_bpf_header(bytes: &[u8]) -> Result<(), EbpfBundleError> {
             "unsupported ELF e_machine {e_machine} (expected EM_BPF={EM_BPF})"
         )));
     }
+
+    let len_u64 = bytes.len() as u64;
+    let e_phoff = u64::from_le_bytes([
+        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+    ]);
+    let e_shoff = u64::from_le_bytes([
+        bytes[40], bytes[41], bytes[42], bytes[43], bytes[44], bytes[45], bytes[46], bytes[47],
+    ]);
+    let e_phentsize = u16::from_le_bytes([bytes[54], bytes[55]]) as u64;
+    let e_phnum = u16::from_le_bytes([bytes[56], bytes[57]]) as u64;
+    let e_shentsize = u16::from_le_bytes([bytes[58], bytes[59]]) as u64;
+    let e_shnum = u16::from_le_bytes([bytes[60], bytes[61]]) as u64;
+
+    if e_phoff != 0 {
+        if e_phoff < ELF64_HEADER_SIZE as u64 || e_phoff >= len_u64 {
+            return Err(EbpfBundleError::InvalidElfHeader(format!(
+                "ELF e_phoff {e_phoff} out of bounds for {len_u64}-byte object"
+            )));
+        }
+        let ph_table_bytes = e_phentsize.saturating_mul(e_phnum);
+        if e_phoff.checked_add(ph_table_bytes).is_none_or(|end| end > len_u64) {
+            return Err(EbpfBundleError::InvalidElfHeader(format!(
+                "ELF program header table [{e_phoff}..+{ph_table_bytes}) exceeds {len_u64}-byte object"
+            )));
+        }
+    }
+
+    if e_shoff != 0 {
+        if e_shoff < ELF64_HEADER_SIZE as u64 || e_shoff >= len_u64 {
+            return Err(EbpfBundleError::InvalidElfHeader(format!(
+                "ELF e_shoff {e_shoff} out of bounds for {len_u64}-byte object"
+            )));
+        }
+        let sh_table_bytes = e_shentsize.saturating_mul(e_shnum);
+        if e_shoff.checked_add(sh_table_bytes).is_none_or(|end| end > len_u64) {
+            return Err(EbpfBundleError::InvalidElfHeader(format!(
+                "ELF section header table [{e_shoff}..+{sh_table_bytes}) exceeds {len_u64}-byte object"
+            )));
+        }
+    }
+
+    let has_valid_shoff = e_shoff >= ELF64_HEADER_SIZE as u64 && e_shoff < len_u64;
+    let has_valid_phoff = e_phoff >= ELF64_HEADER_SIZE as u64 && e_phoff < len_u64;
+    if !has_valid_shoff && !has_valid_phoff {
+        return Err(EbpfBundleError::InvalidElfHeader(
+            "ELF64 BPF object must declare an in-bounds section header (e_shoff >= 64) or program header (e_phoff >= 64)".to_string(),
+        ));
+    }
+
     Ok(())
+}
+
+fn canonical_arch(arch: &str) -> String {
+    match arch.trim().to_ascii_lowercase().as_str() {
+        "x86_64" | "amd64" => "x86_64".to_string(),
+        "aarch64" | "arm64" => "aarch64".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Sign an `EbpfBytecodeManifest` and its ELF bytes using an Ed25519 `SigningKey`.
@@ -521,7 +607,12 @@ mod tests {
     }
 
     fn build_minimal_elf64_bpf(payload: &[u8]) -> Vec<u8> {
-        let mut elf = vec![0u8; ELF64_HEADER_SIZE + payload.len()];
+        // Construct a valid non-stub ELF64 BPF relocatable object (>= 128 bytes)
+        // with a 64-byte ELF header, bytecode payload, and a 64-byte section header at e_shoff.
+        const SHDR_SIZE: usize = 64;
+        let shoff = ELF64_HEADER_SIZE + payload.len();
+        let total = (shoff + SHDR_SIZE).max(MIN_ELF64_BPF_BYTES);
+        let mut elf = vec![0u8; total];
         elf[0..4].copy_from_slice(&ELF_MAGIC);
         elf[4] = ELFCLASS64;
         elf[5] = ELFDATA2LSB;
@@ -529,15 +620,19 @@ mod tests {
         elf[16..18].copy_from_slice(&ET_REL.to_le_bytes());
         elf[18..20].copy_from_slice(&EM_BPF.to_le_bytes());
         elf[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version = EV_CURRENT
+        elf[40..48].copy_from_slice(&(shoff as u64).to_le_bytes()); // e_shoff
         elf[52..54].copy_from_slice(&(ELF64_HEADER_SIZE as u16).to_le_bytes()); // e_ehsize
-        elf[ELF64_HEADER_SIZE..].copy_from_slice(payload);
+        elf[58..60].copy_from_slice(&(SHDR_SIZE as u16).to_le_bytes()); // e_shentsize
+        elf[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
+        elf[ELF64_HEADER_SIZE..ELF64_HEADER_SIZE + payload.len()].copy_from_slice(payload);
         elf
     }
 
-    fn sign_ebpf_bundle_for_test(
+    fn sign_ebpf_bundle_for_test_with_arch(
         version: u64,
         min_kernel_major: u32,
         min_kernel_minor: u32,
+        target_arch: &str,
         requires_btf: bool,
         issued_at_unix: i64,
         expires_at_unix: i64,
@@ -552,7 +647,7 @@ mod tests {
             section: "cgroup/connect4".to_string(),
             min_kernel_major,
             min_kernel_minor,
-            target_arch: "x86_64".to_string(),
+            target_arch: target_arch.to_string(),
             requires_btf,
             elf_sha256_hex: sha256_hex(&elf_bytes),
             issued_at_unix,
@@ -560,6 +655,31 @@ mod tests {
             signer_key_id: signer_key_id.to_string(),
         };
         sign_ebpf_bundle(&manifest, elf_bytes, signing_key).expect("sign test bundle")
+    }
+
+    fn sign_ebpf_bundle_for_test(
+        version: u64,
+        min_kernel_major: u32,
+        min_kernel_minor: u32,
+        requires_btf: bool,
+        issued_at_unix: i64,
+        expires_at_unix: i64,
+        signer_key_id: &str,
+        signing_key: &SigningKey,
+        elf_bytes: Vec<u8>,
+    ) -> SignedEbpfBundle {
+        sign_ebpf_bundle_for_test_with_arch(
+            version,
+            min_kernel_major,
+            min_kernel_minor,
+            std::env::consts::ARCH,
+            requires_btf,
+            issued_at_unix,
+            expires_at_unix,
+            signer_key_id,
+            signing_key,
+            elf_bytes,
+        )
     }
 
     fn linux_6_8_caps() -> EbpfKernelCapabilities {
@@ -587,14 +707,26 @@ mod tests {
         let mut pipeline = EbpfLoaderPipeline::new(verifier, linux_6_8_caps());
 
         let selection = pipeline.select_backend(Some(&bundle), 1_750_000_000);
-        assert_eq!(
-            selection,
-            EbpfBackendSelection::VerifiedAyaCore {
-                bundle_id: "intermind-sock-connect-v1".to_string(),
-                elf_sha256: expected_sha,
-                version: 1,
-            }
-        );
+        if cfg!(feature = "ebpf-aya") {
+            assert_eq!(
+                selection,
+                EbpfBackendSelection::VerifiedAyaCore {
+                    bundle_id: "intermind-sock-connect-v1".to_string(),
+                    elf_sha256: expected_sha,
+                    version: 1,
+                }
+            );
+        } else {
+            let _ = expected_sha;
+            assert_eq!(
+                selection,
+                EbpfBackendSelection::ProcNetFallback {
+                    reason:
+                        "ebpf-aya feature not enabled; bundle verified, falling back to /proc/net"
+                            .to_string(),
+                }
+            );
+        }
         assert_eq!(
             pipeline
                 .verifier()
@@ -795,12 +927,67 @@ mod tests {
             Err(EbpfBundleError::InvalidElfHeader(_))
         ));
 
-        // 64-byte header with empty payload must also be rejected.
-        let empty_payload_elf = build_minimal_elf64_bpf(&[]);
+        // 65-byte fake ELF stub (64-byte header + 1 byte) must be rejected (M3-08 / L3-01).
+        let mut stub_65 = vec![0u8; ELF64_HEADER_SIZE + 1];
+        stub_65[0..4].copy_from_slice(&ELF_MAGIC);
+        stub_65[4] = ELFCLASS64;
+        stub_65[5] = ELFDATA2LSB;
+        stub_65[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        stub_65[18..20].copy_from_slice(&EM_BPF.to_le_bytes());
         assert!(matches!(
-            validate_elf64_bpf_header(&empty_payload_elf),
+            validate_elf64_bpf_header(&stub_65),
             Err(EbpfBundleError::InvalidElfHeader(_))
         ));
+
+        // 128-byte buffer with missing e_shoff/e_phoff (both 0) must be rejected.
+        let mut zero_tables = vec![0u8; MIN_ELF64_BPF_BYTES];
+        zero_tables[0..4].copy_from_slice(&ELF_MAGIC);
+        zero_tables[4] = ELFCLASS64;
+        zero_tables[5] = ELFDATA2LSB;
+        zero_tables[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        zero_tables[18..20].copy_from_slice(&EM_BPF.to_le_bytes());
+        assert!(matches!(
+            validate_elf64_bpf_header(&zero_tables),
+            Err(EbpfBundleError::InvalidElfHeader(_))
+        ));
+
+        // Out-of-bounds e_shoff must be rejected.
+        let mut oob_shoff = build_minimal_elf64_bpf(&[0x95; 8]);
+        oob_shoff[40..48].copy_from_slice(&9999u64.to_le_bytes());
+        assert!(matches!(
+            validate_elf64_bpf_header(&oob_shoff),
+            Err(EbpfBundleError::InvalidElfHeader(_))
+        ));
+    }
+
+    #[test]
+    fn mismatched_target_arch_is_rejected() {
+        let sk = test_signing_key(0xAB);
+        let elf = build_minimal_elf64_bpf(&[0x95; 16]);
+        let wrong_arch = if canonical_arch(std::env::consts::ARCH) == "x86_64" {
+            "aarch64"
+        } else {
+            "x86_64"
+        };
+        let bundle = sign_ebpf_bundle_for_test_with_arch(
+            1,
+            5,
+            8,
+            wrong_arch,
+            true,
+            1_700_000_000,
+            1_800_000_000,
+            "prod-key-1",
+            &sk,
+            elf,
+        );
+
+        let mut verifier =
+            EbpfBundleVerifier::new().with_trusted_key("prod-key-1", sk.verifying_key());
+        let err = verifier
+            .verify_and_accept(&bundle, &linux_6_8_caps(), 1_750_000_000)
+            .expect_err("mismatched target_arch must be rejected");
+        assert!(matches!(err, EbpfBundleError::IncompatibleArch { .. }));
     }
 
     #[test]

@@ -29,6 +29,19 @@ func New(db *gorm.DB, publisher kernel.EventPublisher, registry *kernel.Capabili
 	}
 }
 
+// WithOutboxStore binds a kernel.OutboxWriter for outbox-backed telemetry alert delivery
+// without direct double-publishing (H3-04).
+func (m *Module) WithOutboxStore(store kernel.OutboxWriter) *Module {
+	m.svc.WithOutboxStore(store)
+	return m
+}
+
+// WithOutboxRelayActive suppresses direct publisher.Publish calls when OutboxRelay is active.
+func (m *Module) WithOutboxRelayActive(active bool) *Module {
+	m.svc.WithOutboxRelayActive(active)
+	return m
+}
+
 func (m *Module) RegisterRoutes(router gin.IRoutes) {
 	readGuard := kernel.RequireRoles("viewer", "auditor", "operator", "admin")
 	writeGuard := kernel.RequireRoles("operator", "admin")

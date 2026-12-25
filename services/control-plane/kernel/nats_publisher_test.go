@@ -3,10 +3,27 @@ package kernel_test
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
+
+func TestDefaultJetStreamConfigRetentionCaps(t *testing.T) {
+	cfg := kernel.DefaultJetStreamConfig("")
+	if cfg.Name != kernel.DefaultJetStreamName {
+		t.Fatalf("expected stream name %q, got %q", kernel.DefaultJetStreamName, cfg.Name)
+	}
+	if cfg.MaxAge != 72*time.Hour {
+		t.Fatalf("expected MaxAge=72h, got %s", cfg.MaxAge)
+	}
+	if cfg.MaxBytes != 1<<30 {
+		t.Fatalf("expected MaxBytes=1GiB, got %d", cfg.MaxBytes)
+	}
+	if cfg.MaxMsgs != 1_000_000 {
+		t.Fatalf("expected MaxMsgs=1_000_000, got %d", cfg.MaxMsgs)
+	}
+}
 
 func TestInMemoryEventPublisher(t *testing.T) {
 	pub := kernel.NewInMemoryEventPublisher()

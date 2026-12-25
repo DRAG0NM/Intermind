@@ -71,24 +71,6 @@ DEFAULT_PROMQL_TEMPLATES: dict[str, str] = {
     "worker_healthy": 'nginx_up{upstream="$target"}',
 }
 
-_HEALTHY_TELEMETRY_FALLBACK: dict[str, float] = {
-    "p99_latency_ms": 50.0,
-    "error_rate_5xx": 0.0,
-    "error_rate": 0.0,
-    "http_5xx_rate": 0.0,
-    "ready_ratio": 1.0,
-    "worker_healthy": 1.0,
-}
-
-_DEGRADED_TELEMETRY_FALLBACK: dict[str, float] = {
-    "p99_latency_ms": 9999.0,
-    "error_rate_5xx": 1.0,
-    "error_rate": 1.0,
-    "http_5xx_rate": 1.0,
-    "ready_ratio": 0.0,
-    "worker_healthy": 0.0,
-}
-
 
 class ControlPlaneTNRError(RuntimeError):
     """Raised when a live Go Control Plane TNR operation fails closed."""
@@ -259,10 +241,17 @@ def _extract_version_tag(obj: Mapping[str, Any]) -> str:
 
 
 class PrometheusSLOObserver:
-    """Queries live SLO metrics from Prometheus PromQL or Go Control Plane telemetry.
+    """Queries live SLO metrics strictly from Prometheus PromQL (C3-02 hardened).
 
-    Strictly fail-closed: unreachable endpoints, HTTP errors, empty query results,
-    missing metrics, and ``NaN``/``Inf`` values raise ``SLOObservationError``.
+    Strictly fail-closed:
+    - If ``prometheus_url`` is not configured, ALWAYS raises ``SLOObservationError``
+      (never fabricates healthy numeric metrics from empty Control Plane alerts).
+    - Unreachable endpoints, HTTP errors, empty query results, missing metrics, and
+      ``NaN``/``Inf`` values raise ``SLOObservationError``.
+    - When ``check_control_plane_alerts=True`` alongside a configured ``prometheus_url``,
+      Control Plane ``/api/v1/telemetry/alerts`` acts strictly as a degradation veto
+      (active critical/severe alerts raise ``SLOObservationError``), NEVER as a
+      replacement for real numeric Prometheus measurements.
     """
 
     def __init__(
@@ -272,6 +261,7 @@ class PrometheusSLOObserver:
         control_plane_url: str = "",
         auth_headers_fn: Callable[[str], dict[str, str]] | None = None,
         promql_queries: Mapping[str, str] | None = None,
+        check_control_plane_alerts: bool = False,
         timeout_sec: float = DEFAULT_PROMETHEUS_TIMEOUT_SEC,
         client: httpx.AsyncClient | None = None,
     ) -> None:
@@ -279,6 +269,7 @@ class PrometheusSLOObserver:
         self._control_plane_url = control_plane_url.strip().rstrip("/")
         self._auth_headers_fn = auth_headers_fn
         self._promql_queries = dict(promql_queries or {})
+        self._check_control_plane_alerts = bool(check_control_plane_alerts)
         self._timeout_sec = max(0.5, float(timeout_sec))
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=self._timeout_sec)
@@ -347,15 +338,17 @@ class PrometheusSLOObserver:
             f"Unsupported Prometheus resultType '{result_type}' for metric '{metric}'"
         )
 
-    async def _query_control_plane_telemetry(
+    async def _check_control_plane_alert_veto(
         self,
         ctx: TNRExecutionContext,
-        metrics: tuple[str, ...],
-    ) -> dict[str, float]:
+    ) -> None:
+        """Check Go Control Plane ``/api/v1/telemetry/alerts`` strictly as a degradation veto.
+
+        Active severe alerts reject SLO recovery by raising ``SLOObservationError``.
+        Empty alert lists NEVER synthesize numeric SLO metrics.
+        """
         if not self._control_plane_url:
-            raise SLOObservationError(
-                "Neither INTERMIND_PROMETHEUS_URL nor INTERMIND_CONTROL_PLANE_URL is configured for SLO observation"
-            )
+            return
         headers = self._auth_headers_fn(ctx.workspace_id) if self._auth_headers_fn else {}
         params: dict[str, str] = {}
         target_urn = (ctx.resolved_urn or ctx.target_urn or str(ctx.args.get("urn") or "")).strip()
@@ -367,37 +360,25 @@ class PrometheusSLOObserver:
             resp = await self._client.get(url, params=params, headers=headers)
         except httpx.HTTPError as exc:
             raise SLOObservationError(
-                f"Control Plane telemetry endpoint unreachable: {exc}"
+                f"Control Plane alert veto endpoint unreachable: {exc}"
             ) from exc
 
         if resp.status_code != 200:
             raise SLOObservationError(
-                f"Control Plane telemetry returned HTTP {resp.status_code}"
+                f"Control Plane alert veto endpoint returned HTTP {resp.status_code}"
             )
 
         try:
             payload = resp.json()
         except Exception as exc:
-            raise SLOObservationError("Control Plane telemetry returned invalid JSON") from exc
+            raise SLOObservationError("Control Plane alert veto endpoint returned invalid JSON") from exc
 
         if not isinstance(payload, dict):
-            raise SLOObservationError("Control Plane telemetry payload must be a JSON object")
-
-        # If telemetry endpoint exposes explicit numeric metrics, validate every metric strictly.
-        raw_metrics = payload.get("metrics")
-        if isinstance(raw_metrics, dict):
-            observed: dict[str, float] = {}
-            for name in metrics:
-                if name not in raw_metrics:
-                    raise SLOObservationError(
-                        f"Control Plane telemetry missing required SLO metric '{name}'"
-                    )
-                observed[name] = _parse_finite_float(raw_metrics[name], label=name)
-            return observed
+            raise SLOObservationError("Control Plane alert veto payload must be a JSON object")
 
         alerts = payload.get("alerts")
         if not isinstance(alerts, list):
-            raise SLOObservationError("Control Plane telemetry response missing 'alerts' list")
+            raise SLOObservationError("Control Plane alert veto response missing 'alerts' list")
 
         active_severe: list[dict[str, Any]] = []
         for item in alerts:
@@ -410,36 +391,15 @@ class PrometheusSLOObserver:
             if severity in _SEVERE_ALERT_LEVELS:
                 active_severe.append(item)
 
-        observed = {}
         if active_severe:
-            for name in metrics:
-                extracted: float | None = None
-                for alert in active_severe:
-                    for bucket_key in ("annotations", "labels"):
-                        bucket = alert.get(bucket_key)
-                        if isinstance(bucket, dict) and name in bucket:
-                            extracted = _parse_finite_float(bucket[name], label=name)
-                            break
-                    if extracted is not None:
-                        break
-                if extracted is not None:
-                    observed[name] = extracted
-                elif name in _DEGRADED_TELEMETRY_FALLBACK:
-                    observed[name] = _DEGRADED_TELEMETRY_FALLBACK[name]
-                else:
-                    raise SLOObservationError(
-                        f"Active severe alert present and no numeric value for custom metric '{name}'"
-                    )
-            return observed
-
-        for name in metrics:
-            if name in _HEALTHY_TELEMETRY_FALLBACK:
-                observed[name] = _HEALTHY_TELEMETRY_FALLBACK[name]
-            else:
-                raise SLOObservationError(
-                    f"Control Plane telemetry has no source for custom SLO metric '{name}'"
-                )
-        return observed
+            alert_ids = ", ".join(
+                str(a.get("alert_id") or a.get("title") or "unknown")
+                for a in active_severe[:5]
+            )
+            raise SLOObservationError(
+                f"Control Plane reports {len(active_severe)} active severe alert(s) "
+                f"({alert_ids}); vetoing SLO recovery"
+            )
 
     async def observe(self, ctx: TNRExecutionContext) -> dict[str, float]:
         """Observe all required SLO metrics for ``ctx``; fails closed on any error."""
@@ -447,14 +407,21 @@ class PrometheusSLOObserver:
         if not metrics:
             raise SLOObservationError("No invariant metrics specified for live SLO observation")
 
-        if self._prometheus_url:
-            target_label = _extract_target_label(ctx)
-            results: dict[str, float] = {}
-            for metric in metrics:
-                results[metric] = await self._query_prometheus_metric(metric, target_label)
-            return results
+        if not self._prometheus_url:
+            raise SLOObservationError(
+                "INTERMIND_PROMETHEUS_URL is not configured; refusing to synthesize "
+                "healthy SLO metrics without real Prometheus numeric measurements"
+            )
 
-        return await self._query_control_plane_telemetry(ctx, metrics)
+        target_label = _extract_target_label(ctx)
+        results: dict[str, float] = {}
+        for metric in metrics:
+            results[metric] = await self._query_prometheus_metric(metric, target_label)
+
+        if self._control_plane_url and self._check_control_plane_alerts:
+            await self._check_control_plane_alert_veto(ctx)
+
+        return results
 
 
 class ControlPlaneTNRExecutor:

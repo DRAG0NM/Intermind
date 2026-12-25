@@ -137,20 +137,48 @@ func TestPGXFailoverRepositorySQLContractsAndRLS(t *testing.T) {
 		t.Fatalf("expected domain.ErrLeaseNotFound, got %v", err)
 	}
 
-	// 4. ExecuteFailover fences source & promotes target in one RLS-scoped transaction.
+	// 4. ExecuteFailover locks source lease (FOR UPDATE), validates expected_epoch + lease_token,
+	// records idempotency_key in cp.failover_executions, fences source & promotes target in one RLS-scoped tx.
 	callIdx := 0
 	failoverTx := &stubTx{
 		rowFn: func(sql string, args ...any) pgx.Row {
 			callIdx++
-			if callIdx == 1 {
-				if !strings.Contains(sql, "health_state = 'fenced'") {
-					t.Fatalf("expected fence SQL on call 1, got:\n%s", sql)
+			switch callIdx {
+			case 1:
+				if !strings.Contains(sql, "INSERT INTO cp.failover_executions") {
+					t.Fatalf("expected failover_executions placeholder insert on call 1, got:\n%s", sql)
+				}
+				return stubPgRow{scanFn: func(dest ...any) error {
+					*(dest[0].(*string)) = "fo-idem-pgx-1"
+					return nil
+				}}
+			case 2:
+				if !strings.Contains(sql, "FOR UPDATE") || !strings.Contains(sql, "cp.region_leases") {
+					t.Fatalf("expected SELECT ... FOR UPDATE on cp.region_leases on call 2, got:\n%s", sql)
 				}
 				return stubPgRow{scanFn: func(dest ...any) error {
 					*(dest[0].(*string)) = ws.String()
 					*(dest[1].(*string)) = "us-east-1"
 					*(dest[2].(*string)) = "cp-us-1"
 					*(dest[3].(*string)) = "ftok_abc"
+					*(dest[4].(*int64)) = 2
+					*(dest[5].(*string)) = "active"
+					*(dest[6].(*int64)) = 0
+					*(dest[7].(*time.Time)) = now.Add(-time.Minute)
+					*(dest[8].(*time.Time)) = now.Add(30 * time.Second)
+					*(dest[9].(*time.Time)) = now
+					*(dest[10].(*time.Time)) = now
+					return nil
+				}}
+			case 3:
+				if !strings.Contains(sql, "health_state = 'fenced'") {
+					t.Fatalf("expected fence SQL on call 3, got:\n%s", sql)
+				}
+				return stubPgRow{scanFn: func(dest ...any) error {
+					*(dest[0].(*string)) = ws.String()
+					*(dest[1].(*string)) = "us-east-1"
+					*(dest[2].(*string)) = "cp-us-1"
+					*(dest[3].(*string)) = "fenced_tok"
 					*(dest[4].(*int64)) = 2
 					*(dest[5].(*string)) = "fenced"
 					*(dest[6].(*int64)) = 0
@@ -159,44 +187,123 @@ func TestPGXFailoverRepositorySQLContractsAndRLS(t *testing.T) {
 					*(dest[9].(*time.Time)) = now
 					return nil
 				}}
+			default:
+				if !strings.Contains(sql, "failover_count     = cp.region_leases.failover_count + 1") {
+					t.Fatalf("expected promote SQL on call 4, got:\n%s", sql)
+				}
+				// Verify minNewEpoch passed to promote SQL is source.Epoch + 1 = 3.
+				if args[4].(int64) != 3 {
+					t.Fatalf("expected minNewEpoch=3, got %v", args[4])
+				}
+				return stubPgRow{scanFn: func(dest ...any) error {
+					*(dest[0].(*string)) = ws.String()
+					*(dest[1].(*string)) = "eu-west-1"
+					*(dest[2].(*string)) = "cp-eu-1"
+					*(dest[3].(*string)) = "ftok_new"
+					*(dest[4].(*int64)) = 3
+					*(dest[5].(*string)) = "active"
+					*(dest[6].(*int64)) = 1
+					*(dest[7].(*time.Time)) = now
+					*(dest[8].(*time.Time)) = now.Add(30 * time.Second)
+					*(dest[9].(*time.Time)) = now
+					return nil
+				}}
 			}
-			if !strings.Contains(sql, "failover_count     = cp.region_leases.failover_count + 1") {
-				t.Fatalf("expected promote SQL on call 2, got:\n%s", sql)
-			}
-			// Verify minNewEpoch passed to promote SQL is source.Epoch + 1 = 3.
-			if args[4].(int64) != 3 {
-				t.Fatalf("expected minNewEpoch=3, got %v", args[4])
-			}
-			return stubPgRow{scanFn: func(dest ...any) error {
-				*(dest[0].(*string)) = ws.String()
-				*(dest[1].(*string)) = "eu-west-1"
-				*(dest[2].(*string)) = "cp-eu-1"
-				*(dest[3].(*string)) = "ftok_new"
-				*(dest[4].(*int64)) = 3
-				*(dest[5].(*string)) = "active"
-				*(dest[6].(*int64)) = 1
-				*(dest[7].(*time.Time)) = now
-				*(dest[8].(*time.Time)) = now.Add(30 * time.Second)
-				*(dest[9].(*time.Time)) = now
-				return nil
-			}}
 		},
 	}
 	r.db = &stubPool{tx: failoverTx}
-	src, dst, err := r.ExecuteFailover(ctx, domain.TriggerFailoverRequest{
+	src, dst, replayed, err := r.ExecuteFailoverAtomic(ctx, domain.TriggerFailoverRequest{
 		WorkspaceID:      ws,
 		SourceRegion:     "us-east-1",
 		TargetRegion:     "eu-west-1",
 		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    2,
+		LeaseToken:       "ftok_abc",
+		IdempotencyKey:   "fo-idem-pgx-1",
 	}, "ftok_new")
 	if err != nil {
-		t.Fatalf("ExecuteFailover failed: %v", err)
+		t.Fatalf("ExecuteFailoverAtomic failed: %v", err)
 	}
-	if !failoverTx.committed || callIdx != 2 {
-		t.Fatalf("expected single committed tx with 2 row queries, committed=%v calls=%d", failoverTx.committed, callIdx)
+	if replayed || !failoverTx.committed || callIdx != 4 {
+		t.Fatalf("expected single committed tx with 4 row queries and replayed=false, committed=%v calls=%d replayed=%v", failoverTx.committed, callIdx, replayed)
+	}
+	if len(failoverTx.execCalls) != 2 || !strings.Contains(failoverTx.execCalls[1].sql, "UPDATE cp.failover_executions") {
+		t.Fatalf("expected set_config + finalize failover_executions execs, got %+v", failoverTx.execCalls)
 	}
 	if src.HealthState != domain.RegionHealthFenced || dst.Epoch != 3 || dst.FailoverCount != 1 {
 		t.Fatalf("unexpected failover result: src=%+v dst=%+v", src, dst)
+	}
+
+	// 4b. ExecuteFailoverAtomic rejects mismatched expected_epoch inside FOR UPDATE tx without fencing.
+	badEpochTx := &stubTx{
+		rowFn: func(sql string, _ ...any) pgx.Row {
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = ws.String()
+				*(dest[1].(*string)) = "us-east-1"
+				*(dest[2].(*string)) = "cp-us-1"
+				*(dest[3].(*string)) = "ftok_abc"
+				*(dest[4].(*int64)) = 2
+				*(dest[5].(*string)) = "active"
+				*(dest[6].(*int64)) = 0
+				*(dest[7].(*time.Time)) = now.Add(-time.Minute)
+				*(dest[8].(*time.Time)) = now.Add(30 * time.Second)
+				*(dest[9].(*time.Time)) = now
+				*(dest[10].(*time.Time)) = now
+				return nil
+			}}
+		},
+	}
+	r.db = &stubPool{tx: badEpochTx}
+	if _, _, _, err := r.ExecuteFailoverAtomic(ctx, domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     "us-east-1",
+		TargetRegion:     "eu-west-1",
+		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    99,
+		LeaseToken:       "ftok_abc",
+	}, ""); !errors.Is(err, domain.ErrEpochMismatch) {
+		t.Fatalf("expected ErrEpochMismatch inside tx, got %v", err)
+	}
+	if badEpochTx.committed {
+		t.Fatal("expected rollback on epoch mismatch")
+	}
+
+	// 4c. ExecuteFailoverAtomic replays cleanly when idempotency_key already exists in cp.failover_executions.
+	replayReq := domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     "us-east-1",
+		TargetRegion:     "eu-west-1",
+		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    2,
+		LeaseToken:       "ftok_abc",
+		IdempotencyKey:   "fo-idem-pgx-1",
+	}
+	normReplay, _ := replayReq.ValidateAndNormalize()
+	storedPayload := `{"fingerprint":"` + domain.FailoverRequestFingerprint(normReplay) + `","source_lease":{"workspace_id":"` + ws.String() + `","region":"us-east-1","leader_instance_id":"cp-us-1","lease_token":"fenced_tok","epoch":2,"health_state":"fenced"},"target_lease":{"workspace_id":"` + ws.String() + `","region":"eu-west-1","leader_instance_id":"cp-eu-1","lease_token":"ftok_new","epoch":3,"health_state":"active","failover_count":1}}`
+	replayIdx := 0
+	replayTx := &stubTx{
+		rowFn: func(sql string, _ ...any) pgx.Row {
+			replayIdx++
+			if replayIdx == 1 {
+				// ON CONFLICT DO NOTHING RETURNING -> no rows
+				return stubPgRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+			}
+			if !strings.Contains(sql, "FROM cp.failover_executions") || !strings.Contains(sql, "FOR UPDATE") {
+				t.Fatalf("expected SELECT ... FROM cp.failover_executions FOR UPDATE, got:\n%s", sql)
+			}
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = "us-east-1"
+				*(dest[1].(*string)) = "eu-west-1"
+				*(dest[2].(*int64)) = 3
+				*(dest[3].(*[]byte)) = []byte(storedPayload)
+				return nil
+			}}
+		},
+	}
+	r.db = &stubPool{tx: replayTx}
+	rSrc, rDst, wasReplayed, err := r.ExecuteFailoverAtomic(ctx, replayReq, "")
+	if err != nil || !wasReplayed || rDst.Epoch != 3 || rSrc.HealthState != domain.RegionHealthFenced {
+		t.Fatalf("expected transactional idempotent replay, got src=%+v dst=%+v replayed=%v err=%v", rSrc, rDst, wasReplayed, err)
 	}
 
 	// 5. VerifyFencingToken evaluates DB NOW() and rejects stale tokens cleanly.

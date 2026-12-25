@@ -11,10 +11,11 @@ Implementations satisfying ``MemoryRetrieverPort``:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import math
 import re
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -361,7 +362,7 @@ class HippoRAGRetriever:
         # Bounded LRU cache: (workspace_id, as_of_valid, as_of_sys) -> (revision, facts, adjacency)
         self._graph_cache: OrderedDict[
             tuple[str, datetime | None, datetime | None],
-            tuple[int, list[BiTemporalFactDTO], dict[str, dict[str, float]]],
+            tuple[Hashable, list[BiTemporalFactDTO], dict[str, dict[str, float]]],
         ] = OrderedDict()
         self._embedding_cache: OrderedDict[tuple[str, int], tuple[float, ...]] = OrderedDict()
 
@@ -532,8 +533,16 @@ class HippoRAGRetriever:
         as_of_valid_time: datetime | None,
         as_of_system_time: datetime | None,
     ) -> tuple[list[BiTemporalFactDTO], dict[str, dict[str, float]]]:
-        rev_fn = getattr(self._store, "revision", None)
-        current_rev: int | None = rev_fn(workspace_id) if callable(rev_fn) else None
+        # M3-12: Prefer cross-worker DB-backed revision when available on PgBiTemporalRepository.
+        db_rev_fn = getattr(self._store, "fetch_db_revision", None)
+        current_rev: Hashable | None = None
+        if callable(db_rev_fn):
+            current_rev = await db_rev_fn(workspace_id)
+        else:
+            rev_fn = getattr(self._store, "revision", None)
+            if callable(rev_fn):
+                raw_rev = rev_fn(workspace_id)
+                current_rev = await raw_rev if inspect.isawaitable(raw_rev) else raw_rev
         cache_key = (workspace_id, as_of_valid_time, as_of_system_time)
         if current_rev is not None:
             cached = self._graph_cache.get(cache_key)

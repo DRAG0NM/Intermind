@@ -11,6 +11,9 @@ import (
 	"gorm.io/gorm"
 )
 
+// ConsoleChainKeyEnvVar re-exports the env var name for composition root validation (H3-03).
+const ConsoleChainKeyEnvVar = app.ConsoleChainKeyEnvVar
+
 type Module struct {
 	svc      *app.Service
 	handler  *consolehttp.Handler

@@ -216,9 +216,9 @@ func TestKubernetesSimulatedFlagAndTargetInventoryVerification(t *testing.T) {
 		t.Fatalf("expected simulated=true without live driver, got res=%+v err=%v", simRes, err)
 	}
 
-	// Attach live cluster driver: mismatched namespace/name MUST be rejected BEFORE driver invocation!
+	// Attach live cluster driver: authorize "checkout" for this workspace, while mismatched namespace/name MUST be rejected BEFORE driver invocation!
 	drv := &stubClusterDriver{}
-	svc.WithClusterDriver(drv)
+	svc.AllowWorkspaceNamespace(ws, "checkout").WithClusterDriver(drv)
 	snap2, err := svc.CreateSnapshot(ctx, ws, dep.URN)
 	if err != nil {
 		t.Fatal(err)
@@ -344,5 +344,167 @@ func TestKubernetesBoundedSnapshotsAndIdempotencyEviction(t *testing.T) {
 		PreSnapshotID:  snap3.SnapshotID,
 	}); !errors.Is(err, app.ErrSnapshotInvalid) {
 		t.Fatalf("expected ErrSnapshotInvalid (no replay) after idempotency eviction, got %v", err)
+	}
+}
+
+func TestKubernetesWorkspaceNamespaceAuthorizationBinding(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("a1b2c3d4-1111-2222-3333-444444444444")
+
+	// Verify KUBE_ALLOWED_NAMESPACES parser handles valid entries and rejects malformed syntax.
+	parsed, err := app.ParseAllowedNamespaces("a1b2c3d4-1111-2222-3333-444444444444:payments-a,checkout-a;ws_other:ops")
+	if err != nil {
+		t.Fatalf("ParseAllowedNamespaces failed: %v", err)
+	}
+	if len(parsed[ws]) != 2 || parsed[ws][0] != "payments-a" || parsed[ws][1] != "checkout-a" {
+		t.Fatalf("unexpected parsed namespaces for %s: %+v", ws, parsed[ws])
+	}
+	if _, err := app.ParseAllowedNamespaces("malformed-entry-without-colon"); err == nil {
+		t.Fatal("expected malformed KUBE_ALLOWED_NAMESPACES entry to fail")
+	}
+	if _, err := app.ParseAllowedNamespaces("ws_empty:"); err == nil {
+		t.Fatal("expected empty namespace list in KUBE_ALLOWED_NAMESPACES to fail")
+	}
+
+	svc := app.NewService(nil)
+
+	// Pre-seed a deployment in victim-prod BEFORE attaching a live driver (e.g., legacy DB row).
+	victimDep, err := svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
+		WorkspaceID:       ws,
+		URN:               "urn:k8s:prod/victim-prod/deployment/payments",
+		Cluster:           "prod-shared",
+		Namespace:         "victim-prod",
+		Name:              "payments",
+		Image:             "registry.local/payments:v1",
+		Replicas:          2,
+		AvailableReplicas: 2,
+		Status:            domain.StatusHealthy,
+	})
+	if err != nil {
+		t.Fatalf("pre-seed victim-prod deployment in simulator mode failed: %v", err)
+	}
+	victimSnap, err := svc.CreateSnapshot(ctx, ws, victimDep.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Attach live cluster driver: strict namespace authorization is now enforced (H3-02).
+	drv := &stubClusterDriver{}
+	svc.WithClusterDriver(drv)
+	if err := svc.ConfigureAllowedNamespacesFromEnv(func(k string) string {
+		if k == app.EnvKubeAllowedNamespaces {
+			return ws.String() + ":tenant-alpha"
+		}
+		return ""
+	}); err != nil {
+		t.Fatalf("ConfigureAllowedNamespacesFromEnv failed: %v", err)
+	}
+
+	// UpsertDeployment into unauthorized victim-prod MUST be rejected with ErrNamespaceNotAuthorized.
+	if _, err := svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
+		WorkspaceID:       ws,
+		URN:               "urn:k8s:prod/victim-prod/deployment/billing",
+		Cluster:           "prod-shared",
+		Namespace:         "victim-prod",
+		Name:              "billing",
+		Image:             "registry.local/billing:v1",
+		Replicas:          2,
+		AvailableReplicas: 2,
+		Status:            domain.StatusHealthy,
+	}); !errors.Is(err, app.ErrNamespaceNotAuthorized) {
+		t.Fatalf("expected ErrNamespaceNotAuthorized on UpsertDeployment to victim-prod, got %v", err)
+	}
+
+	// ScaleDeployment on pre-seeded victim-prod MUST be rejected with ErrNamespaceNotAuthorized and 0 driver calls.
+	if _, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            victimDep.URN,
+		TargetReplicas: 0,
+		IdempotencyKey: "k-scale-victim",
+		TargetVersion:  victimDep.VersionTag(),
+		PreSnapshotID:  victimSnap.SnapshotID,
+	}); !errors.Is(err, app.ErrNamespaceNotAuthorized) {
+		t.Fatalf("expected ErrNamespaceNotAuthorized on ScaleDeployment to victim-prod, got %v", err)
+	}
+
+	// RollbackDeployment on pre-seeded victim-prod MUST be rejected with ErrNamespaceNotAuthorized and 0 driver calls.
+	if _, err := svc.RollbackDeployment(ctx, app.RollbackInput{
+		WorkspaceID:    ws,
+		URN:            victimDep.URN,
+		TargetRevision: 1,
+		IdempotencyKey: "k-rb-victim",
+		TargetVersion:  victimDep.VersionTag(),
+		PreSnapshotID:  victimSnap.SnapshotID,
+	}); !errors.Is(err, app.ErrNamespaceNotAuthorized) {
+		t.Fatalf("expected ErrNamespaceNotAuthorized on RollbackDeployment to victim-prod, got %v", err)
+	}
+	if drv.scaleCalls != 0 || drv.rollbackCalls != 0 {
+		t.Fatalf("expected 0 live driver calls for unauthorized namespace, got scale=%d rollback=%d", drv.scaleCalls, drv.rollbackCalls)
+	}
+
+	// Default derived workspace namespace ws-<first-8-chars-of-ws> ("ws-a1b2c3d4") succeeds!
+	defaultNS := app.DefaultWorkspaceNamespace(ws)
+	if defaultNS != "ws-a1b2c3d4" {
+		t.Fatalf("expected default namespace ws-a1b2c3d4, got %q", defaultNS)
+	}
+	defDep, err := svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
+		WorkspaceID:       ws,
+		URN:               "urn:k8s:prod/ws-a1b2c3d4/deployment/api",
+		Cluster:           "prod-shared",
+		Namespace:         defaultNS,
+		Name:              "api",
+		Image:             "registry.local/api:v1",
+		Replicas:          2,
+		AvailableReplicas: 2,
+		Status:            domain.StatusHealthy,
+	})
+	if err != nil {
+		t.Fatalf("expected default workspace namespace %q upsert to succeed, got %v", defaultNS, err)
+	}
+	defSnap, err := svc.CreateSnapshot(ctx, ws, defDep.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scaleRes, err := svc.ScaleDeployment(ctx, app.ScaleInput{
+		WorkspaceID:    ws,
+		URN:            defDep.URN,
+		TargetReplicas: 4,
+		IdempotencyKey: "k-scale-default-ns",
+		TargetVersion:  defDep.VersionTag(),
+		PreSnapshotID:  defSnap.SnapshotID,
+	})
+	if err != nil || scaleRes.Simulated || drv.scaleCalls != 1 {
+		t.Fatalf("expected default namespace live scale to succeed, res=%+v drv=%+v err=%v", scaleRes, drv, err)
+	}
+
+	// Explicitly bound namespace "tenant-alpha" succeeds on Upsert + Rollback!
+	boundDep, err := svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
+		WorkspaceID:       ws,
+		URN:               "urn:k8s:prod/tenant-alpha/deployment/worker",
+		Cluster:           "prod-shared",
+		Namespace:         "tenant-alpha",
+		Name:              "worker",
+		Image:             "registry.local/worker:v1",
+		Replicas:          2,
+		AvailableReplicas: 2,
+		Status:            domain.StatusHealthy,
+	})
+	if err != nil {
+		t.Fatalf("expected bound namespace tenant-alpha upsert to succeed, got %v", err)
+	}
+	boundSnap, err := svc.CreateSnapshot(ctx, ws, boundDep.URN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbRes, err := svc.RollbackDeployment(ctx, app.RollbackInput{
+		WorkspaceID:    ws,
+		URN:            boundDep.URN,
+		TargetRevision: 1,
+		IdempotencyKey: "k-rb-bound-ns",
+		TargetVersion:  boundDep.VersionTag(),
+		PreSnapshotID:  boundSnap.SnapshotID,
+	})
+	if err != nil || rbRes.Simulated || drv.rollbackCalls != 1 {
+		t.Fatalf("expected bound namespace live rollback to succeed, res=%+v drv=%+v err=%v", rbRes, drv, err)
 	}
 }

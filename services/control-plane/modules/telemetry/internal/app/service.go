@@ -49,8 +49,10 @@ type IngestAlertInput struct {
 }
 
 type Service struct {
-	repo      AlertRepository
-	publisher kernel.EventPublisher
+	repo              AlertRepository
+	publisher         kernel.EventPublisher
+	outboxStore       kernel.OutboxWriter
+	outboxRelayActive bool
 }
 
 func NewService(repo AlertRepository, publisher kernel.EventPublisher) *Service {
@@ -58,6 +60,22 @@ func NewService(repo AlertRepository, publisher kernel.EventPublisher) *Service 
 		repo = newMemoryRepo(DefaultMaxBufferedAlerts, DefaultMaxBufferedOutbox)
 	}
 	return &Service{repo: repo, publisher: publisher}
+}
+
+// WithOutboxStore routes telemetry alert CloudEvents through the configured outboxStore
+// and suppresses direct publisher.Publish calls to prevent double-publishing (H3-04).
+func (s *Service) WithOutboxStore(store kernel.OutboxWriter) *Service {
+	if store != nil {
+		s.outboxStore = store
+		s.outboxRelayActive = true
+	}
+	return s
+}
+
+// WithOutboxRelayActive suppresses direct publisher.Publish calls when OutboxRelay is active.
+func (s *Service) WithOutboxRelayActive(active bool) *Service {
+	s.outboxRelayActive = active
+	return s
 }
 
 // WithMaxBufferedAlerts overrides the bounded in-memory telemetry buffer capacity.
@@ -138,7 +156,13 @@ func (s *Service) IngestAlert(ctx context.Context, in IngestAlertInput) (domain.
 	if err := s.repo.SaveWithOutbox(ctx, alert, rec); err != nil {
 		return domain.AlertObservation{}, err
 	}
-	if s.publisher != nil {
+	if s.outboxStore != nil {
+		if err := s.outboxStore.Append(ctx, rec); err != nil {
+			return domain.AlertObservation{}, err
+		}
+	}
+	// Only publish directly when no OutboxRelay is active (prevents double-publish).
+	if s.publisher != nil && !s.outboxRelayActive {
 		if err := s.publisher.Publish(ctx, evt); err != nil {
 			return domain.AlertObservation{}, err
 		}

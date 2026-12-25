@@ -185,6 +185,9 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     expect(await screen.findByText('Partial Live (1/5)')).toBeInTheDocument();
     expect(screen.getByTestId('assets-source-badge')).toHaveTextContent('Partial Live (1/5)');
     expect(screen.getByTestId('cluster-status-prod-mystery')).toHaveTextContent('Unknown');
+    // Missing link counts and RTT MUST render '—', never fabricated 0/0 or 0 ms (M3-11)
+    expect(screen.getByTestId('cluster-links-prod-mystery')).toHaveTextContent('—');
+    expect(screen.getByTestId('cluster-rtt-prod-mystery')).toHaveTextContent('—');
     expect(onSourceChange).toHaveBeenCalledWith('demo');
     expect(onSourceChange).not.toHaveBeenCalledWith('live');
   });
@@ -317,10 +320,13 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
         );
       }
       if (url.endsWith('/metrics')) {
-        return new Response('# HELP intermind_up 1\n', {
-          status: 200,
-          headers: { 'content-type': 'text/plain' },
-        });
+        return new Response(
+          '# HELP intermind_http_requests_total 1\nintermind_http_requests_total 1\n',
+          {
+            status: 200,
+            headers: { 'content-type': 'text/plain; version=0.0.4' },
+          },
+        );
       }
       return new Response('{}', { status: 404 });
     });
@@ -506,6 +512,9 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
     expect(await screen.findByTestId('failover-preview-panel')).toBeInTheDocument();
     expect(screen.getByTestId('region-health-ap-southeast-1')).toHaveTextContent('Degraded');
     expect(screen.getByTestId('region-epoch-us-east-1')).toHaveTextContent('#14');
+    // Force fence defaults unchecked (false) and optional lease token input is shown (M3-11)
+    expect(screen.getByTestId('failover-force-fence-checkbox')).not.toBeChecked();
+    await user.type(screen.getByTestId('failover-lease-token-input'), 'lease-tok-apsg-09');
 
     // Confirm live failover
     await user.click(screen.getByTestId('failover-confirm-btn'));
@@ -525,6 +534,7 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
         source_region: 'ap-southeast-1',
         target_region: 'us-east-1',
         dry_run: true,
+        expected_epoch: 9,
       }),
     );
     expect(JSON.parse(String(failoverCalls[1][1]?.body))).toEqual(
@@ -532,7 +542,9 @@ describe('Intermind v1.1 Client Preview & Consoles', () => {
         source_region: 'ap-southeast-1',
         target_region: 'us-east-1',
         dry_run: false,
-        force_fence: true,
+        expected_epoch: 9,
+        lease_token: 'lease-tok-apsg-09',
+        force_fence: false,
       }),
     );
   });

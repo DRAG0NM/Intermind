@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use aho_corasick::AhoCorasick;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
 use hmac::{Hmac, Mac};
 use regex::Regex;
 use sha2::Sha256;
@@ -91,7 +91,7 @@ fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
             ),
             (
                 Regex::new(
-                    r#"(?i)["']?(?:password|passwd|secret|secret[_-]?key|client[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token)["']?\s*[:=]\s*["']?([^\s"',;}]{4,})["']?"#,
+                    r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?:(?:[a-z0-9]+[_-])?(?:password(?:[_-]?hint)?|passwd|passphrase|pass(?:[_-]?hint)?|pwd)|secret|secret[_-]?key|client[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token)["']?\s*[:=]\s*["']?([^\s"',;}]+)["']?"#,
                 )
                 .expect("valid KV/JSON secret regex"),
                 1,
@@ -134,7 +134,10 @@ impl Redactor {
         let known_secrets_ac = if non_empty_secrets.is_empty() {
             None
         } else {
-            AhoCorasick::new(non_empty_secrets).ok()
+            AhoCorasickBuilder::new()
+                .match_kind(MatchKind::LeftmostLongest)
+                .build(non_empty_secrets)
+                .ok()
         };
 
         Self {
@@ -155,11 +158,15 @@ impl Redactor {
             };
         }
 
+        let placeholder_ranges = self.find_valid_placeholder_ranges(text);
         let mut spans: Vec<MatchSpan> = Vec::new();
 
         // 1. Exact known session secrets via Aho-Corasick.
         if let Some(ac) = &self.known_secrets_ac {
             for m in ac.find_iter(text) {
+                if overlaps_or_inside_placeholder(m.start(), m.end(), &placeholder_ranges) {
+                    continue;
+                }
                 spans.push(MatchSpan {
                     start: m.start(),
                     end: m.end(),
@@ -174,9 +181,12 @@ impl Redactor {
             for caps in regex.captures_iter(text) {
                 if let Some(m) = caps.get(*group_idx) {
                     let matched = m.as_str();
-                    // Only skip tokens that exactly match our HMAC placeholder format
-                    // `<SECRET:[0-9a-f]{16}>`; forged values like `<SECRET:hunter2>` are redacted.
-                    if self.is_valid_placeholder(matched) {
+                    // Only skip tokens that exactly match or sit inside a valid
+                    // `<SECRET:[0-9a-f]{16}>` placeholder; forged values like `<SECRET:hunter2>`
+                    // are still redacted.
+                    if self.is_valid_placeholder(matched)
+                        || overlaps_or_inside_placeholder(m.start(), m.end(), &placeholder_ranges)
+                    {
                         continue;
                     }
                     spans.push(MatchSpan {
@@ -189,7 +199,7 @@ impl Redactor {
         }
 
         // 3. High-entropy token scanner.
-        self.scan_high_entropy_tokens(text, &mut spans);
+        self.scan_high_entropy_tokens(text, &placeholder_ranges, &mut spans);
 
         if spans.is_empty() {
             return RedactionResult {
@@ -235,7 +245,12 @@ impl Redactor {
         }
     }
 
-    fn scan_high_entropy_tokens(&self, text: &str, spans: &mut Vec<MatchSpan>) {
+    fn scan_high_entropy_tokens(
+        &self,
+        text: &str,
+        placeholder_ranges: &[(usize, usize)],
+        spans: &mut Vec<MatchSpan>,
+    ) {
         let min_len = self.policy.min_secret_length;
         let threshold = self.policy.shannon_entropy_threshold;
 
@@ -249,7 +264,9 @@ impl Redactor {
                 }
             } else if let Some(start) = token_start.take() {
                 let token = &text[start..idx];
-                if self.is_high_entropy_secret(token, text, start, idx, min_len, threshold) {
+                if !overlaps_or_inside_placeholder(start, idx, placeholder_ranges)
+                    && self.is_high_entropy_secret(token, text, start, idx, min_len, threshold)
+                {
                     spans.push(MatchSpan {
                         start,
                         end: idx,
@@ -260,7 +277,9 @@ impl Redactor {
         }
         if let Some(start) = token_start {
             let token = &text[start..];
-            if self.is_high_entropy_secret(token, text, start, text.len(), min_len, threshold) {
+            if !overlaps_or_inside_placeholder(start, text.len(), placeholder_ranges)
+                && self.is_high_entropy_secret(token, text, start, text.len(), min_len, threshold)
+            {
                 spans.push(MatchSpan {
                     start,
                     end: text.len(),
@@ -298,6 +317,34 @@ impl Redactor {
             return false;
         }
         shannon_entropy(token) >= threshold
+    }
+
+    fn find_valid_placeholder_ranges(&self, text: &str) -> Vec<(usize, usize)> {
+        let prefix = self.policy.hmac_token_prefix.as_str();
+        let suffix = self.policy.hmac_token_suffix.as_str();
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let total_len = prefix.len() + PLACEHOLDER_HEX_LEN + suffix.len();
+        let mut ranges = Vec::new();
+        let mut search_from = 0usize;
+        while search_from < text.len() {
+            let Some(rel_pos) = text[search_from..].find(prefix) else {
+                break;
+            };
+            let start = search_from + rel_pos;
+            let end = start + total_len;
+            if end <= text.len()
+                && text.is_char_boundary(end)
+                && self.is_valid_placeholder(&text[start..end])
+            {
+                ranges.push((start, end));
+                search_from = end;
+            } else {
+                search_from = start + prefix.len();
+            }
+        }
+        ranges
     }
 
     fn is_valid_placeholder(&self, s: &str) -> bool {
@@ -370,6 +417,12 @@ pub fn shannon_entropy(s: &str) -> f64 {
         }
     }
     entropy
+}
+
+fn overlaps_or_inside_placeholder(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(p_start, p_end)| (start >= p_start && end <= p_end) || (start > p_start && start < p_end))
 }
 
 fn category_priority(cat: &str) -> u8 {

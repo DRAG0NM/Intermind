@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import secrets
 import socket
 import time
@@ -35,7 +36,12 @@ from app.shared.db import _validate_workspace_id
 _IN_PROGRESS_STATE = "in_progress"
 _DEFAULT_LEASE_SEC = 60.0
 _DEFAULT_WAIT_TIMEOUT_SEC = 30.0
-_DEFAULT_POLL_INTERVAL_SEC = 0.025
+_DEFAULT_POLL_INTERVAL_SEC = 0.05
+_DEFAULT_MAX_POLL_INTERVAL_SEC = 0.4
+
+
+class TNRLedgerLeaseLostError(RuntimeError):
+    """Raised when a stale worker tries to complete a TNR ledger entry after losing its lease (H3-07)."""
 
 
 @dataclass(frozen=True)
@@ -47,6 +53,7 @@ class TNRLedgerClaim:
     existing_fingerprint: str
     existing_result: TNRSagaResult | None = None
     reconcile_retry: bool = False
+    lease_epoch: int = 1
 
 
 @dataclass(frozen=True)
@@ -119,6 +126,7 @@ class PgTNRLedgerStore:
         lease_seconds: float = _DEFAULT_LEASE_SEC,
         wait_timeout_sec: float = _DEFAULT_WAIT_TIMEOUT_SEC,
         poll_interval_sec: float = _DEFAULT_POLL_INTERVAL_SEC,
+        max_poll_interval_sec: float = _DEFAULT_MAX_POLL_INTERVAL_SEC,
         min_size: int = 1,
         max_size: int = 10,
     ) -> None:
@@ -131,6 +139,9 @@ class PgTNRLedgerStore:
         self._lease_seconds = max(1.0, float(lease_seconds))
         self._wait_timeout_sec = max(0.1, float(wait_timeout_sec))
         self._poll_interval_sec = max(0.005, float(poll_interval_sec))
+        self._max_poll_interval_sec = max(
+            self._poll_interval_sec, float(max_poll_interval_sec)
+        )
         self._min_size = min_size
         self._max_size = max_size
         self._owns_pool = False
@@ -199,6 +210,7 @@ class PgTNRLedgerStore:
 
         deadline = time.monotonic() + self._wait_timeout_sec
         pool = self._require_pool()
+        backoff_attempt = 0
 
         while True:
             async with pool.connection() as conn:
@@ -208,12 +220,14 @@ class PgTNRLedgerStore:
                         await cur.execute(
                             "INSERT INTO harness.tnr_ledger ("
                             "  workspace_id, idempotency_key, request_fingerprint, txn_id, "
-                            "  state, simulated, result_json, owner_instance, lease_expires_at, updated_at"
+                            "  state, simulated, result_json, owner_instance, lease_epoch, "
+                            "  lease_expires_at, updated_at"
                             ") VALUES ("
                             "  %s, %s, %s, %s, "
-                            "  %s, %s, '{}'::jsonb, %s, NOW() + (%s * INTERVAL '1 second'), NOW()"
+                            "  %s, %s, '{}'::jsonb, %s, 1, "
+                            "  NOW() + (%s * INTERVAL '1 second'), NOW()"
                             ") ON CONFLICT (workspace_id, idempotency_key) DO NOTHING "
-                            "RETURNING txn_id",
+                            "RETURNING txn_id, lease_epoch",
                             (
                                 canonical_ws,
                                 clean_key,
@@ -233,11 +247,13 @@ class PgTNRLedgerStore:
                                 existing_fingerprint=request_fingerprint,
                                 existing_result=None,
                                 reconcile_retry=False,
+                                lease_epoch=int(inserted[1]),
                             )
 
                         await cur.execute(
                             "SELECT request_fingerprint, txn_id, state, simulated, "
-                            "       result_json, owner_instance, (lease_expires_at <= NOW()) AS lease_expired "
+                            "       result_json, owner_instance, lease_epoch, "
+                            "       (lease_expires_at <= NOW()) AS lease_expired "
                             "FROM harness.tnr_ledger "
                             "WHERE workspace_id = %s AND idempotency_key = %s "
                             "FOR UPDATE",
@@ -252,7 +268,8 @@ class PgTNRLedgerStore:
                         existing_txn_id = str(row[1])
                         existing_state = str(row[2])
                         existing_result = _parse_result_json(row[4])
-                        lease_expired = bool(row[6])
+                        existing_epoch = int(row[6])
+                        lease_expired = bool(row[7])
 
                         if existing_fp != request_fingerprint:
                             raise IdempotencyConflictError(
@@ -269,9 +286,11 @@ class PgTNRLedgerStore:
                                 await cur.execute(
                                     "UPDATE harness.tnr_ledger "
                                     "SET owner_instance = %s, "
+                                    "    lease_epoch = lease_epoch + 1, "
                                     "    lease_expires_at = NOW() + (%s * INTERVAL '1 second'), "
                                     "    updated_at = NOW() "
-                                    "WHERE workspace_id = %s AND idempotency_key = %s",
+                                    "WHERE workspace_id = %s AND idempotency_key = %s "
+                                    "RETURNING lease_epoch",
                                     (
                                         self._owner_instance,
                                         self._lease_seconds,
@@ -279,12 +298,19 @@ class PgTNRLedgerStore:
                                         clean_key,
                                     ),
                                 )
+                                updated_row = await cur.fetchone()
+                                next_epoch = (
+                                    int(updated_row[0])
+                                    if updated_row is not None
+                                    else existing_epoch + 1
+                                )
                                 return TNRLedgerClaim(
                                     acquired=True,
                                     txn_id=existing_txn_id,
                                     existing_fingerprint=existing_fp,
                                     existing_result=existing_result,
                                     reconcile_retry=True,
+                                    lease_epoch=next_epoch,
                                 )
                             return TNRLedgerClaim(
                                 acquired=False,
@@ -292,35 +318,52 @@ class PgTNRLedgerStore:
                                 existing_fingerprint=existing_fp,
                                 existing_result=existing_result,
                                 reconcile_retry=False,
+                                lease_epoch=existing_epoch,
                             )
 
                         if lease_expired:
                             await cur.execute(
                                 "UPDATE harness.tnr_ledger "
                                 "SET owner_instance = %s, "
+                                "    lease_epoch = lease_epoch + 1, "
                                 "    lease_expires_at = NOW() + (%s * INTERVAL '1 second'), "
                                 "    updated_at = NOW() "
-                                "WHERE workspace_id = %s AND idempotency_key = %s",
+                                "WHERE workspace_id = %s "
+                                "  AND idempotency_key = %s "
+                                "  AND state = %s "
+                                "  AND lease_expires_at <= NOW() "
+                                "RETURNING lease_epoch",
                                 (
                                     self._owner_instance,
                                     self._lease_seconds,
                                     canonical_ws,
                                     clean_key,
+                                    _IN_PROGRESS_STATE,
                                 ),
                             )
-                            return TNRLedgerClaim(
-                                acquired=True,
-                                txn_id=existing_txn_id,
-                                existing_fingerprint=existing_fp,
-                                existing_result=None,
-                                reconcile_retry=False,
-                            )
+                            reclaimed = await cur.fetchone()
+                            if reclaimed is not None:
+                                return TNRLedgerClaim(
+                                    acquired=True,
+                                    txn_id=existing_txn_id,
+                                    existing_fingerprint=existing_fp,
+                                    existing_result=None,
+                                    reconcile_retry=False,
+                                    lease_epoch=int(reclaimed[0]),
+                                )
 
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(
                     f"Timed out waiting for in-progress TNR ledger entry '{clean_key}' to complete"
                 )
-            await asyncio.sleep(self._poll_interval_sec)
+            base_delay = min(
+                self._poll_interval_sec * (2**backoff_attempt),
+                self._max_poll_interval_sec,
+            )
+            jitter = random.uniform(0.0, base_delay * 0.2)
+            backoff_attempt += 1
+            await asyncio.sleep(min(base_delay + jitter, remaining))
 
     async def complete_entry(
         self,
@@ -328,8 +371,9 @@ class PgTNRLedgerStore:
         workspace_id: str | UUID,
         idempotency_key: str,
         result: TNRSagaResult,
+        lease_epoch: int,
     ) -> None:
-        """Persist the terminal ``TNRSagaResult`` into ``harness.tnr_ledger``."""
+        """Persist the terminal ``TNRSagaResult`` into ``harness.tnr_ledger`` with owner + epoch fencing (H3-07)."""
         clean_key = idempotency_key.strip()
         payload_json = json.dumps(result.model_dump(mode="json"))
         pool = self._require_pool()
@@ -342,24 +386,33 @@ class PgTNRLedgerStore:
                         "SET state = %s, "
                         "    simulated = %s, "
                         "    result_json = %s::jsonb, "
-                        "    owner_instance = %s, "
                         "    updated_at = NOW() "
-                        "WHERE workspace_id = %s AND idempotency_key = %s",
+                        "WHERE workspace_id = %s "
+                        "  AND idempotency_key = %s "
+                        "  AND owner_instance = %s "
+                        "  AND lease_epoch = %s",
                         (
                             result.state.value,
                             bool(result.simulated),
                             payload_json,
-                            self._owner_instance,
                             canonical_ws,
                             clean_key,
+                            self._owner_instance,
+                            int(lease_epoch),
                         ),
                     )
+                    if cur.rowcount != 1:
+                        raise TNRLedgerLeaseLostError(
+                            f"TNR ledger lease lost for key '{clean_key}' "
+                            f"(owner='{self._owner_instance}', lease_epoch={lease_epoch})"
+                        )
 
     async def release_unexecuted_claim(
         self,
         *,
         workspace_id: str | UUID,
         idempotency_key: str,
+        lease_epoch: int | None = None,
     ) -> None:
         """Delete an ``in_progress`` claim owned by this instance when execution never started."""
         clean_key = idempotency_key.strip()
@@ -368,19 +421,36 @@ class PgTNRLedgerStore:
             async with conn.transaction():
                 async with conn.cursor() as cur:
                     canonical_ws = await self._set_local_workspace(cur, workspace_id)
-                    await cur.execute(
-                        "DELETE FROM harness.tnr_ledger "
-                        "WHERE workspace_id = %s "
-                        "  AND idempotency_key = %s "
-                        "  AND state = %s "
-                        "  AND owner_instance = %s",
-                        (
-                            canonical_ws,
-                            clean_key,
-                            _IN_PROGRESS_STATE,
-                            self._owner_instance,
-                        ),
-                    )
+                    if lease_epoch is not None:
+                        await cur.execute(
+                            "DELETE FROM harness.tnr_ledger "
+                            "WHERE workspace_id = %s "
+                            "  AND idempotency_key = %s "
+                            "  AND state = %s "
+                            "  AND owner_instance = %s "
+                            "  AND lease_epoch = %s",
+                            (
+                                canonical_ws,
+                                clean_key,
+                                _IN_PROGRESS_STATE,
+                                self._owner_instance,
+                                int(lease_epoch),
+                            ),
+                        )
+                    else:
+                        await cur.execute(
+                            "DELETE FROM harness.tnr_ledger "
+                            "WHERE workspace_id = %s "
+                            "  AND idempotency_key = %s "
+                            "  AND state = %s "
+                            "  AND owner_instance = %s",
+                            (
+                                canonical_ws,
+                                clean_key,
+                                _IN_PROGRESS_STATE,
+                                self._owner_instance,
+                            ),
+                        )
 
     # ------------------------------------------------------------------
     # Persistent HITL TNR proposals (harness.tnr_proposals)

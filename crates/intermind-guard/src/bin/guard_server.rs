@@ -430,10 +430,14 @@ fn verify_bearer_auth(expected_token: &[u8], auth_header: Option<&str>) -> bool 
         return false;
     };
     let trimmed = header.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    let bytes = trimmed.as_bytes();
+    if bytes.len() < 7 || !bytes[..7].eq_ignore_ascii_case(b"bearer ") {
         return false;
     }
-    let provided = trimmed[7..].trim();
+    let Some(rest) = trimmed.get(7..) else {
+        return false;
+    };
+    let provided = rest.trim();
     if provided.is_empty() {
         return false;
     }
@@ -1570,6 +1574,19 @@ mod tests {
             "/v1/guard/shell",
             Some(&req_body),
             Some("Bearer wrong-token"),
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Multi-byte non-ASCII UTF-8 Authorization header -> clean 401 without panic (M3-07).
+        assert!(!verify_bearer_auth(b"super-secret-bridge-token", Some("密码密")));
+        assert!(!verify_bearer_auth(b"super-secret-bridge-token", Some("🔑🔑🔑")));
+        let (status, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/shell",
+            Some(&req_body),
+            Some("密码密"),
         )
         .await;
         assert_eq!(status, 401);

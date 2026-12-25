@@ -99,6 +99,11 @@ def compute_request_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def _normalize_actor_id(actor_id: str) -> str:
+    """Normalize actor identities for case-insensitive dual-party approval guards (M3-04)."""
+    return actor_id.strip().lower()
+
+
 def _b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
@@ -312,7 +317,10 @@ class HITLApprovalRegistry:
             raise HITLApprovalRequiredError(
                 f"Proposal '{pending.proposal_id}' is bound to incident '{pending.incident_id}', not '{incident_id.strip()}'"
             )
-        if pending.requested_by and pending.requested_by == clean_approver:
+        if (
+            pending.requested_by
+            and _normalize_actor_id(pending.requested_by) == _normalize_actor_id(clean_approver)
+        ):
             raise SelfApprovalForbiddenError(
                 f"IM_TNR_SELF_APPROVAL_FORBIDDEN: actor '{clean_approver}' cannot approve their own TNR proposal"
             )
@@ -420,6 +428,12 @@ class HITLApprovalRegistry:
                 raise HITLApprovalRequiredError("HITL approval contract mismatch")
             if pending.consumed:
                 raise HITLApprovalRequiredError("HITL approval token already consumed")
+            tok_req_by = str(payload.get("requested_by") or pending.requested_by or "")
+            tok_app_by = str(payload.get("approved_by") or pending.approved_by or "")
+            if tok_req_by and tok_app_by and _normalize_actor_id(tok_req_by) == _normalize_actor_id(tok_app_by):
+                raise SelfApprovalForbiddenError(
+                    "IM_TNR_SELF_APPROVAL_FORBIDDEN: proposer cannot approve their own TNR proposal"
+                )
             if (
                 payload.get("txn_id") != txn_id.strip()
                 or payload.get("workspace_id") != workspace_id.strip()
@@ -605,6 +619,7 @@ class TNRSagaRunner:
         result: TNRSagaResult,
         *,
         has_pg_claim: bool = False,
+        pg_lease_epoch: int | None = None,
     ) -> None:
         self._store_ledger(ledger_key, fingerprint, result)
         if has_pg_claim and self._pg_ledger_store is not None:
@@ -612,6 +627,7 @@ class TNRSagaRunner:
                 workspace_id=ledger_key[0],
                 idempotency_key=ledger_key[1],
                 result=result,
+                lease_epoch=1 if pg_lease_epoch is None else pg_lease_epoch,
             )
 
     def _evict_ledger(self, now: float | None = None) -> None:
@@ -761,6 +777,7 @@ class TNRSagaRunner:
         async with self._get_key_lock(ledger_key):
             self._evict_ledger()
             pg_claimed = False
+            pg_lease_epoch: int | None = None
             execution_started = False
 
             if not dry_run_only:
@@ -787,6 +804,7 @@ class TNRSagaRunner:
                             update={"idempotent_replay": True}
                         )
                     pg_claimed = True
+                    pg_lease_epoch = getattr(claim, "lease_epoch", 1)
                     if (
                         claim.reconcile_retry
                         and claim.existing_result is not None
@@ -816,6 +834,7 @@ class TNRSagaRunner:
                             approved_by=claim.existing_result.approved_by,
                             simulated=simulated,
                             has_pg_claim=True,
+                            pg_lease_epoch=pg_lease_epoch,
                         )
                 else:
                     existing = self._ledger.get(ledger_key)
@@ -977,6 +996,7 @@ class TNRSagaRunner:
                     await self._pg_ledger_store.release_unexecuted_claim(
                         workspace_id=clean_ws,
                         idempotency_key=clean_key,
+                        lease_epoch=pg_lease_epoch,
                     )
 
             # 3. Execute idempotent mutation.
@@ -1011,6 +1031,7 @@ class TNRSagaRunner:
                     approved_by=approved_by,
                     simulated=effective_simulated,
                     has_pg_claim=pg_claimed,
+                    pg_lease_epoch=pg_lease_epoch,
                 )
                 if isinstance(exc, asyncio.CancelledError):
                     raise
@@ -1098,6 +1119,7 @@ class TNRSagaRunner:
                     approved_by=approved_by,
                     simulated=effective_simulated,
                     has_pg_claim=pg_claimed,
+                    pg_lease_epoch=pg_lease_epoch,
                 )
                 if isinstance(observe_error, asyncio.CancelledError):
                     raise observe_error
@@ -1134,6 +1156,7 @@ class TNRSagaRunner:
                     fingerprint,
                     result,
                     has_pg_claim=pg_claimed,
+                    pg_lease_epoch=pg_lease_epoch,
                 )
                 return result
 
@@ -1156,6 +1179,7 @@ class TNRSagaRunner:
                 approved_by=approved_by,
                 simulated=effective_simulated,
                 has_pg_claim=pg_claimed,
+                pg_lease_epoch=pg_lease_epoch,
             )
 
     async def _compensate(
@@ -1176,6 +1200,7 @@ class TNRSagaRunner:
         approved_by: str | None,
         simulated: bool,
         has_pg_claim: bool = False,
+        pg_lease_epoch: int | None = None,
     ) -> TNRSagaResult:
         try:
             rb_res = await asyncio.wait_for(
@@ -1244,6 +1269,7 @@ class TNRSagaRunner:
                 fingerprint,
                 result,
                 has_pg_claim=has_pg_claim,
+                pg_lease_epoch=pg_lease_epoch,
             )
             if isinstance(rb_exc, asyncio.CancelledError):
                 raise
@@ -1254,5 +1280,6 @@ class TNRSagaRunner:
             fingerprint,
             result,
             has_pg_claim=has_pg_claim,
+            pg_lease_epoch=pg_lease_epoch,
         )
         return result

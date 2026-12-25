@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+	"github.com/DRAG0NM/Intermind/services/control-plane/migrations"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/asset"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console"
@@ -43,7 +45,9 @@ const (
 	envGatewayYamuxAddr     = "GATEWAY_YAMUX_LISTEN_ADDR"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.6.0"
+	serviceVersion = "1.7.0"
+
+	minProductionSecretBytes = 16
 )
 
 type sliceModule interface {
@@ -125,13 +129,28 @@ func buildGuardClientFromEnv(getenv func(string) string) (kernel.GuardClient, er
 	if err != nil {
 		return nil, fmt.Errorf("invalid %s: %w", kernel.GuardAddrEnvVar, err)
 	}
-	return kernel.NewRemoteGuardClient(addr), nil
+	var opts []kernel.GuardClientOption
+	if token := strings.TrimSpace(getenv(kernel.GuardAPITokenEnvVar)); token != "" {
+		opts = append(opts, kernel.WithAPIToken(token))
+	}
+	return kernel.NewRemoteGuardClient(addr, opts...), nil
 }
 
-// ValidateProductionConfig enforces fail-closed production boot requirements (M2-09).
-// When INTERMIND_ENV=production, DATABASE_URL, an auth signing secret
-// (INTERMIND_AUTH_SECRET or CONTROL_PLANE_AUTH_SECRET), and INTERMIND_COMPLIANCE_HMAC_KEY
-// MUST all be configured.
+func validateProductionSecret(envName, value string) error {
+	if len(value) < minProductionSecretBytes {
+		return fmt.Errorf("production boot refused: %s must be at least %d bytes", envName, minProductionSecretBytes)
+	}
+	lower := strings.ToLower(value)
+	if strings.Contains(lower, "dev_only_local") || strings.Contains(lower, "override_me") {
+		return fmt.Errorf("production boot refused: %s contains a forbidden dev/placeholder secret value", envName)
+	}
+	return nil
+}
+
+// ValidateProductionConfig enforces fail-closed production boot requirements (M2-09, H3-03).
+// When INTERMIND_ENV=production, DATABASE_URL, auth signing secret (INTERMIND_AUTH_SECRET or
+// CONTROL_PLANE_AUTH_SECRET), INTERMIND_COMPLIANCE_HMAC_KEY, INTERMIND_EVENT_SIGNING_SECRET,
+// and INTERMIND_CONSOLE_CHAIN_KEY MUST all be configured and strong (>= 16 bytes, non-placeholder).
 func ValidateProductionConfig(getenv func(string) string) error {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
@@ -146,19 +165,78 @@ func ValidateProductionConfig(getenv func(string) string) error {
 	} else if err := kernel.ValidateDatabaseURL(dsn); err != nil {
 		return fmt.Errorf("production config invalid %s: %w", kernel.DatabaseURLEnvVar, err)
 	}
+
+	authEnvName := kernel.IntermindAuthSecretEnvVar
 	authSecret := strings.TrimSpace(getenv(kernel.IntermindAuthSecretEnvVar))
 	if authSecret == "" {
 		authSecret = strings.TrimSpace(getenv(kernel.AuthSecretEnvVar))
+		if authSecret != "" {
+			authEnvName = kernel.AuthSecretEnvVar
+		}
 	}
 	if authSecret == "" {
 		missing = append(missing, kernel.IntermindAuthSecretEnvVar)
 	}
-	if strings.TrimSpace(getenv(compliance.ComplianceHMACKeyEnvVar)) == "" {
+
+	complianceKey := strings.TrimSpace(getenv(compliance.ComplianceHMACKeyEnvVar))
+	if complianceKey == "" {
 		missing = append(missing, compliance.ComplianceHMACKeyEnvVar)
 	}
+
+	eventSigningSecret := strings.TrimSpace(getenv(kernel.EventSigningSecretEnvVar))
+	if eventSigningSecret == "" {
+		missing = append(missing, kernel.EventSigningSecretEnvVar)
+	}
+
+	consoleChainKey := strings.TrimSpace(getenv(console.ConsoleChainKeyEnvVar))
+	if consoleChainKey == "" {
+		missing = append(missing, console.ConsoleChainKeyEnvVar)
+	}
+
 	if len(missing) > 0 {
 		return fmt.Errorf("production boot refused: missing required environment variables: %s", strings.Join(missing, ", "))
 	}
+
+	for _, sec := range []struct {
+		name string
+		val  string
+	}{
+		{authEnvName, authSecret},
+		{compliance.ComplianceHMACKeyEnvVar, complianceKey},
+		{kernel.EventSigningSecretEnvVar, eventSigningSecret},
+		{console.ConsoleChainKeyEnvVar, consoleChainKey},
+	} {
+		if err := validateProductionSecret(sec.name, sec.val); err != nil {
+			return err
+		}
+	}
+	if guardToken := strings.TrimSpace(getenv(kernel.GuardAPITokenEnvVar)); guardToken != "" {
+		if err := validateProductionSecret(kernel.GuardAPITokenEnvVar, guardToken); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func runMigrateOnly(ctx context.Context, getenv func(string) string) error {
+	if getenv == nil {
+		getenv = func(string) string { return "" }
+	}
+	dsn := strings.TrimSpace(getenv(kernel.DatabaseURLEnvVar))
+	if dsn == "" {
+		return fmt.Errorf("--migrate-only requires %s to be set", kernel.DatabaseURLEnvVar)
+	}
+	pgPool, err := kernel.OpenPGPool(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("connect postgresql for migrations (%s): %w", kernel.DatabaseURLEnvVar, err)
+	}
+	defer pgPool.Close()
+
+	applied, err := kernel.RunMigrationsFromFS(ctx, pgPool, migrations.Files)
+	if err != nil {
+		return fmt.Errorf("apply embedded migrations: %w", err)
+	}
+	log.Printf("migrations completed cleanly (%d newly applied)", applied)
 	return nil
 }
 
@@ -250,6 +328,18 @@ func startGatewayListeners(
 }
 
 func main() {
+	migrateOnly := flag.Bool("migrate-only", false, "apply embedded PostgreSQL SQL migrations against DATABASE_URL and exit")
+	flag.Parse()
+
+	if *migrateOnly {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+		defer cancel()
+		if err := runMigrateOnly(ctx, os.Getenv); err != nil {
+			log.Fatalf("migration failed: %v", err)
+		}
+		return
+	}
+
 	if err := ValidateProductionConfig(os.Getenv); err != nil {
 		log.Fatalf("%v", err)
 	}
@@ -317,6 +407,7 @@ func main() {
 	registry := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
 	assetMod := asset.New(nil, registry)
 	topologyMod := topology.New(nil, publisher, registry)
+	telemetryMod := telemetry.New(nil, publisher, registry)
 	dbMod := database.New(nil, registry)
 	k8sMod := kubernetes.New(nil, registry)
 	nginxMod := nginx.New(nil, registry)
@@ -340,6 +431,7 @@ func main() {
 		outboxStore = pgOutboxStore
 		assetMod.WithPGPool(pgPool)
 		topologyMod.WithPGPool(pgPool)
+		topologyMod.WithFailoverOutboxStore(outboxStore)
 		compMod.WithPGPool(pgPool)
 		consoleMod.WithPGPool(pgPool)
 		k8sMod.WithPGPool(pgPool)
@@ -349,6 +441,7 @@ func main() {
 		topologyMod.WithOutboxStore(outboxStore)
 		log.Printf("%s unset; running with in-memory repositories, outbox, and db simulator", kernel.DatabaseURLEnvVar)
 	}
+	telemetryMod.WithOutboxStore(outboxStore)
 
 	if liveK8s, err := k8sMod.ConfigureFromEnv(os.Getenv); err != nil {
 		log.Fatalf("configure kubernetes live driver: %v", err)
@@ -408,7 +501,7 @@ func main() {
 		assetMod,
 		gwMod,
 		topologyMod,
-		telemetry.New(nil, publisher, registry),
+		telemetryMod,
 		compMod,
 		k8sMod,
 		dbMod,

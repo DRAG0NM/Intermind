@@ -273,6 +273,8 @@ func TestPGXLiveFailoverRepoLeaseElectionFencingMonotonicEpochAndRLS(t *testing.
 		TargetRegion:     "eu-west-1",
 		TargetInstanceID: "cp-eu-1",
 		TTL:              45 * time.Second,
+		ExpectedEpoch:    leaseA1.Epoch,
+		LeaseToken:       leaseA1.LeaseToken,
 	}, "")
 	if err != nil {
 		t.Fatalf("ExecuteFailover failed: %v", err)
@@ -311,6 +313,8 @@ func TestPGXLiveFailoverRepoLeaseElectionFencingMonotonicEpochAndRLS(t *testing.
 		TargetRegion:     "us-east-1",
 		TargetInstanceID: "cp-us-3",
 		TTL:              45 * time.Second,
+		ExpectedEpoch:    dstLease.Epoch,
+		LeaseToken:       dstLease.LeaseToken,
 	}, "")
 	if err != nil {
 		t.Fatalf("second ExecuteFailover failed: %v", err)

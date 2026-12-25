@@ -395,6 +395,21 @@ func VerifyLeaseFencing(
 	return res
 }
 
+// FailoverRequestFingerprint computes a deterministic SHA-256 fingerprint over the
+// normalized parameters of a TriggerFailoverRequest for idempotency conflict detection.
+func FailoverRequestFingerprint(req TriggerFailoverRequest) string {
+	raw := fmt.Sprintf("%s|%s|%s|%s|%d|%t",
+		req.WorkspaceID.String(),
+		req.SourceRegion,
+		req.TargetRegion,
+		req.TargetInstanceID,
+		req.ExpectedEpoch,
+		req.ForceFence,
+	)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:])
+}
+
 // NextFailoverEpoch computes the strictly monotonic epoch for promoting targetRegion over sourceRegion.
 func NextFailoverEpoch(sourceEpoch, targetEpoch int64) int64 {
 	base := sourceEpoch

@@ -222,12 +222,18 @@ fn builtin_sensitive_regexes() -> &'static [Regex] {
     static BUILTINS: OnceLock<Vec<Regex>> = OnceLock::new();
     BUILTINS.get_or_init(|| {
         [
-            r"(?i)(^|/)etc/(?:shadow|passwd|gshadow)-?($|/)",
-            r"(?i)(^|/)(?:shadow-|passwd-|gshadow-?)($|/)",
+            r"(?i)(^|/)etc/(?:shadow|gshadow|passwd)[^/]*($|/)",
+            r"(?i)(^|/)(?:shadow(?:-|~|\.bak|\.old)|gshadow(?:[-~]|\.bak|\.old)?|passwd(?:-|~|\.bak|\.old))($|/)",
             r"(?i)(^|/)etc/sudoers(?:\.d)?($|/)",
-            r"(?i)(^|/)etc/ssh/ssh_host_",
-            r"(?i)(^|/)\.kube/config($|/)",
-            r"(?i)(^|/)\.aws/(?:credentials|config)($|/)",
+            r"(?i)(^|/)etc/ssh($|/)",
+            r"(?i)(^|/)\.docker/config\.json($|/)",
+            r"(?i)(^|/)\.npmrc($|/)",
+            r"(?i)(^|/)\.pypirc($|/)",
+            r"(?i)(^|/)\.git-credentials($|/)",
+            r"(?i)(^|/)\.config/gcloud($|/)",
+            r"(?i)(^|/)\.azure($|/)",
+            r"(?i)(^|/)\.kube($|/)",
+            r"(?i)(^|/)\.aws($|/)",
             r"(?i)(^|/)\.bash_history($|/)",
             r"(?i)(^|/)\.zsh_history($|/)",
             r"(?i)(^|/)\.netrc($|/)",
@@ -894,11 +900,11 @@ impl<'a> ShellCheckContext<'a> {
 
             match base_bin {
                 "kubectl" => self.check_kubectl(&args, &unquoted_args),
-                "ip" => self.check_ip(&unquoted_args),
-                "ss" => self.check_ss(&unquoted_args),
-                "journalctl" => self.check_journalctl(&unquoted_args),
+                "ip" => self.check_ip(&args, &unquoted_args),
+                "ss" => self.check_ss(&args, &unquoted_args),
+                "journalctl" => self.check_journalctl(&args, &unquoted_args),
                 "grep" => self.check_grep(&args, &unquoted_args),
-                "ps" => self.check_ps(&unquoted_args),
+                "ps" => self.check_ps(&args, &unquoted_args),
                 _ => {}
             }
         }
@@ -1050,7 +1056,17 @@ impl<'a> ShellCheckContext<'a> {
         }
     }
 
-    fn check_ip(&mut self, args: &[String]) {
+    fn check_ip(&mut self, raw_args: &[String], args: &[String]) {
+        for raw in raw_args {
+            if contains_shell_expansion(raw) {
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_IP_COMMAND".to_string(),
+                    message: "variable or command expansion in ip arguments is forbidden in readonly guard mode".to_string(),
+                    token: raw.clone(),
+                });
+                return;
+            }
+        }
         let mut positional: Vec<&str> = Vec::new();
         for arg in args {
             let s = arg.as_str();
@@ -1106,7 +1122,16 @@ impl<'a> ShellCheckContext<'a> {
         }
     }
 
-    fn check_ss(&mut self, args: &[String]) {
+    fn check_ss(&mut self, raw_args: &[String], args: &[String]) {
+        for raw in raw_args {
+            if contains_shell_expansion(raw) {
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_SS_FLAG".to_string(),
+                    message: "variable or command expansion in ss arguments is forbidden in readonly guard mode".to_string(),
+                    token: raw.clone(),
+                });
+            }
+        }
         let mut expect_value = false;
         for arg in args {
             if expect_value {
@@ -1161,7 +1186,16 @@ impl<'a> ShellCheckContext<'a> {
         }
     }
 
-    fn check_journalctl(&mut self, args: &[String]) {
+    fn check_journalctl(&mut self, raw_args: &[String], args: &[String]) {
+        for raw in raw_args {
+            if contains_shell_expansion(raw) {
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_JOURNALCTL_FLAG".to_string(),
+                    message: "variable or command expansion in journalctl arguments is forbidden in readonly guard mode".to_string(),
+                    token: raw.clone(),
+                });
+            }
+        }
         let mut expect_value = false;
         let mut prev_was_boot = false;
         for arg in args {
@@ -1340,36 +1374,37 @@ impl<'a> ShellCheckContext<'a> {
         }
 
         let target_start = if has_explicit_pattern { 0 } else { 1 };
-        for &(raw_target, unq_target) in positionals.iter().skip(target_start) {
-            let norm = normalize_path(unq_target);
-            let lower = norm.to_ascii_lowercase();
-            let forbidden_root = lower == "/"
-                || lower == "/etc"
-                || lower.starts_with("/etc/")
-                || lower == "/root"
-                || lower.starts_with("/root/")
-                || lower == "/proc"
-                || lower.starts_with("/proc/")
-                || lower == "/sys"
-                || lower.starts_with("/sys/")
-                || lower == "/home"
-                || lower.starts_with("/home/")
-                || lower == "/var/run/secrets"
-                || lower.starts_with("/var/run/secrets/")
-                || unq_target.starts_with('~');
+        let targets: Vec<(&str, &str)> = positionals.iter().skip(target_start).copied().collect();
+        if targets.is_empty() {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_FORBIDDEN_GREP_TARGET".to_string(),
+                message: "recursive grep requires an explicit safe log target path (/var/log/... or /tmp/intermind/...)".to_string(),
+                token: "grep -r/-R".to_string(),
+            });
+            return;
+        }
+
+        for &(raw_target, unq_target) in &targets {
             let tainted_or_glob = raw_target.contains('$')
                 || unq_target.contains('$')
                 || raw_target.contains('`')
                 || raw_target.contains('*')
                 || raw_target.contains('?')
                 || raw_target.contains('[')
-                || raw_target.contains('{');
+                || raw_target.contains('{')
+                || raw_target.contains('}');
+            let is_relative_or_tilde = !unq_target.starts_with('/') || unq_target.starts_with('~');
+            let norm = normalize_path(unq_target);
+            let is_safe_log_path = norm == "/var/log"
+                || norm.starts_with("/var/log/")
+                || norm == "/tmp/intermind"
+                || norm.starts_with("/tmp/intermind/");
 
-            if forbidden_root || tainted_or_glob {
+            if tainted_or_glob || is_relative_or_tilde || !is_safe_log_path {
                 self.violations.push(PolicyViolation {
                     rule_id: "SHELL_FORBIDDEN_GREP_TARGET".to_string(),
                     message: format!(
-                        "recursive grep targeting sensitive or dynamic path '{unq_target}' is forbidden"
+                        "recursive grep targeting '{unq_target}' is forbidden; only explicit /var/log/... or /tmp/intermind/... paths are permitted"
                     ),
                     token: raw_target.to_string(),
                 });
@@ -1377,7 +1412,16 @@ impl<'a> ShellCheckContext<'a> {
         }
     }
 
-    fn check_ps(&mut self, args: &[String]) {
+    fn check_ps(&mut self, raw_args: &[String], args: &[String]) {
+        for raw in raw_args {
+            if contains_shell_expansion(raw) {
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_PS_FLAG".to_string(),
+                    message: "variable or command expansion in ps arguments is forbidden in readonly guard mode".to_string(),
+                    token: raw.clone(),
+                });
+            }
+        }
         const PS_VALUE_LONG_FLAGS: &[&str] = &[
             "--format",
             "--pid",
@@ -1662,6 +1706,39 @@ fn looks_sensitive_root(s: &str) -> bool {
         || lower.contains("/proc")
         || lower.contains("/root")
         || lower.contains("/var/run/secrets")
+}
+
+/// Returns `true` when `raw` contains an unescaped shell variable/command expansion
+/// (`$...` or `` `...` ``) outside single quotes.
+fn contains_shell_expansion(raw: &str) -> bool {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && !in_single {
+            i += 2;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && (c == '$' || c == '`') {
+            return true;
+        }
+        i += 1;
+    }
+
+    false
 }
 
 fn extract_paren_group(chars: &[char], start: usize) -> Option<(String, usize)> {

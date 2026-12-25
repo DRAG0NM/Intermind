@@ -444,6 +444,8 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
     simulated: boolean;
   } | null>(null);
   const [failoverError, setFailoverError] = useState<string | null>(null);
+  const [failoverLeaseToken, setFailoverLeaseToken] = useState('');
+  const [failoverForceFence, setFailoverForceFence] = useState(false);
   const [k8sWorkloads, setK8sWorkloads] = useState<K8sWorkloadItem[]>(K8S_WORKLOADS);
   const [dbInstances, setDbInstances] = useState<DatabaseInstanceItem[]>(DB_INSTANCES);
   const [nginxItems, setNginxItems] = useState<NginxTlsItem[]>(NGINX_TLS_ITEMS);
@@ -541,6 +543,8 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
     setFailoverBusyRegion(sourceRegion);
     setFailoverConfirmed(null);
     setFailoverError(null);
+    setFailoverLeaseToken('');
+    setFailoverForceFence(false);
     const res = await triggerRegionFailover(
       {
         sourceRegion,
@@ -568,14 +572,16 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
     const targetLease = regionLeases.find((item) => item.region === targetRegion);
     setFailoverBusyRegion(sourceRegion);
     setFailoverError(null);
+    const trimmedLeaseToken = failoverLeaseToken.trim() || undefined;
     const res = await triggerRegionFailover(
       {
         sourceRegion,
         targetRegion,
         targetInstanceId: targetLease?.leaderInstanceId ?? failoverPreview.data.newLeaderInstanceId,
         expectedEpoch: sourceLease?.epoch ?? failoverPreview.data.previousEpoch,
+        leaseToken: trimmedLeaseToken,
         dryRun: false,
-        forceFence: true,
+        forceFence: failoverForceFence,
         idempotencyKey: `failover-${sourceRegion}-${targetRegion}-${sourceLease?.epoch ?? 0}`,
       },
       undefined,
@@ -583,6 +589,8 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
     );
     setFailoverBusyRegion(null);
     setFailoverPreview(null);
+    setFailoverLeaseToken('');
+    setFailoverForceFence(false);
 
     // STRICT WRITE HONESTY: Never mutate local regionLeases on error or simulated response!
     if (!res.ok) {
@@ -760,9 +768,15 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                   : cluster.status === 'offline'
                     ? t('assets.federationStatusOffline')
                     : t('assets.federationStatusUnknown');
-            const hasLinks = cluster.crossClusterLinksTotal > 0;
+            const hasLinks =
+              cluster.crossClusterLinksHealthy !== null &&
+              cluster.crossClusterLinksTotal !== null &&
+              cluster.crossClusterLinksTotal > 0;
             const linksHealthy =
-              hasLinks && cluster.crossClusterLinksHealthy >= cluster.crossClusterLinksTotal;
+              hasLinks &&
+              cluster.crossClusterLinksHealthy !== null &&
+              cluster.crossClusterLinksTotal !== null &&
+              cluster.crossClusterLinksHealthy >= cluster.crossClusterLinksTotal;
             return (
               <button
                 key={cluster.id}
@@ -789,6 +803,7 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                   {t('assets.federationNodes', { count: cluster.nodeCount })}
                 </span>
                 <span
+                  data-testid={`cluster-links-${cluster.id}`}
                   className={`font-mono text-[11px] tabular-nums ${
                     !hasLinks
                       ? 'text-[var(--text-secondary)]'
@@ -797,13 +812,19 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                         : 'text-[var(--status-warning)]'
                   }`}
                 >
-                  {t('assets.federationLinks', {
-                    healthy: cluster.crossClusterLinksHealthy,
-                    total: cluster.crossClusterLinksTotal,
-                  })}
+                  {cluster.crossClusterLinksHealthy !== null &&
+                  cluster.crossClusterLinksTotal !== null
+                    ? t('assets.federationLinks', {
+                        healthy: cluster.crossClusterLinksHealthy,
+                        total: cluster.crossClusterLinksTotal,
+                      })
+                    : '—'}
                 </span>
-                <span className="font-mono text-[10px] text-[var(--text-secondary)] tabular-nums">
-                  {cluster.avgRttMs} ms
+                <span
+                  data-testid={`cluster-rtt-${cluster.id}`}
+                  className="font-mono text-[10px] text-[var(--text-secondary)] tabular-nums"
+                >
+                  {cluster.avgRttMs !== null ? `${cluster.avgRttMs} ms` : '—'}
                 </span>
               </button>
             );
@@ -945,6 +966,34 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
               ))}
             </div>
 
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1 border-t border-[var(--border-subtle)]/60">
+              <label className="block space-y-1 text-[11px]">
+                <span className="text-[var(--text-secondary)]">
+                  {t('assets.failoverLeaseTokenLabel')}
+                </span>
+                <input
+                  type="password"
+                  data-testid="failover-lease-token-input"
+                  value={failoverLeaseToken}
+                  onChange={(e) => setFailoverLeaseToken(e.target.value)}
+                  placeholder={t('assets.failoverLeaseTokenPlaceholder')}
+                  autoComplete="off"
+                  className="w-full h-7 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] font-mono text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </label>
+
+              <label className="flex items-end gap-2 pb-1 text-[11px] text-[var(--text-secondary)] cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="failover-force-fence-checkbox"
+                  checked={failoverForceFence}
+                  onChange={(e) => setFailoverForceFence(e.target.checked)}
+                  className="rounded border-[var(--border-subtle)]"
+                />
+                <span>{t('assets.failoverForceFenceLabel')}</span>
+              </label>
+            </div>
+
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-subtle)]/60">
               <span className="text-[11px] text-[var(--text-secondary)]">
                 {t('assets.failoverNoMutationNotice')}
@@ -954,7 +1003,11 @@ export function AssetsView({ onDataSourceChange }: AssetsViewProps = {}) {
                   variant="ghost"
                   size="xs"
                   data-testid="failover-preview-cancel"
-                  onClick={() => setFailoverPreview(null)}
+                  onClick={() => {
+                    setFailoverPreview(null);
+                    setFailoverLeaseToken('');
+                    setFailoverForceFence(false);
+                  }}
                 >
                   {t('assets.failoverCancelBtn')}
                 </Button>

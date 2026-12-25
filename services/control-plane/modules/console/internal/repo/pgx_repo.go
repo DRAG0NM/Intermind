@@ -40,6 +40,25 @@ SELECT
 FROM cp.console_sessions
 WHERE session_id = $1`
 
+	sqlSelectConsoleSessionForUpdate = `
+SELECT
+	workspace_id::text, session_id, actor_id, target_urn, kind, status, read_only,
+	chain_head_hmac, blocked_attempts, transcript, created_at, closed_at
+FROM cp.console_sessions
+WHERE workspace_id = $1::uuid AND session_id = $2
+FOR UPDATE`
+
+	sqlUpdateConsoleSession = `
+UPDATE cp.console_sessions
+SET status           = $3,
+    chain_head_hmac  = $4,
+    entry_count      = $5,
+    blocked_attempts = $6,
+    transcript       = $7::jsonb,
+    updated_at       = $8,
+    closed_at        = $9
+WHERE workspace_id = $1::uuid AND session_id = $2`
+
 	sqlListConsoleSessionsByWorkspace = `
 SELECT
 	workspace_id::text, session_id, actor_id, target_urn, kind, status, read_only,
@@ -234,6 +253,63 @@ func (r *PgxSessionRepo) GetByID(ctx context.Context, ws contracts.WorkspaceID, 
 		return domain.ConsoleSession{}, err
 	}
 	return sess, nil
+}
+
+// UpdateSessionAtomic locks the session row via SELECT ... FOR UPDATE inside an RLS-scoped
+// transaction, applies mutate to the latest persisted state, and updates the row atomically
+// so concurrent Exec/Close calls serialize cleanly without lost transcript entries (M3-02).
+func (r *PgxSessionRepo) UpdateSessionAtomic(
+	ctx context.Context,
+	ws contracts.WorkspaceID,
+	sessionID string,
+	mutate func(sess *domain.ConsoleSession) error,
+) (domain.ConsoleSession, error) {
+	if mutate == nil {
+		return domain.ConsoleSession{}, errors.New("console session mutate callback is nil")
+	}
+	var updated domain.ConsoleSession
+	err := r.withWorkspaceTx(ctx, ws, func(tx pgxTx) error {
+		sess, err := scanConsoleSession(tx.QueryRow(ctx, sqlSelectConsoleSessionForUpdate, ws.String(), sessionID))
+		if err != nil {
+			return err
+		}
+		if err := mutate(&sess); err != nil {
+			return err
+		}
+		transcriptRaw := []byte(`[]`)
+		if len(sess.Entries) > 0 {
+			b, err := json.Marshal(sess.Entries)
+			if err != nil {
+				return fmt.Errorf("marshal console transcript: %w", err)
+			}
+			transcriptRaw = b
+		}
+		now := time.Now().UTC()
+		if err := tx.Exec(
+			ctx,
+			sqlUpdateConsoleSession,
+			sess.WorkspaceID.String(),
+			sess.ID,
+			string(sess.Status),
+			sess.TranscriptHash,
+			len(sess.Entries),
+			sess.BlockedAttempts,
+			transcriptRaw,
+			now,
+			sess.ClosedAt,
+		); err != nil {
+			return err
+		}
+		updated = sess
+		return nil
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return domain.ConsoleSession{}, domain.ErrSessionNotFound
+	}
+	if err != nil {
+		return domain.ConsoleSession{}, err
+	}
+	return updated, nil
 }
 
 func (r *PgxSessionRepo) ListByWorkspace(ctx context.Context, ws contracts.WorkspaceID) ([]domain.ConsoleSession, error) {

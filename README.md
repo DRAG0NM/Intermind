@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.6.0" src="https://img.shields.io/badge/release-v1.6.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.7.0" src="https://img.shields.io/badge/release-v1.7.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-300%20tests%20%2F%2031%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-324%20tests%20%2F%2032%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -195,7 +195,7 @@ Intermind separates **infrastructure state & execution** from **cognitive invest
 | **Rust** (`crates/`) | `intermind-guard` · `intermind-agent` · `intermind-plugin-host` | Memory safety and sub-millisecond latency on the security and edge path. `intermind-guard` compiles to **PyO3**, **gRPC (UDS/TCP)**, and **WASM**; `intermind-plugin-host` runs zero-FS/zero-net L1 Wasm micro-plugins in pure-Rust `wasmi`; `intermind-agent` handles QUIC / TCP-Yamux mTLS tunnels, 64 KB `zstd` dict compression, segmented WAL, and zero-code socket topology discovery. |
 | **Go** (`services/control-plane`) | `iam` · `pki` · `asset` · `gateway` · `topology` · `telemetry` · `compliance` · `kubernetes` · `database` · `nginx` · `console` · `plugin` | Mature cloud-infra libraries (`quic-go`, `yamux`, `nats.go`, `pgx/v5`). Signed bearer-token middleware, compiler `internal/` visibility, `go-arch-lint`, adjacency-indexed topology queries, background outbox relay, and live QUIC/Yamux mTLS gateway. |
 | **Python** (`services/harness`) | `incident` · `investigation` · `memory` · `knowledge` · `chatops` · `evals` | Direct access to agent orchestration, `Pydantic Monty` sandboxing, OpenAI-compatible LLM providers, `HippoRAG`/`A-MEM` retrieval, and evaluation pipelines. Cross-module imports are locked to `public.py` via `tach`. |
-| **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA Console | Route-split observability UI (`126 kB` entry / `37.1 kB` gzip, on-demand lazy i18n chunks, `@tanstack/react-table` deferred to lazy route, `0` `pnpm audit` advisories) with `@xyflow/react`, Web Worker DAG layout, `@tanstack/react-virtual`, Bearer session auth, two-step TNR approvals, live AG-UI SSE streaming, Web Vitals observer, `ErrorBoundary`, and 6 native locales. |
+| **TypeScript** (`apps/web`) | React 19 + AG-UI + PWA Console | Route-split observability UI (`130 kB` entry / `38.0 kB` gzip, on-demand lazy i18n chunks, `@tanstack/react-table` deferred to lazy route, `0` `pnpm audit` advisories) with `@xyflow/react`, Web Worker DAG layout, `@tanstack/react-virtual`, in-memory Bearer session auth, two-step TNR proposal→approval UI, live AG-UI SSE streaming, Web Vitals observer, `ErrorBoundary`, and 6 native locales. |
 
 ### Zero-trust execution & rollback loop
 
@@ -222,35 +222,35 @@ On the write path, every memory candidate passes through the four-state `MemTX` 
 
 ## Benchmarks & Verification
 
-Measured on Docker Linux/amd64 across the `v1.6.0` codebase and enforced in `.github/workflows/ci.yml`:
+Measured on Docker Linux/amd64 across the `v1.7.0` codebase and enforced in `.github/workflows/ci.yml`:
 
-| Metric | Measured `v1.6.0` | Target / Gate | Verification Entry |
+| Metric | Measured `v1.7.0` | Target / Gate | Verification Entry |
 | :--- | :---: | :---: | :--- |
-| **`wasmi` L1 Wasm cold start & 3-op WIT ABI** | **`68.7 µs`** median (`p95 161 µs`, `wasmi 0.41.3`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
-| **`AsyncMonty` warm sandbox pool** | **`0.51 ms`** median (`p95 1.32 ms`, lifespan warmed) | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
-| **`Biscuit` attenuated verify & HTTP bridge** | **`~146 µs`** median (`p95 234 µs`) | offline Ed25519 | `cargo test -p intermind-guard --release` |
+| **`wasmi` L1 Wasm cold start & 3-op WIT ABI** | **`61.1 µs`** median (`p95 144 µs`, `wasmi 0.41.3`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
+| **`AsyncMonty` warm sandbox pool** | **`0.56 ms`** median (`p95 0.96 ms`, lifespan warmed) | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
+| **`Biscuit` attenuated verify & HTTP bridge** | **`~95 µs`** median (`p95 145 µs`) | offline Ed25519 | `cargo test -p intermind-guard --release` |
 | **Edge `zstd` 64 KB dict compression** | **`4.98×`** (`2.73 µs` compress) | `≥ 2.0×` | `cargo test -p intermind-agent` |
-| **Segmented WAL (3k × 300 B, 256 KiB cap)** | **`7.74 ms`** release (exclusive `.wal.lock`) | O(1) eviction | `cargo test -p intermind-agent --release` |
-| **Cached `/api/v1/evals/harness-card`** | **`1.34 ms`** median | `< 100 ms` (`ETag`) | `pytest tests/test_v11_audit_hardening.py` |
-| **`AMem` / `HippoRAG` (N=800 facts)** | **`16.5 ms`** / **`8.5 ms`** (bounded LRU) | indexed recall | `pytest tests/test_v11_audit_hardening.py` |
-| **Go Federated Topology 1-hop (10k nodes)** | **`< 10 ms`** (capped `≤ 8` hops / `≤ 500` nodes) | `< 50 ms` | `go test -race ./modules/topology/...` |
-| **Frontend entry bundle & supply chain** | **`126 kB`** (`37.1 kB` gzip; `0` `pnpm audit` CVEs) | `< 500 kB` | `cd apps/web && pnpm audit && pnpm build` |
-| **OpenRCA (`PAVE`), Blind & Chaos Benchmark** | **`22 / 22`** (`12/12` VCR, `5/5` blind, `5/5` chaos, `3/3` red-team) | `≥ 0.85` / `3/3` | `evals.run_suite`, `evals.blind_runner`, `evals.chaos_benchmark` |
-| **Full-stack Docker Compose Demo & Full E2E** | **`11 / 11` demo + live CP `/livez` + 7-svc `--profile full`** | non-root + `cap_drop` | `python3 scripts/e2e_smoke.py` |
+| **Segmented WAL (3k × 300 B, 256 KiB cap)** | **`4.80 ms`** release (exclusive `.wal.lock`) | O(1) eviction | `cargo test -p intermind-agent --release` |
+| **Cached `/api/v1/evals/harness-card`** | **`0.90 ms`** median | `< 100 ms` (`ETag`) | `pytest tests/test_v11_audit_hardening.py` |
+| **`AMem` / `HippoRAG` (N=800 facts)** | **`13.1 ms`** / **`10.9 ms`** (DB revision + LRU) | indexed recall | `pytest tests/test_v11_audit_hardening.py` |
+| **Go Federated Topology 1-hop (100k star)** | **`4.18 ms`** (capped `≤ 8` hops / `≤ 500` nodes) | `< 50 ms` | `go test -race ./modules/topology/...` |
+| **Frontend entry bundle & supply chain** | **`130 kB`** (`38.0 kB` gzip; `0` `pnpm audit` CVEs) | `< 500 kB` | `cd apps/web && pnpm audit && pnpm build` |
+| **Regression, Blind & Chaos Eval Suites** | **`12/12` VCR · `5/5` blind · `5/5` chaos · `3/3` red-team** | `≥ 0.85` / `3/3` | `evals.run_suite`, `evals.blind_runner`, `evals.chaos_benchmark` |
+| **Full-stack Docker Compose Demo & Full E2E** | **`11 / 11` demo + `--migrate-only` + `/metrics` proxy** | non-root + `cap_drop` | `python3 scripts/e2e_smoke.py` |
 
 <details>
 <summary>Automated CI pipeline (8 GitHub Actions jobs in <code>.github/workflows/ci.yml</code>)</summary>
 
-| Job | Tools | Result (`v1.6.0`) |
+| Job | Tools | Result (`v1.7.0`) |
 | :--- | :--- | :--- |
-| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 0 naming violations; Protobuf contracts valid |
-| **2. Compose Validation** | `docker compose config` (`demo` / `dev` / `full`) | All 3 profiles valid (7-service `--profile full` non-root stack) |
-| **3. Rust Workspace** | `cargo test --workspace` (Rust 1.85) | **90 passed** (`guard` 37, `plugin-host` 19 on `wasmi 0.41.3`, `agent` 34) |
-| **4. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **31 packages passed** (`-race`, incl. `00009` compliance/console/k8s PGX repos & `/livez`); `OK` |
-| **5. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **129 passed live** (117 offline incl. 14 live TNR executor tests + 10 PG 17 + 2 Rust Guard) |
+| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 0 naming violations; Protobuf & CloudEvents golden vectors valid |
+| **2. Compose Validation** | `docker compose config` (`demo` / `dev` / `full`) | All 3 profiles + strict `docker-compose.full.yml` secret enforcement valid |
+| **3. Rust Workspace** | `cargo test --workspace` (`RUSTFLAGS="-D warnings"`) | **94 passed** (`guard` 40 incl. `query_to_xml`/SHOW WHERE/UTF-8 auth, `plugin-host` 19, `agent` 35) |
+| **4. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **32 packages passed** (`-race`, incl. golden CloudEvent v2, `--migrate-only`, K8s NS binding & Console `FOR UPDATE`); `OK` |
+| **5. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **145 passed live** (132 offline + 11 live PG 17 + 2 live Rust Guard) |
 | **6. Chaos Lab** | `pytest deploy/chaos-lab` | **19 passed** (5 scenarios × recover + regression auto-rollback) |
-| **7. Web Console & 6 Locales** | `audit` + `typecheck` + `vitest` + `depcruise` + `build` | **62 passed**; `0` `pnpm audit` CVEs; 93 modules 0 violations; `126 kB` entry (`37.1 kB` gz) |
-| **8. Live PG 17 Integration (CI)** | `pgvector/pgvector:pg17` service container | `pgbouncer.get_auth`, 9 Go + 4 Alembic migrations, `FORCE RLS`, Go PGX & Python 10/10 PG 17 tests live in CI |
+| **7. Web Console & 6 Locales** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **66 passed**; `0` CVEs; 94 modules 0 violations; `130 kB` entry (`38.0 kB` gz) |
+| **8. Live PG 17 Integration (CI)** | `pgvector/pgvector:pg17` service container | `pgbouncer.get_auth`, 10 Go + 5 Alembic migrations, 22+ `cp.*` `FORCE RLS`, Go & Python PG 17 tests live |
 
 </details>
 
@@ -274,7 +274,7 @@ intermind/
 │   └── harness/                # Python (PG harness.*): CaMeL, warm Monty pool, OpenAI-compatible LLM, bi-temporal memory, TNR
 ├── plugins/
 │   └── l2-finops-billing-mcp/  # External L2 MCP plugin reference (FinOps billing connector)
-├── apps/web/                   # React 19 + PWA + lazy 6 locales + Bearer auth + live AG-UI SSE + Web Vitals (126 kB entry)
+├── apps/web/                   # React 19 + PWA + lazy 6 locales + Bearer auth + live AG-UI SSE + Web Vitals (130 kB entry)
 ├── deploy/
 │   ├── compose/                # Multi-stage non-root Dockerfiles, 127.0.0.1 Compose (`demo` & `dev`), Nginx
 │   └── chaos-lab/              # 5 deterministic fault scenarios + TNR dual-path verifier + VCR exporter
@@ -292,7 +292,8 @@ intermind/
 - **`v1.3.0`:** Multi-cluster federated topology & cross-cluster blast-radius propagation (`00006_cp_federated_clusters.sql` + live PGX repositories), Rust `guard-server` Biscuit verification endpoint & Python async HTTP/UDS `RustGuardClient`, 3-operation WIT linear-memory Wasm plugin contract, Linux `aya` eBPF kernel capability probe, 5-scenario federated blind held-out eval suite, and federated cluster inventory UI.
 - **`v1.4.0`:** Multi-region active-active lease election & fencing-token failover (`00007`), two-phase RLS-safe PG outbox claim lease (`00008`), full REST RBAC across all Go modules, template-only DB inspector isolation, Ed25519-signed eBPF CO-RE bundle verification, exhaustive Rust Shell/SQL AST hardening + `wasmi 0.41.3` (`CVE-2025-66627` resolved) + WAL exclusive lock, true append-only PG 17 bi-temporal history (`0003`) + dual-party TNR approvals + zero-leakage multi-agent chaos benchmark, and Web Bearer session auth + static Vite env inlining.
 - **`v1.5.0`:** Multi-worker PostgreSQL 17 TNR ledger, proposals & incident persistence (`0004` + `FORCE RLS`), true progressive AG-UI SSE streaming, authenticated NATS + HMAC-signed CloudEvent provenance verification, Go active gateway connection revocation + full private-CIDR SSRF guard + keyed HMAC console transcript chain + fail-closed production boot guard, 7-service non-root `--profile full` Compose stack, live PG 17 service-container CI, React `ErrorBoundary`, and [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md).
-- **`v1.6.0` (Current):** Live HTTP `ControlPlaneTNRExecutor` & `PrometheusSLOObserver` closing the real snapshot → mutation → live SLO observation → rollback loop (mitigating incidents only on verified non-simulated recovery), Go PGX persistence for `compliance` audits, `console` sessions & `kubernetes` snapshots (`00009` + `FORCE RLS`) plus `/livez` liveness probe, frontend on-demand lazy locale chunks cutting boot JS by **52%** (`264 kB` → `126 kB`), zero-dependency Web Vitals observer, **`0` `pnpm audit` vulnerabilities**, and unified `1.6.0` release metadata across all 4 stacks.
+- **`v1.6.0`:** Live HTTP `ControlPlaneTNRExecutor` & `PrometheusSLOObserver`, Go PGX persistence (`00009` + `/livez`), frontend on-demand lazy locale chunks cutting boot JS by **52%** (`126 kB`), zero-dependency Web Vitals, and **`0` `pnpm audit` vulnerabilities**.
+- **`v1.7.0` (Current):** Cross-language Go↔Python canonical v2 CloudEvent HMAC signing verified against shared `contracts/cloudevents/signing_golden_vectors.json`, strict fail-closed `PrometheusSLOObserver` (no synthetic telemetry fallbacks), PG 17 TNR `lease_epoch` fencing (`0005`), one-shot `--migrate-only` / `migrate-cp` + `migrate-harness` Compose init jobs (`00010`) + strict `docker-compose.full.yml` secret overlay + `.env.example`, K8s workspace-to-namespace authorization binding, Outbox restart workspace discovery + JetStream retention caps, transactional failover idempotency + Console `FOR UPDATE` locking, Rust `query_to_xml*` / `SHOW WHERE` / backup-credential / recursive-grep / UTF-8 Bearer auth hardening, Web two-step `proposal → approval → execute` UI + in-memory Bearer tokens + `/metrics` proxy validation, and CI `pnpm audit` gate.
 
 ---
 
@@ -366,10 +367,10 @@ Intermind builds on work from the systems, security, and agent research communit
 ## Citation & License
 
 ```bibtex
-@software{intermind_v1_6_2026,
+@software{intermind_v1_7_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.6.0},
+  version = {1.7.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
@@ -378,4 +379,4 @@ Intermind builds on work from the systems, security, and agent research communit
 
 This repository is source-available under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal, academic, research, educational, and other noncommercial uses are permitted; **commercial use is strictly prohibited** without a separate written commercial license from the author. Third-party dependency licenses and notices are documented in [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md).
 
-<p align="center"><sub>Intermind · v1.6.0</sub></p>
+<p align="center"><sub>Intermind · v1.7.0</sub></p>

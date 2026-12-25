@@ -97,6 +97,8 @@ WHERE id = $1::uuid
 FOR UPDATE`
 
 	sqlSetWorkspaceConfig = `SELECT set_config('app.current_workspace_id', $1, true)`
+
+	sqlListPendingOutboxWorkspaces = `SELECT workspace_id::text FROM cp.list_pending_outbox_workspaces($1)`
 )
 
 // Compile-time check that PgOutboxStore implements OutboxStore.
@@ -476,14 +478,63 @@ func (s *PgOutboxStore) ClaimBatch(
 	return records, nil
 }
 
-// ListUnpublished claims up to limit eligible unpublished rows across registered workspaces
-// using per-workspace RLS transactions and two-phase claim leases.
+// DiscoverPendingWorkspaces queries cp.list_pending_outbox_workspaces (SECURITY DEFINER)
+// so a fresh or restarted PgOutboxStore automatically discovers all workspaces with
+// unpublished outbox events without waiting for RegisterWorkspace() calls (H3-04).
+func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int) ([]contracts.WorkspaceID, error) {
+	if s == nil || s.db == nil {
+		return nil, errors.New("pg outbox store pool is nil")
+	}
+	if limit <= 0 {
+		limit = defaultOutboxBatchSize
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("begin outbox workspace discovery tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	rows, err := tx.Query(ctx, sqlListPendingOutboxWorkspaces, limit)
+	if err != nil {
+		return nil, fmt.Errorf("list pending outbox workspaces: %w", err)
+	}
+	defer rows.Close()
+
+	discovered := make([]contracts.WorkspaceID, 0)
+	for rows.Next() {
+		var wsRaw string
+		if err := rows.Scan(&wsRaw); err != nil {
+			return nil, fmt.Errorf("scan pending outbox workspace_id: %w", err)
+		}
+		ws := contracts.WorkspaceID(strings.TrimSpace(wsRaw))
+		if err := ws.ValidateUUID(); err == nil {
+			discovered = append(discovered, ws)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate pending outbox workspaces: %w", err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("commit outbox workspace discovery tx: %w", err)
+	}
+	if len(discovered) > 0 {
+		s.WithWorkspaces(discovered...)
+	}
+	return discovered, nil
+}
+
+// ListUnpublished discovers pending workspaces from PostgreSQL and claims up to limit
+// eligible unpublished rows across all discovered and registered workspaces using
+// per-workspace RLS transactions and two-phase claim leases.
 func (s *PgOutboxStore) ListUnpublished(ctx context.Context, _ time.Time, limit int) ([]OutboxRecord, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("pg outbox store pool is nil")
 	}
 	if limit <= 0 {
 		limit = defaultOutboxBatchSize
+	}
+	if _, err := s.DiscoverPendingWorkspaces(ctx, limit); err != nil {
+		return nil, err
 	}
 	targets := s.listTargetWorkspaces(ctx)
 	if len(targets) == 0 {

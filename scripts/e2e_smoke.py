@@ -18,9 +18,12 @@ when `--control-plane-url` / `--guard-url` are supplied for `--profile full`):
  10. Harness `POST /api/v1/investigations/INC-2041/stream` streams valid
      `text/event-stream` AG-UI frames including `RUN_STARTED` and `RUN_FINISHED`.
  11. Unauthenticated TNR write fails closed with HTTP 401.
- 12. (Optional `--guard-url`) Live `guard-server /healthz` returns HTTP 200 `status: "ok"`
+ 12. (Optional `--auth-token`) Authenticated `POST /api/v1/incidents/INC-2041/tnr/proposals`
+     returns HTTP 200/201 with `proposalId` AND self-approval via `/tnr/approvals`
+     fails closed with HTTP 403 (M3-15).
+ 13. (Optional `--guard-url`) Live `guard-server /healthz` returns HTTP 200 `status: "ok"`
      and Harness `/api/v1/guard/status` reports `rust_bridge_connected == True`.
- 13. (Optional `--control-plane-url`) Live `control-plane /healthz` responds live,
+ 14. (Optional `--control-plane-url`) Live `control-plane /healthz` responds live,
      and unauthenticated `GET /api/v1/topology/regions/leases` fails closed with HTTP 401.
 """
 
@@ -28,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import secrets
 import sys
 import urllib.error
 import urllib.request
@@ -297,6 +301,71 @@ def _check_write_auth_negative_401(harness_url: str, timeout: float) -> str:
     return "HTTP 401 verified (unauthenticated TNR write rejected fail-closed)"
 
 
+def _check_authenticated_tnr_proposal_and_self_approval_403(
+    harness_url: str,
+    timeout: float,
+    auth_token: str,
+) -> str:
+    txn_id = f"smoke_tnr_{secrets.token_hex(6)}"
+    proposal_url = f"{harness_url}/api/v1/incidents/INC-2041/tnr/proposals"
+    proposal_payload = json.dumps(
+        {
+            "txnId": txn_id,
+            "capability": "k8s.rollout_rollback",
+            "targetUrn": TARGET_ENTITY_URN,
+            "targetVersion": "checkout-api:rev41",
+            "args": {"revision": "rev41"},
+        }
+    ).encode("utf-8")
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {auth_token}",
+    }
+    status, _, body = _http_request(
+        proposal_url,
+        method="POST",
+        headers=headers,
+        data=proposal_payload,
+        timeout=timeout,
+    )
+    if status not in (200, 201):
+        raise AssertionError(
+            f"Authenticated POST {proposal_url} expected HTTP 200/201, got {status}: "
+            f"{body.decode('utf-8', errors='replace')}"
+        )
+    parsed = json.loads(body.decode("utf-8"))
+    proposal_id = parsed.get("proposalId") or parsed.get("proposal_id")
+    if not isinstance(proposal_id, str) or not proposal_id.strip():
+        raise AssertionError(f"POST {proposal_url} missing proposalId in response: {parsed!r}")
+
+    approval_url = f"{harness_url}/api/v1/incidents/INC-2041/tnr/approvals"
+    approval_payload = json.dumps(
+        {
+            "proposalId": proposal_id,
+            "txnId": txn_id,
+            "capability": "k8s.rollout_rollback",
+            "targetVersion": "checkout-api:rev41",
+        }
+    ).encode("utf-8")
+    app_status, _, app_body = _http_request(
+        approval_url,
+        method="POST",
+        headers=headers,
+        data=approval_payload,
+        timeout=timeout,
+    )
+    if app_status != 403:
+        raise AssertionError(
+            f"Self-approval POST {approval_url} MUST fail closed with HTTP 403, got {app_status}: "
+            f"{app_body.decode('utf-8', errors='replace')}"
+        )
+    return (
+        f"HTTP {status} TNR proposal created (proposalId={proposal_id!r}) + "
+        "self-approval rejected fail-closed with HTTP 403"
+    )
+
+
 def _check_guard_server_healthz(guard_url: str, timeout: float) -> str:
     url = f"{guard_url}/healthz"
     status, _, body = _http_request(
@@ -402,7 +471,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--auth-token",
         default=None,
-        help="Optional HMAC bearer token for authenticated control-plane /healthz probe",
+        help="Optional HMAC bearer token for authenticated control-plane /healthz and harness TNR proposal/self-approval checks",
     )
     parser.add_argument(
         "--timeout",
@@ -435,6 +504,16 @@ def main(argv: list[str] | None = None) -> int:
         ("harness.ag_ui_stream", lambda: _check_ag_ui_stream(harness_url, timeout)),
         ("harness.write_auth_negative_401", lambda: _check_write_auth_negative_401(harness_url, timeout)),
     ]
+
+    if auth_token:
+        checks.append(
+            (
+                "harness.tnr_proposal_and_self_approval_403",
+                lambda: _check_authenticated_tnr_proposal_and_self_approval_403(
+                    harness_url, timeout, auth_token
+                ),
+            )
+        )
 
     if guard_url:
         checks.append(("guard.healthz", lambda: _check_guard_server_healthz(guard_url, timeout)))

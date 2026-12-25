@@ -2,6 +2,7 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -78,6 +79,35 @@ SELECT
 	health_state, failover_count, acquired_at, expires_at, updated_at, NOW()
 FROM cp.region_leases
 WHERE region = $1`
+
+	sqlSelectRegionLeaseForUpdate = `
+SELECT
+	workspace_id::text, region, leader_instance_id, lease_token, epoch,
+	health_state, failover_count, acquired_at, expires_at, updated_at, NOW()
+FROM cp.region_leases
+WHERE region = $1
+FOR UPDATE`
+
+	sqlInsertFailoverExecutionPlaceholder = `
+INSERT INTO cp.failover_executions (
+	workspace_id, idempotency_key, source_region, target_region, new_epoch, result_json
+) VALUES (
+	$1::uuid, $2, $3, $4, 0, $5::jsonb
+)
+ON CONFLICT (workspace_id, idempotency_key) DO NOTHING
+RETURNING idempotency_key`
+
+	sqlSelectFailoverExecutionForUpdate = `
+SELECT source_region, target_region, new_epoch, result_json
+FROM cp.failover_executions
+WHERE idempotency_key = $1
+FOR UPDATE`
+
+	sqlFinalizeFailoverExecution = `
+UPDATE cp.failover_executions
+SET new_epoch   = $2,
+    result_json = $3::jsonb
+WHERE idempotency_key = $1`
 
 	sqlListRegionLeases = `
 SELECT
@@ -320,32 +350,129 @@ func (r *PGXFailoverRepository) ListLeases(ctx context.Context, ws contracts.Wor
 	return out, nil
 }
 
-// ExecuteFailover atomically fences sourceRegion (invalidating its lease_token) and promotes
-// targetRegion with a strictly monotonic epoch and fresh CSPRNG token inside one RLS-scoped transaction.
+type storedFailoverExecution struct {
+	Fingerprint string             `json:"fingerprint"`
+	SourceLease domain.RegionLease `json:"source_lease"`
+	TargetLease domain.RegionLease `json:"target_lease"`
+}
+
+// ExecuteFailover atomically validates expected_epoch, active lease_token, and idempotency_key
+// inside a single SELECT ... FOR UPDATE RLS-scoped PostgreSQL transaction, fencing sourceRegion
+// and promoting targetRegion with a strictly monotonic epoch (H3-05).
 func (r *PGXFailoverRepository) ExecuteFailover(
 	ctx context.Context,
 	req domain.TriggerFailoverRequest,
-	_ string,
+	newLeaseToken string,
 ) (domain.RegionLease, domain.RegionLease, error) {
+	src, dst, _, err := r.ExecuteFailoverAtomic(ctx, req, newLeaseToken)
+	return src, dst, err
+}
+
+// ExecuteFailoverAtomic executes failover inside a single SELECT ... FOR UPDATE transaction,
+// enforcing cp.failover_executions idempotency, expected_epoch, and lease_token/force_fence
+// atomically so concurrent replicas sharing PostgreSQL 17 never double-execute a failover (H3-05).
+func (r *PGXFailoverRepository) ExecuteFailoverAtomic(
+	ctx context.Context,
+	req domain.TriggerFailoverRequest,
+	_ string,
+) (domain.RegionLease, domain.RegionLease, bool, error) {
 	norm, err := req.ValidateAndNormalize()
 	if err != nil {
-		return domain.RegionLease{}, domain.RegionLease{}, err
+		return domain.RegionLease{}, domain.RegionLease{}, false, err
 	}
 	targetToken, err := generateLeaseToken()
 	if err != nil {
-		return domain.RegionLease{}, domain.RegionLease{}, err
+		return domain.RegionLease{}, domain.RegionLease{}, false, err
 	}
 	fencedRand, err := generateLeaseToken()
 	if err != nil {
-		return domain.RegionLease{}, domain.RegionLease{}, err
+		return domain.RegionLease{}, domain.RegionLease{}, false, err
 	}
 	fencedToken := "fenced_" + fencedRand
+	reqFP := domain.FailoverRequestFingerprint(norm)
 
 	var (
 		sourceLease domain.RegionLease
 		targetLease domain.RegionLease
+		replayed    bool
 	)
 	err = r.withWorkspaceTx(ctx, norm.WorkspaceID, func(tx pgxTx) error {
+		if norm.IdempotencyKey != "" {
+			placeholderJSON, mErr := json.Marshal(storedFailoverExecution{Fingerprint: reqFP})
+			if mErr != nil {
+				return fmt.Errorf("marshal failover placeholder: %w", mErr)
+			}
+			var insertedKey string
+			insErr := tx.QueryRow(
+				ctx,
+				sqlInsertFailoverExecutionPlaceholder,
+				norm.WorkspaceID.String(),
+				norm.IdempotencyKey,
+				norm.SourceRegion,
+				norm.TargetRegion,
+				placeholderJSON,
+			).Scan(&insertedKey)
+			if errors.Is(insErr, pgx.ErrNoRows) {
+				var (
+					storedSrc   string
+					storedDst   string
+					storedEpoch int64
+					resultRaw   []byte
+				)
+				if err := tx.QueryRow(ctx, sqlSelectFailoverExecutionForUpdate, norm.IdempotencyKey).Scan(
+					&storedSrc,
+					&storedDst,
+					&storedEpoch,
+					&resultRaw,
+				); err != nil {
+					return fmt.Errorf("load existing failover execution %q: %w", norm.IdempotencyKey, err)
+				}
+				var stored storedFailoverExecution
+				if len(resultRaw) > 0 {
+					if err := json.Unmarshal(resultRaw, &stored); err != nil {
+						return fmt.Errorf("decode failover execution %q: %w", norm.IdempotencyKey, err)
+					}
+				}
+				if stored.Fingerprint != reqFP || storedSrc != norm.SourceRegion || storedDst != norm.TargetRegion {
+					return fmt.Errorf("%w: key %q", domain.ErrIdempotencyConflict, norm.IdempotencyKey)
+				}
+				sourceLease = stored.SourceLease
+				targetLease = stored.TargetLease
+				replayed = true
+				return nil
+			}
+			if insErr != nil {
+				return fmt.Errorf("claim failover idempotency key %q: %w", norm.IdempotencyKey, insErr)
+			}
+		}
+
+		// Lock source region lease row inside the same transaction to prevent concurrent TOCTOU races.
+		srcCur, dbNow, srcErr := scanRegionLeaseWithNow(tx.QueryRow(ctx, sqlSelectRegionLeaseForUpdate, norm.SourceRegion))
+		switch {
+		case srcErr == nil:
+			if norm.ExpectedEpoch < 1 || norm.ExpectedEpoch != srcCur.Epoch {
+				return fmt.Errorf("%w: expected %d, current source epoch is %d", domain.ErrEpochMismatch, norm.ExpectedEpoch, srcCur.Epoch)
+			}
+			if srcCur.HealthState == domain.RegionHealthFenced {
+				if !norm.ForceFence {
+					return fmt.Errorf("%w: source region %q is already fenced", domain.ErrFailoverAuthRequired, norm.SourceRegion)
+				}
+			} else if !srcCur.IsExpired(dbNow) {
+				if !norm.ForceFence && !srcCur.MatchesToken(norm.LeaseToken) {
+					return domain.ErrFailoverAuthRequired
+				}
+			}
+		case errors.Is(srcErr, pgx.ErrNoRows):
+			if norm.ExpectedEpoch != 0 {
+				return fmt.Errorf("%w: source region %q has no lease (expected_epoch=%d)", domain.ErrEpochMismatch, norm.SourceRegion, norm.ExpectedEpoch)
+			}
+			if !norm.ForceFence {
+				return domain.ErrFailoverAuthRequired
+			}
+		default:
+			return fmt.Errorf("lock source region lease %q: %w", norm.SourceRegion, srcErr)
+		}
+
 		src, err := scanRegionLease(tx.QueryRow(
 			ctx,
 			sqlFenceSourceRegionLease,
@@ -373,12 +500,26 @@ func (r *PGXFailoverRepository) ExecuteFailover(
 			return fmt.Errorf("promote target region %q: %w", norm.TargetRegion, err)
 		}
 		targetLease = dst
+
+		if norm.IdempotencyKey != "" {
+			finalJSON, mErr := json.Marshal(storedFailoverExecution{
+				Fingerprint: reqFP,
+				SourceLease: sourceLease,
+				TargetLease: targetLease,
+			})
+			if mErr != nil {
+				return fmt.Errorf("marshal failover execution result: %w", mErr)
+			}
+			if err := tx.Exec(ctx, sqlFinalizeFailoverExecution, norm.IdempotencyKey, targetLease.Epoch, finalJSON); err != nil {
+				return fmt.Errorf("finalize failover execution %q: %w", norm.IdempotencyKey, err)
+			}
+		}
 		return nil
 	})
 	if err != nil {
-		return domain.RegionLease{}, domain.RegionLease{}, err
+		return domain.RegionLease{}, domain.RegionLease{}, false, err
 	}
-	return sourceLease, targetLease, nil
+	return sourceLease, targetLease, replayed, nil
 }
 
 // VerifyFencingToken checks whether leaseToken and minEpoch (>= 1) are still authoritative in PostgreSQL.

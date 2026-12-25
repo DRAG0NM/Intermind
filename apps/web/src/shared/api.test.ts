@@ -105,6 +105,38 @@ describe('shared/api dual-mode client & strict write honesty', () => {
     unsub();
   });
 
+  it('keeps Bearer token strictly in-memory by default and clears session on HTTP 401 (M3-09)', async () => {
+    window.sessionStorage.clear();
+    setAuthSession({ token: 'in-memory-secret-token', actorRole: 'operator' });
+    expect(isAuthenticated()).toBe(true);
+    expect(window.sessionStorage.getItem('intermind.auth.session.v1')).toBeNull();
+
+    // Explicit opt-in persists to sessionStorage; subsequent default setAuthSession clears it
+    setAuthSession(
+      { token: 'persisted-opt-in-token', actorRole: 'admin' },
+      { persistInSession: true },
+    );
+    expect(window.sessionStorage.getItem('intermind.auth.session.v1')).toContain(
+      'persisted-opt-in-token',
+    );
+
+    setAuthSession({ token: 'back-to-memory-only', actorRole: 'operator' });
+    expect(window.sessionStorage.getItem('intermind.auth.session.v1')).toBeNull();
+
+    // HTTP 401 when session token was attached clears auth session automatically
+    const unauthorizedFetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 401,
+      json: async () => ({ message: 'token expired' }),
+    });
+    const res = await fetchIncidents(SAMPLE_INCIDENTS, {
+      fetchFn: unauthorizedFetch as unknown as typeof fetch,
+    });
+    expect(res.source).toBe('demo');
+    expect(isAuthenticated()).toBe(false);
+    expect(getAuthHeaders()).toEqual({});
+  });
+
   it('supports two-step TNR proposal -> approval -> execute flow and respects simulated/incidentMitigated flags', async () => {
     setAuthSession({ token: 'operator-tok', actorRole: 'operator' });
 
@@ -616,7 +648,13 @@ describe('shared/api dual-mode client & strict write honesty', () => {
         };
       }
       if (url.endsWith('/metrics')) {
-        return { ok: true, text: async () => '# HELP intermind_requests_total 1\n' };
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-type': 'text/plain; version=0.0.4; charset=utf-8' }),
+          text: async () =>
+            '# HELP intermind_http_requests_total Total HTTP requests\nintermind_http_requests_total 42\n',
+        };
       }
       return { ok: false, status: 404 };
     });
@@ -629,6 +667,28 @@ describe('shared/api dual-mode client & strict write honesty', () => {
 
     const metricsStatus = await fetchMetricsStatus({ fetchFn: okFetch as unknown as typeof fetch });
     expect(metricsStatus).toBe('online');
+
+    // SPA HTML fallback 200 MUST NEVER be treated as Prometheus metrics online (M3-10)
+    const spaHtmlFallbackFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      text: async () => '<!doctype html><html><body>Intermind SPA</body></html>',
+    });
+    expect(
+      await fetchMetricsStatus({ fetchFn: spaHtmlFallbackFetch as unknown as typeof fetch }),
+    ).toBe('offline');
+
+    // text/plain missing intermind_http_requests_total MUST also be treated as offline
+    const unrelatedTextFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/plain' }),
+      text: async () => 'hello world',
+    });
+    expect(
+      await fetchMetricsStatus({ fetchFn: unrelatedTextFetch as unknown as typeof fetch }),
+    ).toBe('offline');
 
     const failFetch = vi.fn().mockRejectedValue(new Error('offline'));
     const offlineHealth = await fetchHarnessHealth({ fetchFn: failFetch as unknown as typeof fetch });
@@ -696,7 +756,7 @@ describe('shared/api dual-mode client & strict write honesty', () => {
       },
     ]);
 
-    // Missing cluster status MUST map to 'unknown' (never default to 'healthy')
+    // Missing cluster status, links, and RTT MUST map to 'unknown'/null (never fabricated 0) (M3-11)
     const missingStatusFetch = vi.fn().mockResolvedValue({
       ok: true,
       json: async () => ({
@@ -714,6 +774,9 @@ describe('shared/api dual-mode client & strict write honesty', () => {
     });
     expect(minimalRes.source).toBe('live');
     expect(minimalRes.data[0].status).toBe('unknown');
+    expect(minimalRes.data[0].crossClusterLinksHealthy).toBeNull();
+    expect(minimalRes.data[0].crossClusterLinksTotal).toBeNull();
+    expect(minimalRes.data[0].avgRttMs).toBeNull();
 
     // Never backfill empty live array
     const emptyFetch = vi.fn().mockResolvedValue({

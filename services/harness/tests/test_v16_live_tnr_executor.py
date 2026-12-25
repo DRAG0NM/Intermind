@@ -693,12 +693,17 @@ async def test_live_prometheus_nan_missing_or_unreachable_triggers_fail_closed_r
 
 
 @pytest.mark.asyncio
-async def test_live_k8s_scale_and_nginx_reload_routes_and_telemetry_fallback() -> None:
-    """Verify k8s.deployment_scale, nginx.config_reload, and Go CP telemetry alerts fallback."""
+async def test_live_k8s_scale_and_nginx_reload_routes_with_real_prometheus_slo() -> None:
+    """Verify k8s.deployment_scale and nginx.config_reload routes with real Prometheus numeric SLO metrics."""
     scale_bodies: list[dict[str, Any]] = []
     nginx_paths: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "prometheus.local" and request.url.path == "/api/v1/query":
+            q = request.url.params.get("query", "")
+            if "http_request_duration_seconds_bucket" in q:
+                return _prom_vector_response("125.0")
+            return _prom_vector_response("0.001")
         body = json.loads(request.content.decode("utf-8")) if request.content else None
         if request.url.path == "/api/v1/k8s/deployments/lookup":
             return httpx.Response(200, json=_k8s_deployment_dto(version=3, revision=10, replicas=2))
@@ -767,16 +772,13 @@ async def test_live_k8s_scale_and_nginx_reload_routes_and_telemetry_fallback() -
                     "upstream": {"urn": NGINX_URN, "version": 3, "version_tag": "v3"},
                 },
             )
-        if request.url.path == "/api/v1/telemetry/alerts":
-            # No active critical alerts -> healthy telemetry fallback.
-            return httpx.Response(200, json={"alerts": [], "count": 0})
         return httpx.Response(404)
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     executor = ControlPlaneTNRExecutor(
         control_plane_url=CP_BASE_URL,
         control_plane_token="static-cp-token-123",
-        prometheus_url="",  # Forces Go Control Plane telemetry fallback!
+        prometheus_url=PROM_BASE_URL,
         client=mock_client,
     )
     inc_svc = IncidentService()
@@ -881,7 +883,7 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
         ) as client:
             hz = await client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["version"] == "1.6.0"
+            assert hz.json()["version"] == "1.7.0"
             assert hz.json()["tnr_executor_mode"] == "simulated_local"
             assert hz.json()["tnrExecutorMode"] == "simulated_local"
 
@@ -907,7 +909,7 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
         ) as client:
             hz = await client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["version"] == "1.6.0"
+            assert hz.json()["version"] == "1.7.0"
             assert hz.json()["tnr_executor_mode"] == "live_control_plane"
             assert hz.json()["tnrExecutorMode"] == "live_control_plane"
 
@@ -921,8 +923,80 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
 
 
 @pytest.mark.asyncio
+async def test_empty_telemetry_alerts_without_prometheus_triggers_fail_closed_rollback() -> None:
+    """C3-02: Empty /telemetry/alerts without Prometheus MUST raise SLOObservationError -> ROLLED_BACK and NEVER mitigate."""
+    rollback_called = False
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal rollback_called
+        if request.url.path == "/api/v1/k8s/deployments/lookup":
+            return httpx.Response(200, json=_k8s_deployment_dto(version=5, revision=42))
+        if request.url.path == "/api/v1/k8s/deployments/snapshot":
+            return httpx.Response(200, json=_k8s_snapshot_dto("snap-no-prom", version=5, revision=42))
+        if request.url.path == "/api/v1/k8s/deployments/rollback":
+            body = json.loads(request.content.decode("utf-8"))
+            if body["idempotency_key"].startswith("rollback:"):
+                rollback_called = True
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "simulated": False,
+                    "deployment": _k8s_deployment_dto(version=6, revision=43),
+                },
+            )
+        if request.url.path == "/api/v1/telemetry/alerts":
+            return httpx.Response(200, json={"alerts": [], "count": 0})
+        return httpx.Response(404)
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    executor = ControlPlaneTNRExecutor(
+        control_plane_url=CP_BASE_URL,
+        control_plane_token="static-cp-token-123",
+        prometheus_url="",  # No Prometheus configured -> MUST fail closed!
+        client=mock_client,
+    )
+    inc_svc = IncidentService()
+    _seed_incident(inc_svc, "inc_no_prom")
+    app = create_app(incident_service=inc_svc, auth_secret=AUTH_SECRET, tnr_executor=executor)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            tok = await _propose_and_approve(
+                client,
+                incident_id="inc_no_prom",
+                txn_id="tnr_no_prom_01",
+            )
+            resp = await client.post(
+                "/api/v1/investigations/inc_no_prom/tnr",
+                headers=_auth_headers("sre-approver"),
+                json={
+                    "dryRun": False,
+                    "txnId": "tnr_no_prom_01",
+                    "idempotencyKey": "idem-no-prom-1",
+                    "approvalToken": tok,
+                },
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["state"] == "rolled_back"
+            assert data["rollbackTriggered"] is True
+            assert data["incidentMitigated"] is False
+            assert rollback_called is True
+
+        inc = inc_svc.get_incident("inc_no_prom")
+        assert inc is not None
+        assert inc.status == "open"
+    finally:
+        await mock_client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_executor_and_observer_fail_closed_on_missing_auth_or_active_alerts() -> None:
-    """Missing auth credentials fail closed; active critical CP alerts trigger degraded SLO."""
+    """Missing auth credentials fail closed; missing Prometheus fails closed; active CP alerts act strictly as a veto."""
     executor_no_auth = ControlPlaneTNRExecutor(control_plane_url=CP_BASE_URL)
     ctx = TNRExecutionContext(
         txn_id="tnr_noauth",
@@ -943,33 +1017,48 @@ async def test_executor_and_observer_fail_closed_on_missing_auth_or_active_alert
     minted = mint_control_plane_token(secret=AUTH_SECRET, workspace_id=WS_A)
     _verify_go_compatible_token(f"Bearer {minted}", AUTH_SECRET)
 
-    # Active critical alert in CP telemetry fallback -> degraded SLO values
+    # Without prometheus_url, empty OR active /telemetry/alerts MUST raise SLOObservationError (C3-02).
     def alert_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(
-            200,
-            json={
-                "alerts": [
-                    {
-                        "alert_id": "a1",
-                        "severity": "critical",
-                        "target_urn": K8S_URN,
-                        "ends_at": None,
-                        "annotations": {"error_rate_5xx": "0.25"},
-                    }
-                ],
-                "count": 1,
-            },
-        )
+        if request.url.host == "prometheus.local" and request.url.path == "/api/v1/query":
+            q = request.url.params.get("query", "")
+            if "http_request_duration_seconds_bucket" in q:
+                return _prom_vector_response("120.0")
+            return _prom_vector_response("0.001")
+        if request.url.path == "/api/v1/telemetry/alerts":
+            return httpx.Response(
+                200,
+                json={
+                    "alerts": [
+                        {
+                            "alert_id": "a1",
+                            "severity": "critical",
+                            "target_urn": K8S_URN,
+                            "ends_at": None,
+                            "annotations": {"error_rate_5xx": "0.25"},
+                        }
+                    ],
+                    "count": 1,
+                },
+            )
+        return httpx.Response(404)
 
     alert_client = httpx.AsyncClient(transport=httpx.MockTransport(alert_handler))
-    observer = PrometheusSLOObserver(
+    observer_no_prom = PrometheusSLOObserver(
         control_plane_url=CP_BASE_URL,
         client=alert_client,
     )
+    observer_with_veto = PrometheusSLOObserver(
+        prometheus_url=PROM_BASE_URL,
+        control_plane_url=CP_BASE_URL,
+        check_control_plane_alerts=True,
+        client=alert_client,
+    )
     try:
-        metrics = await observer.observe(ctx)
-        assert metrics["error_rate_5xx"] == 0.25
-        assert metrics["p99_latency_ms"] >= 500.0
+        with pytest.raises(SLOObservationError, match="INTERMIND_PROMETHEUS_URL"):
+            await observer_no_prom.observe(ctx)
+        # Active critical alert alongside healthy Prometheus metrics acts as a degradation veto.
+        with pytest.raises(SLOObservationError, match="active severe alert"):
+            await observer_with_veto.observe(ctx)
     finally:
         await alert_client.aclose()
 

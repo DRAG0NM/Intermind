@@ -22,16 +22,20 @@ const (
 	DefaultMaxSnapshots = 2048
 	// DefaultMaxIdempotencyEntries caps in-memory idempotency cache entries to prevent OOM (M2-09).
 	DefaultMaxIdempotencyEntries = 2048
+	// EnvKubeAllowedNamespaces binds explicit Kubernetes namespaces to workspace IDs
+	// using the format "ws_id:ns1,ns2;ws_id2:ns3" (H3-02).
+	EnvKubeAllowedNamespaces = "KUBE_ALLOWED_NAMESPACES"
 )
 
 // Re-export domain sentinel errors for callers of app.
 var (
-	ErrDeploymentNotFound  = domain.ErrDeploymentNotFound
-	ErrRevisionNotFound    = domain.ErrRevisionNotFound
-	ErrVersionConflict     = domain.ErrVersionConflict
-	ErrSnapshotInvalid     = domain.ErrSnapshotInvalid
-	ErrIdempotencyConflict = domain.ErrIdempotencyConflict
-	ErrTargetMismatch      = errors.New("requested kubernetes namespace/name does not match registered workspace deployment inventory")
+	ErrDeploymentNotFound     = domain.ErrDeploymentNotFound
+	ErrRevisionNotFound       = domain.ErrRevisionNotFound
+	ErrVersionConflict        = domain.ErrVersionConflict
+	ErrSnapshotInvalid        = domain.ErrSnapshotInvalid
+	ErrIdempotencyConflict    = domain.ErrIdempotencyConflict
+	ErrTargetMismatch         = errors.New("requested kubernetes namespace/name does not match registered workspace deployment inventory")
+	ErrNamespaceNotAuthorized = errors.New("kubernetes namespace is not authorized for workspace")
 )
 
 // DeploymentRepository defines the persistence port for Kubernetes deployments.
@@ -119,17 +123,18 @@ type ClusterDriver interface {
 
 // Service coordinates Kubernetes inventory and TNR-guarded remediation operations.
 type Service struct {
-	repo          DeploymentRepository
-	snapRepo      SnapshotRepository
-	driver        ClusterDriver
-	opMu          sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
-	mu            sync.RWMutex
-	maxSnapshots  int
-	maxIdempotent int
-	snapshotOrder []string
-	snapshots     map[string]domain.PreSnapshot
-	idemOrder     []string
-	idempotent    map[string]idempotencyEntry
+	repo              DeploymentRepository
+	snapRepo          SnapshotRepository
+	driver            ClusterDriver
+	opMu              sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu                sync.RWMutex
+	maxSnapshots      int
+	maxIdempotent     int
+	snapshotOrder     []string
+	snapshots         map[string]domain.PreSnapshot
+	idemOrder         []string
+	idempotent        map[string]idempotencyEntry
+	allowedNamespaces map[contracts.WorkspaceID]map[string]struct{}
 }
 
 func NewService(repo DeploymentRepository) *Service {
@@ -137,11 +142,12 @@ func NewService(repo DeploymentRepository) *Service {
 		repo = newMemoryRepo()
 	}
 	return &Service{
-		repo:          repo,
-		maxSnapshots:  DefaultMaxSnapshots,
-		maxIdempotent: DefaultMaxIdempotencyEntries,
-		snapshots:     make(map[string]domain.PreSnapshot),
-		idempotent:    make(map[string]idempotencyEntry),
+		repo:              repo,
+		maxSnapshots:      DefaultMaxSnapshots,
+		maxIdempotent:     DefaultMaxIdempotencyEntries,
+		snapshots:         make(map[string]domain.PreSnapshot),
+		idempotent:        make(map[string]idempotencyEntry),
+		allowedNamespaces: make(map[contracts.WorkspaceID]map[string]struct{}),
 	}
 }
 
@@ -207,6 +213,117 @@ func (s *Service) WithSnapshotRepository(repo SnapshotRepository) *Service {
 	return s
 }
 
+// DefaultWorkspaceNamespace returns the default strict Kubernetes namespace for ws
+// ("ws-<first-8-chars-of-ws>") used when a live cluster driver is enabled (H3-02).
+func DefaultWorkspaceNamespace(ws contracts.WorkspaceID) string {
+	raw := strings.ToLower(strings.TrimSpace(ws.String()))
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > 8 {
+		raw = raw[:8]
+	}
+	return "ws-" + raw
+}
+
+// AllowWorkspaceNamespace explicitly authorizes namespace for workspaceID (H3-02).
+func (s *Service) AllowWorkspaceNamespace(workspaceID contracts.WorkspaceID, namespace string) *Service {
+	ws := contracts.WorkspaceID(strings.TrimSpace(workspaceID.String()))
+	ns := strings.TrimSpace(namespace)
+	if ws == "" || ns == "" {
+		return s
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.allowedNamespaces == nil {
+		s.allowedNamespaces = make(map[contracts.WorkspaceID]map[string]struct{})
+	}
+	wsSet, ok := s.allowedNamespaces[ws]
+	if !ok {
+		wsSet = make(map[string]struct{})
+		s.allowedNamespaces[ws] = wsSet
+	}
+	wsSet[ns] = struct{}{}
+	return s
+}
+
+// ParseAllowedNamespaces parses KUBE_ALLOWED_NAMESPACES ("ws_id:ns1,ns2;ws_id2:ns3") (H3-02).
+func ParseAllowedNamespaces(raw string) (map[contracts.WorkspaceID][]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	result := make(map[contracts.WorkspaceID][]string)
+	if trimmed == "" {
+		return result, nil
+	}
+	for _, entry := range strings.Split(trimmed, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, ":", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid %s entry %q (expected ws_id:ns1,ns2)", EnvKubeAllowedNamespaces, entry)
+		}
+		ws := contracts.WorkspaceID(strings.TrimSpace(parts[0]))
+		if err := ws.Validate(); err != nil {
+			return nil, fmt.Errorf("invalid workspace in %s entry %q: %w", EnvKubeAllowedNamespaces, entry, err)
+		}
+		nsList := strings.Split(parts[1], ",")
+		added := 0
+		for _, rawNS := range nsList {
+			ns := strings.TrimSpace(rawNS)
+			if ns == "" {
+				continue
+			}
+			result[ws] = append(result[ws], ns)
+			added++
+		}
+		if added == 0 {
+			return nil, fmt.Errorf("invalid %s entry %q: at least one namespace is required", EnvKubeAllowedNamespaces, entry)
+		}
+	}
+	return result, nil
+}
+
+// ConfigureAllowedNamespacesFromEnv loads per-workspace namespace bindings from KUBE_ALLOWED_NAMESPACES (H3-02).
+func (s *Service) ConfigureAllowedNamespacesFromEnv(getenv func(string) string) error {
+	if getenv == nil {
+		return nil
+	}
+	parsed, err := ParseAllowedNamespaces(getenv(EnvKubeAllowedNamespaces))
+	if err != nil {
+		return err
+	}
+	for ws, namespaces := range parsed {
+		for _, ns := range namespaces {
+			s.AllowWorkspaceNamespace(ws, ns)
+		}
+	}
+	return nil
+}
+
+func (s *Service) authorizeWorkspaceNamespace(ws contracts.WorkspaceID, namespace string) error {
+	if s.driver == nil {
+		return nil
+	}
+	ns := strings.TrimSpace(namespace)
+	if ns == "" {
+		return fmt.Errorf("%w: namespace is required for workspace %q", ErrNamespaceNotAuthorized, ws)
+	}
+	if defaultNS := DefaultWorkspaceNamespace(ws); defaultNS != "" && ns == defaultNS {
+		return nil
+	}
+	s.mu.RLock()
+	allowed := false
+	if wsSet, ok := s.allowedNamespaces[ws]; ok {
+		_, allowed = wsSet[ns]
+	}
+	s.mu.RUnlock()
+	if !allowed {
+		return fmt.Errorf("%w: workspace %q cannot access namespace %q", ErrNamespaceNotAuthorized, ws, ns)
+	}
+	return nil
+}
+
 func verifyRegisteredTarget(ws contracts.WorkspaceID, dep domain.Deployment, reqURN, reqNS, reqName string) error {
 	if dep.WorkspaceID != ws || dep.URN != reqURN {
 		return fmt.Errorf("%w: deployment %q not owned by workspace %q", ErrTargetMismatch, reqURN, ws)
@@ -224,6 +341,13 @@ func verifyRegisteredTarget(ws contracts.WorkspaceID, dep domain.Deployment, req
 }
 
 func (s *Service) UpsertDeployment(ctx context.Context, in UpsertDeploymentInput) (domain.Deployment, error) {
+	if err := in.WorkspaceID.Validate(); err != nil {
+		return domain.Deployment{}, err
+	}
+	if err := s.authorizeWorkspaceNamespace(in.WorkspaceID, in.Namespace); err != nil {
+		return domain.Deployment{}, err
+	}
+
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 
@@ -459,6 +583,9 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 	if err := verifyRegisteredTarget(in.WorkspaceID, dep, in.URN, in.Namespace, in.Name); err != nil {
 		return MutationResult{}, err
 	}
+	if err := s.authorizeWorkspaceNamespace(in.WorkspaceID, dep.Namespace); err != nil {
+		return MutationResult{}, err
+	}
 
 	snap, snapID, err := s.resolvePreSnapshot(ctx, in.WorkspaceID, dep, in.PreSnapshotID, in.DryRun)
 	if err != nil {
@@ -552,6 +679,9 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 		return MutationResult{}, err
 	}
 	if err := verifyRegisteredTarget(in.WorkspaceID, dep, in.URN, in.Namespace, in.Name); err != nil {
+		return MutationResult{}, err
+	}
+	if err := s.authorizeWorkspaceNamespace(in.WorkspaceID, dep.Namespace); err != nil {
 		return MutationResult{}, err
 	}
 

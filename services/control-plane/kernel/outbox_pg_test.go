@@ -75,6 +75,7 @@ type stubPgOutboxTx struct {
 	execCalls    []recordedCall
 	queryCalls   []recordedCall
 	queryRows    pgx.Rows
+	queryFn      func(sql string, args ...any) (pgx.Rows, error)
 	row          pgx.Row
 	rowsAffected int64
 	committed    bool
@@ -90,6 +91,9 @@ func (t *stubPgOutboxTx) Exec(_ context.Context, sql string, args ...any) (int64
 }
 func (t *stubPgOutboxTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
 	t.queryCalls = append(t.queryCalls, recordedCall{sql: sql, args: args})
+	if t.queryFn != nil {
+		return t.queryFn(sql, args...)
+	}
 	return t.queryRows, nil
 }
 func (t *stubPgOutboxTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
@@ -157,24 +161,29 @@ func TestPgOutboxStoreListUnpublishedEnforcesRLSAndTwoPhaseClaimLease(t *testing
 	ws := contracts.WorkspaceID("22222222-2222-2222-2222-222222222222")
 	claimExp := now.Add(30 * time.Second)
 	tx := &stubPgOutboxTx{
-		queryRows: &stubPgRows{
-			data: [][]any{
-				{
-					"11111111-1111-1111-1111-111111111111",
-					ws.String(),
-					"topology.entity.upserted.v1",
-					"intermind.v1.ws.topology.upserted",
-					"urn:k8s:prod/svc/api",
-					[]byte(`{"id":"evt-1"}`),
-					now,
-					nil,
-					2,
-					"previous error",
-					now,
-					"worker-1",
-					claimExp,
+		queryFn: func(sql string, _ ...any) (pgx.Rows, error) {
+			if strings.Contains(sql, "list_pending_outbox_workspaces") {
+				return &stubPgRows{data: [][]any{{ws.String()}}}, nil
+			}
+			return &stubPgRows{
+				data: [][]any{
+					{
+						"11111111-1111-1111-1111-111111111111",
+						ws.String(),
+						"topology.entity.upserted.v1",
+						"intermind.v1.ws.topology.upserted",
+						"urn:k8s:prod/svc/api",
+						[]byte(`{"id":"evt-1"}`),
+						now,
+						nil,
+						2,
+						"previous error",
+						now,
+						"worker-1",
+						claimExp,
+					},
 				},
-			},
+			}, nil
 		},
 	}
 	store := &PgOutboxStore{
@@ -184,7 +193,7 @@ func TestPgOutboxStoreListUnpublishedEnforcesRLSAndTwoPhaseClaimLease(t *testing
 		baseBackoff:   500 * time.Millisecond,
 		maxBackoff:    30 * time.Second,
 		nowFn:         func() time.Time { return now },
-		workspaces:    map[contracts.WorkspaceID]struct{}{ws: {}},
+		workspaces:    make(map[contracts.WorkspaceID]struct{}), // empty! Must discover from DB automatically (H3-04)
 		recordWS:      make(map[string]contracts.WorkspaceID),
 	}
 
@@ -198,10 +207,13 @@ func TestPgOutboxStoreListUnpublishedEnforcesRLSAndTwoPhaseClaimLease(t *testing
 	if len(tx.execCalls) != 1 || !strings.Contains(tx.execCalls[0].sql, "app.current_workspace_id") || tx.execCalls[0].args[0] != ws.String() {
 		t.Fatalf("expected RLS set_config first with ws=%s, got %+v", ws, tx.execCalls)
 	}
-	if len(tx.queryCalls) != 1 {
-		t.Fatalf("expected 1 query call, got %d", len(tx.queryCalls))
+	if len(tx.queryCalls) != 2 {
+		t.Fatalf("expected 2 query calls (discover + claim), got %d", len(tx.queryCalls))
 	}
-	sql := strings.ToUpper(tx.queryCalls[0].sql)
+	if !strings.Contains(tx.queryCalls[0].sql, "cp.list_pending_outbox_workspaces") {
+		t.Fatalf("expected workspace discovery query first, got:\n%s", tx.queryCalls[0].sql)
+	}
+	sql := strings.ToUpper(tx.queryCalls[1].sql)
 	for _, want := range []string{
 		"PUBLISHED_AT IS NULL",
 		"NEXT_RETRY_AT <= NOW()",
@@ -211,11 +223,11 @@ func TestPgOutboxStoreListUnpublishedEnforcesRLSAndTwoPhaseClaimLease(t *testing
 		"ATTEMPT_COUNT",
 	} {
 		if !strings.Contains(sql, want) {
-			t.Errorf("expected SQL to contain %q, got:\n%s", want, tx.queryCalls[0].sql)
+			t.Errorf("expected SQL to contain %q, got:\n%s", want, tx.queryCalls[1].sql)
 		}
 	}
-	if len(tx.queryCalls[0].args) != 3 || tx.queryCalls[0].args[0] != 25 || tx.queryCalls[0].args[1] != "worker-1" || tx.queryCalls[0].args[2] != 30 {
-		t.Fatalf("unexpected claim args: %v", tx.queryCalls[0].args)
+	if len(tx.queryCalls[1].args) != 3 || tx.queryCalls[1].args[0] != 25 || tx.queryCalls[1].args[1] != "worker-1" || tx.queryCalls[1].args[2] != 30 {
+		t.Fatalf("unexpected claim args: %v", tx.queryCalls[1].args)
 	}
 	if len(records) != 1 || records[0].AttemptCount != 2 || records[0].ClaimOwner != "worker-1" {
 		t.Fatalf("unexpected records: %+v", records)

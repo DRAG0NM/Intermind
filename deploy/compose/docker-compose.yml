@@ -122,8 +122,64 @@ services:
   # Full 4-Language Live Stack (`--profile full`)
   # Rust guard-server + Go control-plane + Python harness + React/Nginx web
   # backed by PostgreSQL 17 + PgBouncer + authenticated NATS JetStream.
+  # One-shot migrate-cp + migrate-harness apply all SQL/Alembic migrations
+  # before control-plane and harness start (H3-01). All secrets MUST be set
+  # explicitly via deploy/compose/.env (see .env.example) (H3-03).
   # All host ports bind strictly to loopback (127.0.0.1).
   # ---------------------------------------------------------------------------
+  migrate-cp:
+    profiles: ["full"]
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.control-plane
+    container_name: intermind-migrate-cp
+    restart: "no"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+    pids_limit: 256
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["--migrate-only"]
+    environment:
+      # No hardcoded default password in --profile full; set in .env (use docker-compose.full.yml for strict Compose-time enforcement).
+      DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
+
+  migrate-harness:
+    profiles: ["full"]
+    build:
+      context: ../..
+      dockerfile: deploy/compose/Dockerfile.harness
+    container_name: intermind-migrate-harness
+    restart: "no"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+    pids_limit: 256
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    command: ["/app/.venv/bin/alembic", "upgrade", "head"]
+    environment:
+      INTERMIND_HARNESS_DATABASE_URL: "postgresql+psycopg://harness_role:${INTERMIND_HARNESS_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}"
+
   guard-server:
     profiles: ["full"]
     build:
@@ -148,8 +204,8 @@ services:
       INTERMIND_GUARD_HTTP_ADDR: "0.0.0.0:50052"
       INTERMIND_GUARD_POLICY: "/app/contracts/policies/guard-policy.yaml"
       INTERMIND_GUARD_POLICY_PATH: "/app/contracts/policies/guard-policy.yaml"
-      INTERMIND_GUARD_HMAC_KEY: "${INTERMIND_GUARD_HMAC_KEY:-dev_only_local_guard_hmac_key_override_me}"
-      INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:-dev_only_local_guard_api_token_override_me}"
+      INTERMIND_GUARD_HMAC_KEY: "${INTERMIND_GUARD_HMAC_KEY:-}"
+      INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:-}"
     ports:
       - "127.0.0.1:${GUARD_HTTP_PORT:-50052}:50052"
     healthcheck:
@@ -181,6 +237,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate-cp:
+        condition: service_completed_successfully
       nats:
         condition: service_healthy
       guard-server:
@@ -188,14 +246,15 @@ services:
     environment:
       CONTROL_PLANE_HOST: "0.0.0.0"
       CONTROL_PLANE_PORT: "8080"
-      DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:-dev_only_local_cp_override_me}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
-      NATS_URL: "nats://${INTERMIND_NATS_TOKEN:-dev_only_local_nats_token}@nats:4222"
+      DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
+      NATS_URL: "nats://${INTERMIND_NATS_TOKEN:-}@nats:4222"
       INTERMIND_GUARD_ADDR: "tcp://guard-server:50052"
       INTERMIND_GUARD_HTTP_ADDR: "http://guard-server:50052"
-      INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:-dev_only_local_guard_api_token_override_me}"
-      INTERMIND_AUTH_SECRET: "${INTERMIND_AUTH_SECRET:-dev_only_local_auth_secret_override_me}"
-      INTERMIND_EVENT_SIGNING_SECRET: "${INTERMIND_EVENT_SIGNING_SECRET:-dev_only_local_event_signing_secret_override_me}"
-      INTERMIND_COMPLIANCE_HMAC_KEY: "${INTERMIND_COMPLIANCE_HMAC_KEY:-dev_only_local_compliance_hmac_key_override_me}"
+      INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:-}"
+      INTERMIND_AUTH_SECRET: "${INTERMIND_AUTH_SECRET:-}"
+      INTERMIND_EVENT_SIGNING_SECRET: "${INTERMIND_EVENT_SIGNING_SECRET:-}"
+      INTERMIND_COMPLIANCE_HMAC_KEY: "${INTERMIND_COMPLIANCE_HMAC_KEY:-}"
+      INTERMIND_CONSOLE_CHAIN_KEY: "${INTERMIND_CONSOLE_CHAIN_KEY:-}"
     ports:
       - "127.0.0.1:${CONTROL_PLANE_PORT:-8080}:8080"
     healthcheck:
@@ -227,6 +286,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      migrate-harness:
+        condition: service_completed_successfully
       nats:
         condition: service_healthy
       guard-server:
@@ -236,14 +297,16 @@ services:
     environment:
       INTERMIND_OFFLINE_VCR_DEMO: "false"
       INTERMIND_DEFAULT_WORKSPACE_ID: "${INTERMIND_DEFAULT_WORKSPACE_ID:-01944000-0000-7000-8000-000000000001}"
-      DATABASE_URL: "postgresql://harness_role:${INTERMIND_HARNESS_DB_PASSWORD:-dev_only_local_harness_override_me}@postgres:5432/${POSTGRES_DB:-intermind}"
+      DATABASE_URL: "postgresql://harness_role:${INTERMIND_HARNESS_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}"
       NATS_URL: "nats://nats:4222"
-      NATS_TOKEN: "${INTERMIND_NATS_TOKEN:-dev_only_local_nats_token}"
-      INTERMIND_CONTROL_PLANE_URL: "http://control-plane:8080"
+      NATS_TOKEN: "${INTERMIND_NATS_TOKEN:-}"
+      # Keep live TNR wiring optional/unset by default unless INTERMIND_PROMETHEUS_URL is also configured (C3-02).
+      INTERMIND_CONTROL_PLANE_URL: "${INTERMIND_CONTROL_PLANE_URL:-}"
+      INTERMIND_PROMETHEUS_URL: "${INTERMIND_PROMETHEUS_URL:-}"
       INTERMIND_GUARD_HTTP_ADDR: "http://guard-server:50052"
-      INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:-dev_only_local_guard_api_token_override_me}"
-      INTERMIND_AUTH_SECRET: "${INTERMIND_AUTH_SECRET:-dev_only_local_auth_secret_override_me}"
-      INTERMIND_EVENT_SIGNING_SECRET: "${INTERMIND_EVENT_SIGNING_SECRET:-dev_only_local_event_signing_secret_override_me}"
+      INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:-}"
+      INTERMIND_AUTH_SECRET: "${INTERMIND_AUTH_SECRET:-}"
+      INTERMIND_EVENT_SIGNING_SECRET: "${INTERMIND_EVENT_SIGNING_SECRET:-}"
       INTERMIND_LLM_BUDGET_USD: "${INTERMIND_LLM_BUDGET_USD:-2.0}"
     ports:
       - "127.0.0.1:${HARNESS_PORT:-8000}:8000"

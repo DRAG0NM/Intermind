@@ -19,6 +19,9 @@ import (
 // Linux/Docker uses unix:///tmp/intermind-guard.sock; Windows uses tcp://127.0.0.1:50051.
 const GuardAddrEnvVar = "INTERMIND_GUARD_ADDR"
 
+// GuardAPITokenEnvVar configures the optional Bearer token sent to intermind-guard (M3-07).
+const GuardAPITokenEnvVar = "INTERMIND_GUARD_API_TOKEN"
+
 // GuardAddress holds the parsed network and address suitable for net.Dial / gRPC.
 type GuardAddress struct {
 	Raw     string
@@ -108,6 +111,13 @@ func WithGuardWorkspaceID(workspaceID string) GuardClientOption {
 	}
 }
 
+// WithAPIToken configures the Authorization: Bearer <token> header sent to intermind-guard (M3-07).
+func WithAPIToken(token string) GuardClientOption {
+	return func(c *RemoteGuardClient) {
+		c.apiToken = strings.TrimSpace(token)
+	}
+}
+
 // RemoteGuardClient calls an intermind-guard HTTP/JSON endpoint over the configured
 // unix:// or tcp:// transport address. It always fails closed on transport, HTTP,
 // or decoding errors.
@@ -115,6 +125,7 @@ type RemoteGuardClient struct {
 	addr        GuardAddress
 	baseURL     string
 	workspaceID string
+	apiToken    string
 	httpClient  *http.Client
 }
 
@@ -127,8 +138,9 @@ func NewRemoteGuardClient(addr GuardAddress, opts ...GuardClientOption) *RemoteG
 		},
 	}
 	client := &RemoteGuardClient{
-		addr:    addr,
-		baseURL: "http://intermind-guard",
+		addr:     addr,
+		baseURL:  "http://intermind-guard",
+		apiToken: strings.TrimSpace(os.Getenv(GuardAPITokenEnvVar)),
 		httpClient: &http.Client{
 			Timeout:   defaultGuardTimeout,
 			Transport: transport,
@@ -187,6 +199,9 @@ func (c *RemoteGuardClient) postJSON(ctx context.Context, path string, payload a
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
+	if c.apiToken != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiToken)
+	}
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

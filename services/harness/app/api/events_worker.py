@@ -23,8 +23,9 @@ import hmac
 import json
 import logging
 import os
+import re
 import ssl
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Mapping
 from uuid import UUID
 
@@ -53,6 +54,30 @@ DEFAULT_DURABLE_TELEMETRY = "harness-telemetry-consumer"
 CONTROL_PLANE_SOURCE_PREFIX = "urn:intermind:control-plane:"
 
 _TRUTHY = frozenset({"1", "true", "yes"})
+_FRAC_TRUNC_RE = re.compile(r"(\.\d{6})\d+")
+
+
+def _parse_iso_datetime_truncated(raw: str) -> datetime:
+    """Parse an RFC3339/ISO-8601 timestamp string, truncating sub-microsecond digits."""
+    cleaned = _FRAC_TRUNC_RE.sub(r"\1", raw.strip())
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+    return ensure_utc(datetime.fromisoformat(cleaned))
+
+
+def _normalize_time_utc_us(value: Any) -> str:
+    """Normalize datetime or RFC3339 string to UTC microsecond format ``YYYY-MM-DDTHH:MM:SS.ffffffZ``."""
+    if isinstance(value, datetime):
+        return ensure_utc(value).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    if isinstance(value, str):
+        raw = value.strip()
+        if raw:
+            try:
+                parsed = _parse_iso_datetime_truncated(raw)
+                return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            except ValueError:
+                return raw
+    return str(value)
 
 
 def _normalize_iso_timestamp(value: Any) -> str:
@@ -63,8 +88,8 @@ def _normalize_iso_timestamp(value: Any) -> str:
         raw = value.strip()
         if raw:
             try:
-                parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-                return ensure_utc(parsed).isoformat().replace("+00:00", "Z")
+                parsed = _parse_iso_datetime_truncated(raw)
+                return parsed.isoformat().replace("+00:00", "Z")
             except ValueError:
                 return raw
     return str(value)
@@ -82,8 +107,8 @@ def _canonicalize_value(value: Any) -> Any:
         return [_canonicalize_value(item) for item in value]
     if isinstance(value, str) and ("T" in value) and (value.endswith("Z") or "+00:00" in value):
         try:
-            parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-            return ensure_utc(parsed).isoformat().replace("+00:00", "Z")
+            parsed = _parse_iso_datetime_truncated(value)
+            return parsed.isoformat().replace("+00:00", "Z")
         except ValueError:
             return value
     return value
@@ -91,14 +116,21 @@ def _canonicalize_value(value: Any) -> Any:
 
 def _extract_event_fields(
     event: CloudEventEnvelope | Mapping[str, Any],
-) -> tuple[str, str, str, str, str, str, str]:
-    """Return ``(id, workspace_id, source, type, time_iso, data_sha256, sig)``."""
+) -> tuple[str, str, str, str, str, str, str, str, str, str]:
+    """Return canonical v2 signing tuple plus provided signature.
+
+    Returns ``(id, workspace_id, source, type, subject, specversion,
+    datacontenttype, time_utc_us, data_sha256, sig)``.
+    """
     if isinstance(event, CloudEventEnvelope):
         event_id = event.id.strip()
         workspace_id = event.workspaceid.strip()
         source = event.source.strip()
         event_type = event.type.strip()
-        time_iso = _normalize_iso_timestamp(event.time)
+        subject = (event.subject or "").strip()
+        specversion = (event.specversion or "").strip()
+        datacontenttype = (event.datacontenttype or "").strip()
+        time_utc_us = _normalize_time_utc_us(event.time)
         raw_data = event.data
         raw_sig = event.im_event_sig
         if raw_sig is None and event.model_extra:
@@ -110,7 +142,10 @@ def _extract_event_fields(
         ).strip()
         source = str(event.get("source") or "").strip()
         event_type = str(event.get("type") or "").strip()
-        time_iso = _normalize_iso_timestamp(event.get("time") or "")
+        subject = str(event.get("subject") or "").strip()
+        specversion = str(event.get("specversion") or "").strip()
+        datacontenttype = str(event.get("datacontenttype") or "").strip()
+        time_utc_us = _normalize_time_utc_us(event.get("time") or "")
         raw_data = event.get("data")
         raw_sig = event.get("im_event_sig")
     else:
@@ -121,27 +156,64 @@ def _extract_event_fields(
         canonical_data,
         sort_keys=True,
         separators=(",", ":"),
+        ensure_ascii=False,
         default=str,
     ).encode("utf-8")
     data_sha256 = hashlib.sha256(data_bytes).hexdigest()
     sig_str = str(raw_sig).strip() if isinstance(raw_sig, str) else ""
-    return event_id, workspace_id, source, event_type, time_iso, data_sha256, sig_str
+    return (
+        event_id,
+        workspace_id,
+        source,
+        event_type,
+        subject,
+        specversion,
+        datacontenttype,
+        time_utc_us,
+        data_sha256,
+        sig_str,
+    )
 
 
 def compute_cloudevent_signature(
     event: CloudEventEnvelope | Mapping[str, Any],
     secret: str,
 ) -> str:
-    """Compute canonical HMAC-SHA256 ``im_event_sig`` over ``(id, workspace_id, source, type, time, data_sha256)``."""
+    """Compute canonical v2 HMAC-SHA256 ``im_event_sig`` matching Go control-plane (C3-01 / M3-01).
+
+    Signs compact UTF-8 JSON array:
+    ``["v2", id, workspace_id, source, type, subject, specversion, datacontenttype, time_utc_us, data_sha256]``.
+    """
     clean_secret = (secret or "").strip()
     if not clean_secret:
         raise ValueError("secret must not be empty")
-    event_id, workspace_id, source, event_type, time_iso, data_sha256, _ = (
-        _extract_event_fields(event)
-    )
+    (
+        event_id,
+        workspace_id,
+        source,
+        event_type,
+        subject,
+        specversion,
+        datacontenttype,
+        time_utc_us,
+        data_sha256,
+        _,
+    ) = _extract_event_fields(event)
     canonical_tuple = json.dumps(
-        [event_id, workspace_id, source, event_type, time_iso, data_sha256],
+        [
+            "v2",
+            event_id,
+            workspace_id,
+            source,
+            event_type,
+            subject,
+            specversion,
+            datacontenttype,
+            time_utc_us,
+            data_sha256,
+        ],
         separators=(",", ":"),
+        ensure_ascii=False,
     ).encode("utf-8")
     return hmac.new(
         clean_secret.encode("utf-8"),
@@ -154,24 +226,44 @@ def verify_cloudevent_signature(
     event: CloudEventEnvelope | Mapping[str, Any],
     secret: str | None,
 ) -> bool:
-    """Verify HMAC-SHA256 ``im_event_sig`` over canonical ``(id, workspace_id, source, type, time, data_sha256)``.
+    """Verify canonical v2 HMAC-SHA256 ``im_event_sig`` (C3-01 / M3-01).
 
-    Fails closed (returns ``False``) if ``secret`` or ``im_event_sig`` is missing/empty.
+    Covers ``subject``, ``specversion``, and ``datacontenttype`` in addition to
+    ``id``, ``workspace_id``, ``source``, ``type``, microsecond UTC ``time``, and
+    ``data_sha256``. Fails closed if ``secret`` or ``im_event_sig`` is missing/empty.
     """
     clean_secret = (secret or "").strip()
     if not clean_secret:
         return False
     try:
-        event_id, workspace_id, source, event_type, time_iso, data_sha256, provided_sig = (
-            _extract_event_fields(event)
-        )
+        (
+            event_id,
+            workspace_id,
+            source,
+            event_type,
+            subject,
+            specversion,
+            datacontenttype,
+            time_utc_us,
+            data_sha256,
+            provided_sig,
+        ) = _extract_event_fields(event)
     except Exception:
         return False
-    if not provided_sig or not event_id or not workspace_id or not source or not event_type:
+    if (
+        not provided_sig
+        or not event_id
+        or not workspace_id
+        or not source
+        or not event_type
+        or not specversion
+        or not datacontenttype
+        or not time_utc_us
+    ):
         return False
 
     candidate = provided_sig
-    for prefix in ("sha256=", "v1="):
+    for prefix in ("sha256=", "v2=", "v1="):
         if candidate.lower().startswith(prefix):
             candidate = candidate[len(prefix) :].strip()
             break
@@ -179,8 +271,20 @@ def verify_cloudevent_signature(
         return False
 
     canonical_tuple = json.dumps(
-        [event_id, workspace_id, source, event_type, time_iso, data_sha256],
+        [
+            "v2",
+            event_id,
+            workspace_id,
+            source,
+            event_type,
+            subject,
+            specversion,
+            datacontenttype,
+            time_utc_us,
+            data_sha256,
+        ],
         separators=(",", ":"),
+        ensure_ascii=False,
     ).encode("utf-8")
     expected = hmac.new(
         clean_secret.encode("utf-8"),

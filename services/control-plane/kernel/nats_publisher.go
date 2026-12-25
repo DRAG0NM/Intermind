@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/nats-io/nats.go"
 )
@@ -16,9 +17,33 @@ const (
 	// DefaultJetStreamName is the canonical NATS JetStream stream for control-plane events.
 	DefaultJetStreamName = "INTERMIND_EVENTS"
 
+	// DefaultJetStreamMaxAge caps JetStream message retention duration (H3-04).
+	DefaultJetStreamMaxAge = 72 * time.Hour
+
+	// DefaultJetStreamMaxBytes caps JetStream stream storage size (1 GiB).
+	DefaultJetStreamMaxBytes int64 = 1 << 30
+
+	// DefaultJetStreamMaxMsgs caps JetStream total retained message count.
+	DefaultJetStreamMaxMsgs int64 = 1_000_000
+
 	// DefaultMaxInMemoryEvents caps the InMemoryEventPublisher ring buffer to prevent OOM.
 	DefaultMaxInMemoryEvents = 4096
 )
+
+// DefaultJetStreamConfig returns the canonical bounded StreamConfig for streamName.
+func DefaultJetStreamConfig(streamName string) *nats.StreamConfig {
+	if streamName == "" {
+		streamName = DefaultJetStreamName
+	}
+	return &nats.StreamConfig{
+		Name:     streamName,
+		Subjects: []string{SubjectPrefix + ".>"},
+		Storage:  nats.FileStorage,
+		MaxAge:   DefaultJetStreamMaxAge,
+		MaxBytes: DefaultJetStreamMaxBytes,
+		MaxMsgs:  DefaultJetStreamMaxMsgs,
+	}
+}
 
 // ValidateCloudEvent checks required CloudEvents 1.0 fields and subject prefix.
 func ValidateCloudEvent(evt CloudEvent) error {
@@ -119,11 +144,7 @@ func (p *NATSJetStreamPublisher) EnsureStream(streamName string) error {
 	} else if !errors.Is(err, nats.ErrStreamNotFound) {
 		return fmt.Errorf("inspect jetstream stream %q: %w", streamName, err)
 	}
-	_, err := p.js.AddStream(&nats.StreamConfig{
-		Name:     streamName,
-		Subjects: []string{SubjectPrefix + ".>"},
-		Storage:  nats.FileStorage,
-	})
+	_, err := p.js.AddStream(DefaultJetStreamConfig(streamName))
 	if err != nil {
 		return fmt.Errorf("create jetstream stream %q: %w", streamName, err)
 	}
