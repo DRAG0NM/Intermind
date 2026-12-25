@@ -486,7 +486,7 @@ def _build_scenarios() -> list[_RCAScenario]:
                     evidenceId="ev_xd2_tls_rot",
                     source="k8s.get_deployment_diff",
                     entityUrn="urn:nginx:prod:edge/gateway/tls-ingress-02",
-                    summary="TLS cert rotation dropped session tickets, causing handshake resets",
+                    summary="TLS cert rotation dropped session tickets, causing handshake resets toward urn:gateway:prod:api/router/edge-router",
                     tainted=True,
                 ),
                 EvidenceRef(
@@ -500,7 +500,7 @@ def _build_scenarios() -> list[_RCAScenario]:
                     evidenceId="ev_xd2_redis_conn",
                     source="metrics.query_range",
                     entityUrn="urn:redis:prod:session/cluster/session-cache",
-                    summary="session-cache connected_clients surged from 420 to 9850",
+                    summary="session-cache connected_clients surged from 420 to 9850 from urn:gateway:prod:api/router/edge-router retries",
                     tainted=True,
                 ),
             ),

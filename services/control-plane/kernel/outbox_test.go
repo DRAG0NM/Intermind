@@ -283,3 +283,178 @@ func TestOutboxRelayClampsBatchSizeAndNormalizesBackoff(t *testing.T) {
 		t.Fatalf("expected normalized maxBackoff==baseBackoff retry at %s, got %s", wantRetry, got)
 	}
 }
+
+func appendNTestRecords(t *testing.T, ctx context.Context, store *kernel.InMemoryOutboxStore, n int) {
+	t.Helper()
+	for i := 0; i < n; i++ {
+		rec := makeTestOutboxRecord(t, "drain-rec-"+time.Now().UTC().Format("150405.000000000")+"-"+string(rune('a'+(i%26)))+"-"+itoa(i))
+		if err := store.Append(ctx, rec); err != nil {
+			t.Fatalf("append record %d: %v", i, err)
+		}
+	}
+}
+
+func itoa(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	buf := make([]byte, 0, 12)
+	for v > 0 {
+		buf = append(buf, byte('0'+v%10))
+		v /= 10
+	}
+	for i, j := 0, len(buf)-1; i < j; i, j = i+1, j-1 {
+		buf[i], buf[j] = buf[j], buf[i]
+	}
+	return string(buf)
+}
+
+func TestOutboxRelayDrainTickDrainsBacklogInSingleTick(t *testing.T) {
+	ctx := context.Background()
+	const batchSize = 5
+	const total = 3 * batchSize
+
+	store := kernel.NewInMemoryOutboxStore()
+	appendNTestRecords(t, ctx, store, total)
+	pub := kernel.NewInMemoryEventPublisher()
+	relay := kernel.NewOutboxRelay(store, pub, batchSize, time.Second, 5*time.Second)
+
+	stats, err := relay.DrainTick(ctx)
+	if err != nil {
+		t.Fatalf("DrainTick unexpected error: %v", err)
+	}
+	if stats.Attempted != total || stats.Published != total || stats.Failed != 0 || stats.ClaimLost != 0 {
+		t.Fatalf("expected all %d records drained in single DrainTick, got %+v", total, stats)
+	}
+	if got := len(pub.Events()); got != total {
+		t.Fatalf("expected %d published events, got %d", total, got)
+	}
+}
+
+type countingStubOutboxStore struct {
+	mu      sync.Mutex
+	calls   int
+	records []kernel.OutboxRecord
+}
+
+func (s *countingStubOutboxStore) Append(_ context.Context, _ kernel.OutboxRecord) error { return nil }
+
+func (s *countingStubOutboxStore) ListUnpublished(_ context.Context, _ time.Time, _ int) ([]kernel.OutboxRecord, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	return s.records, nil
+}
+
+func (s *countingStubOutboxStore) MarkPublished(_ context.Context, _ string, _ time.Time) error {
+	return nil
+}
+
+func (s *countingStubOutboxStore) MarkFailed(_ context.Context, _ string, _ string, _ time.Time, _ int) error {
+	return nil
+}
+
+func TestOutboxRelayDrainTickStopsOnFailingPublisher(t *testing.T) {
+	ctx := context.Background()
+	const batchSize = 5
+
+	records := make([]kernel.OutboxRecord, batchSize)
+	for i := 0; i < batchSize; i++ {
+		records[i] = makeTestOutboxRecord(t, "fail-rec-"+itoa(i))
+	}
+	store := &countingStubOutboxStore{records: records}
+	pub := &flakyPublisher{failCount: batchSize * 10, transientEr: errors.New("broker unavailable")}
+	relay := kernel.NewOutboxRelay(store, pub, batchSize, time.Second, 5*time.Second).WithMaxDrainBatches(8)
+
+	stats, err := relay.DrainTick(ctx)
+	if err != nil {
+		t.Fatalf("DrainTick unexpected error: %v", err)
+	}
+	if store.calls != 1 {
+		t.Fatalf("expected DrainTick to stop after 1 ListUnpublished call on failing publisher, got %d", store.calls)
+	}
+	if stats.Attempted != batchSize || stats.Failed != batchSize || stats.Published != 0 {
+		t.Fatalf("expected DrainTick to stop after 1 failing batch (%d), got %+v", batchSize, stats)
+	}
+}
+
+func TestOutboxRelayDrainTickStopsWhenAllClaimsLost(t *testing.T) {
+	ctx := context.Background()
+	const batchSize = 3
+
+	records := make([]kernel.OutboxRecord, batchSize)
+	markErr := make(map[string]error, batchSize)
+	for i := 0; i < batchSize; i++ {
+		id := "lost-rec-" + itoa(i)
+		records[i] = makeTestOutboxRecord(t, id)
+		markErr[id] = kernel.ErrOutboxClaimLost
+	}
+	calls := 0
+	store := &claimLostCountingStore{
+		records:        records,
+		markPubErrByID: markErr,
+		onList:         func() { calls++ },
+	}
+	pub := kernel.NewInMemoryEventPublisher()
+	relay := kernel.NewOutboxRelay(store, pub, batchSize, time.Second, 5*time.Second).WithMaxDrainBatches(8)
+
+	stats, err := relay.DrainTick(ctx)
+	if err != nil {
+		t.Fatalf("DrainTick unexpected error: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected DrainTick to stop after 1 batch when all claims lost, got %d calls", calls)
+	}
+	if stats.Attempted != batchSize || stats.ClaimLost != batchSize || stats.Published != 0 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+}
+
+type claimLostCountingStore struct {
+	records        []kernel.OutboxRecord
+	markPubErrByID map[string]error
+	onList         func()
+}
+
+func (s *claimLostCountingStore) Append(_ context.Context, _ kernel.OutboxRecord) error { return nil }
+func (s *claimLostCountingStore) ListUnpublished(_ context.Context, _ time.Time, _ int) ([]kernel.OutboxRecord, error) {
+	if s.onList != nil {
+		s.onList()
+	}
+	return s.records, nil
+}
+func (s *claimLostCountingStore) MarkPublished(_ context.Context, id string, _ time.Time) error {
+	return s.markPubErrByID[id]
+}
+func (s *claimLostCountingStore) MarkFailed(_ context.Context, _ string, _ string, _ time.Time, _ int) error {
+	return nil
+}
+
+func TestOutboxRelayDrainTickRespectsMaxDrainBatchesCapAndClamp(t *testing.T) {
+	ctx := context.Background()
+	const batchSize = 4
+	const total = 5 * batchSize
+
+	store := kernel.NewInMemoryOutboxStore()
+	appendNTestRecords(t, ctx, store, total)
+	pub := kernel.NewInMemoryEventPublisher()
+	relay := kernel.NewOutboxRelay(store, pub, batchSize, time.Second, 5*time.Second).WithMaxDrainBatches(2)
+
+	stats, err := relay.DrainTick(ctx)
+	if err != nil {
+		t.Fatalf("DrainTick unexpected error: %v", err)
+	}
+	if stats.Attempted != 2*batchSize || stats.Published != 2*batchSize {
+		t.Fatalf("expected DrainTick capped at 2 batches (%d), got %+v", 2*batchSize, stats)
+	}
+
+	// WithMaxDrainBatches clamps <=0 to 1.
+	relayOne := kernel.NewOutboxRelay(store, pub, batchSize, time.Second, 5*time.Second).WithMaxDrainBatches(0)
+	statsOne, err := relayOne.DrainTick(ctx)
+	if err != nil {
+		t.Fatalf("DrainTick clamped to 1 unexpected error: %v", err)
+	}
+	if statsOne.Attempted != batchSize || statsOne.Published != batchSize {
+		t.Fatalf("expected WithMaxDrainBatches(0) to clamp to 1 batch (%d), got %+v", batchSize, statsOne)
+	}
+}

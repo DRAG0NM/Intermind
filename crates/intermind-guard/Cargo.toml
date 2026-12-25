@@ -1,6 +1,6 @@
 [package]
 name = "intermind-guard"
-version = "1.22.0"
+version = "1.23.0"
 edition = "2021"
 description = "Intermind v1 pure-Rust security micro-engine (Shell AST, SQL AST, HMAC Redaction, Biscuit Auth)"
 license = "PolyForm-Noncommercial-1.0.0"

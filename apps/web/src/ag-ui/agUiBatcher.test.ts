@@ -1,6 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyJsonPatch, MAX_PATCH_OPS } from './jsonPatch';
-import { MAX_PENDING_DELTAS, StateDeltaBatcher, type RafScheduler } from './batcher';
+import {
+  MAX_PENDING_DELTAS,
+  MAX_SINGLE_ENQUEUE_OPS,
+  StateDeltaBatcher,
+  type RafScheduler,
+} from './batcher';
 import { IntermindAgUiClient, parseSseChunk } from './client';
 import { EventType, type InvestigationState, type JsonPatchOp } from './types';
 
@@ -284,10 +289,12 @@ describe('AG-UI RFC 6902 STATE_DELTA & rAF batcher', () => {
         { op: 'replace', path: '/hypotheses/0/confidence', value: 0.2 },
         { op: 'replace', path: '/hypotheses/0/confidence', value: 0.8 },
       ]);
-      // Clamped maxPending=1 keeps only the latest op in the bounded queue.
+      // Clamped maxPending=1 flushes sequentially in bounded chunks without dropping ops.
       expect(batcher.getPendingCount()).toBe(1);
-      manual.flushFrame();
       expect(onCommit).toHaveBeenCalledTimes(1);
+      expect(onCommit.mock.calls[0][0].hypotheses[0].confidence).toBe(0.2);
+      manual.flushFrame();
+      expect(onCommit).toHaveBeenCalledTimes(2);
       expect(batcher.getState().hypotheses[0].confidence).toBe(0.8);
       batcher.dispose();
     }
@@ -313,6 +320,115 @@ describe('AG-UI RFC 6902 STATE_DELTA & rAF batcher', () => {
       expect(onCommit).toHaveBeenCalledTimes(1);
       batcher.dispose();
     }
+  });
+
+  it('preserves all ops in exact order when ops.length exceeds maxPending', () => {
+    const manual = createManualScheduler();
+    const committedValues: number[] = [];
+    const onCommit = vi.fn((_next: InvestigationState, applied: JsonPatchOp[]) => {
+      for (const op of applied) {
+        if ('value' in op && typeof op.value === 'number') {
+          committedValues.push(op.value);
+        }
+      }
+    });
+    const onError = vi.fn();
+
+    const batcher = new StateDeltaBatcher<InvestigationState>({
+      initialState: baseState,
+      onCommit,
+      onError,
+      scheduler: manual.scheduler,
+      maxPending: 3,
+    });
+
+    // Seed 1 pending op first, then enqueue 7 ops (total 8 > maxPending 3).
+    batcher.enqueue([{ op: 'replace', path: '/hypotheses/0/confidence', value: 0 }]);
+    const ops: JsonPatchOp[] = Array.from({ length: 7 }, (_, idx) => ({
+      op: 'replace',
+      path: '/hypotheses/0/confidence',
+      value: idx + 1,
+    }));
+    batcher.enqueue(ops);
+
+    expect(onError).not.toHaveBeenCalled();
+    expect(batcher.getPendingCount()).toBe(1);
+    manual.flushFrame();
+
+    expect(committedValues).toEqual([0, 1, 2, 3, 4, 5, 6, 7]);
+    expect(batcher.getState().hypotheses[0].confidence).toBe(7);
+    expect(batcher.getPendingCount()).toBe(0);
+    batcher.dispose();
+  });
+
+  it('reports an error and stops chunked enqueue when an earlier chunk fails', () => {
+    const manual = createManualScheduler();
+    const onCommit = vi.fn();
+    const onError = vi.fn();
+
+    const batcher = new StateDeltaBatcher<InvestigationState>({
+      initialState: baseState,
+      onCommit,
+      onError,
+      scheduler: manual.scheduler,
+      maxPending: 2,
+    });
+
+    const ops: JsonPatchOp[] = [
+      { op: 'replace', path: '/hypotheses/0/confidence', value: 0.1 },
+      { op: 'replace', path: '/does-not-exist', value: 0.2 },
+      { op: 'replace', path: '/hypotheses/0/confidence', value: 0.3 },
+      { op: 'replace', path: '/hypotheses/0/confidence', value: 0.4 },
+    ];
+    batcher.enqueue(ops);
+
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(batcher.getPendingCount()).toBe(0);
+    expect(manual.pendingFrames()).toBe(0);
+    batcher.dispose();
+  });
+
+  it('invokes onError (or throws when unset) when enqueue exceeds MAX_SINGLE_ENQUEUE_OPS', () => {
+    const oversizedOps: JsonPatchOp[] = Array.from(
+      { length: MAX_SINGLE_ENQUEUE_OPS + 1 },
+      () => ({
+        op: 'replace',
+        path: '/hypotheses/0/confidence',
+        value: 0.5,
+      }),
+    );
+
+    const manual = createManualScheduler();
+    const onCommit = vi.fn();
+    const onError = vi.fn();
+    const withErrorHandler = new StateDeltaBatcher<InvestigationState>({
+      initialState: baseState,
+      onCommit,
+      onError,
+      scheduler: manual.scheduler,
+    });
+
+    withErrorHandler.enqueue(oversizedOps);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0]).toBeInstanceOf(Error);
+    expect((onError.mock.calls[0][0] as Error).message).toContain(
+      `Batcher enqueue exceeded maximum of ${MAX_SINGLE_ENQUEUE_OPS} ops`,
+    );
+    expect(onError.mock.calls[0][1]).toHaveLength(MAX_SINGLE_ENQUEUE_OPS + 1);
+    expect(withErrorHandler.getPendingCount()).toBe(0);
+    withErrorHandler.dispose();
+
+    const withoutErrorHandler = new StateDeltaBatcher<InvestigationState>({
+      initialState: baseState,
+      onCommit,
+      scheduler: manual.scheduler,
+    });
+    expect(() => withoutErrorHandler.enqueue(oversizedOps)).toThrow(
+      `Batcher enqueue exceeded maximum of ${MAX_SINGLE_ENQUEUE_OPS} ops`,
+    );
+    withoutErrorHandler.dispose();
   });
 
   it('parses SSE frames including id for Last-Event-ID resume', () => {

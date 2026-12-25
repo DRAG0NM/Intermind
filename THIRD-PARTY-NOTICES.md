@@ -1,6 +1,6 @@
 # Third-Party Legal Notices & License Inventory
 
-**Product**: Intermind v1.22.0  
+**Product**: Intermind v1.23.0  
 **Document Scope**: First-party licensing statement, third-party dependency license notices, and deterministic CycloneDX 1.5 SBOM reference across the Rust workspace, Go control plane, Python AI harness, and Web console.
 **Machine-Readable SBOM**: [docs/compliance/sbom.cdx.json](./docs/compliance/sbom.cdx.json) (CycloneDX 1.5 JSON, generated from `Cargo.lock`, `services/control-plane/go.mod`, `services/harness/uv.lock`, and `apps/web/pnpm-lock.yaml`).
 

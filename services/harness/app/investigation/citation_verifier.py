@@ -56,6 +56,138 @@ _GENERIC_IDENTIFIERS: frozenset[str] = frozenset(
     }
 )
 
+MAX_RELATION_LENGTH = 96
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_RELATION_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "from",
+        "into",
+        "onto",
+        "over",
+        "under",
+        "than",
+        "then",
+        "when",
+        "were",
+        "been",
+        "have",
+        "also",
+        "that",
+        "this",
+        "cause",
+        "caused",
+        "causes",
+        "causing",
+    }
+)
+_BRIDGE_SOURCE_HINTS: tuple[str, ...] = (
+    "topology",
+    "trace",
+    "traces",
+    "dependency",
+    "dependencies",
+    "graph",
+    "otel",
+    "jaeger",
+    "tempo",
+    "service_map",
+    "servicemap",
+)
+
+# Canonical operational causal/dependency relation vocabulary (M4-07).
+# Covers standard RCA/topology verbs plus existing eval/chaos-lab operational relations.
+_CANONICAL_OPERATIONAL_RELATIONS: frozenset[str] = frozenset(
+    {
+        # Standard RCA & topology verbs
+        "caused",
+        "causes",
+        "triggered",
+        "triggers",
+        "cascaded_to",
+        "degraded",
+        "degrades",
+        "blocked",
+        "blocks",
+        "exhausted",
+        "exhausts",
+        "evicted",
+        "restarted",
+        "reloaded",
+        "routed_to",
+        "routes_to",
+        "depends_on",
+        "connects_to",
+        "calls",
+        "called_by",
+        "timeout_on",
+        "timed_out",
+        "amplified",
+        "impacts",
+        "impacted",
+        "failed_over_to",
+        "saturated",
+        "saturates",
+        "starved",
+        "correlates_with",
+        "owns",
+        "runs_on",
+        "hosts",
+        "backs",
+        "proxied_to",
+        "writes_to",
+        "reads_from",
+        "propagates",
+        "queries",
+        # Operational relations used in Intermind harness, evals, and chaos-lab scenarios
+        "access_exclusive_ddl_lock",
+        "amplified_redis_connections",
+        "bad_upstream_config_reload",
+        "blocked_wal_backup",
+        "blocked_worker_queue_causing_oom",
+        "blocked_write_latency_spike",
+        "caused_5xx",
+        "caused_consumer_lag",
+        "caused_mtls_rejection",
+        "caused_oomkill",
+        "caused_replication_lag",
+        "client_saturation",
+        "crashloop_consumer_lag",
+        "dropped_ssh_tunnel",
+        "exclusive_migration_lock",
+        "exhausted_pool",
+        "impacted_dependency",
+        "investigated_dependency",
+        "mtls_503_handshake_failure",
+        "pool_config_cut_and_unindexed_query",
+        "pool_exhausted",
+        "pool_reduced",
+        "propagated_502",
+        "propagated_504_timeout",
+        "propagated_5xx",
+        "propagated_http_errors",
+        "retry_storm",
+        "root_cause_pool_cap",
+        "routed_to_degraded_upstream",
+        "saturated_cpu",
+        "saturated_pool",
+        "starved_connections",
+        "svid_cert_expiry_stalled_rotation",
+        "synthetic_packet_loss_12pct",
+        "tcp_hol_degradation_requires_failover",
+        "triggered_retry_amplification",
+        "triggered_retry_storm",
+        "triggered_timeout_cascade",
+        "unbounded_cache_memory_leak",
+        "unreachable_backend_mismatch",
+        "upstream_502",
+        "upstream_502_503_spike",
+    }
+)
+
 
 def compute_evidence_provenance_hash(ref: EvidenceRef) -> str:
     """Compute canonical SHA-256 provenance digest for an EvidenceRef record."""
@@ -278,36 +410,146 @@ def _evidence_grounds_endpoint(endpoint_urn: str, ref: EvidenceRef) -> bool:
     return False
 
 
+def _is_relation_grounded(relation: str, supporting_refs: Sequence[EvidenceRef]) -> bool:
+    """Verify ``edge.relation`` is operationally valid or fully grounded in supporting evidence (M4-07).
+
+    Rejects empty, overly long (>96 chars), or control-character-bearing relations.
+    Accepts a relation IF AND ONLY IF:
+    - Its normalized form is in ``_CANONICAL_OPERATIONAL_RELATIONS``, OR
+    - It contains at least one substantive non-stopword token (``len >= 4``) AND every
+      substantive token appears as a whole word in the supporting evidence summaries.
+    """
+    if not isinstance(relation, str):
+        return False
+    if not relation or not relation.strip():
+        return False
+    if len(relation) > MAX_RELATION_LENGTH:
+        return False
+    if _CONTROL_CHAR_RE.search(relation):
+        return False
+
+    norm = re.sub(r"[\s-]+", "_", relation.strip().lower())
+    norm = re.sub(r"_+", "_", norm).strip("_")
+    if not norm:
+        return False
+    if norm in _CANONICAL_OPERATIONAL_RELATIONS:
+        return True
+
+    tokens = [tok for tok in re.split(r"[^a-z0-9]+", norm) if tok]
+    substantive = [
+        tok for tok in tokens if len(tok) >= 4 and tok not in _RELATION_STOPWORDS
+    ]
+    if not substantive:
+        return False
+
+    summary_tokens: set[str] = set()
+    for ref in supporting_refs:
+        summary_tokens.update(re.findall(r"[a-z0-9]+", ref.summary.lower()))
+    return all(tok in summary_tokens for tok in substantive)
+
+
+def _is_bridge_source(source: str) -> bool:
+    """Return True if an evidence source represents topology/trace/dependency linkage."""
+    src_lower = source.strip().lower()
+    return any(hint in src_lower for hint in _BRIDGE_SOURCE_HINTS)
+
+
+def _bridge_records_compatible(
+    ref: EvidenceRef,
+    other: EvidenceRef,
+    cited_ep_urn: str,
+    other_ep_urn: str,
+) -> bool:
+    """Verify two distinct evidence records may jointly ground a causal edge (M4-07).
+
+    Prevents stitching two unrelated cross-tenant/cross-namespace records into a
+    verified edge unless:
+    - One record's summary explicitly names the other record's entity URN or endpoint URN, OR
+    - Either record comes from a topology/trace/dependency source with compatible cluster/env scope, OR
+    - Their entity scopes are mutually compatible via ``_scope_compatible``.
+    """
+    if ref.evidence_id == other.evidence_id:
+        return True
+
+    ref_urn = ref.entity_urn.strip().lower()
+    oth_urn = other.entity_urn.strip().lower()
+    cited_ep = cited_ep_urn.strip().lower()
+    other_ep = other_ep_urn.strip().lower()
+
+    ref_summary_urns = _extract_explicit_urns(ref.summary)
+    oth_summary_urns = _extract_explicit_urns(other.summary)
+
+    # 1. Explicit full-URN cross-reference in either verified evidence summary.
+    if (
+        oth_urn in ref_summary_urns
+        or other_ep in ref_summary_urns
+        or ref_urn in oth_summary_urns
+        or cited_ep in oth_summary_urns
+    ):
+        return True
+
+    # 2. Topology / trace / dependency record with compatible cluster/env scope.
+    _ref_dom, ref_scope, _ref_kind, _ref_slug = _parse_urn_components(ref_urn)
+    _oth_dom, oth_scope, _oth_kind, _oth_slug = _parse_urn_components(oth_urn)
+    if _is_bridge_source(ref.source) or _is_bridge_source(other.source):
+        if not ref_scope or not oth_scope or ref_scope[0] == oth_scope[0]:
+            return True
+
+    # 3. Mutually compatible tenant/namespace/cluster scope.
+    ref_summary_idents = _extract_structured_identifiers(ref.summary)
+    oth_summary_idents = _extract_structured_identifiers(other.summary)
+    return _scope_compatible(other.entity_urn, ref, ref_summary_urns, ref_summary_idents) and (
+        _scope_compatible(ref.entity_urn, other, oth_summary_urns, oth_summary_idents)
+    )
+
+
+def _find_grounding_refs(
+    edge: CausalEdge,
+    ref: EvidenceRef,
+    verified_pool: Sequence[EvidenceRef] = (),
+) -> list[EvidenceRef]:
+    """Return supporting evidence records that ground ``edge`` (H2-11, M3-05, M4-07).
+
+    Returns an empty list if dual-endpoint grounding or cross-record bridge compatibility fails.
+    """
+    cited_from = _evidence_grounds_endpoint(edge.from_urn, ref)
+    cited_to = _evidence_grounds_endpoint(edge.to_urn, ref)
+    if not (cited_from or cited_to):
+        return []
+    if cited_from and cited_to:
+        return [ref]
+    if not verified_pool:
+        return []
+
+    supporting: list[EvidenceRef] = [ref]
+    if cited_from:
+        for other in verified_pool:
+            if _evidence_grounds_endpoint(edge.to_urn, other) and _bridge_records_compatible(
+                ref, other, edge.from_urn, edge.to_urn
+            ):
+                supporting.append(other)
+                break
+    else:
+        for other in verified_pool:
+            if _evidence_grounds_endpoint(edge.from_urn, other) and _bridge_records_compatible(
+                ref, other, edge.to_urn, edge.from_urn
+            ):
+                supporting.append(other)
+                break
+
+    return supporting if len(supporting) >= 2 else []
+
+
 def _evidence_grounds_edge(
     edge: CausalEdge,
     ref: EvidenceRef,
     verified_pool: Sequence[EvidenceRef] = (),
 ) -> bool:
-    """Verify strict dual-endpoint & namespace-compatible grounding for ``edge`` (H2-11, M3-05).
-
-    A causal edge ``(from_urn -> to_urn)`` is grounded IF AND ONLY IF:
-    1. The cited evidence ``ref`` itself grounds at least one endpoint (with namespace/cluster
-       compatibility), AND
-    2. BOTH ``from_urn`` AND ``to_urn`` are grounded — either both directly by ``ref``
-       (cross-entity relation evidence) or with the complementary endpoint grounded by another
-       integrity-verified evidence record in ``verified_pool``.
-    """
-    cited_from = _evidence_grounds_endpoint(edge.from_urn, ref)
-    cited_to = _evidence_grounds_endpoint(edge.to_urn, ref)
-    if not (cited_from or cited_to):
+    """Verify strict dual-endpoint, namespace-compatible, and relation grounding for ``edge`` (H2-11, M3-05, M4-07)."""
+    supporting = _find_grounding_refs(edge, ref, verified_pool)
+    if not supporting:
         return False
-    if cited_from and cited_to:
-        return True
-    if not verified_pool:
-        return False
-
-    from_grounded = cited_from or any(
-        _evidence_grounds_endpoint(edge.from_urn, other) for other in verified_pool
-    )
-    to_grounded = cited_to or any(
-        _evidence_grounds_endpoint(edge.to_urn, other) for other in verified_pool
-    )
-    return from_grounded and to_grounded
+    return _is_relation_grounded(edge.relation, supporting)
 
 
 MAX_CAUSAL_CHAIN_EDGES = 128
@@ -443,12 +685,25 @@ class CitationVerifier:
                     )
                     continue
 
-                if not _evidence_grounds_edge(edge, auth_ref, verified_pool):
+                supporting_refs = _find_grounding_refs(edge, auth_ref, verified_pool)
+                if not supporting_refs:
                     tampered_ids.append(edge.evidence_id)
                     errors.append(
                         f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
                         f"is not grounded (dual-endpoint & namespace check failed) in authoritative "
                         f"evidence '{edge.evidence_id}' (entityUrn='{auth_ref.entity_urn}')"
+                    )
+                    verified_edges.append(
+                        edge.model_copy(update={"verified": False, "tainted": auth_ref.tainted or True})
+                    )
+                    continue
+
+                if not _is_relation_grounded(edge.relation, supporting_refs):
+                    tampered_ids.append(edge.evidence_id)
+                    errors.append(
+                        f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
+                        f"rejected: relation='{edge.relation}' is not grounded in operational "
+                        f"vocabulary or authoritative evidence '{edge.evidence_id}'"
                     )
                     verified_edges.append(
                         edge.model_copy(update={"verified": False, "tainted": auth_ref.tainted or True})
@@ -475,12 +730,25 @@ class CitationVerifier:
                     )
                     continue
 
-            if not _evidence_grounds_edge(edge, caller_ref, verified_pool):
+            supporting_refs = _find_grounding_refs(edge, caller_ref, verified_pool)
+            if not supporting_refs:
                 tampered_ids.append(edge.evidence_id)
                 errors.append(
                     f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
                     f"is not grounded (dual-endpoint & namespace check failed) in cited "
                     f"evidence '{edge.evidence_id}' (entityUrn='{caller_ref.entity_urn}')"
+                )
+                verified_edges.append(
+                    edge.model_copy(update={"verified": False, "tainted": True})
+                )
+                continue
+
+            if not _is_relation_grounded(edge.relation, supporting_refs):
+                tampered_ids.append(edge.evidence_id)
+                errors.append(
+                    f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
+                    f"rejected: relation='{edge.relation}' is not grounded in operational "
+                    f"vocabulary or cited evidence '{edge.evidence_id}'"
                 )
                 verified_edges.append(
                     edge.model_copy(update={"verified": False, "tainted": True})

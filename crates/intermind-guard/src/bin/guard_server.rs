@@ -776,8 +776,12 @@ async fn read_http_request<R: AsyncRead + Unpin>(
         ));
     }
 
-    if body_prefix.len() > expected_len && expected_len > 0 {
-        // Ignore trailing bytes beyond declared Content-Length (Connection: close).
+    if body_prefix.len() > expected_len {
+        return Err(HttpResponse::error(
+            400,
+            "Bad Request",
+            "request body exceeds declared Content-Length",
+        ));
     }
 
     let mut body = Vec::with_capacity(expected_len);
@@ -2482,6 +2486,36 @@ mod tests {
         }
         too_many.push_str("\r\n");
         assert_eq!(parse_err_status(too_many.as_bytes()).await, 431);
+
+        // Trailing smuggled bytes beyond declared Content-Length -> 400.
+        let mut cursor = std::io::Cursor::new(
+            b"POST /v1/guard/shell HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\n\r\n{\"command\":\"ls\"}".as_slice(),
+        );
+        let err = read_http_request(&mut cursor)
+            .await
+            .err()
+            .expect("expected 400 for trailing bytes beyond Content-Length");
+        assert_eq!(err.status_code, 400);
+        let err_body = String::from_utf8_lossy(&err.body);
+        assert!(
+            err_body.contains("request body exceeds declared Content-Length"),
+            "unexpected error body: {err_body}"
+        );
+
+        // GET /healthz with trailing smuggled body bytes after CRLFCRLF -> 400.
+        let mut cursor = std::io::Cursor::new(
+            b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\nGET /v1/guard/shell HTTP/1.1\r\n\r\n".as_slice(),
+        );
+        let err = read_http_request(&mut cursor)
+            .await
+            .err()
+            .expect("expected 400 for trailing smuggled bytes on GET /healthz");
+        assert_eq!(err.status_code, 400);
+        let err_body = String::from_utf8_lossy(&err.body);
+        assert!(
+            err_body.contains("request body exceeds declared Content-Length"),
+            "unexpected error body: {err_body}"
+        );
 
         // Response wire bytes include Cache-Control: no-store and X-Content-Type-Options: nosniff.
         let resp = HttpResponse::json(200, "OK", &serde_json::json!({ "status": "ok" }));

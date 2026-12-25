@@ -305,12 +305,12 @@ export class IntermindAgUiClient {
           const { done, value } = await reader.read();
           if (done || this.streamFailed || signal.aborted) break;
           bufferBytes += value ? value.byteLength : 0;
+          if (bufferBytes > MAX_SSE_BUFFER_BYTES) {
+            return await this.failOversizedSseBuffer(reader);
+          }
           buffer += decoder.decode(value, { stream: true });
           const boundary = findLastSseBoundary(buffer);
           if (boundary.index === -1) {
-            if (bufferBytes > MAX_SSE_BUFFER_BYTES) {
-              return await this.failOversizedSseBuffer(reader);
-            }
             continue;
           }
           const complete = buffer.slice(0, boundary.index + boundary.length);
@@ -525,7 +525,7 @@ export class IntermindAgUiClient {
     reader: ReadableStreamDefaultReader<Uint8Array>,
   ): Promise<false> {
     const err = new Error(
-      `AG-UI SSE buffer exceeded ${MAX_SSE_BUFFER_BYTES} bytes without frame boundary`,
+      `AG-UI SSE buffer exceeded ${MAX_SSE_BUFFER_BYTES} bytes`,
     );
     if (this.activeReader === reader) {
       this.activeReader = null;

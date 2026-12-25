@@ -765,10 +765,23 @@ impl PluginHost {
         expected_sha256_hex: Option<&str>,
         limits: &SandboxLimits,
     ) -> Result<PluginExecutionResult<String>, PluginError> {
+        if is_production_env() {
+            return Err(PluginError::UnsignedPluginRejected {
+                plugin: func_name.to_string(),
+            });
+        }
         let host = Self::new(limits.clone())?;
         let plugin = host.compile_bytes_with_digest(func_name, wasm_bytes, expected_sha256_hex)?;
         host.call_json(&plugin, func_name, input_json)
     }
+}
+
+fn is_production_env() -> bool {
+    ["INTERMIND_ENV", "APP_ENV"].iter().any(|key| {
+        std::env::var(key)
+            .map(|raw| matches!(raw.trim().to_ascii_lowercase().as_str(), "prod" | "production"))
+            .unwrap_or(false)
+    })
 }
 
 pub(crate) fn checked_guest_range(

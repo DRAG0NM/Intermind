@@ -26,9 +26,38 @@ pub use wit_contract::{
 #[cfg(test)]
 #[allow(deprecated)]
 mod tests {
+    use std::ffi::OsString;
+    use std::sync::Mutex;
     use std::time::Duration;
 
     use super::*;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct EnvVarGuard {
+        key: &'static str,
+        prev: Option<OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var_os(key);
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self { key, prev }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
 
     #[test]
     fn alert_severity_scorer_produces_deterministic_scores() {
@@ -265,6 +294,7 @@ mod tests {
 
     #[test]
     fn json_alert_normalizer_transforms_inputs_in_linear_memory() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let limits = SandboxLimits::default();
 
         let crit_input = r#"{"service":"checkout-api","severity":"CRITICAL","msg":"p99 spike"}"#;
@@ -337,6 +367,7 @@ mod tests {
     fn json_alert_normalizer_verifies_sha256_and_runs_under_5ms_median() {
         use std::time::Instant;
 
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let limits = SandboxLimits::default();
         let digest = sha256_hex(JSON_ALERT_NORMALIZER_WAT.as_bytes());
         let input = r#"{"service":"payment-gateway","severity":"error","latency_ms":1450}"#;
@@ -402,6 +433,7 @@ mod tests {
 
     #[test]
     fn json_abi_rejects_out_of_bounds_output_and_negative_alloc() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let oob_wat = r#"
         (module
           (memory (export "memory") 1 1)
@@ -584,6 +616,7 @@ mod tests {
 
     #[test]
     fn json_custom_redactor_masks_bearer_and_sk_tokens_in_linear_memory() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let limits = SandboxLimits::default();
 
         let input = r#"{"msg":"Authorization: Bearer eyJhbGciOi.abc.123 key=sk-live9876543210 host=disk-0001 task-1234"}"#;
@@ -622,6 +655,7 @@ mod tests {
 
     #[test]
     fn json_anomaly_scorer_scores_metrics_deterministically_in_linear_memory() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let limits = SandboxLimits::default();
 
         // 4.5-sigma spike: value=95, baseline=50, stddev=10 -> z_x100=450, score=90, anomalous=true.
@@ -657,6 +691,7 @@ mod tests {
     fn all_three_wit_ops_verify_sha256_fuel_and_run_under_5ms_cold_start() {
         use std::time::Instant;
 
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let limits = SandboxLimits::default();
         let ops = [
             (
@@ -1082,6 +1117,7 @@ mod tests {
 
     #[test]
     fn json_abi_rejects_u32_wraparound_oob_and_oversized_output_lengths() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let limits = SandboxLimits::default();
 
         // 1. Integer wrap-around: (out_ptr = u32::MAX, out_len = 16).
@@ -1351,6 +1387,77 @@ mod tests {
                 );
             }
             other => panic!("expected PluginError::Execution (stack overflow), got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn invoke_json_helpers_fail_closed_in_production_env() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let limits = SandboxLimits::default();
+        let input = r#"{"service":"api","severity":"info"}"#;
+
+        for (intermind_env, app_env) in [
+            (Some("production"), None),
+            (Some("prod"), None),
+            (Some("  PROD  "), None),
+            (None, Some("production")),
+            (None, Some("prod")),
+        ] {
+            let _g1 = EnvVarGuard::set("INTERMIND_ENV", intermind_env);
+            let _g2 = EnvVarGuard::set("APP_ENV", app_env);
+
+            // Pass invalid bytes to prove rejection occurs BEFORE compilation.
+            let err = PluginHost::invoke_json(b"not-valid-wasm", "normalize_alert", input, &limits)
+                .expect_err("invoke_json must reject unsigned invocation in production");
+            assert!(
+                matches!(
+                    err,
+                    PluginError::UnsignedPluginRejected { ref plugin } if plugin == "normalize_alert"
+                ),
+                "expected UnsignedPluginRejected for ({intermind_env:?}, {app_env:?}), got {err:?}"
+            );
+
+            let err = PluginHost::invoke_json_with_digest(
+                b"not-valid-wasm",
+                "normalize_alert",
+                input,
+                None,
+                &limits,
+            )
+            .expect_err("invoke_json_with_digest must reject unsigned invocation in production");
+            assert!(
+                matches!(
+                    err,
+                    PluginError::UnsignedPluginRejected { ref plugin } if plugin == "normalize_alert"
+                ),
+                "expected UnsignedPluginRejected for ({intermind_env:?}, {app_env:?}), got {err:?}"
+            );
+        }
+
+        // Unset and dev modes continue to work.
+        for (intermind_env, app_env) in [(None, None), (Some("dev"), None), (None, Some("development"))] {
+            let _g1 = EnvVarGuard::set("INTERMIND_ENV", intermind_env);
+            let _g2 = EnvVarGuard::set("APP_ENV", app_env);
+
+            let ok = PluginHost::invoke_json(
+                JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+                "normalize_alert",
+                input,
+                &limits,
+            )
+            .expect("invoke_json must succeed outside production");
+            assert!(ok.output.contains(r#""valid_envelope":true"#));
+
+            let digest = sha256_hex(JSON_ALERT_NORMALIZER_WAT.as_bytes());
+            let ok = PluginHost::invoke_json_with_digest(
+                JSON_ALERT_NORMALIZER_WAT.as_bytes(),
+                "normalize_alert",
+                input,
+                Some(&digest),
+                &limits,
+            )
+            .expect("invoke_json_with_digest must succeed outside production");
+            assert!(ok.output.contains(r#""valid_envelope":true"#));
         }
     }
 }

@@ -10,6 +10,8 @@ introducing circular dependencies.
 
 from __future__ import annotations
 
+import math
+import re
 import threading
 from collections import defaultdict
 from collections.abc import Sequence
@@ -22,6 +24,25 @@ ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
 
 MAX_HTTP_REQUEST_SERIES = 2048
 HTTP_OVERFLOW_SERIES_KEY: tuple[str, str, str] = ("OTHER", "__overflow__", "__overflow__")
+MAX_AUX_METRIC_SERIES = 64
+MAX_LABEL_VALUE_LENGTH = 128
+OVERFLOW_LABEL_VALUE = "__overflow__"
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _normalize_label_value(
+    value: str | None,
+    *,
+    fallback: str = "unknown",
+    max_len: int = MAX_LABEL_VALUE_LENGTH,
+) -> str:
+    """Strip control characters, trim whitespace, and cap label length (M4-11)."""
+    if not isinstance(value, str):
+        return fallback
+    cleaned = _CONTROL_CHAR_RE.sub("", value).strip()
+    if not cleaned:
+        return fallback
+    return cleaned[:max_len]
 
 
 def normalize_http_method(method: str | None) -> str:
@@ -85,7 +106,15 @@ class _HistogramState:
         self.total_count = 0
 
     def observe(self, value: float) -> None:
-        sample = max(0.0, float(value))
+        if isinstance(value, bool):
+            return
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not math.isfinite(numeric):
+            return
+        sample = max(0.0, numeric)
         for idx, bound in enumerate(self.buckets):
             if sample <= bound:
                 self.counts[idx] += 1
@@ -96,9 +125,15 @@ class _HistogramState:
 class IntermindMetricsRegistry:
     """Thread-safe Prometheus 0.0.4 metrics collector for Intermind harness."""
 
-    def __init__(self, *, max_http_series: int = MAX_HTTP_REQUEST_SERIES) -> None:
+    def __init__(
+        self,
+        *,
+        max_http_series: int = MAX_HTTP_REQUEST_SERIES,
+        max_aux_series: int = MAX_AUX_METRIC_SERIES,
+    ) -> None:
         self._lock = threading.Lock()
         self._max_http_series = max(1, int(max_http_series))
+        self._max_aux_series = max(1, int(max_aux_series))
         self._http_requests: dict[tuple[str, str, str], int] = defaultdict(int)
         self._http_duration = _HistogramState(DEFAULT_HTTP_DURATION_BUCKETS)
         self._monty_executions: dict[str, int] = defaultdict(int)
@@ -106,6 +141,14 @@ class IntermindMetricsRegistry:
         self._memtx_decisions: dict[str, int] = defaultdict(int)
         self._tnr_runs: dict[str, int] = defaultdict(int)
         self._llm_tokens: dict[str, int] = defaultdict(int)
+
+    def _increment_bounded(self, counters: dict[str, int], raw_label: str) -> None:
+        key = _normalize_label_value(raw_label)
+        if key not in counters:
+            reserved = 0 if OVERFLOW_LABEL_VALUE in counters else 1
+            if len(counters) >= self._max_aux_series - reserved:
+                key = OVERFLOW_LABEL_VALUE
+        counters[key] += 1
 
     def reset(self) -> None:
         """Clear all recorded metric series (useful for isolated tests)."""
@@ -140,16 +183,16 @@ class IntermindMetricsRegistry:
 
     def record_monty_execution(self, *, outcome: str, duration_seconds: float) -> None:
         with self._lock:
-            self._monty_executions[outcome] += 1
+            self._increment_bounded(self._monty_executions, outcome)
             self._monty_duration.observe(duration_seconds)
 
     def record_memtx_decision(self, *, decision: str) -> None:
         with self._lock:
-            self._memtx_decisions[decision] += 1
+            self._increment_bounded(self._memtx_decisions, decision)
 
     def record_tnr_run(self, *, state: str) -> None:
         with self._lock:
-            self._tnr_runs[state] += 1
+            self._increment_bounded(self._tnr_runs, state)
 
     def record_llm_tokens(self, *, prompt_tokens: int = 0, completion_tokens: int = 0) -> None:
         prompt = max(0, int(prompt_tokens))

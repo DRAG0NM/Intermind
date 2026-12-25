@@ -64,16 +64,24 @@ type RelayStats struct {
 	ClaimLost int
 }
 
+// DefaultMaxConsecutiveDrainBatches caps the number of consecutive batches
+// DrainTick will process in a single tick when a backlog exists.
+const DefaultMaxConsecutiveDrainBatches = 16
+
+// MaxConsecutiveDrainBatches is the hard upper bound for WithMaxDrainBatches.
+const MaxConsecutiveDrainBatches = 64
+
 // OutboxRelay drains unpublished outbox records and delivers them idempotently
 // to an EventPublisher with exponential retry backoff.
 type OutboxRelay struct {
-	store         OutboxStore
-	publisher     EventPublisher
-	batchSize     int
-	baseBackoff   time.Duration
-	maxBackoff    time.Duration
-	nowFn         func() time.Time
-	signingSecret []byte
+	store           OutboxStore
+	publisher       EventPublisher
+	batchSize       int
+	maxDrainBatches int
+	baseBackoff     time.Duration
+	maxBackoff      time.Duration
+	nowFn           func() time.Time
+	signingSecret   []byte
 }
 
 // NewOutboxRelay constructs an OutboxRelay with sensible defaults.
@@ -97,14 +105,27 @@ func NewOutboxRelay(store OutboxStore, publisher EventPublisher, batchSize int, 
 		signingSecret = []byte(raw)
 	}
 	return &OutboxRelay{
-		store:         store,
-		publisher:     publisher,
-		batchSize:     batchSize,
-		baseBackoff:   baseBackoff,
-		maxBackoff:    maxBackoff,
-		nowFn:         func() time.Time { return time.Now().UTC() },
-		signingSecret: signingSecret,
+		store:           store,
+		publisher:       publisher,
+		batchSize:       batchSize,
+		maxDrainBatches: DefaultMaxConsecutiveDrainBatches,
+		baseBackoff:     baseBackoff,
+		maxBackoff:      maxBackoff,
+		nowFn:           func() time.Time { return time.Now().UTC() },
+		signingSecret:   signingSecret,
 	}
+}
+
+// WithMaxDrainBatches configures the maximum number of consecutive batches
+// DrainTick processes per tick, clamped to [1, MaxConsecutiveDrainBatches].
+func (r *OutboxRelay) WithMaxDrainBatches(n int) *OutboxRelay {
+	if n < 1 {
+		n = 1
+	} else if n > MaxConsecutiveDrainBatches {
+		n = MaxConsecutiveDrainBatches
+	}
+	r.maxDrainBatches = n
+	return r
 }
 
 // WithSigningSecret configures the HMAC-SHA256 secret used to sign relayed CloudEvents.
@@ -130,7 +151,7 @@ func (r *OutboxRelay) WithClock(nowFn func() time.Time) *OutboxRelay {
 // DefaultOutboxPollInterval is the default polling cadence for OutboxRelay.Run.
 const DefaultOutboxPollInterval = 250 * time.Millisecond
 
-// Run polls DispatchBatch on every interval tick until ctx is canceled.
+// Run polls DrainTick on every interval tick until ctx is canceled.
 // It returns nil on graceful context cancellation.
 func (r *OutboxRelay) Run(ctx context.Context, interval time.Duration, onError func(error)) error {
 	if r == nil || r.store == nil || r.publisher == nil {
@@ -147,13 +168,43 @@ func (r *OutboxRelay) Run(ctx context.Context, interval time.Duration, onError f
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			if _, err := r.DispatchBatch(ctx); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			if _, err := r.DrainTick(ctx); err != nil && !errors.Is(err, context.Canceled) && ctx.Err() == nil {
 				if onError != nil {
 					onError(err)
 				}
 			}
 		}
 	}
+}
+
+// DrainTick dispatches up to maxDrainBatches consecutive batches in a single
+// tick while a backlog exists, stopping early on errors, context cancellation,
+// a partial batch (queue drained), or zero progress (all failed or claim-lost).
+func (r *OutboxRelay) DrainTick(ctx context.Context) (RelayStats, error) {
+	if r == nil || r.store == nil || r.publisher == nil {
+		return RelayStats{}, errors.New("outbox relay requires both store and publisher")
+	}
+	maxBatches := r.maxDrainBatches
+	if maxBatches <= 0 {
+		maxBatches = DefaultMaxConsecutiveDrainBatches
+	} else if maxBatches > MaxConsecutiveDrainBatches {
+		maxBatches = MaxConsecutiveDrainBatches
+	}
+	var total RelayStats
+	for i := 0; i < maxBatches; i++ {
+		batch, err := r.DispatchBatch(ctx)
+		total.Attempted += batch.Attempted
+		total.Published += batch.Published
+		total.Failed += batch.Failed
+		total.ClaimLost += batch.ClaimLost
+		if err != nil {
+			return total, err
+		}
+		if ctx.Err() != nil || batch.Attempted < r.batchSize || batch.Published == 0 {
+			break
+		}
+	}
+	return total, nil
 }
 
 // PollOnce executes one relay polling cycle by delegating to DispatchBatch.

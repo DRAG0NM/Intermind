@@ -2,6 +2,7 @@ import { applyJsonPatch } from './jsonPatch';
 import type { JsonPatchOp } from './types';
 
 export const MAX_PENDING_DELTAS = 1000;
+export const MAX_SINGLE_ENQUEUE_OPS = 10_000;
 const HIDDEN_TAB_FALLBACK_MS = 100;
 
 export interface RafScheduler {
@@ -46,6 +47,8 @@ export class StateDeltaBatcher<T> {
   private readonly scheduler: RafScheduler;
   private readonly maxPending: number;
   private readonly onVisibilityChange: (() => void) | null;
+  private cancelGeneration = 0;
+  private lastFlushFailed = false;
 
   constructor(options: DeltaBatcherOptions<T>) {
     this.state = options.initialState;
@@ -80,6 +83,7 @@ export class StateDeltaBatcher<T> {
   }
 
   setSnapshot(snapshot: T): void {
+    this.cancelGeneration += 1;
     this.cancelScheduled();
     this.pendingOps = [];
     this.state = snapshot;
@@ -88,13 +92,37 @@ export class StateDeltaBatcher<T> {
 
   enqueue(ops: readonly JsonPatchOp[]): void {
     if (ops.length === 0) return;
+    if (ops.length > MAX_SINGLE_ENQUEUE_OPS) {
+      const err = new Error(
+        `Batcher enqueue exceeded maximum of ${MAX_SINGLE_ENQUEUE_OPS} ops`,
+      );
+      if (this.onError) {
+        this.onError(err, [...ops]);
+        return;
+      }
+      throw err;
+    }
+
     if (this.pendingOps.length + ops.length > this.maxPending) {
-      // Flush accumulated ops immediately to keep memory strictly bounded.
+      const startGen = this.cancelGeneration;
+      // Flush accumulated ops immediately to keep memory strictly bounded without dropping ops.
       if (this.pendingOps.length > 0) {
         this.flush();
+        if (this.lastFlushFailed || this.cancelGeneration !== startGen) {
+          return;
+        }
       }
       if (ops.length > this.maxPending) {
-        this.pendingOps.push(...ops.slice(ops.length - this.maxPending));
+        let offset = 0;
+        while (offset + this.maxPending < ops.length) {
+          this.pendingOps.push(...ops.slice(offset, offset + this.maxPending));
+          this.flush();
+          if (this.lastFlushFailed || this.cancelGeneration !== startGen) {
+            return;
+          }
+          offset += this.maxPending;
+        }
+        this.pendingOps.push(...ops.slice(offset));
       } else {
         this.pendingOps.push(...ops);
       }
@@ -107,6 +135,7 @@ export class StateDeltaBatcher<T> {
 
   flush(): T {
     this.cancelScheduled();
+    this.lastFlushFailed = false;
     if (this.pendingOps.length === 0) {
       return this.state;
     }
@@ -120,6 +149,7 @@ export class StateDeltaBatcher<T> {
         next = applyJsonPatch(next, batch.slice(i, i + chunkSize));
       }
     } catch (err) {
+      this.lastFlushFailed = true;
       if (this.onError) {
         this.onError(err, batch);
         return this.state;
@@ -132,6 +162,7 @@ export class StateDeltaBatcher<T> {
   }
 
   cancel(): void {
+    this.cancelGeneration += 1;
     this.cancelScheduled();
     this.pendingOps = [];
   }

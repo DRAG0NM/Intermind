@@ -11,7 +11,7 @@ export type {
   Verdict,
 } from './types';
 export { applyJsonPatch } from './jsonPatch';
-export { StateDeltaBatcher } from './batcher';
+export { StateDeltaBatcher, MAX_SINGLE_ENQUEUE_OPS } from './batcher';
 export type { DeltaBatcherOptions, RafScheduler } from './batcher';
 export { IntermindAgUiClient, parseSseChunk } from './client';
 export type { AgUiClientCallbacks, ConnectSseOptions, ParsedSseFrame } from './client';

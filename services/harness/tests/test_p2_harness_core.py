@@ -514,7 +514,7 @@ async def test_api_version_harness_card_and_tnr_endpoints() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.22.0"
+        assert hz.json()["version"] == "1.23.0"
 
         card_resp = await client.get("/api/v1/evals/harness-card")
         assert card_resp.status_code == 200

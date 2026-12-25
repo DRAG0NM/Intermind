@@ -238,6 +238,124 @@ describe('IntermindAgUiClient hardening', () => {
     client.dispose();
   });
 
+  it('rejects a single oversized SSE frame containing a \\n\\n boundary before decoding', async () => {
+    const encoder = new TextEncoder();
+    const prefix = encoder.encode('id: 1\ndata: {"type":"STATE_DELTA","delta":[],"pad":"');
+    const suffix = encoder.encode('"}\n\n');
+    const padLen = MAX_SSE_BUFFER_BYTES + 1 - prefix.byteLength - suffix.byteLength;
+    const singleChunk = new Uint8Array(prefix.byteLength + padLen + suffix.byteLength);
+    singleChunk.set(prefix, 0);
+    singleChunk.fill(0x61, prefix.byteLength, prefix.byteLength + padLen);
+    singleChunk.set(suffix, prefix.byteLength + padLen);
+    let canceled = false;
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(singleChunk);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ) as unknown as typeof fetch,
+    );
+
+    const onState = vi.fn();
+    const onError = vi.fn();
+    const onComplete = vi.fn();
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState,
+      onError,
+      onComplete,
+    });
+
+    const ok = await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-SINGLE-FRAME/stream',
+      body: { threadId: 'thr-sf', runId: 'run-sf' },
+    });
+
+    expect(ok).toBe(false);
+    expect(onState).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toContain(String(MAX_SSE_BUFFER_BYTES));
+    expect(canceled).toBe(true);
+
+    client.dispose();
+  });
+
+  it('rejects multi-chunk SSE payload summing over MAX_SSE_BUFFER_BYTES even when terminated by \\n\\n', async () => {
+    const encoder = new TextEncoder();
+    const firstChunkSize = Math.floor(MAX_SSE_BUFFER_BYTES / 2) + 512;
+    const firstChunk = new Uint8Array(firstChunkSize).fill(0x61);
+    firstChunk.set(encoder.encode('id: 1\ndata: {"pad":"'), 0);
+
+    const secondSuffix = encoder.encode('"}\n\n');
+    const secondChunkSize = Math.floor(MAX_SSE_BUFFER_BYTES / 2) + 512;
+    const secondChunk = new Uint8Array(secondChunkSize).fill(0x62);
+    secondChunk.set(secondSuffix, secondChunkSize - secondSuffix.byteLength);
+
+    let chunkIdx = 0;
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (chunkIdx === 0) {
+          chunkIdx += 1;
+          controller.enqueue(firstChunk);
+          return;
+        }
+        if (chunkIdx === 1) {
+          chunkIdx += 1;
+          controller.enqueue(secondChunk);
+        }
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ) as unknown as typeof fetch,
+    );
+
+    const onState = vi.fn();
+    const onError = vi.fn();
+    const onComplete = vi.fn();
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState,
+      onError,
+      onComplete,
+    });
+
+    const ok = await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-TWO-CHUNK-FRAME/stream',
+      body: { threadId: 'thr-2c', runId: 'run-2c' },
+    });
+
+    expect(ok).toBe(false);
+    expect(onState).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toContain(String(MAX_SSE_BUFFER_BYTES));
+    expect(canceled).toBe(true);
+
+    client.dispose();
+  });
+
   it('abortActiveStream cleanly aborts active AbortController, closes EventSource, and clears eventCountTimer', async () => {
     vi.useFakeTimers();
 
