@@ -207,12 +207,32 @@ struct GuardServiceImpl {
     state: GuardState,
 }
 
+impl GuardServiceImpl {
+    fn authorize_grpc<T>(&self, request: &Request<T>) -> Result<(), Status> {
+        if let Some(ref expected) = self.state.api_token {
+            let auth_header = request
+                .metadata()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok());
+            if !verify_bearer_auth(expected.as_slice(), auth_header) {
+                self.state
+                    .metrics
+                    .auth_rejected_total
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(Status::unauthenticated("missing or invalid bearer token"));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[tonic::async_trait]
 impl GuardService for GuardServiceImpl {
     async fn validate_shell(
         &self,
         request: Request<ValidateShellRequest>,
     ) -> Result<Response<ValidateShellResponse>, Status> {
+        self.authorize_grpc(&request)?;
         let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
         let req = request.into_inner();
         let res = self.state.check_shell(&req.command);
@@ -235,6 +255,7 @@ impl GuardService for GuardServiceImpl {
         &self,
         request: Request<ValidateSqlRequest>,
     ) -> Result<Response<ValidateSqlResponse>, Status> {
+        self.authorize_grpc(&request)?;
         let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
         let req = request.into_inner();
         let res = self
@@ -260,6 +281,7 @@ impl GuardService for GuardServiceImpl {
         &self,
         request: Request<RedactTextRequest>,
     ) -> Result<Response<RedactTextResponse>, Status> {
+        self.authorize_grpc(&request)?;
         let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
         let req = request.into_inner();
         let res = self.state.redact(&req.text, &req.workspace_id);
@@ -281,6 +303,7 @@ impl GuardService for GuardServiceImpl {
         &self,
         request: Request<VerifyBiscuitRequest>,
     ) -> Result<Response<VerifyBiscuitResponse>, Status> {
+        self.authorize_grpc(&request)?;
         let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
         self.state
             .metrics
@@ -1102,6 +1125,13 @@ pub(crate) fn validate_production_secrets(
     }
     validate_secret_strength("INTERMIND_GUARD_API_TOKEN", api_token)?;
     validate_secret_strength("INTERMIND_GUARD_HMAC_KEY", hmac_key)?;
+    let decoded_hmac_key = resolve_hmac_key(Some(hmac_key), false)?;
+    if decoded_hmac_key.len() < 32 {
+        return Err(format!(
+            "INTERMIND_GUARD_HMAC_KEY must decode to at least 32 bytes in production mode (got {} decoded bytes)",
+            decoded_hmac_key.len()
+        ));
+    }
     Ok(())
 }
 
@@ -1448,7 +1478,7 @@ mod tests {
     #[test]
     fn validate_production_secrets_enforces_strength_in_prod_and_bypasses_non_prod() {
         let strong_token = "9f8e7d6c5b4a39281706f5e4d3c2b1a0_guard_tok";
-        let strong_hmac = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0";
+        let strong_hmac = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef013579bdf2468ace0";
 
         // Valid 32+ byte high-entropy secrets succeed in production / prod (case-insensitive).
         for mode in ["production", "prod", "PRODUCTION", "Prod", "  production  "] {
@@ -2207,6 +2237,189 @@ mod tests {
             let _ = shutdown_tx.send(true);
             let _ = server_task.await;
         });
+    }
+
+    #[tokio::test]
+    async fn grpc_service_enforces_bearer_auth_when_token_configured() {
+        let kp = generate_keypair();
+        let exp = Utc::now() + ChronoDuration::hours(1);
+        let tok = mint_root_token(
+            &kp,
+            "ws_prod_01",
+            &["urn:k8s:prod:checkout/"],
+            &["read"],
+            exp,
+        )
+        .expect("mint valid token");
+
+        let mut state = test_state();
+        state.api_token = Some(Arc::new(b"grpc-bearer-secret-token".to_vec()));
+        state.biscuit_public_key = Some(kp.public());
+        let metrics = Arc::clone(&state.metrics);
+        let svc = GuardServiceImpl { state };
+
+        let with_auth = |val: &str| -> tonic::metadata::MetadataValue<tonic::metadata::Ascii> {
+            val.parse().expect("valid ascii metadata value")
+        };
+
+        let make_shell = || ValidateShellRequest {
+            biscuit: None,
+            command: "ps aux".to_string(),
+            workspace_id: "ws_prod_01".to_string(),
+        };
+        let make_sql = || ValidateSqlRequest {
+            sql: "SELECT id FROM orders".to_string(),
+            dialect: "postgres".to_string(),
+            workspace_id: "ws_prod_01".to_string(),
+            readonly_only: true,
+        };
+        let make_redact = || RedactTextRequest {
+            text: r#"{"secret":"hunter2"}"#.to_string(),
+            workspace_id: "ws_prod_01".to_string(),
+        };
+        let make_biscuit = || VerifyBiscuitRequest {
+            biscuit: Some(intermind_guard::proto::BiscuitHeader {
+                token_b64: tok.clone(),
+                required_operations: vec!["read".to_string()],
+                target_urns: vec!["urn:k8s:prod:checkout/pod/a".to_string()],
+                expires_at_rfc3339: exp.to_rfc3339(),
+            }),
+            workspace_id: "ws_prod_01".to_string(),
+            resource_urn: "urn:k8s:prod:checkout/pod/a".to_string(),
+            operation: "read".to_string(),
+            current_time_rfc3339: String::new(),
+        };
+
+        // Missing Authorization metadata -> Unauthenticated for all 4 RPCs.
+        assert_eq!(
+            svc.validate_shell(Request::new(make_shell()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            svc.validate_sql(Request::new(make_sql()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            svc.redact_text(Request::new(make_redact()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(
+            svc.verify_biscuit(Request::new(make_biscuit()))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::Unauthenticated
+        );
+        assert_eq!(metrics.auth_rejected_total.load(Ordering::Relaxed), 4);
+
+        // Wrong Authorization metadata -> Unauthenticated for all 4 RPCs.
+        for req_idx in 0..4 {
+            let err = match req_idx {
+                0 => {
+                    let mut r = Request::new(make_shell());
+                    r.metadata_mut()
+                        .insert("authorization", with_auth("Bearer wrong-token"));
+                    svc.validate_shell(r).await.unwrap_err()
+                }
+                1 => {
+                    let mut r = Request::new(make_sql());
+                    r.metadata_mut()
+                        .insert("authorization", with_auth("Bearer wrong-token"));
+                    svc.validate_sql(r).await.unwrap_err()
+                }
+                2 => {
+                    let mut r = Request::new(make_redact());
+                    r.metadata_mut()
+                        .insert("authorization", with_auth("Bearer wrong-token"));
+                    svc.redact_text(r).await.unwrap_err()
+                }
+                _ => {
+                    let mut r = Request::new(make_biscuit());
+                    r.metadata_mut()
+                        .insert("authorization", with_auth("Bearer wrong-token"));
+                    svc.verify_biscuit(r).await.unwrap_err()
+                }
+            };
+            assert_eq!(err.code(), tonic::Code::Unauthenticated);
+        }
+        assert_eq!(metrics.auth_rejected_total.load(Ordering::Relaxed), 8);
+
+        // Valid Bearer token -> succeeds for all 4 RPCs without incrementing auth_rejected_total.
+        let mut r_shell = Request::new(make_shell());
+        r_shell
+            .metadata_mut()
+            .insert("authorization", with_auth("Bearer grpc-bearer-secret-token"));
+        assert!(svc.validate_shell(r_shell).await.expect("shell ok").into_inner().allowed);
+
+        let mut r_sql = Request::new(make_sql());
+        r_sql
+            .metadata_mut()
+            .insert("authorization", with_auth("Bearer grpc-bearer-secret-token"));
+        assert!(svc.validate_sql(r_sql).await.expect("sql ok").into_inner().allowed);
+
+        let mut r_redact = Request::new(make_redact());
+        r_redact
+            .metadata_mut()
+            .insert("authorization", with_auth("Bearer grpc-bearer-secret-token"));
+        assert!(svc
+            .redact_text(r_redact)
+            .await
+            .expect("redact ok")
+            .into_inner()
+            .contains_secrets);
+
+        let mut r_biscuit = Request::new(make_biscuit());
+        r_biscuit
+            .metadata_mut()
+            .insert("authorization", with_auth("Bearer grpc-bearer-secret-token"));
+        assert!(svc
+            .verify_biscuit(r_biscuit)
+            .await
+            .expect("biscuit ok")
+            .into_inner()
+            .valid);
+
+        assert_eq!(metrics.auth_rejected_total.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn production_hmac_key_enforces_32_effective_decoded_bytes() {
+        let strong_token = "9f8e7d6c5b4a39281706f5e4d3c2b1a0_guard_tok";
+
+        // 32 hex chars pass raw length check, but decode to only 16 bytes -> MUST be rejected.
+        let hex_16_bytes = "0123456789abcdef0123456789abcdef";
+        assert_eq!(hex_16_bytes.len(), 32);
+        assert_eq!(resolve_hmac_key(Some(hex_16_bytes), false).unwrap().len(), 16);
+        let err = validate_production_secrets("production", strong_token, hex_16_bytes)
+            .expect_err("32-char hex key (16 decoded bytes) must be rejected in production");
+        assert!(err.contains("16"), "unexpected error message: {err}");
+
+        // 62 hex chars decode to 31 bytes -> MUST be rejected.
+        let hex_31_bytes = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd";
+        assert_eq!(hex_31_bytes.len(), 62);
+        assert_eq!(resolve_hmac_key(Some(hex_31_bytes), false).unwrap().len(), 31);
+        assert!(validate_production_secrets("prod", strong_token, hex_31_bytes).is_err());
+
+        // 64 high-entropy hex chars decode to 32 bytes -> MUST be accepted.
+        let hex_32_bytes = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef013579bdf2468ace0";
+        assert_eq!(hex_32_bytes.len(), 64);
+        assert_eq!(resolve_hmac_key(Some(hex_32_bytes), false).unwrap().len(), 32);
+        assert!(validate_production_secrets("production", strong_token, hex_32_bytes).is_ok());
+
+        // 32-byte non-hex UTF-8 secret decodes as 32 raw bytes -> MUST be accepted.
+        let raw_32_bytes = "gH1!jK2@mN3#pQ4$rS5%tU6^vW7&xY8*";
+        assert_eq!(raw_32_bytes.len(), 32);
+        assert_eq!(resolve_hmac_key(Some(raw_32_bytes), false).unwrap().len(), 32);
+        assert!(validate_production_secrets("production", strong_token, raw_32_bytes).is_ok());
     }
 
     #[tokio::test]

@@ -175,9 +175,12 @@ type PgOutboxStore struct {
 	maxBackoff    time.Duration
 	nowFn         func() time.Time
 
-	mu         sync.RWMutex
-	workspaces map[contracts.WorkspaceID]struct{}
-	recordWS   map[string]contracts.WorkspaceID
+	mu                       sync.RWMutex
+	workspaces               map[contracts.WorkspaceID]struct{}
+	recordWS                 map[string]contracts.WorkspaceID
+	maxDiscoveryCap          int
+	discoveryCursorUpdatedAt *time.Time
+	discoveryCursorWS        string
 }
 
 func newRelayOwnerID() string {
@@ -200,9 +203,10 @@ func NewPgOutboxStore(pool *pgxpool.Pool, workspaces ...contracts.WorkspaceID) *
 		leaseDuration: defaultClaimLease,
 		baseBackoff:   defaultBaseBackoff,
 		maxBackoff:    defaultMaxBackoff,
-		nowFn:         func() time.Time { return time.Now().UTC() },
-		workspaces:    make(map[contracts.WorkspaceID]struct{}),
-		recordWS:      make(map[string]contracts.WorkspaceID),
+		nowFn:           func() time.Time { return time.Now().UTC() },
+		workspaces:      make(map[contracts.WorkspaceID]struct{}),
+		recordWS:        make(map[string]contracts.WorkspaceID),
+		maxDiscoveryCap: maxDiscoveryWorkspacesCap,
 	}
 	s.WithWorkspaces(workspaces...)
 	return s
@@ -261,6 +265,30 @@ func (s *PgOutboxStore) WithClock(nowFn func() time.Time) *PgOutboxStore {
 		s.nowFn = nowFn
 	}
 	return s
+}
+
+// WithMaxDiscoveryCap configures the maximum number of pending workspaces scanned
+// per discovery poll cycle before saving the resumable fairness cursor.
+func (s *PgOutboxStore) WithMaxDiscoveryCap(maxCap int) *PgOutboxStore {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if maxCap > 0 {
+		if maxCap > maxDiscoveryWorkspacesCap {
+			maxCap = maxDiscoveryWorkspacesCap
+		}
+		s.maxDiscoveryCap = maxCap
+	}
+	return s
+}
+
+func (s *PgOutboxStore) effectiveMaxDiscoveryCap() int {
+	s.mu.RLock()
+	capVal := s.maxDiscoveryCap
+	s.mu.RUnlock()
+	if capVal <= 0 || capVal > maxDiscoveryWorkspacesCap {
+		return maxDiscoveryWorkspacesCap
+	}
+	return capVal
 }
 
 func (s *PgOutboxStore) effectiveOwner() string {
@@ -391,7 +419,7 @@ func (s *PgOutboxStore) Append(ctx context.Context, record OutboxRecord) error {
 	if _, err := tx.Exec(ctx, sqlSetWorkspaceConfig, record.WorkspaceID.String()); err != nil {
 		return fmt.Errorf("set workspace context for outbox append: %w", err)
 	}
-	if _, err := tx.Exec(
+	rowsAffected, err := tx.Exec(
 		ctx,
 		sqlAppendOutbox,
 		record.ID,
@@ -402,11 +430,14 @@ func (s *PgOutboxStore) Append(ctx context.Context, record OutboxRecord) error {
 		[]byte(payload),
 		createdAt,
 		nextRetryAt,
-	); err != nil {
+	)
+	if err != nil {
 		return fmt.Errorf("insert outbox record %q: %w", record.ID, err)
 	}
-	if _, err := tx.Exec(ctx, sqlUpsertPendingOutboxWorkspace, record.WorkspaceID.String()); err != nil {
-		return fmt.Errorf("register pending outbox workspace %q: %w", record.WorkspaceID, err)
+	if rowsAffected > 0 {
+		if _, err := tx.Exec(ctx, sqlUpsertPendingOutboxWorkspace, record.WorkspaceID.String()); err != nil {
+			return fmt.Errorf("register pending outbox workspace %q: %w", record.WorkspaceID, err)
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit outbox append tx: %w", err)
@@ -503,18 +534,19 @@ func (s *PgOutboxStore) ClaimBatch(
 }
 
 // DiscoverPendingWorkspaces keyset-paginates through cp.list_pending_outbox_workspaces_after
-// in pages of 100 (up to maxWorkspaces, capped at 10,000) so 100+ stale pointers in
-// cp.outbox_pending_workspaces can never starve newly appended workspaces under cp_role (H3-04).
+// in pages of 100 (up to maxWorkspaces, capped at maxDiscoveryCap / 10,000) so 100+ stale pointers
+// in cp.outbox_pending_workspaces can never starve newly appended workspaces under cp_role (H3-04).
+// When a poll hits maxWorkspaces before draining all pages, it saves a resumable fairness cursor
+// so the next poll continues past the cap; once a page returns fewer than pageSize rows, the
+// cursor resets to the beginning (M4-03).
 func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int) ([]contracts.WorkspaceID, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("pg outbox store pool is nil")
 	}
+	effectiveCap := s.effectiveMaxDiscoveryCap()
 	maxWorkspaces := limit
-	if maxWorkspaces <= 0 {
-		maxWorkspaces = maxDiscoveryWorkspacesCap
-	}
-	if maxWorkspaces > maxDiscoveryWorkspacesCap {
-		maxWorkspaces = maxDiscoveryWorkspacesCap
+	if maxWorkspaces <= 0 || maxWorkspaces > effectiveCap {
+		maxWorkspaces = effectiveCap
 	}
 
 	tx, err := s.db.Begin(ctx)
@@ -528,7 +560,16 @@ func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int
 	var (
 		cursorUpdatedAt   any
 		cursorWorkspaceID any
+		lastUpdatedAt     time.Time
+		lastWorkspaceID   string
+		drained           bool
 	)
+	s.mu.RLock()
+	if s.discoveryCursorUpdatedAt != nil && s.discoveryCursorWS != "" {
+		cursorUpdatedAt = *s.discoveryCursorUpdatedAt
+		cursorWorkspaceID = s.discoveryCursorWS
+	}
+	s.mu.RUnlock()
 
 	for len(discovered) < maxWorkspaces {
 		pageSize := defaultDiscoveryPageSize
@@ -542,10 +583,6 @@ func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int
 		}
 
 		pageCount := 0
-		var (
-			lastUpdatedAt   time.Time
-			lastWorkspaceID string
-		)
 		for rows.Next() {
 			var (
 				wsRaw     string
@@ -574,6 +611,7 @@ func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int
 		rows.Close()
 
 		if pageCount < pageSize || lastWorkspaceID == "" {
+			drained = true
 			break
 		}
 		cursorUpdatedAt = lastUpdatedAt
@@ -583,13 +621,23 @@ func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit outbox workspace discovery tx: %w", err)
 	}
+	s.mu.Lock()
+	if drained {
+		s.discoveryCursorUpdatedAt = nil
+		s.discoveryCursorWS = ""
+	} else if lastWorkspaceID != "" {
+		tsCopy := lastUpdatedAt
+		s.discoveryCursorUpdatedAt = &tsCopy
+		s.discoveryCursorWS = lastWorkspaceID
+	}
+	s.mu.Unlock()
 	return discovered, nil
 }
 
-// ListUnpublished discovers pending workspaces from PostgreSQL (paginating up to 10,000
-// workspaces so stale pointers never starve newer workspaces), merges them with
-// registered workspaces, and claims up to limit eligible unpublished rows using
-// per-workspace RLS transactions and two-phase claim leases.
+// ListUnpublished discovers pending workspaces from PostgreSQL (paginating up to maxDiscoveryCap
+// workspaces per cycle with a resumable fairness cursor so stale pointers never starve newer
+// workspaces), merges them with registered workspaces, and claims up to limit eligible unpublished
+// rows using per-workspace RLS transactions and two-phase claim leases.
 func (s *PgOutboxStore) ListUnpublished(ctx context.Context, _ time.Time, limit int) ([]OutboxRecord, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("pg outbox store pool is nil")
@@ -597,7 +645,7 @@ func (s *PgOutboxStore) ListUnpublished(ctx context.Context, _ time.Time, limit 
 	if limit <= 0 {
 		limit = defaultOutboxBatchSize
 	}
-	discovered, err := s.DiscoverPendingWorkspaces(ctx, maxDiscoveryWorkspacesCap)
+	discovered, err := s.DiscoverPendingWorkspaces(ctx, s.effectiveMaxDiscoveryCap())
 	if err != nil {
 		return nil, err
 	}

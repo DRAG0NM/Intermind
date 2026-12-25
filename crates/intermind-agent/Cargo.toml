@@ -1,6 +1,6 @@
 [package]
 name = "intermind-agent"
-version = "1.20.0"
+version = "1.21.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Intermind v1 edge telemetry agent (QUIC/TCP-Yamux mTLS tunnel, zstd 64KB dict compression, disk WAL, adaptive burst sampler)"

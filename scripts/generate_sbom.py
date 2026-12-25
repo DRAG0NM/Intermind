@@ -46,12 +46,69 @@ def resolve_intermind_version(repo_root: Path) -> str:
         raise ValueError(f"Invalid SemVer version {version!r} in {pkg_path}")
     return version
 
-# Known copyleft / compliance-notable upstream SPDX licenses mirrored from THIRD-PARTY-NOTICES.md.
+# Known upstream SPDX licenses mirrored from THIRD-PARTY-NOTICES.md.
+# Compound expressions use CycloneDX `expression`; single IDs use `license.id`.
 KNOWN_LICENSES: dict[tuple[str, str], str] = {
+    # Rust workspace (Cargo.lock)
+    ("rust", "biscuit-auth"): "Apache-2.0",
+    ("rust", "brush-parser"): "MIT",
+    ("rust", "ed25519-dalek"): "BSD-3-Clause",
+    ("rust", "hmac"): "MIT OR Apache-2.0",
+    ("rust", "prost"): "Apache-2.0",
+    ("rust", "pyo3"): "MIT OR Apache-2.0",
+    ("rust", "quinn"): "MIT OR Apache-2.0",
+    ("rust", "regex"): "MIT OR Apache-2.0",
+    ("rust", "ring"): "ISC",
+    ("rust", "rustls"): "Apache-2.0 OR ISC OR MIT",
+    ("rust", "serde"): "MIT OR Apache-2.0",
+    ("rust", "serde_json"): "MIT OR Apache-2.0",
+    ("rust", "sha2"): "MIT OR Apache-2.0",
+    ("rust", "sqlparser"): "Apache-2.0",
+    ("rust", "time"): "MIT OR Apache-2.0",
+    ("rust", "tokio"): "MIT",
+    ("rust", "tokio-rustls"): "Apache-2.0 OR ISC OR MIT",
+    ("rust", "tonic"): "MIT",
+    ("rust", "wasmi"): "MIT OR Apache-2.0",
+    ("rust", "wat"): "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT",
+    ("rust", "yamux"): "MIT",
+    ("rust", "zstd"): "MIT",
+    # Go control-plane (go.mod)
+    ("go", "github.com/bytedance/sonic"): "Apache-2.0",
+    ("go", "github.com/gin-gonic/gin"): "MIT",
     ("go", "github.com/hashicorp/yamux"): "MPL-2.0",
+    ("go", "github.com/jackc/pgx/v5"): "MIT",
+    ("go", "github.com/nats-io/nats.go"): "Apache-2.0",
+    ("go", "github.com/quic-go/quic-go"): "MIT",
+    ("go", "gorm.io/gorm"): "MIT",
+    # Python harness (uv.lock)
+    ("python", "ag-ui-protocol"): "MIT",
+    ("python", "alembic"): "MIT",
+    ("python", "fastapi"): "MIT",
+    ("python", "httpx"): "BSD-3-Clause",
+    ("python", "nats-py"): "Apache-2.0",
+    ("python", "opentelemetry-api"): "Apache-2.0",
+    ("python", "opentelemetry-sdk"): "Apache-2.0",
+    ("python", "pgvector"): "MIT",
     ("python", "psycopg"): "LGPL-3.0-only",
     ("python", "psycopg-binary"): "LGPL-3.0-only",
     ("python", "psycopg-pool"): "LGPL-3.0-only",
+    ("python", "pydantic"): "MIT",
+    ("python", "pydantic-monty"): "MIT",
+    ("python", "sqlalchemy"): "MIT",
+    ("python", "uvicorn"): "BSD-3-Clause",
+    # Web console (pnpm-lock.yaml)
+    ("web", "@ag-ui/core"): "MIT",
+    ("web", "@tanstack/react-table"): "MIT",
+    ("web", "@tanstack/react-virtual"): "MIT",
+    ("web", "@xyflow/react"): "MIT",
+    ("web", "i18next"): "MIT",
+    ("web", "lucide-react"): "ISC",
+    ("web", "react"): "MIT",
+    ("web", "react-dom"): "MIT",
+    ("web", "react-i18next"): "MIT",
+    ("web", "tailwindcss"): "MIT",
+    ("web", "vite"): "MIT",
+    ("web", "vitest"): "MIT",
 }
 
 
@@ -122,7 +179,10 @@ def _make_component(
 
     spdx = KNOWN_LICENSES.get((ecosystem, license_lookup_name or name))
     if spdx:
-        comp["licenses"] = [{"license": {"id": spdx}}]
+        if " OR " in spdx or " AND " in spdx or " WITH " in spdx:
+            comp["licenses"] = [{"expression": spdx}]
+        else:
+            comp["licenses"] = [{"license": {"id": spdx}}]
 
     if hashes:
         comp["hashes"] = hashes
@@ -166,9 +226,39 @@ def parse_cargo_lock(root: Path) -> list[dict[str, Any]]:
     return components
 
 
+def _parse_go_sum_hashes(go_sum_path: Path) -> dict[tuple[str, str], dict[str, str]]:
+    """Parse `<module> <version> h1:<base64>` SHA-256 digests from a Go `go.sum` file."""
+    hashes: dict[tuple[str, str], dict[str, str]] = {}
+    if not go_sum_path.is_file():
+        return hashes
+    for raw_line in go_sum_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mod_path, version, digest_raw = parts[0], parts[1], parts[2]
+        if version.endswith("/go.mod") or not digest_raw.startswith("h1:"):
+            continue
+        b64_val = digest_raw[3:]
+        try:
+            raw_bytes = base64.b64decode(b64_val, validate=True)
+        except ValueError:
+            continue
+        if len(raw_bytes) != 32:
+            continue
+        hashes[(mod_path, version)] = {
+            "alg": "SHA-256",
+            "content": raw_bytes.hex(),
+        }
+    return hashes
+
+
 def parse_go_mod(root: Path) -> list[dict[str, Any]]:
-    """Parse Go modules from services/control-plane/go.mod."""
+    """Parse Go modules from services/control-plane/go.mod and attach go.sum SHA-256 hashes."""
     rel = "services/control-plane/go.mod"
+    go_sum_hashes = _parse_go_sum_hashes(root / "services/control-plane/go.sum")
     lines = (root / rel).read_text(encoding="utf-8").splitlines()
     components: list[dict[str, Any]] = []
     in_require_block = False
@@ -207,6 +297,7 @@ def parse_go_mod(root: Path) -> list[dict[str, Any]]:
             mod_name = mod_path
             purl = f"pkg:golang/{urllib.parse.quote(mod_path, safe='-_.')}@{urllib.parse.quote(version, safe='-_.+')}"
 
+        go_hash = go_sum_hashes.get((mod_path, version))
         components.append(
             _make_component(
                 ecosystem="go",
@@ -215,6 +306,7 @@ def parse_go_mod(root: Path) -> list[dict[str, Any]]:
                 name=mod_name,
                 version=version,
                 purl=purl,
+                hashes=[go_hash] if go_hash else None,
                 extra_properties=[{"name": "intermind:scope", "value": scope}],
                 license_lookup_name=mod_path,
             )

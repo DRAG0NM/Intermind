@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:e6c2166c-7d0a-5330-b9ec-aca73af31d44",
+  "serialNumber": "urn:uuid:54148f5b-9d05-5bb9-b2e4-f90b1d56412e",
   "version": 1,
   "metadata": {
     "tools": {
@@ -10,15 +10,15 @@
         {
           "type": "application",
           "name": "intermind-sbom-generator",
-          "version": "1.20.0"
+          "version": "1.21.0"
         }
       ]
     },
     "component": {
       "type": "application",
-      "bom-ref": "pkg:generic/intermind@1.20.0",
+      "bom-ref": "pkg:generic/intermind@1.21.0",
       "name": "intermind",
-      "version": "1.20.0",
+      "version": "1.21.0",
       "description": "Intermind multi-language SRE control plane, AI harness, Rust guard/agent, and Web console",
       "licenses": [
         {
@@ -426,6 +426,13 @@
       "name": "biscuit-auth",
       "version": "5.0.0",
       "purl": "pkg:cargo/biscuit-auth@5.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -564,6 +571,13 @@
       "name": "brush-parser",
       "version": "0.2.20",
       "purl": "pkg:cargo/brush-parser@0.2.20",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -1185,6 +1199,13 @@
       "name": "ed25519-dalek",
       "version": "2.2.0",
       "purl": "pkg:cargo/ed25519-dalek@2.2.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -1898,6 +1919,11 @@
       "name": "hmac",
       "version": "0.12.1",
       "purl": "pkg:cargo/hmac@0.12.1",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -3508,6 +3534,13 @@
       "name": "prost",
       "version": "0.10.4",
       "purl": "pkg:cargo/prost@0.10.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -3531,6 +3564,13 @@
       "name": "prost",
       "version": "0.13.5",
       "purl": "pkg:cargo/prost@0.13.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -3853,6 +3893,11 @@
       "name": "pyo3",
       "version": "0.24.2",
       "purl": "pkg:cargo/pyo3@0.24.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -3922,6 +3967,11 @@
       "name": "quinn",
       "version": "0.11.12",
       "purl": "pkg:cargo/quinn@0.11.12",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -4313,6 +4363,11 @@
       "name": "regex",
       "version": "1.13.2",
       "purl": "pkg:cargo/regex@1.13.2",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -4336,6 +4391,13 @@
       "name": "ring",
       "version": "0.17.14",
       "purl": "pkg:cargo/ring@0.17.14",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -4497,6 +4559,11 @@
       "name": "rustls",
       "version": "0.23.49",
       "purl": "pkg:cargo/rustls@0.23.49",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -4612,6 +4679,11 @@
       "name": "serde",
       "version": "1.0.230",
       "purl": "pkg:cargo/serde@1.0.230",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -4681,6 +4753,11 @@
       "name": "serde_json",
       "version": "1.0.157",
       "purl": "pkg:cargo/serde_json@1.0.157",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -4727,6 +4804,11 @@
       "name": "sha2",
       "version": "0.10.9",
       "purl": "pkg:cargo/sha2@0.10.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -4750,6 +4832,11 @@
       "name": "sha2",
       "version": "0.9.9",
       "purl": "pkg:cargo/sha2@0.9.9",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -5003,6 +5090,13 @@
       "name": "sqlparser",
       "version": "0.53.0",
       "purl": "pkg:cargo/sqlparser@0.53.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -5417,6 +5511,11 @@
       "name": "time",
       "version": "0.3.45",
       "purl": "pkg:cargo/time@0.3.45",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -5486,6 +5585,11 @@
       "name": "tokio-rustls",
       "version": "0.26.6",
       "purl": "pkg:cargo/tokio-rustls@0.26.6",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 OR ISC OR MIT"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -5555,6 +5659,13 @@
       "name": "tokio",
       "version": "1.55.0",
       "purl": "pkg:cargo/tokio@1.55.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -5601,6 +5712,13 @@
       "name": "tonic",
       "version": "0.12.3",
       "purl": "pkg:cargo/tonic@0.12.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -6268,6 +6386,11 @@
       "name": "wasmi",
       "version": "0.41.3",
       "purl": "pkg:cargo/wasmi@0.41.3",
+      "licenses": [
+        {
+          "expression": "MIT OR Apache-2.0"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -6429,6 +6552,11 @@
       "name": "wat",
       "version": "1.228.0",
       "purl": "pkg:cargo/wat@1.228.0",
+      "licenses": [
+        {
+          "expression": "Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT"
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -6935,6 +7063,13 @@
       "name": "yamux",
       "version": "0.13.10",
       "purl": "pkg:cargo/yamux@0.13.10",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -7119,6 +7254,13 @@
       "name": "zstd",
       "version": "0.13.6",
       "purl": "pkg:cargo/zstd@0.13.6",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -7143,6 +7285,12 @@
       "name": "loader",
       "version": "v0.2.4",
       "purl": "pkg:golang/github.com/bytedance/sonic/loader@v0.2.4",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "6560b0e2cb6e5d4b27d7ffb3403a9e13b24a3fe40ee3bb73ed008d6a7f343736"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7165,6 +7313,19 @@
       "name": "sonic",
       "version": "v1.13.3",
       "purl": "pkg:golang/github.com/bytedance/sonic@v1.13.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "312f2099a1f5e86b62af2830ee357dd690c2377dcdc8cacf6cdeea898844b05d"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7187,6 +7348,12 @@
       "name": "base64x",
       "version": "v0.1.5",
       "purl": "pkg:golang/github.com/cloudwego/base64x@v0.1.5",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5cf7224a9d716aad95092b7a945d29867703e24a16c942e99796d4c5b7c2c8fe"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7209,6 +7376,12 @@
       "name": "mimetype",
       "version": "v1.4.3",
       "purl": "pkg:golang/github.com/gabriel-vasile/mimetype@v1.4.3",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "8a7dae51c89d0ae15c0cab5d701c65474ac9d7e7eca2459ffaeab18141636c8d"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7231,6 +7404,12 @@
       "name": "sse",
       "version": "v0.1.0",
       "purl": "pkg:golang/github.com/gin-contrib/sse@v0.1.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "63fca5ffe60d3bc1994a30218ccb12b8bb76f6e5911477476146f9958395f6a1"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7253,6 +7432,19 @@
       "name": "gin",
       "version": "v1.10.1",
       "purl": "pkg:golang/github.com/gin-gonic/gin@v1.10.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4f4ba3beac824aa468a400e980f8224d3eb70d441549fa23c8c139f448bade94"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7275,6 +7467,12 @@
       "name": "locales",
       "version": "v0.14.1",
       "purl": "pkg:golang/github.com/go-playground/locales@v0.14.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "116690ff0b308e295f28b4c40a25f3ed187edc18c585f0c52affe85ec9448c90"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7297,6 +7495,12 @@
       "name": "universal-translator",
       "version": "v0.18.1",
       "purl": "pkg:golang/github.com/go-playground/universal-translator@v0.18.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "05c9e6d19c2c1b259b0b32265effa90099d82bd4b8ef72d016ecc26c36df4856"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7319,6 +7523,12 @@
       "name": "v10",
       "version": "v10.20.0",
       "purl": "pkg:golang/github.com/go-playground/validator/v10@v10.20.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2bd2121db49a23497207679630f268fa4392fc5044c55c2312f8894e2c6ac4bf"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7341,6 +7551,12 @@
       "name": "slim-sprig",
       "version": "v0.0.0-20230315185526-52ccab3ef572",
       "purl": "pkg:golang/github.com/go-task/slim-sprig@v0.0.0-20230315185526-52ccab3ef572",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b5fb811815caa8311ebd9333622e4a4a2f0a91c66dcc1713800514b5aa72d0e2"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7363,6 +7579,12 @@
       "name": "go-json",
       "version": "v0.10.2",
       "purl": "pkg:golang/github.com/goccy/go-json@v0.10.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "0abc42990a980e4bf5cfb94eed66e1d8737ddeea2f50782b10268ee59ac25c05"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7385,6 +7607,12 @@
       "name": "pprof",
       "version": "v0.0.0-20210407192527-94a9f03dee38",
       "purl": "pkg:golang/github.com/google/pprof@v0.0.0-20210407192527-94a9f03dee38",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c802574c217d4ea29c4e21c9004f1d8fb1ccbcf7e1eba79e0362585bb785a521"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7414,6 +7642,12 @@
           }
         }
       ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5ed07c93214ec875d85459f04f90b7f81768f2002bb1eee3d804340c0d147b2f"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7436,6 +7670,12 @@
       "name": "pgpassfile",
       "version": "v1.0.0",
       "purl": "pkg:golang/github.com/jackc/pgpassfile@v1.0.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "ffa1e6ab2d774acdb30aaeb655d346f2d335c1c867f338d218e049ea2729b083"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7458,6 +7698,12 @@
       "name": "pgservicefile",
       "version": "v0.0.0-20240606120523-5a60cdf6a761",
       "purl": "pkg:golang/github.com/jackc/pgservicefile@v0.0.0-20240606120523-5a60cdf6a761",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "882127a287bb525c0e418a4a16105a6cf322e1a3407e83833c414d8809c2971a"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7480,6 +7726,19 @@
       "name": "v5",
       "version": "v5.7.5",
       "purl": "pkg:golang/github.com/jackc/pgx/v5@v5.7.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "24719f327418f8812d18ceb777e346323a11a72b01d890700ebe5fb27830989b"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7502,6 +7761,12 @@
       "name": "v2",
       "version": "v2.2.2",
       "purl": "pkg:golang/github.com/jackc/puddle/v2@v2.2.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3d1f27c3e13fd70d062ee4454a68a2a18e94a28329e8a26fd3feb59c1ee2707a"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7524,6 +7789,12 @@
       "name": "inflection",
       "version": "v1.0.0",
       "purl": "pkg:golang/github.com/jinzhu/inflection@v1.0.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "2b7d7b16acee85673c62f4959453020946f7e8efd2f4c08a44323b42444a0ff1"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7546,6 +7817,12 @@
       "name": "now",
       "version": "v1.1.5",
       "purl": "pkg:golang/github.com/jinzhu/now@v1.1.5",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fe8f6d94795e3fb80e166b2760dcf74469eacde7c7038ef04292abadd4c8c174"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7568,6 +7845,12 @@
       "name": "go",
       "version": "v1.1.12",
       "purl": "pkg:golang/github.com/json-iterator/go@v1.1.12",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "3d5f29788e1ad32b27733ae0f8bb71ca40fc2df298f4c2fabb68e7c5a127ae73"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7590,6 +7873,12 @@
       "name": "compress",
       "version": "v1.18.0",
       "purl": "pkg:golang/github.com/klauspost/compress@v1.18.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "73f0aa7dbd2bf988be26d204abbdc55975644689c195fd0244d61cf19b6dc5da"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7612,6 +7901,12 @@
       "name": "v2",
       "version": "v2.2.7",
       "purl": "pkg:golang/github.com/klauspost/cpuid/v2@v2.2.7",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "656481de2804b3e774aaf9f147f641cd7566c6482df037733fa9bda5fb952c33"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7634,6 +7929,12 @@
       "name": "text",
       "version": "v0.2.0",
       "purl": "pkg:golang/github.com/kr/text@v0.2.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e4dc7461ad19a98db2815dfae90cedbab1c8d7726af79029715689061a52f806"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7656,6 +7957,12 @@
       "name": "go-urn",
       "version": "v1.4.0",
       "purl": "pkg:golang/github.com/leodido/go-urn@v1.4.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "593f47c04f521840aede583877f74803e8f19658c46b5fdf7d72a6463a9d9884"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7678,6 +7985,12 @@
       "name": "go-isatty",
       "version": "v0.0.20",
       "purl": "pkg:golang/github.com/mattn/go-isatty@v0.0.20",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c5f0f4883b842a70e4974deae258a607ebc7f86c4b12d2ff8dbe315494965846"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7700,6 +8013,12 @@
       "name": "concurrent",
       "version": "v0.0.0-20180306012644-bacd9c7ef1dd",
       "purl": "pkg:golang/github.com/modern-go/concurrent@v0.0.0-20180306012644-bacd9c7ef1dd",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "4d12da67d703ff0f0f561f779ec3d76b556b43a8e5c0be6837c975e1095c35f8"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7722,6 +8041,12 @@
       "name": "reflect2",
       "version": "v1.0.2",
       "purl": "pkg:golang/github.com/modern-go/reflect2@v1.0.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "c416a0a0bb45b3de02067b7196e29e696813329bcbc42e2eaf79cc682f46cf43"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7744,6 +8069,19 @@
       "name": "nats.go",
       "version": "v1.41.2",
       "purl": "pkg:golang/github.com/nats-io/nats.go@v1.41.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e5491f2c0b6eff4dfab3df40845465c8d0c8d487b295bdfaa9b1a32731e2c68b"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7766,6 +8104,12 @@
       "name": "nkeys",
       "version": "v0.4.11",
       "purl": "pkg:golang/github.com/nats-io/nkeys@v0.4.11",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "ab8e2a195d34f2461df56d5bd6710190dcef9d6c6d45243b03c068a91adc7dad"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7788,6 +8132,12 @@
       "name": "nuid",
       "version": "v1.0.1",
       "purl": "pkg:golang/github.com/nats-io/nuid@v1.0.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "e6203c0d3f15eeaf162b611272fda969d35afeb4c449cd4a7673f0e130b6a5ac"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7810,6 +8160,12 @@
       "name": "v2",
       "version": "v2.9.5",
       "purl": "pkg:golang/github.com/onsi/ginkgo/v2@v2.9.5",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fba1ebe2ec733f85c853202483ad5d581c3c95bfe0738fd7e65baec4dfc40be4"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7832,6 +8188,12 @@
       "name": "v2",
       "version": "v2.2.2",
       "purl": "pkg:golang/github.com/pelletier/go-toml/v2@v2.2.2",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "698522753ee4ef73dc97d9dbda049cbbb352aca0921c80c4f3d6f7fba5aaf8b3"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7854,6 +8216,19 @@
       "name": "quic-go",
       "version": "v0.52.0",
       "purl": "pkg:golang/github.com/quic-go/quic-go@v0.52.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "fd2947ac2444972694e8c6843caa8aafdcfcdec060dafe052cbbd633e678ee90"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7876,6 +8251,12 @@
       "name": "go-internal",
       "version": "v1.14.1",
       "purl": "pkg:golang/github.com/rogpeppe/go-internal@v1.14.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "5100781c63c1ea8b15d124132f299c0784e0bf25aee99ca589a5b4b48fe8b444"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7898,6 +8279,12 @@
       "name": "golang-asm",
       "version": "v0.15.1",
       "purl": "pkg:golang/github.com/twitchyliquid64/golang-asm@v0.15.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "494e6f48c47b867c0dc63db8c37e19c828bf1660d94e44b8321a8c85d164e582"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7920,6 +8307,12 @@
       "name": "codec",
       "version": "v1.2.12",
       "purl": "pkg:golang/github.com/ugorji/go/codec@v1.2.12",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f4b0bcdf31ab1e1b9403d975e82f401d702a115ff6c014389e4bee98013ae441"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7942,6 +8335,12 @@
       "name": "mock",
       "version": "v0.5.0",
       "purl": "pkg:golang/go.uber.org/mock@v0.5.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "28031b66f64fc813d6803d7822b210dfc402ca3c29bd5555e8afdb1e5d48c105"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7964,6 +8363,12 @@
       "name": "arch",
       "version": "v0.8.0",
       "purl": "pkg:golang/golang.org/x/arch@v0.8.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "df0448b0fde9338c94a6da11f7aa2d4d4397237ebb392d3e73d79e462f5da087"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -7986,6 +8391,12 @@
       "name": "crypto",
       "version": "v0.37.0",
       "purl": "pkg:golang/golang.org/x/crypto@v0.37.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "9093528c5fd7a7b914d2207667ef6f8933cc5b812aaacaf2c0c5cb24e3ac5d21"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8008,6 +8419,12 @@
       "name": "mod",
       "version": "v0.21.0",
       "purl": "pkg:golang/golang.org/x/mod@v0.21.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "befac7cd1c117d529288bac6f9de05325fd08b8ba404213a9199535240d8453d"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8030,6 +8447,12 @@
       "name": "net",
       "version": "v0.30.0",
       "purl": "pkg:golang/golang.org/x/net@v0.30.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "01c5b548364c91bf08a7309d414688ab6b0fe2c678cf0fb9e61eb29df7f2a65e"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8052,6 +8475,12 @@
       "name": "sync",
       "version": "v0.13.0",
       "purl": "pkg:golang/golang.org/x/sync@v0.13.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "01ab948d1009f4e4a7bd42dffc046bad5cb0a090f2d184b603043df08dfbeb5d"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8074,6 +8503,12 @@
       "name": "sys",
       "version": "v0.32.0",
       "purl": "pkg:golang/golang.org/x/sys@v0.32.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "b3bece143bc841e89b0a67b34a793faba8807e476241a262e15ceba0216b376d"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8096,6 +8531,12 @@
       "name": "text",
       "version": "v0.24.0",
       "purl": "pkg:golang/golang.org/x/text@v0.24.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "75de41ce1e32b7929803c7fd0891c23f8141e03e7573673a26f377ef1249909d"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8118,6 +8559,12 @@
       "name": "tools",
       "version": "v0.26.0",
       "purl": "pkg:golang/golang.org/x/tools@v0.26.0",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "bffeb4a45426ce64fd1319a30efda01887e2dcea9f2a810fe88e7eba65e56e74"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8140,6 +8587,12 @@
       "name": "protobuf",
       "version": "v1.34.1",
       "purl": "pkg:golang/google.golang.org/protobuf@v1.34.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "f5d7500637c2c993ce1cf5223f1a5811204b73e4fc3f713e568e086ca6601568"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8162,6 +8615,12 @@
       "name": "yaml.v3",
       "version": "v3.0.1",
       "purl": "pkg:golang/gopkg.in/yaml.v3@v3.0.1",
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "7f1566fc6cc0cc45aa2c7baf72d23dd4a4bd8613669963a85aed174d8252ec20"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8184,6 +8643,19 @@
       "name": "gorm",
       "version": "v1.30.0",
       "purl": "pkg:golang/gorm.io/gorm@v1.30.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
+      "hashes": [
+        {
+          "alg": "SHA-256",
+          "content": "a9b4f968fbf5507f2023df4eb1196f0d3a0bc56e7347b1734bd69c643399720b"
+        }
+      ],
       "properties": [
         {
           "name": "intermind:ecosystem",
@@ -8254,6 +8726,13 @@
       "name": "core",
       "version": "1.0.7",
       "purl": "pkg:npm/%40ag-ui/core@1.0.7",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -11014,6 +11493,13 @@
       "name": "react-table",
       "version": "8.21.3",
       "purl": "pkg:npm/%40tanstack/react-table@8.21.3",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -11038,6 +11524,13 @@
       "name": "react-virtual",
       "version": "3.15.4",
       "purl": "pkg:npm/%40tanstack/react-virtual@3.15.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -11854,6 +12347,13 @@
       "name": "react",
       "version": "12.12.1",
       "purl": "pkg:npm/%40xyflow/react@12.12.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -13649,6 +14149,13 @@
       "name": "i18next",
       "version": "26.7.2",
       "purl": "pkg:npm/i18next@26.7.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -14362,6 +14869,13 @@
       "name": "lucide-react",
       "version": "0.544.0",
       "purl": "pkg:npm/lucide-react@0.544.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "ISC"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -14937,6 +15451,13 @@
       "name": "react-dom",
       "version": "19.3.1",
       "purl": "pkg:npm/react-dom@19.3.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -14960,6 +15481,13 @@
       "name": "react-i18next",
       "version": "15.7.4",
       "purl": "pkg:npm/react-i18next@15.7.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -15029,6 +15557,13 @@
       "name": "react",
       "version": "19.3.1",
       "purl": "pkg:npm/react@19.3.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -15742,6 +16277,13 @@
       "name": "tailwindcss",
       "version": "4.3.5",
       "purl": "pkg:npm/tailwindcss@4.3.5",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -16156,6 +16698,13 @@
       "name": "vite",
       "version": "7.3.8",
       "purl": "pkg:npm/vite@7.3.8",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -16179,6 +16728,13 @@
       "name": "vitest",
       "version": "4.1.12",
       "purl": "pkg:npm/vitest@4.1.12",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-512",
@@ -16593,6 +17149,13 @@
       "name": "ag-ui-protocol",
       "version": "1.0.0",
       "purl": "pkg:pypi/ag-ui-protocol@1.0.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -16616,6 +17179,13 @@
       "name": "alembic",
       "version": "1.20.1",
       "purl": "pkg:pypi/alembic@1.20.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -16777,6 +17347,13 @@
       "name": "fastapi",
       "version": "0.168.4",
       "purl": "pkg:pypi/fastapi@0.168.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -16915,6 +17492,13 @@
       "name": "httpx",
       "version": "0.29.0",
       "purl": "pkg:pypi/httpx@0.29.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17076,6 +17660,13 @@
       "name": "nats-py",
       "version": "2.17.0",
       "purl": "pkg:pypi/nats-py@2.17.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17122,6 +17713,13 @@
       "name": "opentelemetry-api",
       "version": "1.46.2",
       "purl": "pkg:pypi/opentelemetry-api@1.46.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17145,6 +17743,13 @@
       "name": "opentelemetry-sdk",
       "version": "1.46.2",
       "purl": "pkg:pypi/opentelemetry-sdk@1.46.2",
+      "licenses": [
+        {
+          "license": {
+            "id": "Apache-2.0"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17214,6 +17819,13 @@
       "name": "pgvector",
       "version": "0.5.1",
       "purl": "pkg:pypi/pgvector@0.5.1",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17436,6 +18048,13 @@
       "name": "pydantic-monty",
       "version": "1.7.0",
       "purl": "pkg:pypi/pydantic-monty@1.7.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17459,6 +18078,13 @@
       "name": "pydantic",
       "version": "2.14.4",
       "purl": "pkg:pypi/pydantic@2.14.4",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17689,6 +18315,13 @@
       "name": "sqlalchemy",
       "version": "2.1.10",
       "purl": "pkg:pypi/sqlalchemy@2.1.10",
+      "licenses": [
+        {
+          "license": {
+            "id": "MIT"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",
@@ -17850,6 +18483,13 @@
       "name": "uvicorn",
       "version": "0.58.0",
       "purl": "pkg:pypi/uvicorn@0.58.0",
+      "licenses": [
+        {
+          "license": {
+            "id": "BSD-3-Clause"
+          }
+        }
+      ],
       "hashes": [
         {
           "alg": "SHA-256",

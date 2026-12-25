@@ -575,6 +575,120 @@ def verify_cloudevent_signature(
     return hmac.compare_digest(candidate.lower(), expected.lower())
 
 
+def parse_event_signing_keyring(raw: str | None) -> dict[str, str]:
+    """Parse ``"k1:secret1,k2:secret2"`` into a ``{kid: secret}`` keyring mapping (M4-02).
+
+    Ignores empty segments and malformed entries; strips whitespace from keys and secrets.
+    """
+    if not raw:
+        return {}
+    keyring: dict[str, str] = {}
+    for segment in raw.split(","):
+        entry = segment.strip()
+        if not entry or ":" not in entry:
+            continue
+        kid, secret = entry.split(":", 1)
+        clean_kid = kid.strip()
+        clean_secret = secret.strip()
+        if clean_kid and clean_secret:
+            keyring[clean_kid] = clean_secret
+    return keyring
+
+
+def _extract_kid_value(event: CloudEventEnvelope | Mapping[str, Any]) -> str:
+    """Extract optional signing key id (``im_event_kid`` / ``kid``) from envelope or extensions."""
+    raw_kid: Any = None
+    if isinstance(event, CloudEventEnvelope):
+        if event.model_extra:
+            raw_kid = event.model_extra.get("im_event_kid") or event.model_extra.get("kid")
+        if not (isinstance(raw_kid, str) and raw_kid.strip()):
+            ext = event.extensions
+            if not isinstance(ext, Mapping) and event.model_extra:
+                ext = event.model_extra.get("extensions")
+            if isinstance(ext, Mapping):
+                raw_kid = ext.get("im_event_kid") or ext.get("kid")
+    elif isinstance(event, Mapping):
+        raw_kid = event.get("im_event_kid") or event.get("kid")
+        if not (isinstance(raw_kid, str) and raw_kid.strip()):
+            ext = event.get("extensions")
+            if isinstance(ext, Mapping):
+                raw_kid = ext.get("im_event_kid") or ext.get("kid")
+    return raw_kid.strip() if isinstance(raw_kid, str) else ""
+
+
+def verify_cloudevent_signature_keyring(
+    raw_payload: str | bytes | bytearray | CloudEventEnvelope | Mapping[str, Any],
+    *,
+    keyring: Mapping[str, str],
+    fallback_secret: str | None = None,
+    kid: str | None = None,
+) -> bool:
+    """Verify canonical v2 HMAC-SHA256 ``im_event_sig`` using a multi-key keyring (M4-02).
+
+    If ``kid`` is provided (or present on the payload) and exists in ``keyring``,
+    verifies against ``keyring[kid]`` only. Otherwise verifies against all non-empty
+    secrets in ``keyring`` (plus ``fallback_secret`` if non-empty) in constant time.
+    """
+    if isinstance(raw_payload, (str, bytes, bytearray)):
+        try:
+            decoded = json.loads(
+                bytes(raw_payload).decode("utf-8")
+                if isinstance(raw_payload, (bytes, bytearray))
+                else raw_payload
+            )
+        except (UnicodeDecodeError, json.JSONDecodeError, TypeError, ValueError):
+            return False
+        if not isinstance(decoded, Mapping):
+            return False
+        event: CloudEventEnvelope | Mapping[str, Any] = decoded
+    elif isinstance(raw_payload, (CloudEventEnvelope, Mapping)):
+        event = raw_payload
+    else:
+        return False
+
+    clean_keyring = {
+        str(k).strip(): str(v).strip()
+        for k, v in keyring.items()
+        if str(k).strip() and str(v).strip()
+    }
+    effective_kid = kid.strip() if isinstance(kid, str) else _extract_kid_value(event)
+    if effective_kid and effective_kid in clean_keyring:
+        return verify_cloudevent_signature(event, clean_keyring[effective_kid])
+
+    candidates: list[str] = list(clean_keyring.values())
+    clean_fallback = (fallback_secret or "").strip()
+    if clean_fallback:
+        candidates.append(clean_fallback)
+    if not candidates:
+        return False
+
+    # Evaluate every candidate secret to avoid early-exit timing side channels.
+    matched = False
+    for secret in candidates:
+        if verify_cloudevent_signature(event, secret):
+            matched = True
+    return matched
+
+
+def strip_unsigned_extensions(event: Mapping[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of a CloudEvent mapping with unsigned ``extensions`` stripped (M4-02).
+
+    Retains ONLY ``im_event_sig`` inside ``extensions`` if present so attacker-injected
+    unsigned extension keys cannot leak into downstream authorization or business logic.
+    """
+    sanitized = dict(event)
+    raw_ext = sanitized.get("extensions")
+    if isinstance(raw_ext, Mapping):
+        clean_ext: dict[str, Any] = {}
+        if "im_event_sig" in raw_ext:
+            clean_ext["im_event_sig"] = raw_ext["im_event_sig"]
+        if clean_ext:
+            sanitized["extensions"] = clean_ext
+        else:
+            sanitized.pop("extensions", None)
+    return sanitized
+
+
 def verify_cloudevent_raw_json(
     raw_json: str | bytes | bytearray | Mapping[str, Any],
     secret: str | None,

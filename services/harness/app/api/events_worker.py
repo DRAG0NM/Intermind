@@ -41,9 +41,12 @@ from app.shared.cloudevents import (
     extract_cloudevent_signing_fields as _extract_event_fields,
     normalize_time_utc_us as _normalize_time_utc_us,
     parse_cloudevent,
+    parse_event_signing_keyring,
     parse_iso_datetime_truncated as _parse_iso_datetime_truncated,
+    strip_unsigned_extensions,
     verify_cloudevent_raw_json,
     verify_cloudevent_signature,
+    verify_cloudevent_signature_keyring,
 )
 from app.shared.types import TaintLevel
 
@@ -141,6 +144,7 @@ class HarnessEventsWorker:
         nats_password: str | None = None,
         nats_tls_enabled: bool | None = None,
         event_signing_secret: str | None = None,
+        signing_keyring: Mapping[str, str] | None = None,
         strict_source_verification: bool | None = None,
     ) -> None:
         self._projector = projector
@@ -167,6 +171,17 @@ class HarnessEventsWorker:
             event_signing_secret
             if event_signing_secret is not None
             else os.getenv("INTERMIND_EVENT_SIGNING_SECRET", "").strip()
+        )
+        self._signing_keyring: dict[str, str] = (
+            {
+                str(k).strip(): str(v).strip()
+                for k, v in signing_keyring.items()
+                if str(k).strip() and str(v).strip()
+            }
+            if signing_keyring is not None
+            else parse_event_signing_keyring(
+                os.getenv("INTERMIND_EVENT_SIGNING_KEYS", "")
+            )
         )
         self._strict_source_verification = (
             bool(strict_source_verification)
@@ -201,12 +216,23 @@ class HarnessEventsWorker:
             raise TypeError("event must be a CloudEventEnvelope or mapping")
 
         claims_control_plane = source.startswith(CONTROL_PLANE_SOURCE_PREFIX)
-        verification_active = bool(self._event_signing_secret) or self._strict_source_verification
+        verification_active = (
+            bool(self._event_signing_secret)
+            or bool(self._signing_keyring)
+            or self._strict_source_verification
+        )
         if not verification_active:
             return None
         if not claims_control_plane:
             return False
-        if verify_cloudevent_signature(event, self._event_signing_secret):
+        if self._signing_keyring:
+            if verify_cloudevent_signature_keyring(
+                event,
+                keyring=self._signing_keyring,
+                fallback_secret=self._event_signing_secret or None,
+            ):
+                return True
+        elif verify_cloudevent_signature(event, self._event_signing_secret):
             return True
         logger.warning(
             "Downgrading unsigned or invalidly signed control-plane CloudEvent id=%s source=%s to QUARANTINED/TAINTED",
@@ -246,7 +272,8 @@ class HarnessEventsWorker:
         ):
             raw_dict = _decode_raw_json_object(payload)
             source_verified = self._evaluate_source_trust(raw_dict)
-            event = parse_cloudevent(raw_dict, TopologyEntityUpsertedEvent)
+            sanitized_dict = strip_unsigned_extensions(raw_dict)
+            event = parse_cloudevent(sanitized_dict, TopologyEntityUpsertedEvent)
             _assert_subject_workspace_match(parts[2], event.workspaceid)
             facts = await self._projector.handle_event(
                 event,
@@ -270,7 +297,8 @@ class HarnessEventsWorker:
         ):
             raw_dict = _decode_raw_json_object(payload)
             source_verified = self._evaluate_source_trust(raw_dict)
-            event = parse_cloudevent(raw_dict, TelemetryAlertObservedEvent)
+            sanitized_dict = strip_unsigned_extensions(raw_dict)
+            event = parse_cloudevent(sanitized_dict, TelemetryAlertObservedEvent)
             _assert_subject_workspace_match(parts[2], event.workspaceid)
             incident = await self._alert_consumer.handle_event(event)
             return {

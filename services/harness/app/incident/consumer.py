@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 from uuid import UUID
 
 from app.incident.models import IncidentDTO
 from app.incident.service import IncidentService
-from app.shared.cloudevents import TelemetryAlertObservedEvent, parse_cloudevent
+from app.shared.cloudevents import (
+    TelemetryAlertObservedEvent,
+    parse_cloudevent,
+    strip_unsigned_extensions,
+)
 from app.shared.db import _validate_workspace_id
 
 
@@ -21,8 +26,22 @@ class TelemetryAlertConsumer:
         self,
         raw_payload: str | bytes | dict[str, Any],
     ) -> IncidentDTO:
-        """Validate a raw CloudEvent 1.0 JSON payload and ingest the alert."""
-        event = parse_cloudevent(raw_payload, TelemetryAlertObservedEvent)
+        """Validate a raw CloudEvent 1.0 JSON payload, strip unsigned extensions, and ingest the alert."""
+        sanitized_payload: str | bytes | dict[str, Any] = raw_payload
+        if isinstance(raw_payload, dict):
+            sanitized_payload = strip_unsigned_extensions(raw_payload)
+        elif isinstance(raw_payload, (str, bytes, bytearray)):
+            try:
+                decoded = json.loads(
+                    bytes(raw_payload).decode("utf-8")
+                    if isinstance(raw_payload, (bytes, bytearray))
+                    else raw_payload
+                )
+                if isinstance(decoded, dict):
+                    sanitized_payload = strip_unsigned_extensions(decoded)
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                sanitized_payload = raw_payload
+        event = parse_cloudevent(sanitized_payload, TelemetryAlertObservedEvent)
         return await self.handle_event(event)
 
     async def handle_event(
@@ -30,6 +49,13 @@ class TelemetryAlertConsumer:
         event: TelemetryAlertObservedEvent,
     ) -> IncidentDTO:
         """Ingest a validated TelemetryAlertObservedEvent via IncidentService."""
+        if event.extensions is not None:
+            clean_ext = (
+                {"im_event_sig": event.extensions["im_event_sig"]}
+                if "im_event_sig" in event.extensions
+                else None
+            )
+            event = event.model_copy(update={"extensions": clean_ext})
         ws_uuid = UUID(_validate_workspace_id(event.workspaceid))
         data = event.data
 

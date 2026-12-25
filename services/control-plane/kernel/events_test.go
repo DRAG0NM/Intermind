@@ -213,3 +213,88 @@ func TestCanonicalCloudEventPayloadRFC8785UTF16KeySorting(t *testing.T) {
 		t.Fatalf("RFC 8785 vector digest mismatch: got %s want %s (canonical=%s)", gotVecDigest, hex.EncodeToString(vecSum[:]), wantVec)
 	}
 }
+
+func TestVerifyCloudEventSignatureWithKeyring(t *testing.T) {
+	if kernel.EventSigningKeysEnvVar != "INTERMIND_EVENT_SIGNING_KEYS" {
+		t.Fatalf("unexpected env var name: %q", kernel.EventSigningKeysEnvVar)
+	}
+
+	keyring := kernel.ParseSigningKeyring("k1:old-secret-value, k2:new-secret:with-colon , invalid, :emptykid, emptysec:")
+	if len(keyring) != 2 {
+		t.Fatalf("expected 2 valid keyring entries, got %d: %+v", len(keyring), keyring)
+	}
+	if string(keyring["k1"]) != "old-secret-value" || string(keyring["k2"]) != "new-secret:with-colon" {
+		t.Fatalf("unexpected parsed keyring contents: %+v", keyring)
+	}
+
+	ws := contracts.WorkspaceID("ws_keyring_01")
+	subj, err := kernel.BuildSubject(ws, "topology", "entity_upserted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseEvt, err := kernel.NewCloudEvent(ws, "urn:intermind:cp:topology", "topology.entity.upserted.v1", subj, map[string]any{
+		"entity": "svc-api",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fallback := []byte("legacy-fallback-secret")
+
+	// Event signed with k1 (with im_event_kid) verifies during rotation window.
+	evK1 := baseEvt
+	evK1.Extensions = map[string]string{kernel.CloudEventKeyIDExtension: "k1"}
+	kernel.SignCloudEvent(&evK1, keyring["k1"])
+	if !kernel.VerifyCloudEventSignatureWithKeyring(evK1, keyring, fallback) {
+		t.Fatal("expected k1-signed event to verify against keyring")
+	}
+
+	// Event signed with k2 (with "kid" extension) verifies after rotating signer to k2.
+	evK2 := baseEvt
+	evK2.Extensions = map[string]string{"kid": "k2"}
+	kernel.SignCloudEvent(&evK2, keyring["k2"])
+	if !kernel.VerifyCloudEventSignatureWithKeyring(evK2, keyring, fallback) {
+		t.Fatal("expected k2-signed event to verify against keyring")
+	}
+
+	// Event signed with k2 without kid still verifies by scanning keyring.
+	evK2NoKid := baseEvt
+	kernel.SignCloudEvent(&evK2NoKid, keyring["k2"])
+	if !kernel.VerifyCloudEventSignatureWithKeyring(evK2NoKid, keyring, fallback) {
+		t.Fatal("expected k2-signed event without kid to verify against keyring")
+	}
+
+	// Event signed with legacy fallback secret verifies.
+	evFallback := baseEvt
+	kernel.SignCloudEvent(&evFallback, fallback)
+	if !kernel.VerifyCloudEventSignatureWithKeyring(evFallback, keyring, fallback) {
+		t.Fatal("expected fallback-signed event to verify")
+	}
+
+	// Event with mismatched kid (claims k1, signed with k2) is rejected.
+	evMismatch := baseEvt
+	evMismatch.Extensions = map[string]string{kernel.CloudEventKeyIDExtension: "k1"}
+	kernel.SignCloudEvent(&evMismatch, keyring["k2"])
+	if kernel.VerifyCloudEventSignatureWithKeyring(evMismatch, keyring, fallback) {
+		t.Fatal("expected mismatched kid to fail verification")
+	}
+
+	// Tampered payload is rejected.
+	evTampered := evK2
+	evTampered.Data = map[string]any{"entity": "svc-evil"}
+	if kernel.VerifyCloudEventSignatureWithKeyring(evTampered, keyring, fallback) {
+		t.Fatal("expected tampered payload to fail verification")
+	}
+
+	// Unknown secret is rejected.
+	evUnknown := baseEvt
+	kernel.SignCloudEvent(&evUnknown, []byte("unknown-secret"))
+	if kernel.VerifyCloudEventSignatureWithKeyring(evUnknown, keyring, fallback) {
+		t.Fatal("expected unknown secret to fail verification")
+	}
+
+	// After retiring k1 from keyring, k1-signed event is rejected.
+	rotatedKeyring := kernel.ParseSigningKeyring("k2:new-secret:with-colon")
+	if kernel.VerifyCloudEventSignatureWithKeyring(evK1, rotatedKeyring, fallback) {
+		t.Fatal("expected retired k1 event to fail verification after removing k1 from keyring")
+	}
+}

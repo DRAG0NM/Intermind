@@ -20,9 +20,17 @@ const (
 	// outbound CloudEvents envelopes (H2-14).
 	EventSigningSecretEnvVar = "INTERMIND_EVENT_SIGNING_SECRET"
 
+	// EventSigningKeysEnvVar configures a comma-separated keyring ("kid1:secret1,kid2:secret2")
+	// for zero-downtime HMAC-SHA256 CloudEvents key rotation (M4-02).
+	EventSigningKeysEnvVar = "INTERMIND_EVENT_SIGNING_KEYS"
+
 	// CloudEventSignatureExtension is the CloudEvents extension attribute carrying
 	// the canonical HMAC-SHA256 envelope signature.
 	CloudEventSignatureExtension = "im_event_sig"
+
+	// CloudEventKeyIDExtension is the CloudEvents extension attribute carrying
+	// the signing key ID used to select a keyring entry during rotation.
+	CloudEventKeyIDExtension = "im_event_kid"
 
 	// maxSafeIEEE754Int is 2^53 - 1, the upper bound of exact IEEE-754 integers (RFC 8785).
 	maxSafeIEEE754Int = int64(9007199254740991)
@@ -66,6 +74,80 @@ func VerifyCloudEventSignature(ev CloudEvent, secret []byte) bool {
 		return false
 	}
 	return hmac.Equal([]byte(provided), []byte(expected))
+}
+
+// ParseSigningKeyring parses a comma-separated "kid:secret" list into a keyring map.
+// Whitespace around entries, key IDs, and secrets is trimmed; empty or malformed entries are skipped.
+func ParseSigningKeyring(raw string) map[string][]byte {
+	keyring := make(map[string][]byte)
+	for _, entry := range strings.Split(raw, ",") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		kid, secret, ok := strings.Cut(entry, ":")
+		if !ok {
+			continue
+		}
+		kid = strings.TrimSpace(kid)
+		secret = strings.TrimSpace(secret)
+		if kid == "" || secret == "" {
+			continue
+		}
+		keyring[kid] = []byte(secret)
+	}
+	return keyring
+}
+
+// VerifyCloudEventSignatureWithKeyring validates the CloudEvent HMAC-SHA256 signature in
+// constant time against the keyring entry matching the event's key ID extension ("im_event_kid"
+// or "kid"), or against any key in keyring / fallbackSecret when no matching key ID is provided (M4-02).
+func VerifyCloudEventSignatureWithKeyring(ev CloudEvent, keyring map[string][]byte, fallbackSecret []byte) bool {
+	provided := strings.TrimSpace(ev.IMEventSig)
+	if provided == "" && len(ev.Extensions) > 0 {
+		provided = strings.TrimSpace(ev.Extensions[CloudEventSignatureExtension])
+	}
+	if provided == "" {
+		return false
+	}
+	canonical, _, _, err := CanonicalCloudEventPayload(ev)
+	if err != nil {
+		return false
+	}
+	verifyWith := func(secret []byte) bool {
+		if len(secret) == 0 {
+			return false
+		}
+		mac := hmac.New(sha256.New, secret)
+		mac.Write(canonical)
+		expected := hex.EncodeToString(mac.Sum(nil))
+		return hmac.Equal([]byte(provided), []byte(expected))
+	}
+
+	if len(ev.Extensions) > 0 {
+		kid := strings.TrimSpace(ev.Extensions[CloudEventKeyIDExtension])
+		if kid == "" {
+			kid = strings.TrimSpace(ev.Extensions["kid"])
+		}
+		if kid != "" {
+			if secret, ok := keyring[kid]; ok {
+				return verifyWith(secret)
+			}
+		}
+	}
+
+	kids := make([]string, 0, len(keyring))
+	for kid := range keyring {
+		kids = append(kids, kid)
+	}
+	sort.Strings(kids)
+	for _, kid := range kids {
+		if verifyWith(keyring[kid]) {
+			return true
+		}
+	}
+
+	return verifyWith(fallbackSecret)
 }
 
 // CanonicalCloudEventPayload returns the canonical v2 JSON array bytes, the compact

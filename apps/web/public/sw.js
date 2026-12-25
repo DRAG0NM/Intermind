@@ -1,5 +1,5 @@
-/* Intermind v1.20 service worker: network-first navigation + bounded versioned shell cache */
-const CACHE_NAME = 'intermind-shell-v1.20';
+/* Intermind v1.21 service worker: network-first navigation + bounded versioned shell cache */
+const CACHE_NAME = 'intermind-shell-v1.21';
 const MAX_CACHE_ENTRIES = 50;
 const SHELL_ASSETS = [
   '/',

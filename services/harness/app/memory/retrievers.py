@@ -684,8 +684,11 @@ class HippoRAGRetriever:
         return scored[:limit]
 
 
+DEFAULT_AMEM_MAX_NOTES = 4096
+
+
 class AMemRetriever:
-    """O(N) inverted-index Zettelkasten retriever with bounded Top-K links & revision LRU cache (H-16)."""
+    """O(N) inverted-index Zettelkasten retriever with bounded notes, Top-K links & revision LRU cache (H-16, M4-11)."""
 
     strategy_name: str = "amem_zettelkasten"
     _URN_SPLIT_RE = re.compile(r"[:/]+")
@@ -702,9 +705,12 @@ class AMemRetriever:
         max_posting_candidates: int = 24,
         max_cached_workspaces: int = 32,
         max_embedding_cache_entries: int = 4096,
+        max_notes: int = DEFAULT_AMEM_MAX_NOTES,
     ) -> None:
         if max_links_per_note < 1:
             raise ValueError("max_links_per_note must be >= 1")
+        if max_notes < 1:
+            raise ValueError("max_notes must be >= 1")
         self._store = store
         self._link_threshold = link_jaccard_threshold
         self._vector_weight = vector_weight
@@ -714,16 +720,18 @@ class AMemRetriever:
         self._max_posting_candidates = max_posting_candidates
         self._max_cached_workspaces = max(1, int(max_cached_workspaces))
         self._max_embedding_cache_entries = max(64, int(max_embedding_cache_entries))
-        # Strictly append-only Zettelkasten note and contextual link logs.
-        self._notes: list[AMemNote] = []
-        self._notes_by_id: dict[str, AMemNote] = {}
+        self._max_notes = int(max_notes)
+        self._posting_maxlen = max(64, max_posting_candidates * 4)
+        # Bounded FIFO/LRU-ordered Zettelkasten note and contextual link stores (M4-11).
+        self._notes_by_id: OrderedDict[str, AMemNote] = OrderedDict()
         self._note_kw_sets: dict[str, frozenset[str]] = {}
         self._note_tag_sets: dict[str, frozenset[str]] = {}
-        self._links: list[AMemLink] = []
+        self._links: OrderedDict[tuple[str, str], AMemLink] = OrderedDict()
         self._outgoing: dict[str, list[AMemLink]] = defaultdict(list)
+        self._incoming_sources: dict[str, set[str]] = defaultdict(set)
         self._indexed_keys: set[str] = set()
-        # Inverted index: (workspace_id, token) -> list of note indices (most recent at tail).
-        self._kw_index: dict[tuple[UUID, str], list[int]] = defaultdict(list)
+        # Bounded inverted index: (workspace_id, token) -> deque of note_ids (most recent at tail).
+        self._kw_index: dict[tuple[UUID, str], deque[str]] = {}
         # Revision-keyed workspace fact snapshot & embedding LRU caches.
         self._facts_cache: OrderedDict[
             tuple[str, datetime | None, datetime | None],
@@ -733,13 +741,58 @@ class AMemRetriever:
 
     @property
     def notes(self) -> tuple[AMemNote, ...]:
-        """Immutable snapshot of appended Zettelkasten notes."""
-        return tuple(self._notes)
+        """Immutable snapshot of retained Zettelkasten notes."""
+        return tuple(self._notes_by_id.values())
 
     @property
     def links(self) -> tuple[AMemLink, ...]:
-        """Immutable snapshot of appended contextual links."""
-        return tuple(self._links)
+        """Immutable snapshot of retained contextual links."""
+        return tuple(self._links.values())
+
+    def _evict_oldest_note(self) -> None:
+        """Evict the oldest note and clean up its inverted-index and link entries (M4-11)."""
+        evicted_id, evicted_note = self._notes_by_id.popitem(last=False)
+        self._indexed_keys.discard(evicted_id)
+        ev_kws = self._note_kw_sets.pop(evicted_id, frozenset())
+        self._note_tag_sets.pop(evicted_id, None)
+
+        ev_ws = evicted_note.workspace_id
+        kw_index = self._kw_index
+        for tok in ev_kws:
+            key = (ev_ws, tok)
+            posting = kw_index.get(key)
+            if posting is None:
+                continue
+            try:
+                posting.remove(evicted_id)
+            except ValueError:
+                pass
+            if not posting:
+                del kw_index[key]
+
+        outgoing = self._outgoing
+        links = self._links
+        incoming = self._incoming_sources
+        ev_out = outgoing.pop(evicted_id, ())
+        for link in ev_out:
+            target_id = link.target_note_id
+            links.pop((evicted_id, target_id), None)
+            in_set = incoming.get(target_id)
+            if in_set is not None:
+                in_set.discard(evicted_id)
+                if not in_set:
+                    del incoming[target_id]
+
+        ev_in = incoming.pop(evicted_id, ())
+        for src_id in ev_in:
+            links.pop((src_id, evicted_id), None)
+            src_out = outgoing.get(src_id)
+            if src_out is not None:
+                filtered = [lnk for lnk in src_out if lnk.target_note_id != evicted_id]
+                if filtered:
+                    outgoing[src_id] = filtered
+                else:
+                    del outgoing[src_id]
 
     @staticmethod
     def _note_key(fact: BiTemporalFactDTO) -> str:
@@ -776,6 +829,9 @@ class AMemRetriever:
         if note_id in self._indexed_keys:
             return
 
+        while len(self._notes_by_id) >= self._max_notes:
+            self._evict_oldest_note()
+
         tags, keywords = self._extract_tags_and_keywords(fact)
         note = AMemNote.model_construct(
             note_id=note_id,
@@ -792,23 +848,27 @@ class AMemRetriever:
         )
         new_kw = frozenset(keywords)
         new_tags = frozenset(tags)
-        new_idx = len(self._notes)
         ws_id = fact.workspace_id
 
         # Gather bounded candidates via inverted index (avoids O(N^2) dense scans).
-        candidate_counts: dict[int, int] = {}
+        candidate_counts: dict[str, int] = {}
         max_cand = self._max_posting_candidates
         kw_index = self._kw_index
+        notes_by_id = self._notes_by_id
         for tok in new_kw:
             posting = kw_index.get((ws_id, tok))
             if not posting:
                 continue
-            start = len(posting) - max_cand if len(posting) > max_cand else 0
-            for ex_idx in posting[start:]:
-                candidate_counts[ex_idx] = candidate_counts.get(ex_idx, 0) + 1
+            checked = 0
+            for ex_note_id in reversed(posting):
+                if ex_note_id not in notes_by_id:
+                    continue
+                candidate_counts[ex_note_id] = candidate_counts.get(ex_note_id, 0) + 1
+                checked += 1
+                if checked >= max_cand:
+                    break
 
         if candidate_counts:
-            notes = self._notes
             kw_sets = self._note_kw_sets
             tag_sets = self._note_tag_sets
             new_kw_len = len(new_kw)
@@ -819,8 +879,7 @@ class AMemRetriever:
             top_items = sorted(candidate_counts.items(), key=lambda kv: kv[1], reverse=True)[
                 : self._max_links_per_note * 2
             ]
-            for ex_idx, shared_count in top_items:
-                ex_note_id = notes[ex_idx].note_id
+            for ex_note_id, shared_count in top_items:
                 ex_kw = kw_sets[ex_note_id]
                 union_size = new_kw_len + len(ex_kw) - shared_count
                 if union_size <= 0:
@@ -834,9 +893,10 @@ class AMemRetriever:
 
             scored_candidates.sort(key=lambda item: (-item[0], item[1]))
             pair_budget = max(1, self._max_links_per_note // 2)
-            links_list = self._links
+            links_map = self._links
             outgoing = self._outgoing
-            max_total_after = (new_idx + 1) * self._max_links_per_note
+            incoming = self._incoming_sources
+            max_total_after = (len(notes_by_id) + 1) * self._max_links_per_note
             for weight, ex_note_id, shared_tuple in scored_candidates[:pair_budget]:
                 w_round = round(weight, 4)
                 fwd = AMemLink.model_construct(
@@ -845,25 +905,32 @@ class AMemRetriever:
                     weight=w_round,
                     shared_terms=shared_tuple,
                 )
-                links_list.append(fwd)
+                links_map[(note_id, ex_note_id)] = fwd
                 outgoing[note_id].append(fwd)
-                if len(links_list) < max_total_after:
+                incoming[ex_note_id].add(note_id)
+                if len(links_map) < max_total_after:
                     rev = AMemLink.model_construct(
                         source_note_id=ex_note_id,
                         target_note_id=note_id,
                         weight=w_round,
                         shared_terms=shared_tuple,
                     )
-                    links_list.append(rev)
+                    links_map[(ex_note_id, note_id)] = rev
                     outgoing[ex_note_id].append(rev)
+                    incoming[note_id].add(ex_note_id)
 
-        self._notes.append(note)
-        self._notes_by_id[note_id] = note
+        notes_by_id[note_id] = note
         self._note_kw_sets[note_id] = new_kw
         self._note_tag_sets[note_id] = new_tags
         self._indexed_keys.add(note_id)
+        posting_maxlen = self._posting_maxlen
         for tok in new_kw:
-            kw_index[(ws_id, tok)].append(new_idx)
+            key = (ws_id, tok)
+            posting = kw_index.get(key)
+            if posting is None:
+                posting = deque(maxlen=posting_maxlen)
+                kw_index[key] = posting
+            posting.append(note_id)
 
     async def get_active_facts(
         self,
