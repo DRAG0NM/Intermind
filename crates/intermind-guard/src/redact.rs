@@ -15,12 +15,17 @@ type HmacSha256 = Hmac<Sha256>;
 /// 16 hex chars = 64-bit truncated HMAC-SHA256 tag.
 pub const PLACEHOLDER_HEX_LEN: usize = 16;
 
-/// Fast prefix markers checked via Aho-Corasick before regex/entropy classification.
+/// Fast ASCII case-insensitive prefix markers checked via Aho-Corasick before
+/// running marker-gated secret regexes.
 const SECRET_PREFIX_MARKERS: &[&str] = &[
-    "AKIA",
-    "ASIA",
-    "ABIA",
-    "ACCA",
+    "://",
+    "-----begin ",
+    "bearer ",
+    "basic ",
+    "akia",
+    "asia",
+    "abia",
+    "acca",
     "ghp_",
     "gho_",
     "ghu_",
@@ -28,54 +33,32 @@ const SECRET_PREFIX_MARKERS: &[&str] = &[
     "ghr_",
     "github_pat_",
     "glpat-",
+    "sk-",
+    "xox",
+    "aiza",
     "hf_",
     "pypi-",
     "npm_",
-    "sk-",
-    "sk-proj-",
-    "sk-ant-",
-    "xoxb-",
-    "xoxp-",
-    "xoxa-",
-    "xoxr-",
-    "xoxe-",
-    "xoxo-",
-    "xoxs-",
-    "AIza",
-    "eyJ",
-    "-----BEGIN ",
-    "Bearer ",
-    "bearer ",
-    "Basic ",
-    "basic ",
-    "https://",
-    "http://",
-    "rediss://",
-    "redis://",
-    "token=",
-    "api_key=",
-    "api-key=",
-    "apikey=",
-    "access_token=",
-    "access-token=",
-    "secret=",
-    "password=",
-    "passwd=",
-    "sig=",
-    "x-amz-signature=",
+    "eyj",
+    "?",
+    "&",
 ];
 
 fn shared_marker_ac() -> &'static AhoCorasick {
     static AC: OnceLock<AhoCorasick> = OnceLock::new();
     AC.get_or_init(|| {
-        AhoCorasick::new(SECRET_PREFIX_MARKERS).expect("static secret prefix markers are valid")
+        AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .build(SECRET_PREFIX_MARKERS)
+            .expect("static secret prefix markers are valid")
     })
 }
 
-fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
+fn marker_gated_regexes() -> &'static [(Regex, usize)] {
     static REGEXES: OnceLock<Vec<(Regex, usize)>> = OnceLock::new();
     REGEXES.get_or_init(|| {
         // Tuple is (regex, capture_group_index_to_redact).
+        // Every regex here is guaranteed to require at least one marker in `SECRET_PREFIX_MARKERS`.
         vec![
             (
                 Regex::new(
@@ -126,6 +109,15 @@ fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
                 .expect("valid DSN/URL credential regex"),
                 1,
             ),
+        ]
+    })
+}
+
+fn kv_secret_regexes() -> &'static [(Regex, usize)] {
+    static REGEXES: OnceLock<Vec<(Regex, usize)>> = OnceLock::new();
+    REGEXES.get_or_init(|| {
+        // Every regex here requires either `=` or `:` delimiter.
+        vec![
             // Double-quoted KV/JSON secrets (supports multi-word values inside quotes).
             (
                 Regex::new(
@@ -179,7 +171,8 @@ pub struct Redactor {
     session_key: Vec<u8>,
     marker_ac: &'static AhoCorasick,
     known_secrets_ac: Option<AhoCorasick>,
-    pattern_regexes: &'static [(Regex, usize)],
+    marker_regexes: &'static [(Regex, usize)],
+    kv_regexes: &'static [(Regex, usize)],
 }
 
 impl Redactor {
@@ -211,7 +204,37 @@ impl Redactor {
             session_key,
             marker_ac: shared_marker_ac(),
             known_secrets_ac,
-            pattern_regexes: shared_pattern_regexes(),
+            marker_regexes: marker_gated_regexes(),
+            kv_regexes: kv_secret_regexes(),
+        }
+    }
+
+    fn scan_regex_group(
+        &self,
+        regexes: &[(Regex, usize)],
+        text: &str,
+        placeholder_ranges: &[(usize, usize)],
+        spans: &mut Vec<MatchSpan>,
+    ) {
+        for (regex, group_idx) in regexes {
+            for caps in regex.captures_iter(text) {
+                if let Some(m) = caps.get(*group_idx) {
+                    let matched = m.as_str();
+                    // Only skip tokens that exactly match or sit inside a valid
+                    // `<SECRET:[0-9a-f]{16}>` placeholder; forged values like `<SECRET:hunter2>`
+                    // are still redacted.
+                    if self.is_valid_placeholder(matched)
+                        || overlaps_or_inside_placeholder(m.start(), m.end(), placeholder_ranges)
+                    {
+                        continue;
+                    }
+                    spans.push(MatchSpan {
+                        start: m.start(),
+                        end: m.end(),
+                        category: "policy_pattern",
+                    });
+                }
+            }
         }
     }
 
@@ -241,27 +264,12 @@ impl Redactor {
             }
         }
 
-        // 2. Policy pattern scan using cached compiled regexes.
-        let _has_prefix_marker = self.marker_ac.is_match(text);
-        for (regex, group_idx) in self.pattern_regexes {
-            for caps in regex.captures_iter(text) {
-                if let Some(m) = caps.get(*group_idx) {
-                    let matched = m.as_str();
-                    // Only skip tokens that exactly match or sit inside a valid
-                    // `<SECRET:[0-9a-f]{16}>` placeholder; forged values like `<SECRET:hunter2>`
-                    // are still redacted.
-                    if self.is_valid_placeholder(matched)
-                        || overlaps_or_inside_placeholder(m.start(), m.end(), &placeholder_ranges)
-                    {
-                        continue;
-                    }
-                    spans.push(MatchSpan {
-                        start: m.start(),
-                        end: m.end(),
-                        category: "policy_pattern",
-                    });
-                }
-            }
+        // 2. Policy pattern scan using fast-path gates before invoking compiled regexes.
+        if self.marker_ac.is_match(text) {
+            self.scan_regex_group(self.marker_regexes, text, &placeholder_ranges, &mut spans);
+        }
+        if text.as_bytes().iter().any(|&b| b == b'=' || b == b':') {
+            self.scan_regex_group(self.kv_regexes, text, &placeholder_ranges, &mut spans);
         }
 
         // 3. High-entropy token scanner.
@@ -738,5 +746,47 @@ mod tests {
         assert!(!overlaps_or_inside_placeholder(5, 20, &ranges));
         assert!(!overlaps_or_inside_placeholder(10, 36, &ranges));
         assert!(!overlaps_or_inside_placeholder(45, 75, &ranges));
+    }
+
+    #[test]
+    fn fast_path_skips_plain_text_and_catches_case_insensitive_markers_and_kv() {
+        let policy = GuardPolicy::default().redaction;
+        let redactor = Redactor::new(b"session-key-fast-path".to_vec(), policy);
+
+        let plain = "All workers healthy across region us-east with steady throughput and zero errors.";
+        assert!(!redactor.marker_ac.is_match(plain));
+        assert!(!plain.as_bytes().iter().any(|&b| b == b'=' || b == b':'));
+        let plain_res = redactor.redact(plain);
+        assert!(!plain_res.contains_secrets);
+        assert!(plain_res.entries.is_empty());
+        assert_eq!(plain_res.redacted_text, plain);
+
+        for (label, input, secret) in [
+            ("uppercase BEARER", "BEARER my_opaque_token_1234", "my_opaque_token_1234"),
+            ("uppercase BASIC", "AUTHORIZATION: BASIC dXNlcjpwYXNz", "dXNlcjpwYXNz"),
+            ("uppercase POSTGRES DSN", "POSTGRES://admin:s3cr3tpass@db.internal/app", "s3cr3tpass"),
+            ("uppercase GITHUB_PAT_", "token is GITHUB_PAT_11ABCDEFG0123456789_abcdefghijklmnop", "GITHUB_PAT_11ABCDEFG0123456789_abcdefghijklmnop"),
+            ("lowercase github_pat_", "token is github_pat_11ABCDEFG0123456789_abcdefghijklmnop", "github_pat_11ABCDEFG0123456789_abcdefghijklmnop"),
+            ("lowercase kv password", "db_password=hunter2_secret", "hunter2_secret"),
+            ("mixed-case kv Secret", r#"Secret: "TopSecretValue99""#, "TopSecretValue99"),
+            ("mixed-case kv PassPhrase", "PassPhrase=correct horse battery", "correct horse battery"),
+            ("mixed-case kv Api_Key", "Api_Key=abc123def456", "abc123def456"),
+        ] {
+            let res = redactor.redact(input);
+            assert!(
+                res.contains_secrets,
+                "expected {label} to be detected: {input}"
+            );
+            assert!(
+                !res.redacted_text.contains(secret),
+                "expected {label} secret '{secret}' redacted, got: {}",
+                res.redacted_text
+            );
+            assert!(
+                res.redacted_text.contains("<SECRET:"),
+                "expected placeholder for {label}, got: {}",
+                res.redacted_text
+            );
+        }
     }
 }

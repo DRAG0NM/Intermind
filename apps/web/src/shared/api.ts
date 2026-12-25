@@ -9,6 +9,7 @@ import type {
 import { clearAuthSession, getAuthHeaders, sanitizeBearerToken } from './auth';
 
 export const MAX_API_JSON_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_TNR_WRITE_TIMEOUT_MS = 20_000;
 const DEFAULT_HARNESS_BASE_URL = 'http://localhost:8000';
 const DEFAULT_CONTROL_PLANE_BASE_URL = 'http://localhost:8080';
 const URL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
@@ -1485,6 +1486,7 @@ export function createTnrProposal(
   const mergedOptions: ApiRequestOptions = {
     ...options,
     signal: signal ?? options.signal,
+    timeoutMs: options.timeoutMs ?? DEFAULT_TNR_WRITE_TIMEOUT_MS,
   };
   const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/incidents/${encodeURIComponent(
     incidentId,
@@ -1541,6 +1543,7 @@ export function approveTnrProposal(
   const mergedOptions: ApiRequestOptions = {
     ...options,
     signal: signal ?? options.signal,
+    timeoutMs: options.timeoutMs ?? DEFAULT_TNR_WRITE_TIMEOUT_MS,
   };
   const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/incidents/${encodeURIComponent(
     incidentId,
@@ -1610,6 +1613,7 @@ export function executeTnrAction(
   const mergedOptions: ApiRequestOptions = {
     ...options,
     signal: signal ?? options.signal,
+    timeoutMs: options.timeoutMs ?? DEFAULT_TNR_WRITE_TIMEOUT_MS,
   };
   if (payload.mode === 'reject') {
     const simulated = isForceDemoMode(mergedOptions.demoMode);
@@ -1675,7 +1679,11 @@ export function reconcileTNRExecution(
   payload: ReconcileTNRRequest,
   options: ApiRequestOptions = {},
 ): Promise<WriteApiResult<ReconcileTNRResponse>> {
-  const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/remediation/tnr/${encodeURIComponent(
+  const mergedOptions: ApiRequestOptions = {
+    ...options,
+    timeoutMs: options.timeoutMs ?? DEFAULT_TNR_WRITE_TIMEOUT_MS,
+  };
+  const url = `${getHarnessBaseUrl(mergedOptions.harnessUrl)}/api/v1/remediation/tnr/${encodeURIComponent(
     idempotencyKey,
   )}/reconcile`;
   const body = {
@@ -1692,7 +1700,7 @@ export function reconcileTNRExecution(
           method: 'POST',
           body: JSON.stringify(body),
         },
-        options,
+        mergedOptions,
       );
       const nextState =
         typeof raw.state === 'string' && raw.state
@@ -1758,7 +1766,7 @@ export function reconcileTNRExecution(
         message: `Simulated Demo · Reconciled ${idempotencyKey} → ${nextState}`,
       };
     },
-    options,
+    mergedOptions,
   );
 }
 

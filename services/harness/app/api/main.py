@@ -116,7 +116,7 @@ from app.memory.public import (
     TopologyEntityProjector,
     build_demo_sleep_episodes,
 )
-from app.shared.config import load_settings
+from app.shared.config import is_production_env, load_settings
 from app.shared.types import CausalEdge, ErrorCode, EvidenceRef
 from evals.chaos_benchmark import run_chaos_benchmark
 from evals.retriever_ab import run_retriever_ab_benchmark
@@ -185,10 +185,10 @@ def validate_production_secrets(
     *,
     overrides: Mapping[str, str | None] | None = None,
 ) -> None:
-    """Enforce >=32-byte non-placeholder high-entropy secrets when ``INTERMIND_ENV=production``."""
+    """Enforce >=32-byte non-placeholder high-entropy secrets when ``INTERMIND_ENV`` is ``production`` or ``prod``."""
     source_env: Mapping[str, str] = os.environ if env is None else env
     env_mode = (source_env.get("INTERMIND_ENV") or "").strip().lower()
-    if env_mode not in {"production", "prod"}:
+    if not is_production_env(env_mode):
         return
 
     override_map = overrides or {}
@@ -209,7 +209,7 @@ def validate_production_secrets(
 
     if violations:
         raise ProductionSecretValidationError(
-            "Production secret validation failed (INTERMIND_ENV=production): "
+            f"Production secret validation failed (INTERMIND_ENV={env_mode}): "
             + "; ".join(violations)
         )
 
@@ -639,6 +639,7 @@ async def _run_default_tnr_saga(
         return await tnr_runner.run(
             txn_id=effective_txn_id,
             workspace_id=workspace_id,
+            incident_id=incident_id,
             contract=contract,
             idempotency_key=idem_key,
             target_version=target_version,
@@ -676,6 +677,7 @@ async def _run_default_tnr_saga(
     return await tnr_runner.run(
         txn_id=effective_txn_id,
         workspace_id=workspace_id,
+        incident_id=incident_id,
         contract=contract,
         idempotency_key=idem_key,
         target_version=target_version,
@@ -1162,7 +1164,7 @@ def create_app(
                     nats_password=settings.nats_password,
                     nats_tls_enabled=settings.nats_tls_enabled,
                     event_signing_secret=settings.event_signing_secret,
-                    strict_source_verification=settings.event_signing_strict,
+                    strict_source_verification=settings.event_signing_strict or is_production_env(),
                 )
             app_instance.state.events_worker = worker
 
@@ -1234,7 +1236,7 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.19.0",
+        version="1.20.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -1296,7 +1298,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.19.0",
+            "version": "1.20.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1951,7 +1953,7 @@ def create_app(
             allow_demo_readonly=True,
         )
         return {
-            "version": "1.19.0",
+            "version": "1.20.0",
             "tnr_executor_mode": fastapi_app.state.tnr_executor_mode,
             "tnrExecutorMode": fastapi_app.state.tnr_executor_mode,
             "control_plane_configured": fastapi_app.state.tnr_executor is not None
@@ -2006,7 +2008,34 @@ def create_app(
                     "message": str(exc),
                 },
             ) from exc
-        return _serialize_tnr_result(reconciled)
+        incident_mitigated_actual = False
+        if (
+            body.resolution == "confirmed_applied"
+            and reconciled.state == TNRState.SUCCEEDED
+            and not reconciled.simulated
+            and reconciled.incident_id
+        ):
+            updated_inc = fastapi_app.state.incident_service.update_status(
+                reconciled.incident_id,
+                "mitigated",
+            )
+            if updated_inc is None and fastapi_app.state.incident_pg_repo is not None:
+                existing_inc = await fastapi_app.state.incident_pg_repo.get_incident(
+                    ws, reconciled.incident_id
+                )
+                if existing_inc is not None:
+                    fastapi_app.state.incident_service.register_incident(existing_inc)
+                    updated_inc = fastapi_app.state.incident_service.update_status(
+                        reconciled.incident_id,
+                        "mitigated",
+                    )
+            if updated_inc is not None:
+                incident_mitigated_actual = True
+                if fastapi_app.state.incident_pg_repo is not None:
+                    await fastapi_app.state.incident_pg_repo.upsert_incident(updated_inc)
+        payload = _serialize_tnr_result(reconciled)
+        payload["incidentMitigated"] = incident_mitigated_actual
+        return payload
 
     @fastapi_app.post("/api/v1/chatops/{provider}/cards/preview")
     async def preview_chatops_card(

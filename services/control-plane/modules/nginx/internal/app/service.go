@@ -112,6 +112,12 @@ type ConfigReader interface {
 	ReadActiveConfig(upstreamURN string) (snippet string, exists bool, err error)
 }
 
+// ConfigValidationReporter is optionally implemented by a ConfigReloader to report
+// whether it performs live nginx -t syntax validation on reloads.
+type ConfigValidationReporter interface {
+	HasSyntaxValidator() bool
+}
+
 // TLSInspector probes live TLS endpoints for peer leaf certificate metadata.
 type TLSInspector interface {
 	InspectCertExpiry(ctx context.Context, upstreamURN, address, serverName string) (domain.CertExpiryInfo, error)
@@ -451,6 +457,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 	}
 
 	testPassed := u.LastTestPassed
+	syntaxValidated := false
 	testMsg := "[simulated] nginx: using prior validated config"
 	if strings.TrimSpace(in.ConfigSnippet) != "" {
 		if s.configTester != nil {
@@ -459,6 +466,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 				return ReloadResult{}, fmt.Errorf("live nginx -t check: %w", err)
 			}
 			testPassed = livePassed
+			syntaxValidated = livePassed
 			testMsg = liveMsg
 		} else {
 			passed, msg := domain.ValidateConfigSyntax(in.ConfigSnippet)
@@ -501,7 +509,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 			DryRun:          true,
 			Simulated:       s.configReloader == nil,
 			Applied:         false,
-			SyntaxValidated: testPassed,
+			SyntaxValidated: syntaxValidated,
 			TestPassed:      testPassed,
 			TestMessage:     testMsg,
 			PreSnapshot:     snap,
@@ -510,8 +518,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 	}
 
 	// Only report live applied=true, simulated=false when a real ConfigReloader executes and succeeds.
-	// When only nginx -t syntax validation executes without a live apply+reload driver, honestly report
-	// simulated=true, applied=false, syntax_validated=true.
+	// Only report syntax_validated=true when live nginx -t actually executed and passed.
 	applied := false
 	simulated := true
 	status := "simulated"
@@ -523,6 +530,9 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 		applied = true
 		simulated = false
 		status = "ok"
+		if reporter, ok := s.configReloader.(ConfigValidationReporter); ok {
+			syntaxValidated = reporter.HasSyntaxValidator()
+		}
 		if strings.TrimSpace(reloadMsg) != "" {
 			testMsg = reloadMsg
 		}
@@ -535,7 +545,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 		}
 		u.Version++
 	}
-	u.LastTestPassed = true
+	u.LastTestPassed = testPassed
 	u.UpdatedAt = time.Now().UTC()
 	if err := s.repo.Upsert(ctx, u); err != nil {
 		return ReloadResult{}, err
@@ -546,7 +556,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 		DryRun:          false,
 		Simulated:       simulated,
 		Applied:         applied,
-		SyntaxValidated: true,
+		SyntaxValidated: syntaxValidated,
 		TestPassed:      true,
 		TestMessage:     testMsg,
 		PreSnapshot:     snap,

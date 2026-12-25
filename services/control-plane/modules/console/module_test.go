@@ -541,3 +541,25 @@ func TestConsoleGuardFailClosed(t *testing.T) {
 		t.Fatalf("expected ErrCommandBlocked when guard denies SQL, got %v", err)
 	}
 }
+
+func TestConsoleChainKeyRequiredInProductionAndProdAlias(t *testing.T) {
+	for _, envVal := range []string{"production", "prod", " PROD "} {
+		if _, err := app.NewServiceWithEnv(nil, func(k string) string {
+			if k == kernel.IntermindEnvVar {
+				return envVal
+			}
+			return ""
+		}); !errors.Is(err, app.ErrChainKeyMissing) {
+			t.Fatalf("expected ErrChainKeyMissing for INTERMIND_ENV=%q, got %v", envVal, err)
+		}
+	}
+	// Non-production permits ephemeral key fallback.
+	if _, err := app.NewServiceWithEnv(nil, func(k string) string {
+		if k == kernel.IntermindEnvVar {
+			return "development"
+		}
+		return ""
+	}); err != nil {
+		t.Fatalf("expected development env to allow ephemeral chain key, got %v", err)
+	}
+}

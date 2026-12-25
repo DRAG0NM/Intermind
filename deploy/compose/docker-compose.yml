@@ -6,7 +6,7 @@ services:
   # NOT launched under `--profile demo`. All host ports bind strictly to loopback.
   # ---------------------------------------------------------------------------
   postgres:
-    profiles: ["dev", "full"]
+    profiles: ["dev", "full", "upgrade-v16"]
     image: pgvector/pgvector:pg17
     container_name: intermind-postgres
     restart: unless-stopped
@@ -130,6 +130,56 @@ services:
   # required secret is missing, and sets INTERMIND_ENV=production (H3-03).
   # All host ports bind strictly to loopback (127.0.0.1).
   # ---------------------------------------------------------------------------
+  # ---------------------------------------------------------------------------
+  # Explicit one-shot v1.6 -> v1.9+ PostgreSQL ownership upgrade (H4-01)
+  # Transfers schema `cp` and existing `cp.*` objects from `cp_role` to `cp_migrator`
+  # and installs the RLS-safe outbox backfill helper.
+  # Usage:
+  #   docker compose -f deploy/compose/docker-compose.yml --profile upgrade-v16 run --rm upgrade-v16
+  # ---------------------------------------------------------------------------
+  upgrade-v16:
+    profiles: ["upgrade-v16"]
+    image: pgvector/pgvector:pg17
+    container_name: intermind-upgrade-v16
+    restart: "no"
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - "ALL"
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - default
+      - "im_${INTERMIND_DB_PASSWORD:+full}${INTERMIND_CP_MIGRATOR_DB_PASSWORD:+_ok}"
+    environment:
+      PGPASSWORD: "${INTERMIND_DB_PASSWORD:-}"
+      CP_MIGRATOR_PASSWORD: "${INTERMIND_CP_MIGRATOR_DB_PASSWORD:-}"
+    volumes:
+      - ./init/01_upgrade_v16_ownership.sql:/upgrade/01_upgrade_v16_ownership.sql:ro
+    entrypoint: ["psql"]
+    command:
+      - "-v"
+      - "ON_ERROR_STOP=1"
+      - "-h"
+      - "postgres"
+      - "-p"
+      - "5432"
+      - "-U"
+      - "${POSTGRES_USER:-postgres}"
+      - "-d"
+      - "${POSTGRES_DB:-intermind}"
+      - "-f"
+      - "/upgrade/01_upgrade_v16_ownership.sql"
+
   migrate-cp:
     profiles: ["full"]
     build:

@@ -346,10 +346,10 @@ def _canonicalize_json_number(value: int | float | decimal.Decimal) -> str:
 
 
 def canonicalize_json_value(value: Any) -> str:
-    """Canonicalize an arbitrary JSON value per RFC 8785 (JCS) §3.2.2.3 (C3-01).
+    """Canonicalize an arbitrary JSON value per RFC 8785 (JCS) §3.2.2.3 & §3.2.3 (C3-01 / M4-01).
 
     Matches Go Track 1 byte-for-byte:
-    - Object keys sorted lexicographically with ``:`` and ``,`` separators and no whitespace.
+    - Object keys sorted by UTF-16 code-unit order (``encode("utf-16-be")``) with ``:`` and ``,`` separators and no whitespace.
     - Raw UTF-8 strings preserving ``<``, ``>``, ``&``, ``U+2028``, ``U+2029``, CJK, and emoji.
     - ECMAScript ``Number.toString()`` number serialization (rejecting NaN/Inf).
     """
@@ -366,7 +366,10 @@ def canonicalize_json_value(value: Any) -> str:
     if isinstance(value, datetime):
         return _canonicalize_json_string(ensure_utc(value).isoformat().replace("+00:00", "Z"))
     if isinstance(value, Mapping):
-        items = sorted(((str(k), v) for k, v in value.items()), key=lambda kv: kv[0])
+        items = sorted(
+            ((str(k), v) for k, v in value.items()),
+            key=lambda kv: kv[0].encode("utf-16-be"),
+        )
         parts = [f"{_canonicalize_json_string(k)}:{canonicalize_json_value(v)}" for k, v in items]
         return "{" + ",".join(parts) + "}"
     if isinstance(value, (list, tuple)):

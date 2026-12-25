@@ -481,3 +481,87 @@ exit 2
 		}
 	}
 }
+
+func TestAtomicFileNginxReloaderSignalModeFailsClosedWithoutNginxBin(t *testing.T) {
+	dir := t.TempDir()
+	urn := "urn:nginx:prod/upstream/no-bin"
+
+	// 1. Default signal mode with NGINX_CONFIG_DIR set and empty NGINX_BIN MUST fail closed
+	// and never write a config file to disk.
+	env := map[string]string{
+		EnvNginxConfigDir: dir,
+	}
+	reloader, err := NewAtomicFileNginxReloaderFromEnv(func(k string) string { return env[k] })
+	if err != nil {
+		t.Fatalf("NewAtomicFileNginxReloaderFromEnv failed unexpectedly: %v", err)
+	}
+	if reloader.HasSyntaxValidator() {
+		t.Fatal("expected HasSyntaxValidator()=false when NGINX_BIN is empty")
+	}
+
+	targetPath, err := reloader.ConfigPathForUpstream(urn)
+	if err != nil {
+		t.Fatalf("ConfigPathForUpstream failed: %v", err)
+	}
+
+	_, err = reloader.ApplyAndReload(context.Background(), urn, "upstream broken { BAD_SYNTAX\n")
+	if err == nil || !strings.Contains(err.Error(), "nginx binary is required") {
+		t.Fatalf("expected signal mode without NGINX_BIN to fail closed with explicit error, got %v", err)
+	}
+	if _, statErr := os.Stat(targetPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected broken config NOT to be written on disk, stat err=%v", statErr)
+	}
+
+	// 2. Existing valid config on disk MUST remain untouched when ApplyAndReload fails closed.
+	existing := "upstream no_bin { server 10.0.0.1:8080; }\n"
+	if err := os.WriteFile(targetPath, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reloader.ApplyAndReload(context.Background(), urn, "BAD_SYNTAX\n"); err == nil {
+		t.Fatal("expected ApplyAndReload to fail closed without NGINX_BIN")
+	}
+	got, err := os.ReadFile(targetPath)
+	if err != nil || string(got) != existing {
+		t.Fatalf("expected existing config untouched, got=%q err=%v", string(got), err)
+	}
+
+	// 3. Explicit missing/non-existent NGINX_BIN fails closed on construction.
+	if _, err := NewAtomicFileNginxReloaderFromEnv(func(k string) string {
+		switch k {
+		case EnvNginxConfigDir:
+			return dir
+		case EnvNginxBin:
+			return "definitely-missing-nginx-binary-intermind-test"
+		default:
+			return ""
+		}
+	}); err == nil {
+		t.Fatal("expected missing NGINX_BIN to fail closed")
+	}
+
+	// 4. validate_only mode without NGINX_BIN still writes atomically (preserving CI live-fullstack-tnr Path C)
+	// while honestly reporting HasSyntaxValidator()=false and syntax_validated=false in the message.
+	valOnly, err := NewAtomicFileNginxReloaderFromEnv(func(k string) string {
+		switch k {
+		case EnvNginxConfigDir:
+			return dir
+		case EnvNginxReloadMode:
+			return NginxReloadModeValidateOnly
+		default:
+			return ""
+		}
+	})
+	if err != nil {
+		t.Fatalf("validate_only reloader init failed: %v", err)
+	}
+	if valOnly.HasSyntaxValidator() {
+		t.Fatal("expected HasSyntaxValidator()=false in validate_only without NGINX_BIN")
+	}
+	msg, err := valOnly.ApplyAndReload(context.Background(), urn, existing)
+	if err != nil {
+		t.Fatalf("validate_only ApplyAndReload failed: %v", err)
+	}
+	if !strings.Contains(msg, "syntax_validated=false") {
+		t.Fatalf("expected validate_only without NGINX_BIN message to include syntax_validated=false, got %q", msg)
+	}
+}

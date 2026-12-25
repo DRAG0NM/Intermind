@@ -20,7 +20,7 @@ const (
 	AuthSecretEnvVar = "CONTROL_PLANE_AUTH_SECRET"
 	// IntermindAuthSecretEnvVar is the canonical alias for the control-plane auth signing secret.
 	IntermindAuthSecretEnvVar = "INTERMIND_AUTH_SECRET"
-	// IntermindEnvVar specifies the runtime environment (e.g. development, production).
+	// IntermindEnvVar specifies the runtime environment (e.g. development, production, prod).
 	IntermindEnvVar = "INTERMIND_ENV"
 	// DevEphemeralSecretEnvVar allows generating a random ephemeral secret when AuthSecretEnvVar is unset.
 	DevEphemeralSecretEnvVar = "INTERMIND_DEV_EPHEMERAL_SECRET"
@@ -45,6 +45,17 @@ type SignedTokenClaims struct {
 	Exp         int64                 `json:"exp"`
 }
 
+// IsProductionEnv reports whether raw denotes a production runtime environment
+// ("production" or "prod", case-insensitive after trimming whitespace).
+func IsProductionEnv(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "production", "prod":
+		return true
+	default:
+		return false
+	}
+}
+
 // ResolveAuthSecretFromEnv returns the control-plane HMAC signing key or fails closed.
 func ResolveAuthSecretFromEnv(getenv func(string) string) (secret []byte, ephemeral bool, err error) {
 	if raw := strings.TrimSpace(getenv(AuthSecretEnvVar)); raw != "" {
@@ -53,7 +64,7 @@ func ResolveAuthSecretFromEnv(getenv func(string) string) (secret []byte, epheme
 	if raw := strings.TrimSpace(getenv(IntermindAuthSecretEnvVar)); raw != "" {
 		return []byte(raw), false, nil
 	}
-	if strings.EqualFold(strings.TrimSpace(getenv(IntermindEnvVar)), "production") {
+	if IsProductionEnv(getenv(IntermindEnvVar)) {
 		return nil, false, ErrAuthSecretRequired
 	}
 	if strings.EqualFold(strings.TrimSpace(getenv(DevEphemeralSecretEnvVar)), "true") {

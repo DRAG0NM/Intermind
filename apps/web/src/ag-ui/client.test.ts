@@ -417,4 +417,135 @@ describe('IntermindAgUiClient hardening', () => {
 
     client.dispose();
   });
+
+  it('aborts stream, invokes onError, and NEVER invokes onComplete on poisoned STATE_DELTA during async rAF flush (M4-06)', async () => {
+    vi.useFakeTimers();
+    const rafCallbacks: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafCallbacks.push(cb);
+      return rafCallbacks.length;
+    });
+    vi.stubGlobal('cancelAnimationFrame', vi.fn());
+
+    const encoder = new TextEncoder();
+    const streamRef: { controller: ReadableStreamDefaultController<Uint8Array> | null } = {
+      controller: null,
+    };
+    let canceled = false;
+    let capturedSignal: AbortSignal | undefined;
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamRef.controller = controller;
+        controller.enqueue(
+          encoder.encode(
+            `id: 1\ndata: ${JSON.stringify({
+              type: EventType.STATE_DELTA,
+              delta: [{ op: 'add', path: '/__proto__/polluted', value: true }],
+            })}\n\n`,
+          ),
+        );
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return Promise.resolve(
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      );
+    });
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const onError = vi.fn();
+    const onComplete = vi.fn();
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState: vi.fn(),
+      onError,
+      onComplete,
+    });
+
+    const pending = client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-POISON-RAF/stream',
+      body: { threadId: 'thr-poison', runId: 'run-poison' },
+    });
+
+    // Wait for the first frame to be read and enqueue the rAF flush (or hidden-tab timer).
+    await vi.advanceTimersByTimeAsync(0);
+    // Fire queued rAF callback (or timer fallback in non-window environments).
+    if (rafCallbacks.length > 0) {
+      const cb = rafCallbacks.shift()!;
+      cb(performance.now());
+    } else {
+      await vi.advanceTimersByTimeAsync(200);
+    }
+
+    // Attempt to send RUN_FINISHED after poisoned delta failed.
+    try {
+      streamRef.controller?.enqueue(
+        encoder.encode(
+          `id: 2\ndata: ${JSON.stringify({
+            type: EventType.RUN_FINISHED,
+            threadId: 'thr-poison',
+            runId: 'run-poison',
+          })}\n\n`,
+        ),
+      );
+      streamRef.controller?.close();
+    } catch {
+      // Expected if stream was already canceled by onError handler.
+    }
+
+    const ok = await pending;
+    expect(ok).toBe(false);
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(canceled).toBe(true);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toMatch(/Forbidden JSON Pointer segment|__proto__/);
+    expect(onComplete).not.toHaveBeenCalled();
+
+    client.dispose();
+  });
+
+  it('invokes onError and suppresses onComplete when poisoned STATE_DELTA fails during synchronous EOF flush (M4-06)', async () => {
+    const encoder = new TextEncoder();
+    const stream = makeChunkedSseResponse([
+      encoder.encode(
+        `id: 1\ndata: ${JSON.stringify({
+          type: EventType.STATE_DELTA,
+          delta: [{ op: 'test', path: '/verdict', value: 'non-matching-value' }],
+        })}\n\n`,
+      ),
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(stream) as unknown as typeof fetch,
+    );
+
+    const onError = vi.fn();
+    const onComplete = vi.fn();
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState: vi.fn(),
+      onError,
+      onComplete,
+    });
+
+    const ok = await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-POISON-EOF/stream',
+      body: { threadId: 'thr-eof', runId: 'run-eof' },
+    });
+
+    expect(ok).toBe(false);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toContain('JSON Patch test failed');
+    expect(onComplete).not.toHaveBeenCalled();
+
+    client.dispose();
+  });
 });

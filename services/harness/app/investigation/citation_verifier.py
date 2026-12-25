@@ -189,13 +189,29 @@ def _scope_compatible(
         return False
 
     # Cross-domain dependency (e.g., k8s -> pg, nginx -> k8s, job -> host):
-    # Require matching cluster/env segment or explicit scope mention in summary.
+    # Require matching cluster/env segment AND every subsequent tenant/namespace token
+    # to match ref_scope[1:], be explicitly grounded in summary text, be a generic
+    # infrastructure identifier, or match a hyphen/underscore segment of a grounded slug.
     if len(ep_scope) >= 2 and len(ref_scope) >= 2:
-        if ep_scope[0] == ref_scope[0]:
-            return True
-        if ep_scope[0] in summary_idents:
-            return True
-        return False
+        if ep_scope[0] != ref_scope[0] and ep_scope[0] not in summary_idents:
+            return False
+        ref_rest = set(ref_scope[1:])
+        ep_slug_norm = ep_slug.replace("_", "-")
+        slug_grounded = ep_slug in summary_idents or ep_slug_norm in summary_idents
+        ep_slug_parts = (
+            {p for p in re.split(r"[-_]+", ep_slug) if len(p) >= 2}
+            if slug_grounded
+            else set()
+        )
+        for tok in ep_scope[1:]:
+            if (
+                tok not in ref_rest
+                and tok not in summary_idents
+                and tok not in _GENERIC_IDENTIFIERS
+                and tok not in ep_slug_parts
+            ):
+                return False
+        return True
 
     ref_scope_tokens = set(ref_scope) | {"-".join(ref_scope), ":".join(ref_scope)}
     if all(tok in ref_scope_tokens or tok in summary_idents for tok in ep_scope):

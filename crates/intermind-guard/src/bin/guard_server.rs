@@ -1084,6 +1084,12 @@ pub(crate) fn effective_readonly_only(
     }
 }
 
+/// Returns `true` when `INTERMIND_ENV` denotes a production deployment
+/// (`"production"` or `"prod"`, trimmed and ASCII case-insensitive).
+pub(crate) fn is_production_env(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "production" | "prod")
+}
+
 /// Validate that production secrets meet minimum length, non-placeholder, and entropy
 /// requirements when `INTERMIND_ENV` is `"production"` or `"prod"` (case-insensitive).
 pub(crate) fn validate_production_secrets(
@@ -1091,8 +1097,7 @@ pub(crate) fn validate_production_secrets(
     api_token: &str,
     hmac_key: &str,
 ) -> Result<(), String> {
-    let mode = env_mode.trim().to_ascii_lowercase();
-    if mode != "production" && mode != "prod" {
+    if !is_production_env(env_mode) {
         return Ok(());
     }
     validate_secret_strength("INTERMIND_GUARD_API_TOKEN", api_token)?;
@@ -2117,6 +2122,91 @@ mod tests {
         // RAII drop guard must decrement inflight counter back to 0 once idle.
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(metrics.inflight_requests.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn is_production_env_matches_prod_and_production_aliases() {
+        for mode in ["prod", "PROD", "Prod", "  prod  ", "production", "PRODUCTION", "  Production "] {
+            assert!(
+                is_production_env(mode),
+                "expected '{mode}' to be treated as production"
+            );
+            assert!(
+                validate_production_secrets(mode, "", "").is_err(),
+                "expected fail-closed secret validation for '{mode}'"
+            );
+        }
+        for mode in ["", "dev", "development", "staging", "test", "local", "prodlike", "preprod"] {
+            assert!(
+                !is_production_env(mode),
+                "expected '{mode}' not to be treated as production"
+            );
+            assert!(
+                validate_production_secrets(mode, "", "").is_ok(),
+                "expected non-prod mode '{mode}' to bypass secret validation"
+            );
+        }
+    }
+
+    #[test]
+    fn http_bridge_rejects_deep_sql_on_2mib_tokio_worker_without_stack_overflow() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(2 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .expect("build 2 MiB multi-thread Tokio runtime");
+
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind ephemeral HTTP port");
+            let addr = listener.local_addr().expect("local addr");
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let server_task = tokio::spawn(serve_http_tcp(listener, test_state(), shutdown_rx));
+
+            let mut deep_subquery = "SELECT 1".to_string();
+            for _ in 0..70 {
+                deep_subquery = format!("SELECT * FROM ({deep_subquery}) t");
+            }
+            let deep_parens = format!("SELECT {}1{}", "(".repeat(80), ")".repeat(80));
+            let deep_not = format!("SELECT {}true", "NOT ".repeat(60));
+            let mut deep_case = "1".to_string();
+            for _ in 0..40 {
+                deep_case = format!("CASE WHEN true THEN {deep_case} ELSE 0 END");
+            }
+            deep_case = format!("SELECT {deep_case}");
+
+            for (label, sql) in [
+                ("70-level subquery", deep_subquery),
+                ("80-level parens", deep_parens),
+                ("60-level NOT chain", deep_not),
+                ("40-level CASE", deep_case),
+            ] {
+                let req_body = serde_json::json!({
+                    "sql": sql,
+                    "dialect": "postgres",
+                    "readonly_only": true
+                })
+                .to_string();
+                let (status, body) =
+                    send_http_request(addr, "POST", "/v1/guard/sql", Some(&req_body)).await;
+                assert_eq!(status, 200, "unexpected HTTP status for {label}: {body}");
+                let v: serde_json::Value =
+                    serde_json::from_str(&body).expect("sql guard response json");
+                assert_eq!(v["allowed"], false, "expected {label} denied: {v}");
+                let has_depth_violation = v["violations"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|viol| viol["rule_id"] == "SQL_AST_DEPTH_EXCEEDED"));
+                assert!(
+                    has_depth_violation,
+                    "expected SQL_AST_DEPTH_EXCEEDED for {label}, got: {v}"
+                );
+            }
+
+            let _ = shutdown_tx.send(true);
+            let _ = server_task.await;
+        });
     }
 
     #[tokio::test]

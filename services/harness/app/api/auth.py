@@ -16,6 +16,7 @@ from uuid import UUID
 from fastapi import HTTPException, Request
 from pydantic import BaseModel, ConfigDict
 
+from app.shared.config import is_production_env
 from app.shared.types import ErrorCode
 
 ASGIApp = Callable[[dict[str, Any], Callable[[], Awaitable[dict[str, Any]]], Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[None]]
@@ -225,7 +226,7 @@ def authenticate_request(
             )
         return principal
 
-    if allow_demo_readonly and offline_vcr_demo and default_workspace_id:
+    if allow_demo_readonly and offline_vcr_demo and default_workspace_id and not is_production_env():
         demo_principal = AuthPrincipal(
             workspace_id=str(UUID(default_workspace_id)),
             actor_id="demo-readonly",

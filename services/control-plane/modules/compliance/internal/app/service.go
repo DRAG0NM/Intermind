@@ -14,6 +14,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
@@ -22,7 +23,7 @@ const (
 	// ComplianceHMACKeyEnvVar provides the persistent HMAC/evidence signing key.
 	ComplianceHMACKeyEnvVar = "INTERMIND_COMPLIANCE_HMAC_KEY"
 	// IntermindEnvVar controls fail-closed production checks.
-	IntermindEnvVar = "INTERMIND_ENV"
+	IntermindEnvVar = kernel.IntermindEnvVar
 	// DefaultMaxBufferedAudits caps in-memory audit logs to prevent OOM.
 	DefaultMaxBufferedAudits = 4096
 	// DefaultMaxBufferedLegalHolds caps in-memory legal holds to prevent OOM.
@@ -36,10 +37,10 @@ const (
 )
 
 // ErrComplianceKeyRequired is returned in production when INTERMIND_COMPLIANCE_HMAC_KEY is unset.
-var ErrComplianceKeyRequired = errors.New("INTERMIND_COMPLIANCE_HMAC_KEY is required when INTERMIND_ENV=production")
+var ErrComplianceKeyRequired = errors.New("INTERMIND_COMPLIANCE_HMAC_KEY is required when INTERMIND_ENV=production (or prod)")
 
 // ErrComplianceKeyWeak is returned in production when INTERMIND_COMPLIANCE_HMAC_KEY is shorter than 32 bytes.
-var ErrComplianceKeyWeak = errors.New("INTERMIND_COMPLIANCE_HMAC_KEY must be at least 32 bytes when INTERMIND_ENV=production")
+var ErrComplianceKeyWeak = errors.New("INTERMIND_COMPLIANCE_HMAC_KEY must be at least 32 bytes when INTERMIND_ENV=production (or prod)")
 
 // ErrEvidenceBundleTooLarge is returned when an evidence bundle exceeds file count or total byte bounds.
 var ErrEvidenceBundleTooLarge = errors.New("evidence bundle exceeds maximum file count or total byte limit")
@@ -74,11 +75,11 @@ func NewServiceWithEnv(repo ComplianceRepository, getenv func(string) string) (*
 		getenv = func(string) string { return "" }
 	}
 	rawKey := strings.TrimSpace(getenv(ComplianceHMACKeyEnvVar))
-	env := strings.ToLower(strings.TrimSpace(getenv(IntermindEnvVar)))
-	if rawKey == "" && env == "production" {
+	isProd := kernel.IsProductionEnv(getenv(IntermindEnvVar))
+	if rawKey == "" && isProd {
 		return nil, ErrComplianceKeyRequired
 	}
-	if env == "production" && len(rawKey) < MinComplianceHMACKeyBytes {
+	if isProd && len(rawKey) < MinComplianceHMACKeyBytes {
 		return nil, ErrComplianceKeyWeak
 	}
 

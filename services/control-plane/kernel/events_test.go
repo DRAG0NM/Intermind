@@ -2,6 +2,8 @@ package kernel_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"testing"
 	"time"
@@ -149,5 +151,65 @@ func TestInMemoryEventPublisherBoundedEviction(t *testing.T) {
 	}
 	if got[0].ID != ids[2] || got[1].ID != ids[3] || got[2].ID != ids[4] {
 		t.Fatalf("expected oldest 2 events to be evicted, got IDs [%s, %s, %s]", got[0].ID, got[1].ID, got[2].ID)
+	}
+}
+
+func TestCanonicalCloudEventPayloadRFC8785UTF16KeySorting(t *testing.T) {
+	ws := contracts.WorkspaceID("ws_jcs_utf16")
+	subj, err := kernel.BuildSubject(ws, "topology", "entity_upserted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// U+1F600 (😀) encodes in UTF-16 as 0xD83D 0xDE00, which MUST sort before U+E000 (0xE000)
+	// per RFC 8785 §3.2.3 (unlike raw UTF-8 byte / rune sorting where U+E000 < U+1F600).
+	ev, err := kernel.NewCloudEvent(ws, "urn:intermind:cp:topology", "topology.entity.upserted.v1", subj, map[string]any{
+		"\uE000":     1,
+		"\U0001F600": 2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, gotDigest, _, err := kernel.CanonicalCloudEventPayload(ev)
+	if err != nil {
+		t.Fatalf("CanonicalCloudEventPayload failed: %v", err)
+	}
+
+	wantCanonical := "{\"😀\":2,\"\uE000\":1}"
+	sum := sha256.Sum256([]byte(wantCanonical))
+	wantDigest := hex.EncodeToString(sum[:])
+	if gotDigest != wantDigest {
+		t.Fatalf("RFC 8785 UTF-16 key order digest mismatch: got %s want %s (canonical=%s)", gotDigest, wantDigest, wantCanonical)
+	}
+
+	// Ensure wrong UTF-8/rune order digest does NOT match.
+	wrongCanonical := "{\"\uE000\":1,\"😀\":2}"
+	wrongSum := sha256.Sum256([]byte(wrongCanonical))
+	if gotDigest == hex.EncodeToString(wrongSum[:]) {
+		t.Fatal("canonicalization used UTF-8/rune order instead of RFC 8785 §3.2.3 UTF-16 code-unit order")
+	}
+
+	// Broader RFC 8785 §3.2.3 ordering vector: \r (0x000D) < "1" (0x0031) < U+0080 < U+00F6 < U+20AC < U+1F600 (0xD83D 0xDE00) < U+E000 < U+FB33.
+	evVec, err := kernel.NewCloudEvent(ws, "urn:intermind:cp:topology", "topology.entity.upserted.v1", subj, map[string]any{
+		"\uFB33":     8,
+		"\uE000":     7,
+		"\U0001F600": 6,
+		"\u20AC":     5,
+		"\u00F6":     4,
+		"\u0080":     3,
+		"1":          2,
+		"\r":         1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, gotVecDigest, _, err := kernel.CanonicalCloudEventPayload(evVec)
+	if err != nil {
+		t.Fatalf("CanonicalCloudEventPayload vector failed: %v", err)
+	}
+	wantVec := "{\"\\r\":1,\"1\":2,\"\u0080\":3,\"\u00F6\":4,\"\u20AC\":5,\"😀\":6,\"\uE000\":7,\"\uFB33\":8}"
+	vecSum := sha256.Sum256([]byte(wantVec))
+	if gotVecDigest != hex.EncodeToString(vecSum[:]) {
+		t.Fatalf("RFC 8785 vector digest mismatch: got %s want %s (canonical=%s)", gotVecDigest, hex.EncodeToString(vecSum[:]), wantVec)
 	}
 }

@@ -25,8 +25,26 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-INTERMIND_VERSION = "1.9.0"
 DEFAULT_OUTPUT_REL = Path("docs/compliance/sbom.cdx.json")
+
+_SEMVER_RE = re.compile(
+    r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+    r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
+    r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+
+
+def resolve_intermind_version(repo_root: Path) -> str:
+    """Read and validate the current Intermind SemVer release version from apps/web/package.json."""
+    pkg_path = repo_root / "apps/web/package.json"
+    data = json.loads(pkg_path.read_text(encoding="utf-8"))
+    version = data.get("version")
+    if not isinstance(version, str) or not version.strip():
+        raise ValueError(f"Missing or empty 'version' in {pkg_path}")
+    version = version.strip()
+    if not _SEMVER_RE.fullmatch(version):
+        raise ValueError(f"Invalid SemVer version {version!r} in {pkg_path}")
+    return version
 
 # Known copyleft / compliance-notable upstream SPDX licenses mirrored from THIRD-PARTY-NOTICES.md.
 KNOWN_LICENSES: dict[tuple[str, str], str] = {
@@ -323,6 +341,7 @@ def parse_pnpm_lock(root: Path) -> list[dict[str, Any]]:
 
 def build_sbom(root: Path) -> dict[str, Any]:
     """Assemble the complete deterministic CycloneDX 1.5 SBOM dict."""
+    intermind_version = resolve_intermind_version(root)
     cargo_components = parse_cargo_lock(root)
     go_components = parse_go_mod(root)
     python_components = parse_uv_lock(root)
@@ -344,7 +363,7 @@ def build_sbom(root: Path) -> dict[str, Any]:
 
     # Deterministic serialNumber derived from canonical sorted component list + version.
     fingerprint_payload = json.dumps(
-        {"version": INTERMIND_VERSION, "components": sorted_components},
+        {"version": intermind_version, "components": sorted_components},
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -352,7 +371,7 @@ def build_sbom(root: Path) -> dict[str, Any]:
     digest = hashlib.sha256(fingerprint_payload.encode("utf-8")).hexdigest()
     serial_uuid = uuid.uuid5(
         uuid.NAMESPACE_URL,
-        f"https://github.com/DRAG0NM/Intermind/sbom/{INTERMIND_VERSION}/{digest}",
+        f"https://github.com/DRAG0NM/Intermind/sbom/{intermind_version}/{digest}",
     )
 
     counts = {
@@ -390,15 +409,15 @@ def build_sbom(root: Path) -> dict[str, Any]:
                     {
                         "type": "application",
                         "name": "intermind-sbom-generator",
-                        "version": INTERMIND_VERSION,
+                        "version": intermind_version,
                     }
                 ]
             },
             "component": {
                 "type": "application",
-                "bom-ref": f"pkg:generic/intermind@{INTERMIND_VERSION}",
+                "bom-ref": f"pkg:generic/intermind@{intermind_version}",
                 "name": "intermind",
-                "version": INTERMIND_VERSION,
+                "version": intermind_version,
                 "description": (
                     "Intermind multi-language SRE control plane, AI harness, "
                     "Rust guard/agent, and Web console"

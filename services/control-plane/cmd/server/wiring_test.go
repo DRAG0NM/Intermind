@@ -394,11 +394,13 @@ func TestValidateProductionConfigFailClosed(t *testing.T) {
 		}
 	}
 
-	// Production missing all required keys -> refused.
-	if err := ValidateProductionConfig(makeEnv(map[string]string{
-		kernel.IntermindEnvVar: "production",
-	})); err == nil {
-		t.Fatal("expected production config without required keys to fail")
+	// Production (and "prod" alias) missing all required keys -> refused.
+	for _, envVal := range []string{"production", "prod", " PROD "} {
+		if err := ValidateProductionConfig(makeEnv(map[string]string{
+			kernel.IntermindEnvVar: envVal,
+		})); err == nil {
+			t.Fatalf("expected INTERMIND_ENV=%q config without required keys to fail", envVal)
+		}
 	}
 
 	// Each required key missing individually -> refused.
@@ -451,9 +453,14 @@ func TestValidateProductionConfigFailClosed(t *testing.T) {
 		}
 	}
 
-	// Production with all required strong random secrets passes.
+	// Production with all required strong random secrets passes (including "prod" alias).
 	if err := ValidateProductionConfig(makeEnv(validBase())); err != nil {
 		t.Fatalf("expected valid production config with strong secrets to pass, got %v", err)
+	}
+	prodAlias := validBase()
+	prodAlias[kernel.IntermindEnvVar] = "prod"
+	if err := ValidateProductionConfig(makeEnv(prodAlias)); err != nil {
+		t.Fatalf("expected valid prod config with strong secrets to pass, got %v", err)
 	}
 }
 
@@ -543,7 +550,7 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
 		t.Fatalf("decode /livez response: %v", err)
 	}
-	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.19.0" {
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.20.0" {
 		t.Fatalf("unexpected /livez payload: %+v", livezResp)
 	}
 

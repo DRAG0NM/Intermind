@@ -39,6 +39,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.shared.config import is_production_env
 from app.shared.metrics import metrics_registry
 from app.shared.types import ErrorCode
 
@@ -189,7 +190,12 @@ class HITLApprovalRegistry:
         secret: str | None = None,
         max_entries: int = DEFAULT_MAX_LEDGER_ENTRIES,
     ) -> None:
-        self._secret = (secret or "").strip() or secrets.token_hex(32)
+        clean_secret = (secret or "").strip()
+        if not clean_secret and is_production_env():
+            raise ValueError(
+                "HITLApprovalRegistry secret must be explicitly configured when INTERMIND_ENV is production/prod"
+            )
+        self._secret = clean_secret or secrets.token_hex(32)
         self._max_entries = max(16, int(max_entries))
         self._pending: OrderedDict[tuple[str, str], PendingHITLContract] = OrderedDict()
         self._proposals: OrderedDict[tuple[str, str], tuple[str, str]] = OrderedDict()
@@ -585,6 +591,7 @@ class TNRSagaResult(BaseModel):
 
     txn_id: str
     workspace_id: str = ""
+    incident_id: str | None = None
     capability: str
     idempotency_key: str
     target_version: str
@@ -644,10 +651,11 @@ def build_reconciled_tnr_result(
     else:
         target_state = TNRState.ROLLED_BACK
         reason = (
-            f"Admin '{clean_actor}' reconciled execution as confirmed_not_applied (saga closed)"
+            f"Admin '{clean_actor}' reconciled execution as confirmed_not_applied "
+            "(no rollback executed; saga closed)"
             + (f": {clean_note}" if clean_note else ".")
         )
-        rollback_triggered = True
+        rollback_triggered = False
 
     steps = list(existing.steps)
     steps.append(
@@ -943,6 +951,7 @@ class TNRSagaRunner:
         allow_reconcile_retry: bool = False,
         simulated: bool = False,
         timeout_ms: int | float | None = None,
+        incident_id: str | None = None,
     ) -> TNRSagaResult:
         """Run the hardened TNR state machine with singleflight, HITL, and fail-closed compensation."""
         result = await self._run_impl(
@@ -962,6 +971,7 @@ class TNRSagaRunner:
             allow_reconcile_retry=allow_reconcile_retry,
             simulated=simulated,
             timeout_ms=timeout_ms,
+            incident_id=incident_id,
         )
         if not result.idempotent_replay:
             metrics_registry.record_tnr_run(state=result.state.value)
@@ -986,6 +996,7 @@ class TNRSagaRunner:
         allow_reconcile_retry: bool = False,
         simulated: bool = False,
         timeout_ms: int | float | None = None,
+        incident_id: str | None = None,
     ) -> TNRSagaResult:
         clean_key = idempotency_key.strip()
         clean_target = target_version.strip()
@@ -1456,6 +1467,7 @@ class TNRSagaRunner:
                 result = TNRSagaResult(
                     txn_id=txn_id,
                     workspace_id=clean_ws,
+                    incident_id=incident_id,
                     capability=contract.capability,
                     idempotency_key=clean_key,
                     target_version=clean_target,
@@ -1497,6 +1509,7 @@ class TNRSagaRunner:
                 simulated=effective_simulated,
                 has_pg_claim=pg_claimed,
                 pg_lease_epoch=pg_lease_epoch,
+                incident_id=incident_id,
             )
 
     async def _compensate(
@@ -1518,6 +1531,7 @@ class TNRSagaRunner:
         simulated: bool,
         has_pg_claim: bool = False,
         pg_lease_epoch: int | None = None,
+        incident_id: str | None = None,
     ) -> TNRSagaResult:
         try:
             rb_res = await asyncio.wait_for(
@@ -1536,6 +1550,7 @@ class TNRSagaRunner:
             result = TNRSagaResult(
                 txn_id=txn_id,
                 workspace_id=workspace_id,
+                incident_id=incident_id,
                 capability=contract.capability,
                 idempotency_key=idempotency_key,
                 target_version=target_version,
@@ -1567,6 +1582,7 @@ class TNRSagaRunner:
             result = TNRSagaResult(
                 txn_id=txn_id,
                 workspace_id=workspace_id,
+                incident_id=incident_id,
                 capability=contract.capability,
                 idempotency_key=idempotency_key,
                 target_version=target_version,

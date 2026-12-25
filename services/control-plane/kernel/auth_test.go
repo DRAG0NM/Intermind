@@ -36,6 +36,30 @@ func TestResolveAuthSecretFailClosedAndEphemeral(t *testing.T) {
 	if err != nil || !ephem || len(secret) != 32 {
 		t.Fatalf("expected 32-byte ephemeral secret, got len=%d ephem=%v err=%v", len(secret), ephem, err)
 	}
+
+	// Both "production" and "prod" (case-insensitive, trimmed) fail closed even with dev ephemeral flag.
+	for _, envVal := range []string{"production", "prod", " PROD ", "Production"} {
+		if !kernel.IsProductionEnv(envVal) {
+			t.Fatalf("expected IsProductionEnv(%q)=true", envVal)
+		}
+		if _, _, err := kernel.ResolveAuthSecretFromEnv(func(k string) string {
+			switch k {
+			case kernel.IntermindEnvVar:
+				return envVal
+			case kernel.DevEphemeralSecretEnvVar:
+				return "true"
+			default:
+				return ""
+			}
+		}); !errors.Is(err, kernel.ErrAuthSecretRequired) {
+			t.Fatalf("expected ErrAuthSecretRequired for INTERMIND_ENV=%q, got %v", envVal, err)
+		}
+	}
+	for _, envVal := range []string{"", "development", "dev", "staging", "prod2", "production-local"} {
+		if kernel.IsProductionEnv(envVal) {
+			t.Fatalf("expected IsProductionEnv(%q)=false", envVal)
+		}
+	}
 }
 
 func TestMintAndVerifySignedToken(t *testing.T) {

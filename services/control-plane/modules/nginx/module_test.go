@@ -786,3 +786,91 @@ func TestNginxMemoryRepoAndActiveSnippetsFIFOEviction(t *testing.T) {
 		t.Fatalf("expected u4 active snippet retained, got %q", snap4.ConfigSnippet)
 	}
 }
+
+func TestNginxReloadValidateOnlyWithoutBinReportsSyntaxValidatedFalse(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_nginx_valonly")
+	dir := t.TempDir()
+	reloader, err := adapter.NewAtomicFileNginxReloader(adapter.NginxReloaderConfig{
+		ConfigDir:  dir,
+		ReloadMode: adapter.NginxReloadModeValidateOnly,
+	})
+	if err != nil {
+		t.Fatalf("NewAtomicFileNginxReloader failed: %v", err)
+	}
+
+	svc := app.NewService(nil).WithConfigReloader(reloader)
+	urn := "urn:nginx:prod/upstream/valonly-edge"
+	v1 := "upstream valonly_edge { server 10.0.0.1:8080; }\n"
+	u, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
+		WorkspaceID: ws,
+		URN:         urn,
+		Name:        "valonly-edge",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := svc.CreateSnapshot(ctx, ws, urn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.ReloadConfig(ctx, app.ReloadInput{
+		WorkspaceID:    ws,
+		URN:            urn,
+		ConfigSnippet:  v1,
+		IdempotencyKey: "valonly-1",
+		TargetVersion:  u.VersionTag(),
+		PreSnapshotID:  snap.SnapshotID,
+	})
+	if err != nil {
+		t.Fatalf("validate_only ReloadConfig failed: %v", err)
+	}
+	if !res.Applied || res.Simulated || res.SyntaxValidated || res.Status != "ok" {
+		t.Fatalf("expected applied=true simulated=false syntax_validated=false status=ok, got %+v", res)
+	}
+}
+
+func TestNginxReloadSignalModeWithoutBinFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_nginx_sig_nobin")
+	dir := t.TempDir()
+	reloader, err := adapter.NewAtomicFileNginxReloader(adapter.NginxReloaderConfig{
+		ConfigDir:  dir,
+		ReloadMode: adapter.NginxReloadModeSignal,
+	})
+	if err != nil {
+		t.Fatalf("NewAtomicFileNginxReloader failed: %v", err)
+	}
+
+	svc := app.NewService(nil).WithConfigReloader(reloader)
+	urn := "urn:nginx:prod/upstream/sig-nobin"
+	u, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
+		WorkspaceID: ws,
+		URN:         urn,
+		Name:        "sig-nobin",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, err := svc.CreateSnapshot(ctx, ws, urn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ReloadConfig(ctx, app.ReloadInput{
+		WorkspaceID:    ws,
+		URN:            urn,
+		ConfigSnippet:  "upstream sig_nobin { server 10.0.0.1:8080; }\n",
+		IdempotencyKey: "sig-nobin-1",
+		TargetVersion:  u.VersionTag(),
+		PreSnapshotID:  snap.SnapshotID,
+	}); err == nil || !strings.Contains(err.Error(), "nginx binary is required") {
+		t.Fatalf("expected signal mode without NGINX_BIN ReloadConfig to fail closed, got %v", err)
+	}
+	targetPath, err := reloader.ConfigPathForUpstream(urn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(targetPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no config written to disk when signal reloader fails closed, stat err=%v", err)
+	}
+}

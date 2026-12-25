@@ -36,7 +36,7 @@ var (
 	ErrSessionNotFound         = domain.ErrSessionNotFound
 	ErrSessionClosed           = domain.ErrSessionClosed
 	ErrCommandBlocked          = domain.ErrCommandBlocked
-	ErrChainKeyMissing         = errors.New("INTERMIND_CONSOLE_CHAIN_KEY is required when INTERMIND_ENV=production")
+	ErrChainKeyMissing         = errors.New("INTERMIND_CONSOLE_CHAIN_KEY is required when INTERMIND_ENV=production (or prod)")
 	ErrCommandTooLarge         = errors.New("console command exceeds maximum length")
 	ErrTranscriptLimitExceeded = errors.New("console session transcript entry limit exceeded")
 )
@@ -148,7 +148,7 @@ func resolveChainKeyStrict(getenv func(string) string) ([]byte, error) {
 	if raw := strings.TrimSpace(getenv(ConsoleChainKeyEnvVar)); raw != "" {
 		return []byte(raw), nil
 	}
-	if strings.EqualFold(strings.TrimSpace(getenv(kernel.IntermindEnvVar)), "production") {
+	if kernel.IsProductionEnv(getenv(kernel.IntermindEnvVar)) {
 		return nil, ErrChainKeyMissing
 	}
 	buf := make([]byte, 32)

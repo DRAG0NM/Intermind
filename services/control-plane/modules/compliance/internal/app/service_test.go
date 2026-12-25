@@ -30,15 +30,17 @@ func (f *failingAuditRepo) ListLegalHolds(context.Context, contracts.WorkspaceID
 }
 
 func TestComplianceKeyLoadingFailClosedInProductionAndPersistentWithEnv(t *testing.T) {
-	// Production without INTERMIND_COMPLIANCE_HMAC_KEY must fail closed.
-	_, err := app.NewServiceWithEnv(nil, func(k string) string {
-		if k == app.IntermindEnvVar {
-			return "production"
+	// Production (and "prod" alias) without INTERMIND_COMPLIANCE_HMAC_KEY must fail closed.
+	for _, envVal := range []string{"production", "prod", " PROD "} {
+		_, err := app.NewServiceWithEnv(nil, func(k string) string {
+			if k == app.IntermindEnvVar {
+				return envVal
+			}
+			return ""
+		})
+		if !errors.Is(err, app.ErrComplianceKeyRequired) {
+			t.Fatalf("expected ErrComplianceKeyRequired for INTERMIND_ENV=%q, got %v", envVal, err)
 		}
-		return ""
-	})
-	if !errors.Is(err, app.ErrComplianceKeyRequired) {
-		t.Fatalf("expected ErrComplianceKeyRequired in production, got %v", err)
 	}
 
 	// Dev without key falls back to ephemeral key.
@@ -115,18 +117,20 @@ func TestComplianceBuildEvidenceBundlePropagatesAuditWriteErrors(t *testing.T) {
 }
 
 func TestComplianceProductionWeakKeyRejected(t *testing.T) {
-	_, err := app.NewServiceWithEnv(nil, func(k string) string {
-		switch k {
-		case app.IntermindEnvVar:
-			return "production"
-		case app.ComplianceHMACKeyEnvVar:
-			return strings.Repeat("k", app.MinComplianceHMACKeyBytes-1)
-		default:
-			return ""
+	for _, envVal := range []string{"production", "prod"} {
+		_, err := app.NewServiceWithEnv(nil, func(k string) string {
+			switch k {
+			case app.IntermindEnvVar:
+				return envVal
+			case app.ComplianceHMACKeyEnvVar:
+				return strings.Repeat("k", app.MinComplianceHMACKeyBytes-1)
+			default:
+				return ""
+			}
+		})
+		if !errors.Is(err, app.ErrComplianceKeyWeak) {
+			t.Fatalf("expected ErrComplianceKeyWeak for INTERMIND_ENV=%q with short key, got %v", envVal, err)
 		}
-	})
-	if !errors.Is(err, app.ErrComplianceKeyWeak) {
-		t.Fatalf("expected ErrComplianceKeyWeak in production for short key, got %v", err)
 	}
 
 	// Exactly 32 bytes succeeds in production.

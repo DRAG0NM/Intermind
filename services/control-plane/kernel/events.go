@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 )
 
 const (
@@ -134,7 +135,7 @@ func canonicalizeData(v any) ([]byte, error) {
 }
 
 // canonicalizeJSONValue encodes v into buf using RFC 8785 (JCS) canonical JSON rules:
-//   - Object keys sorted lexicographically with no whitespace.
+//   - Object keys sorted by RFC 8785 §3.2.3 UTF-16 code-unit order with no whitespace.
 //   - Strings emitted as raw UTF-8 (no escaping of <, >, &, U+2028, U+2029; only
 //     \", \\, \b, \f, \n, \r, \t and control bytes < 0x20 as lowercase \u00xx).
 //   - Numbers formatted per RFC 8785 §3.2.2.3 / ECMAScript Number.toString().
@@ -196,7 +197,9 @@ func canonicalizeJSONValue(buf *bytes.Buffer, v any) error {
 		for k := range val {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		sort.Slice(keys, func(i, j int) bool {
+			return compareUTF16(keys[i], keys[j]) < 0
+		})
 		buf.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
@@ -216,6 +219,34 @@ func canonicalizeJSONValue(buf *bytes.Buffer, v any) error {
 }
 
 const lowerHexDigits = "0123456789abcdef"
+
+// compareUTF16 compares strings a and b by UTF-16 code units as required by RFC 8785 §3.2.3.
+// Supplementary-plane characters (surrogate pairs starting with 0xD800-0xDBFF) sort before
+// BMP Private Use / high code points in 0xE000-0xFFFF.
+func compareUTF16(a, b string) int {
+	ua := utf16.Encode([]rune(a))
+	ub := utf16.Encode([]rune(b))
+	n := len(ua)
+	if len(ub) < n {
+		n = len(ub)
+	}
+	for i := 0; i < n; i++ {
+		if ua[i] < ub[i] {
+			return -1
+		}
+		if ua[i] > ub[i] {
+			return 1
+		}
+	}
+	switch {
+	case len(ua) < len(ub):
+		return -1
+	case len(ua) > len(ub):
+		return 1
+	default:
+		return 0
+	}
+}
 
 func canonicalizeJSONString(buf *bytes.Buffer, s string) {
 	buf.WriteByte('"')

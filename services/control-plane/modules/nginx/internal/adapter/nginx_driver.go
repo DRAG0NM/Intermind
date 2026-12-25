@@ -674,11 +674,35 @@ func (r *AtomicFileNginxReloader) ReadActiveConfig(upstreamURN string) (string, 
 	return string(raw), true, nil
 }
 
+// HasSyntaxValidator reports whether this reloader runs live nginx -t syntax validation.
+func (r *AtomicFileNginxReloader) HasSyntaxValidator() bool {
+	return r != nil && r.tester != nil
+}
+
 // ApplyAndReload validates snippet, atomically writes it into the managed config directory,
 // optionally executes `nginx -s reload`, and restores the exact previous bytes on failure.
 func (r *AtomicFileNginxReloader) ApplyAndReload(ctx context.Context, upstreamURN, snippet string) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
+	mode := r.reloadMode
+	if mode == "" {
+		mode = NginxReloadModeSignal
+	}
+	switch mode {
+	case NginxReloadModeSignal, NginxReloadModeValidateOnly:
+	default:
+		return "", fmt.Errorf("unsupported %s %q (expected %q or %q)", EnvNginxReloadMode, r.reloadMode, NginxReloadModeSignal, NginxReloadModeValidateOnly)
+	}
+	if mode != NginxReloadModeValidateOnly && (r.binPath == "" || r.tester == nil) {
+		return "", fmt.Errorf(
+			"nginx binary is required in %s reload mode; set %s or %s=%s",
+			mode,
+			EnvNginxBin,
+			EnvNginxReloadMode,
+			NginxReloadModeValidateOnly,
+		)
+	}
 
 	target, err := r.configFilePath(upstreamURN)
 	if err != nil {
@@ -726,7 +750,7 @@ func (r *AtomicFileNginxReloader) ApplyAndReload(ctx context.Context, upstreamUR
 	}
 
 	// 4. Signal nginx reload when configured for signal mode.
-	if r.reloadMode == NginxReloadModeSignal && r.binPath != "" {
+	if mode == NginxReloadModeSignal {
 		if err := r.signalReload(ctx); err != nil {
 			if restoreErr := r.restoreConfig(target, prevBytes, hadPrev, prevMode); restoreErr != nil {
 				return "", fmt.Errorf("%w (rollback restore failed: %v)", err, restoreErr)
@@ -737,5 +761,8 @@ func (r *AtomicFileNginxReloader) ApplyAndReload(ctx context.Context, upstreamUR
 
 	// 5. Return concise message including active file path and SHA-256 hash.
 	sum := sha256.Sum256([]byte(snippet))
-	return fmt.Sprintf("nginx config applied (%s, path=%s, sha256=%s)", r.reloadMode, target, hex.EncodeToString(sum[:])), nil
+	if r.tester == nil {
+		return fmt.Sprintf("nginx config applied (%s, syntax_validated=false, path=%s, sha256=%s)", mode, target, hex.EncodeToString(sum[:])), nil
+	}
+	return fmt.Sprintf("nginx config applied (%s, path=%s, sha256=%s)", mode, target, hex.EncodeToString(sum[:])), nil
 }

@@ -118,7 +118,9 @@ export class IntermindAgUiClient {
   private toolStartTimes = new Map<string, number>();
   private activeAbortController: AbortController | null = null;
   private activeEventSource: EventSource | null = null;
+  private activeReader: ReadableStreamDefaultReader<Uint8Array> | null = null;
   private completedCurrentStream = false;
+  private streamFailed = false;
 
   constructor(initialState: InvestigationState, callbacks: AgUiClientCallbacks) {
     this.callbacks = callbacks;
@@ -126,6 +128,9 @@ export class IntermindAgUiClient {
       initialState,
       onCommit: (nextState) => {
         this.callbacks.onState(nextState);
+      },
+      onError: (err) => {
+        this.handleBatcherError(err);
       },
     });
   }
@@ -135,6 +140,9 @@ export class IntermindAgUiClient {
   }
 
   processEnvelope(envelope: AgUiEnvelope, rawId?: string): void {
+    if (this.streamFailed) {
+      return;
+    }
     if (rawId && rawId.length > 0) {
       const safeId = sanitizeLastEventId(rawId);
       if (safeId !== undefined) {
@@ -186,6 +194,9 @@ export class IntermindAgUiClient {
 
     if (event.type === EventType.CUSTOM && event.name === 'intermind.tnr_interrupt') {
       this.batcher.flush();
+      if (this.streamFailed) {
+        return;
+      }
       this.flushEventCountEmit();
       this.callbacks.onInterrupt?.(event.value as TnrInterruptPayload);
       return;
@@ -193,6 +204,9 @@ export class IntermindAgUiClient {
 
     if (event.type === EventType.RUN_FINISHED) {
       this.batcher.flush();
+      if (this.streamFailed) {
+        return;
+      }
       this.flushEventCountEmit();
       this.completedCurrentStream = true;
       this.callbacks.onComplete?.();
@@ -202,6 +216,7 @@ export class IntermindAgUiClient {
   async connectSse(options: ConnectSseOptions): Promise<boolean> {
     this.abortActiveStream();
     this.completedCurrentStream = false;
+    this.streamFailed = false;
 
     const controller = new AbortController();
     this.activeAbortController = controller;
@@ -279,6 +294,7 @@ export class IntermindAgUiClient {
       }
 
       const reader = response.body.getReader();
+      this.activeReader = reader;
       const decoder = new TextDecoder();
       const encoder = new TextEncoder();
       let buffer = '';
@@ -287,7 +303,7 @@ export class IntermindAgUiClient {
       try {
         while (true) {
           const { done, value } = await reader.read();
-          if (done) break;
+          if (done || this.streamFailed || signal.aborted) break;
           bufferBytes += value ? value.byteLength : 0;
           buffer += decoder.decode(value, { stream: true });
           const boundary = findLastSseBoundary(buffer);
@@ -307,9 +323,15 @@ export class IntermindAgUiClient {
 
           for (const frame of parseSseChunk(complete)) {
             this.handleSseFrame(frame.data, frame.id);
+            if (this.streamFailed || signal.aborted) {
+              return false;
+            }
           }
         }
       } finally {
+        if (this.activeReader === reader) {
+          this.activeReader = null;
+        }
         try {
           reader.releaseLock();
         } catch {
@@ -317,18 +339,28 @@ export class IntermindAgUiClient {
         }
       }
 
+      if (this.streamFailed || signal.aborted) {
+        return false;
+      }
+
       buffer += decoder.decode();
       if (buffer.trim()) {
         for (const frame of parseSseChunk(buffer)) {
           this.handleSseFrame(frame.data, frame.id);
+          if (this.streamFailed || signal.aborted) {
+            return false;
+          }
         }
       }
 
-      if (signal.aborted) {
+      if (this.streamFailed || signal.aborted) {
         return false;
       }
 
       this.batcher.flush();
+      if (this.streamFailed || signal.aborted) {
+        return false;
+      }
       this.flushEventCountEmit();
       if (!this.completedCurrentStream) {
         this.completedCurrentStream = true;
@@ -336,7 +368,7 @@ export class IntermindAgUiClient {
       }
       return true;
     } catch (err) {
-      if ((err as Error)?.name !== 'AbortError' && !signal.aborted) {
+      if (!this.streamFailed && (err as Error)?.name !== 'AbortError' && !signal.aborted) {
         this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
       }
       return false;
@@ -442,6 +474,7 @@ export class IntermindAgUiClient {
     this.abortActiveStream();
     this.clearEventCountTimer();
     this.completedCurrentStream = false;
+    this.streamFailed = false;
     this.eventCount = 0;
     this.lastEmittedEventCount = 0;
     this.lastEventId = undefined;
@@ -459,6 +492,11 @@ export class IntermindAgUiClient {
 
   abortActiveStream(): void {
     this.clearEventCountTimer();
+    if (this.activeReader) {
+      const reader = this.activeReader;
+      this.activeReader = null;
+      void reader.cancel('AG-UI stream aborted').catch(() => {});
+    }
     if (this.activeAbortController) {
       this.activeAbortController.abort();
       this.activeAbortController = null;
@@ -473,13 +511,27 @@ export class IntermindAgUiClient {
     }
   }
 
+  private handleBatcherError(err: unknown): void {
+    if (this.streamFailed) {
+      return;
+    }
+    this.streamFailed = true;
+    this.batcher.cancel();
+    this.abortActiveStream();
+    this.callbacks.onError?.(err instanceof Error ? err : new Error(String(err)));
+  }
+
   private async failOversizedSseBuffer(
     reader: ReadableStreamDefaultReader<Uint8Array>,
   ): Promise<false> {
     const err = new Error(
       `AG-UI SSE buffer exceeded ${MAX_SSE_BUFFER_BYTES} bytes without frame boundary`,
     );
+    if (this.activeReader === reader) {
+      this.activeReader = null;
+    }
     await reader.cancel(err.message).catch(() => {});
+    this.streamFailed = true;
     this.abortActiveStream();
     this.callbacks.onError?.(err);
     return false;

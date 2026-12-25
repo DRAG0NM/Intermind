@@ -30,6 +30,10 @@ dev-infra-down:
 demo:
     docker compose -f deploy/compose/docker-compose.yml --profile demo up --build
 
+# Upgrade an existing v1.6 PostgreSQL database to the least-privilege cp_migrator ownership model
+upgrade-v16:
+    docker compose -f deploy/compose/docker-compose.yml --profile upgrade-v16 run --rm upgrade-v16
+
 # Run Rust workspace tests (intermind-guard, intermind-agent)
 test-rust:
     cargo test --workspace

@@ -9,6 +9,7 @@ import {
   subscribeAuthSession,
 } from './auth';
 import {
+  DEFAULT_TNR_WRITE_TIMEOUT_MS,
   approveTnrProposal,
   createTnrProposal,
   executeTnrAction,
@@ -1259,6 +1260,132 @@ describe('shared/api dual-mode client & strict write honesty', () => {
       expect(reconRes.data.status).toBe('reconciliation_required');
       expect(reconRes.data.idempotencyKey).toBe('idem_stuck_1');
       expect(reconRes.data.invariantsVerified).toBe(false);
+    }
+  });
+
+  it('defaults all TNR write helpers to DEFAULT_TNR_WRITE_TIMEOUT_MS (20s) and honors explicit overrides (M4-05)', async () => {
+    vi.useFakeTimers();
+    try {
+      expect(DEFAULT_TNR_WRITE_TIMEOUT_MS).toBe(20_000);
+
+      const makeSlowFetch = (payload: Record<string, unknown>, delayMs: number) =>
+        vi.fn((_url: RequestInfo | URL, init?: RequestInit) =>
+          new Promise<Response>((resolve, reject) => {
+            const signal = init?.signal;
+            if (signal?.aborted) {
+              reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+              return;
+            }
+            const timer = setTimeout(() => {
+              resolve({
+                ok: true,
+                status: 200,
+                json: async () => payload,
+              } as Response);
+            }, delayMs);
+            signal?.addEventListener(
+              'abort',
+              () => {
+                clearTimeout(timer);
+                reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+              },
+              { once: true },
+            );
+          }),
+        );
+
+      // Verify all 4 TNR write helpers survive well past the 1500ms default read timeout (e.g., 16s).
+      const proposalFetch = makeSlowFetch(
+        {
+          incidentId: 'INC-T',
+          proposalId: 'prop_t',
+          txnId: 'tnr_t',
+          capability: 'k8s.rollout_rollback',
+          targetVersion: 'api:v1',
+          status: 'pending_approval',
+        },
+        16_000,
+      );
+      const proposalPromise = createTnrProposal(
+        'INC-T',
+        { capability: 'k8s.rollout_rollback', targetVersion: 'api:v1' },
+        undefined,
+        { fetchFn: proposalFetch as unknown as typeof fetch },
+      );
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect((await proposalPromise).ok).toBe(true);
+
+      const approveFetch = makeSlowFetch(
+        {
+          incidentId: 'INC-T',
+          txnId: 'tnr_t',
+          capability: 'k8s.rollout_rollback',
+          targetVersion: 'api:v1',
+          approvalToken: 'tok_slow',
+        },
+        16_000,
+      );
+      const approvePromise = approveTnrProposal(
+        'INC-T',
+        { txnId: 'tnr_t', capability: 'k8s.rollout_rollback', targetVersion: 'api:v1' },
+        undefined,
+        { fetchFn: approveFetch as unknown as typeof fetch },
+      );
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect((await approvePromise).ok).toBe(true);
+
+      const execFetch = makeSlowFetch(
+        { txn_id: 'tnr_t', state: 'succeeded', simulated: false },
+        16_000,
+      );
+      const execPromise = executeTnrAction(
+        'INC-T',
+        { action: 'k8s.rollout_rollback', target: 'api:v1', mode: 'approve' },
+        undefined,
+        { fetchFn: execFetch as unknown as typeof fetch },
+      );
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect((await execPromise).ok).toBe(true);
+
+      const reconcileFetch = makeSlowFetch(
+        { txn_id: 'tnr_t', idempotency_key: 'idem_t', state: 'succeeded', simulated: false },
+        16_000,
+      );
+      const reconcilePromise = reconcileTNRExecution(
+        'idem_t',
+        { resolution: 'confirmed_applied', note: 'slow backend check' },
+        { fetchFn: reconcileFetch as unknown as typeof fetch },
+      );
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect((await reconcilePromise).ok).toBe(true);
+
+      // Verify default timeout fires at 20_000ms.
+      const hangFetch = makeSlowFetch({ txn_id: 'tnr_t', state: 'succeeded' }, 25_000);
+      const hangPromise = executeTnrAction(
+        'INC-T',
+        { action: 'k8s.rollout_rollback', target: 'api:v1', mode: 'approve' },
+        undefined,
+        { fetchFn: hangFetch as unknown as typeof fetch },
+      );
+      await vi.advanceTimersByTimeAsync(20_000);
+      const hangRes = await hangPromise;
+      expect(hangRes.ok).toBe(false);
+      expect(hangRes.error).toContain('Aborted');
+
+      // Verify explicit caller timeoutMs override is honored.
+      const overrideFetch = makeSlowFetch({ txn_id: 'tnr_t', state: 'succeeded' }, 2_000);
+      const overridePromise = executeTnrAction(
+        'INC-T',
+        { action: 'k8s.rollout_rollback', target: 'api:v1', mode: 'approve' },
+        undefined,
+        { fetchFn: overrideFetch as unknown as typeof fetch, timeoutMs: 500 },
+      );
+      await vi.advanceTimersByTimeAsync(500);
+      const overrideRes = await overridePromise;
+      expect(overrideRes.ok).toBe(false);
+      expect(overrideRes.error).toContain('Aborted');
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

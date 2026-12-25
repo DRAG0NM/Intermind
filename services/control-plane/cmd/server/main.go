@@ -46,7 +46,7 @@ const (
 	envGinMode              = "GIN_MODE"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.19.0"
+	serviceVersion = "1.20.0"
 
 	minProductionSecretBytes       = 32
 	minProductionSecretUniqueBytes = 8
@@ -64,8 +64,7 @@ func configureGinMode(intermindEnv, ginMode string) string {
 		gin.SetMode(explicit)
 		return gin.Mode()
 	}
-	switch strings.ToLower(strings.TrimSpace(intermindEnv)) {
-	case "production", "prod":
+	if kernel.IsProductionEnv(intermindEnv) {
 		gin.SetMode(gin.ReleaseMode)
 	}
 	return gin.Mode()
@@ -198,7 +197,7 @@ func ValidateProductionConfig(getenv func(string) string) error {
 	if getenv == nil {
 		getenv = func(string) string { return "" }
 	}
-	if !strings.EqualFold(strings.TrimSpace(getenv(kernel.IntermindEnvVar)), "production") {
+	if !kernel.IsProductionEnv(getenv(kernel.IntermindEnvVar)) {
 		return nil
 	}
 	var missing []string

@@ -15,6 +15,13 @@ DEFAULT_LLM_MAX_RETRIES = 2
 DEFAULT_TNR_TIMEOUT_MS = 15000
 
 _TRUTHY = frozenset({"1", "true", "yes"})
+_PRODUCTION_ENV_VALUES = frozenset({"production", "prod"})
+
+
+def is_production_env(raw: str | None = None) -> bool:
+    """Return True when ``raw`` (or ``INTERMIND_ENV``) indicates production mode."""
+    value = os.getenv("INTERMIND_ENV", "") if raw is None else raw
+    return value.strip().lower() in _PRODUCTION_ENV_VALUES
 
 
 @dataclass(frozen=True, slots=True)
