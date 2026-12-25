@@ -39,18 +39,30 @@ jobs:
         run: buf lint
 
   compose-validate:
-    name: Docker Compose Validation
+    name: Docker Compose, Env & SBOM Validation
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
       - name: Validate demo compose profile
         run: docker compose -f deploy/compose/docker-compose.yml --profile demo config --quiet
 
       - name: Validate dev compose profile
         run: docker compose -f deploy/compose/docker-compose.yml --profile dev config --quiet
+
+      - name: Verify base-only full compose fails closed without secrets (H3-03)
+        run: |
+          if docker compose -f deploy/compose/docker-compose.yml --profile full config --quiet 2>/dev/null; then
+            echo "ERROR: base-only --profile full MUST fail closed when secrets are unset!"
+            exit 1
+          fi
 
       - name: Verify strict full compose overlay enforces required secrets (H3-03)
         run: |
@@ -59,24 +71,35 @@ jobs:
             exit 1
           fi
 
-      - name: Validate full compose profile with explicit non-default secrets
-        env:
-          INTERMIND_DB_PASSWORD: ci_dummy_postgres_db_password_32b_ok
-          INTERMIND_CP_DB_PASSWORD: ci_dummy_cp_db_password_32bytes_ok
-          INTERMIND_CP_MIGRATOR_DB_PASSWORD: ci_dummy_cp_migrator_pw_32bytes_ok
-          INTERMIND_HARNESS_DB_PASSWORD: ci_dummy_harness_db_password_ok
-          INTERMIND_SLEEP_DB_PASSWORD: ci_dummy_sleep_db_password_32bytes
-          INTERMIND_PGBOUNCER_DB_PASSWORD: ci_dummy_pgbouncer_pw_32bytes_ok
-          INTERMIND_NATS_TOKEN: ci_dummy_nats_token_32bytes_ok
-          INTERMIND_AUTH_SECRET: ci_dummy_auth_secret_32bytes_minimum_ok
-          INTERMIND_GUARD_HMAC_KEY: ci_dummy_guard_hmac_key_32bytes_ok
-          INTERMIND_GUARD_API_TOKEN: ci_dummy_guard_api_token_32bytes_ok
-          INTERMIND_EVENT_SIGNING_SECRET: ci_dummy_event_signing_secret_ok
-          INTERMIND_COMPLIANCE_HMAC_KEY: ci_dummy_compliance_hmac_key_ok
-          INTERMIND_CONSOLE_CHAIN_KEY: ci_dummy_console_chain_key_32bytes
+      - name: Verify env validator rejects .env.example placeholders (H3-03)
         run: |
+          if python3 scripts/validate_env.py --env-file deploy/compose/.env.example; then
+            echo "ERROR: validate_env.py MUST reject verbatim .env.example placeholders!"
+            exit 1
+          fi
+
+      - name: Validate secrets and full compose profiles with high-entropy test secrets
+        env:
+          INTERMIND_DB_PASSWORD: ci_secret_pg_db_7f3a9c2e8b4d1065a9e3c7f1b5d82046
+          INTERMIND_CP_DB_PASSWORD: ci_secret_cp_db_4e8c1a7f9b2d6053c8e4a1f9b7d26305
+          INTERMIND_CP_MIGRATOR_DB_PASSWORD: ci_secret_cp_mig_9a5e2c8f1b7d4063e9a5c2f8b1d74306
+          INTERMIND_HARNESS_DB_PASSWORD: ci_secret_har_db_3c7f9a2e5b8d1046f3c7a9e2b5d81406
+          INTERMIND_SLEEP_DB_PASSWORD: ci_secret_slp_db_6b2d8f4a9c1e5073b6d2f8a4c9e15703
+          INTERMIND_PGBOUNCER_DB_PASSWORD: ci_secret_pgb_db_8d4f1c7a2e9b6035d8f4c1a7e2b96305
+          INTERMIND_NATS_TOKEN: ci_secret_nats_tk_2a6e9c4f7b1d8053a2e6c9f4b7d18503
+          INTERMIND_AUTH_SECRET: ci_secret_auth_hm_5f1c8a3e7b9d2046f5c1a8e3b7d92406
+          INTERMIND_GUARD_HMAC_KEY: ci_secret_grd_hm_1e9b4d7a3c6f8025e1b9d4a7c3f68205
+          INTERMIND_GUARD_API_TOKEN: ci_secret_grd_tk_7c3f6a9e2b5d1084c7f3a6e9b2d51804
+          INTERMIND_EVENT_SIGNING_SECRET: ci_secret_evt_sg_4a8d2f6c9e1b7053a4d8f2c6e9b17503
+          INTERMIND_COMPLIANCE_HMAC_KEY: ci_secret_cmp_hm_9e2b5d8a1c7f4063e9b2d5a8c1f74603
+          INTERMIND_CONSOLE_CHAIN_KEY: ci_secret_cns_ch_3f7a1c5e8b2d9046f3a7c1e5b8d29406
+        run: |
+          python3 scripts/validate_env.py --from-env
           docker compose -f deploy/compose/docker-compose.yml --profile full config --quiet
           docker compose -f deploy/compose/docker-compose.yml -f deploy/compose/docker-compose.full.yml --profile full config --quiet
+
+      - name: Verify CycloneDX 1.5 SBOM is up to date
+        run: python3 scripts/generate_sbom.py --check
 
   rust-workspace:
     name: Rust Workspace (1.85)
@@ -282,7 +305,7 @@ jobs:
             -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
             -c "SELECT count(*) FROM pgbouncer.get_auth('cp_migrator')" | grep -qx '0'
 
-      - name: Apply all 11 Go cp.* migrations (00001..00011) as cp_migrator and verify FORCE RLS & ownership (H3-01)
+      - name: Apply all 12 Go cp.* migrations (00001..00012) as cp_migrator and verify FORCE RLS & ownership (H3-01)
         env:
           PGPASSWORD: ci_cp_migrator_password
         run: |
@@ -294,7 +317,7 @@ jobs:
               psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U cp_migrator -d intermind
             count=$((count + 1))
           done
-          test "$count" -eq 11
+          test "$count" -eq 12
 
           # Verify every table and partition in cp schema has ENABLE + FORCE RLS
           missing_rls=$(PGPASSWORD=ci_postgres_password psql -v ON_ERROR_STOP=1 -At \
@@ -328,20 +351,41 @@ jobs:
       - name: Run Go live PG 17 integration tests as cp_role & cp_migrator (0 skipped)
         working-directory: services/control-plane
         env:
+          INTERMIND_TEST_PG_ADMIN_URL: postgresql://postgres:ci_postgres_password@127.0.0.1:5432/intermind?sslmode=disable
           INTERMIND_TEST_CP_PG_URL: postgresql://cp_role:ci_cp_password@127.0.0.1:5432/intermind?sslmode=disable
           INTERMIND_TEST_CP_MIGRATE_PG_URL: postgresql://cp_migrator:ci_cp_migrator_password@127.0.0.1:5432/intermind?sslmode=disable
         run: |
           set -euo pipefail
-          go test -v -race -count=1 ./kernel -run "TestPgOutboxStoreLiveRestartDiscoveryUnderCPRole|TestMigrationsLiveUpgradeFromV16Database" | tee /tmp/go_pg17_kernel.log
-          go test -v -race -count=1 ./modules/topology/internal/repo ./modules/compliance/internal/repo ./modules/console/internal/repo -run TestPGXLive | tee /tmp/go_pg17_repos.log
+          go test -v -race -count=1 ./kernel \
+            -run "TestPgOutboxStoreLiveRestartDiscoveryUnderCPRole|TestPgOutboxStoreLivePaginationWith150StalePointersUnderCPRole|TestMigrationsLiveUpgradeFromV16Database|TestMigrationsLiveUpgradeFromRealV16CPRoleOwnerDatabase" \
+            | tee /tmp/go_pg17_kernel.log
+          go test -v -race -count=1 \
+            ./modules/topology/internal/repo \
+            ./modules/compliance/internal/repo \
+            ./modules/console/internal/repo \
+            ./modules/kubernetes/internal/repo \
+            -run "TestPGXLive|TestPgx.*Live" \
+            | tee /tmp/go_pg17_repos.log
           cat /tmp/go_pg17_kernel.log /tmp/go_pg17_repos.log > /tmp/go_pg17.log
           if grep -q -- "--- SKIP:" /tmp/go_pg17.log; then
             echo "ERROR: Go live PG 17 integration tests unexpectedly skipped!"
             exit 1
           fi
-          grep -q -- "--- PASS: TestPgOutboxStoreLiveRestartDiscoveryUnderCPRole" /tmp/go_pg17.log
-          grep -q -- "--- PASS: TestMigrationsLiveUpgradeFromV16Database" /tmp/go_pg17.log
-          grep -q -- "--- PASS: TestPGXLive" /tmp/go_pg17.log
+          for test_name in \
+            TestPgOutboxStoreLiveRestartDiscoveryUnderCPRole \
+            TestPgOutboxStoreLivePaginationWith150StalePointersUnderCPRole \
+            TestMigrationsLiveUpgradeFromV16Database \
+            TestMigrationsLiveUpgradeFromRealV16CPRoleOwnerDatabase \
+            TestPGXLiveTopologyRepoFederatedPersistenceAndRLSIsolation \
+            TestPGXLiveFailoverRepoLeaseElectionFencingMonotonicEpochAndRLS \
+            TestPgxAuditRepoLivePersistenceAndRLSIsolation \
+            TestPgxSessionRepoLiveKeyedChainPersistenceAndRLSIsolation \
+            TestPgxSnapshotRepoLivePersistenceAndRLSIsolation; do
+            grep -q -- "--- PASS: ${test_name}" /tmp/go_pg17.log || {
+              echo "ERROR: Expected PASS for ${test_name} not found!"
+              exit 1
+            }
+          done
 
       - name: Install Python harness dependencies
         working-directory: services/harness
@@ -371,3 +415,320 @@ jobs:
             echo "ERROR: Python live PG 17 integration tests unexpectedly skipped!"
             exit 1
           fi
+
+      - name: Real Go <-> Python Bidirectional CloudEvent Wire Interop (U+2028/U+2029, floats, ns observed_at)
+        env:
+          INTERMIND_WIRE_TEST_SECRET: ci-wire-interop-signing-secret-7f3a9c2e8b4d1065
+        run: |
+          set -euo pipefail
+          TMP_GO_DIR=$(mktemp -d)
+          trap 'rm -rf "$TMP_GO_DIR"' EXIT
+
+          cat > "$TMP_GO_DIR/wire_interop.go" <<'EOF'
+          package main
+
+          import (
+          	"encoding/json"
+          	"fmt"
+          	"io"
+          	"math"
+          	"os"
+          	"time"
+
+          	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+          	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
+          )
+
+          func main() {
+          	secret := []byte(os.Getenv("INTERMIND_WIRE_TEST_SECRET"))
+          	if len(secret) == 0 {
+          		fmt.Fprintln(os.Stderr, "missing INTERMIND_WIRE_TEST_SECRET")
+          		os.Exit(1)
+          	}
+          	mode := "emit"
+          	if len(os.Args) > 1 {
+          		mode = os.Args[1]
+          	}
+          	if mode == "emit" {
+          		observedAt := time.Date(2026, 12, 25, 2, 10, 11, 677989466, time.UTC)
+          		ws := contracts.WorkspaceID("01944000-0000-7000-8000-000000000001")
+          		ev := kernel.CloudEvent{
+          			SpecVersion:     kernel.CloudEventSpecVersion,
+          			ID:              "evt_go_to_py_wire_01",
+          			Source:          "urn:intermind:control-plane:topology",
+          			Type:            "topology.entity.upserted.v1",
+          			Subject:         "intermind.v1.01944000-0000-7000-8000-000000000001.topology.entity_upserted",
+          			DataContentType: kernel.CloudEventContentJSON,
+          			Time:            time.Date(2026, 12, 25, 2, 10, 11, 677989999, time.UTC),
+          			WorkspaceID:     ws,
+          			Data: map[string]any{
+          				"entity_urn":  "urn:k8s:prod/checkout/deployment/api",
+          				"entity_kind": "service",
+          				"name":        "api",
+          				"version":     int64(2),
+          				"observed_at": observedAt.Format(time.RFC3339Nano),
+          				"labels": map[string]string{
+          					"sep": "line\u2028sep\u2029para",
+          				},
+          				"properties": map[string]any{
+          					"huge":        1e20,
+          					"tiny":        1e-7,
+          					"neg_zero":    math.Copysign(0, -1),
+          					"whole_float": 1.0,
+          				},
+          			},
+          		}
+          		kernel.SignCloudEvent(&ev, secret)
+          		raw, err := json.Marshal(ev)
+          		if err != nil {
+          			fmt.Fprintf(os.Stderr, "marshal failed: %v\n", err)
+          			os.Exit(1)
+          		}
+          		_, _ = os.Stdout.Write(raw)
+          		return
+          	}
+          	if mode == "verify" {
+          		raw, err := io.ReadAll(os.Stdin)
+          		if err != nil {
+          			fmt.Fprintf(os.Stderr, "read stdin failed: %v\n", err)
+          			os.Exit(1)
+          		}
+          		var ev kernel.CloudEvent
+          		if err := json.Unmarshal(raw, &ev); err != nil {
+          			fmt.Fprintf(os.Stderr, "unmarshal failed: %v\n", err)
+          			os.Exit(1)
+          		}
+          		if !kernel.VerifyCloudEventSignature(ev, secret) {
+          			fmt.Fprintf(os.Stderr, "Go VerifyCloudEventSignature returned false for Python-signed payload: %s\n", string(raw))
+          			os.Exit(1)
+          		}
+          		tampered := ev
+          		tampered.Subject = ev.Subject + "/tampered"
+          		if kernel.VerifyCloudEventSignature(tampered, secret) {
+          			fmt.Fprintln(os.Stderr, "Go VerifyCloudEventSignature unexpectedly accepted tampered subject")
+          			os.Exit(1)
+          		}
+          		fmt.Println("OK: Python -> Go VerifyCloudEventSignature=true (and tamper rejected)")
+          		return
+          	}
+          	fmt.Fprintf(os.Stderr, "unknown mode: %s\n", mode)
+          	os.Exit(1)
+          }
+          EOF
+
+          # Direction 1: Go emits raw signed CloudEvent JSON -> piped directly to Python HarnessEventsWorker.handle_raw_message
+          (cd services/control-plane && go run "$TMP_GO_DIR/wire_interop.go" emit) | \
+          (cd services/harness && uv run python - <<'PY'
+          import asyncio, os, sys
+          from app.api.events_worker import HarnessEventsWorker
+          from app.incident.public import IncidentService, TelemetryAlertConsumer
+          from app.memory.public import InMemoryBiTemporalStore, TopologyEntityProjector
+
+          raw_bytes = sys.stdin.buffer.read()
+          secret = os.environ["INTERMIND_WIRE_TEST_SECRET"]
+
+          async def main() -> None:
+              store = InMemoryBiTemporalStore()
+              worker = HarnessEventsWorker(
+                  projector=TopologyEntityProjector(store),
+                  alert_consumer=TelemetryAlertConsumer(IncidentService()),
+                  event_signing_secret=secret,
+              )
+              res = await worker.handle_raw_message(raw_bytes)
+              assert res["sourceVerified"] is True, f"Expected sourceVerified=True, got {res}"
+              assert res["tainted"] is False, f"Expected tainted=False, got {res}"
+              assert res["projectedCount"] >= 1, f"Expected projectedCount>=1, got {res}"
+              assert all(z == "verified" for z in res["memtxZones"]), f"Expected verified memtxZones, got {res}"
+              print(f"OK: Go -> Python HarnessEventsWorker.handle_raw_message verified ({res})")
+
+          asyncio.run(main())
+          PY
+          )
+
+          # Direction 2: Python emits raw signed CloudEvent JSON -> piped directly to Go VerifyCloudEventSignature
+          (cd services/harness && uv run python - <<'PY'
+          import json, os, sys
+          from app.shared.cloudevents import compute_cloudevent_signature
+
+          secret = os.environ["INTERMIND_WIRE_TEST_SECRET"]
+          ev = {
+              "specversion": "1.0",
+              "id": "evt_py_to_go_wire_01",
+              "source": "urn:intermind:control-plane:topology",
+              "type": "topology.entity.upserted.v1",
+              "subject": "intermind.v1.01944000-0000-7000-8000-000000000001.topology.entity_upserted",
+              "datacontenttype": "application/json",
+              "time": "2026-12-25T02:10:11.677989999Z",
+              "workspaceid": "01944000-0000-7000-8000-000000000001",
+              "data": {
+                  "entity_urn": "urn:k8s:prod/checkout/deployment/api",
+                  "entity_kind": "service",
+                  "name": "api",
+                  "version": 2,
+                  "observed_at": "2026-12-25T02:10:11.677989466Z",
+                  "labels": {"sep": "line\u2028sep\u2029para"},
+                  "properties": {
+                      "huge": 1e20,
+                      "tiny": 1e-7,
+                      "neg_zero": -0.0,
+                      "whole_float": 1.0,
+                  },
+              },
+          }
+          ev["im_event_sig"] = compute_cloudevent_signature(ev, secret)
+          sys.stdout.write(json.dumps(ev, ensure_ascii=False))
+          PY
+          ) | (cd services/control-plane && go run "$TMP_GO_DIR/wire_interop.go" verify)
+
+      - name: Live NATS JetStream (nats:2.10-alpine) Authenticated Publish -> Consume Smoke Check
+        env:
+          CI_NATS_TOKEN: ci-nats-auth-token-0123456789abcdef01234567
+          INTERMIND_WIRE_TEST_SECRET: ci-nats-smoke-signing-secret-7f3a9c2e8b4d1065
+        run: |
+          set -euo pipefail
+          TMP_NATS_DIR=$(mktemp -d)
+          cleanup() {
+            docker rm -f ci-nats-js >/dev/null 2>&1 || true
+            rm -rf "$TMP_NATS_DIR"
+          }
+          trap cleanup EXIT
+
+          docker run -d --name ci-nats-js \
+            -p 127.0.0.1:4222:4222 \
+            -p 127.0.0.1:8222:8222 \
+            nats:2.10-alpine \
+            --jetstream -sd /tmp/nats -m 8222 --auth "$CI_NATS_TOKEN"
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8222/healthz | grep -q ok; then
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "ERROR: nats:2.10-alpine failed to become healthy"
+              docker logs ci-nats-js || true
+              exit 1
+            fi
+            sleep 1
+          done
+
+          cat > "$TMP_NATS_DIR/nats_pub.go" <<'EOF'
+          package main
+
+          import (
+          	"context"
+          	"fmt"
+          	"os"
+          	"time"
+
+          	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
+          	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
+          )
+
+          func main() {
+          	token := os.Getenv("CI_NATS_TOKEN")
+          	secret := []byte(os.Getenv("INTERMIND_WIRE_TEST_SECRET"))
+          	pub, err := kernel.NewNATSJetStreamPublisher(fmt.Sprintf("nats://%s@127.0.0.1:4222", token))
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "connect nats failed: %v\n", err)
+          		os.Exit(1)
+          	}
+          	defer pub.Close()
+
+          	if err := pub.EnsureStream(kernel.DefaultJetStreamName); err != nil {
+          		fmt.Fprintf(os.Stderr, "EnsureStream failed: %v\n", err)
+          		os.Exit(1)
+          	}
+          	pub.WithSigningSecret(secret)
+
+          	ws := contracts.WorkspaceID("01944000-0000-7000-8000-000000000001")
+          	subj, err := kernel.BuildSubject(ws, "topology", "entity_upserted")
+          	if err != nil {
+          		fmt.Fprintf(os.Stderr, "BuildSubject failed: %v\n", err)
+          		os.Exit(1)
+          	}
+          	observedAt := time.Date(2026, 12, 25, 2, 10, 11, 677989466, time.UTC)
+          	ev := kernel.CloudEvent{
+          		SpecVersion:     kernel.CloudEventSpecVersion,
+          		ID:              "evt_nats_js_smoke_01",
+          		Source:          "urn:intermind:control-plane:topology",
+          		Type:            "topology.entity.upserted.v1",
+          		Subject:         subj,
+          		DataContentType: kernel.CloudEventContentJSON,
+          		Time:            observedAt,
+          		WorkspaceID:     ws,
+          		Data: map[string]any{
+          			"entity_urn":  "urn:k8s:prod/checkout/deployment/nats-smoke",
+          			"entity_kind": "service",
+          			"name":        "nats-smoke",
+          			"version":     int64(1),
+          			"observed_at": observedAt.Format(time.RFC3339Nano),
+          			"labels":      map[string]string{"smoke": "jetstream"},
+          		},
+          	}
+          	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+          	defer cancel()
+          	if err := pub.Publish(ctx, ev); err != nil {
+          		fmt.Fprintf(os.Stderr, "Publish failed: %v\n", err)
+          		os.Exit(1)
+          	}
+          	fmt.Println("OK: Go published signed CloudEvent to live NATS JetStream")
+          }
+          EOF
+
+          (cd services/control-plane && go run "$TMP_NATS_DIR/nats_pub.go")
+
+          (cd services/harness && uv run python - <<'PY'
+          import asyncio, os
+          import nats
+          from app.api.events_worker import HarnessEventsWorker, build_nats_connect_kwargs
+          from app.incident.public import IncidentService, TelemetryAlertConsumer
+          from app.memory.public import InMemoryBiTemporalStore, TopologyEntityProjector
+
+          token = os.environ["CI_NATS_TOKEN"]
+          secret = os.environ["INTERMIND_WIRE_TEST_SECRET"]
+
+          async def main() -> None:
+              # Negative auth check: unauthenticated connection MUST fail
+              try:
+                  bad_nc = await nats.connect("nats://127.0.0.1:4222", connect_timeout=2, max_reconnect_attempts=0)
+                  await bad_nc.close()
+                  raise AssertionError("Unauthenticated NATS connection unexpectedly succeeded!")
+              except Exception as exc:
+                  assert "AssertionError" not in type(exc).__name__, str(exc)
+
+              # Authenticated JetStream consume -> HarnessEventsWorker verification
+              nc = await nats.connect(
+                  "nats://127.0.0.1:4222",
+                  **build_nats_connect_kwargs(token=token),
+                  connect_timeout=5,
+              )
+              try:
+                  js = nc.jetstream()
+                  sub = await js.pull_subscribe(
+                      "intermind.v1.*.topology.entity_upserted",
+                      durable="ci-smoke-consumer",
+                      stream="INTERMIND_EVENTS",
+                  )
+                  msgs = await sub.fetch(1, timeout=5)
+                  assert len(msgs) == 1, f"Expected 1 JetStream message, got {len(msgs)}"
+                  msg = msgs[0]
+
+                  store = InMemoryBiTemporalStore()
+                  worker = HarnessEventsWorker(
+                      projector=TopologyEntityProjector(store),
+                      alert_consumer=TelemetryAlertConsumer(IncidentService()),
+                      event_signing_secret=secret,
+                  )
+                  res = await worker.dispatch_message(msg.subject, msg.data)
+                  await msg.ack()
+                  assert res["sourceVerified"] is True, f"Expected sourceVerified=True, got {res}"
+                  assert res["tainted"] is False, f"Expected tainted=False, got {res}"
+                  assert res["projectedCount"] >= 1, f"Expected projectedCount>=1, got {res}"
+                  assert all(z == "verified" for z in res["memtxZones"]), f"Expected verified memtxZones, got {res}"
+                  print(f"OK: Python consumed & verified live NATS JetStream CloudEvent ({res})")
+              finally:
+                  await nc.drain()
+
+          asyncio.run(main())
+          PY
+          )

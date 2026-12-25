@@ -668,9 +668,10 @@ class HippoRAGRetriever:
 
 
 class AMemRetriever:
-    """O(N) inverted-index Zettelkasten retriever with bounded Top-K links (H-16)."""
+    """O(N) inverted-index Zettelkasten retriever with bounded Top-K links & revision LRU cache (H-16)."""
 
     strategy_name: str = "amem_zettelkasten"
+    _URN_SPLIT_RE = re.compile(r"[:/]+")
 
     def __init__(
         self,
@@ -682,6 +683,8 @@ class AMemRetriever:
         link_weight: float = 0.20,
         max_links_per_note: int = 16,
         max_posting_candidates: int = 24,
+        max_cached_workspaces: int = 32,
+        max_embedding_cache_entries: int = 4096,
     ) -> None:
         if max_links_per_note < 1:
             raise ValueError("max_links_per_note must be >= 1")
@@ -692,6 +695,8 @@ class AMemRetriever:
         self._link_weight = link_weight
         self._max_links_per_note = max_links_per_note
         self._max_posting_candidates = max_posting_candidates
+        self._max_cached_workspaces = max(1, int(max_cached_workspaces))
+        self._max_embedding_cache_entries = max(64, int(max_embedding_cache_entries))
         # Strictly append-only Zettelkasten note and contextual link logs.
         self._notes: list[AMemNote] = []
         self._notes_by_id: dict[str, AMemNote] = {}
@@ -702,6 +707,12 @@ class AMemRetriever:
         self._indexed_keys: set[str] = set()
         # Inverted index: (workspace_id, token) -> list of note indices (most recent at tail).
         self._kw_index: dict[tuple[UUID, str], list[int]] = defaultdict(list)
+        # Revision-keyed workspace fact snapshot & embedding LRU caches.
+        self._facts_cache: OrderedDict[
+            tuple[str, datetime | None, datetime | None],
+            tuple[Hashable, list[BiTemporalFactDTO], set[str]],
+        ] = OrderedDict()
+        self._embedding_cache: OrderedDict[tuple[str, int], tuple[float, ...]] = OrderedDict()
 
     @property
     def notes(self) -> tuple[AMemNote, ...]:
@@ -732,7 +743,7 @@ class AMemRetriever:
                 explicit_tags.update(_extract_tokens(raw))
 
         domain_tokens = _extract_tokens(f"{fact.fact_key} {fact.summary_text}")
-        urn_parts = re.split(r"[:/]+", fact.entity_urn)
+        urn_parts = AMemRetriever._URN_SPLIT_RE.split(fact.entity_urn)
         urn_tokens = {
             part.lower()
             for part in urn_parts
@@ -858,6 +869,72 @@ class AMemRetriever:
         )
         return [item.fact for item in scored]
 
+    def _cached_fact_vector(self, fact: BiTemporalFactDTO, target_dim: int) -> tuple[float, ...]:
+        if fact.id is not None:
+            getter = getattr(self._store, "get_fact_embedding", None)
+            if callable(getter):
+                emb = getter(fact.id)
+                if emb is not None and len(emb) == target_dim:
+                    return tuple(float(v) for v in emb)
+        dim = target_dim if target_dim > 0 else 32
+        cache_key = (self._note_key(fact), dim)
+        vec = self._embedding_cache.get(cache_key)
+        if vec is not None:
+            self._embedding_cache.move_to_end(cache_key)
+            return vec
+        vec = _deterministic_text_embedding(
+            f"{fact.entity_urn} {fact.fact_key} {fact.summary_text}",
+            dims=dim,
+        )
+        self._embedding_cache[cache_key] = vec
+        self._embedding_cache.move_to_end(cache_key)
+        while len(self._embedding_cache) > self._max_embedding_cache_entries:
+            self._embedding_cache.popitem(last=False)
+        return vec
+
+    async def _load_indexed_facts(
+        self,
+        workspace_id: str,
+        as_of_valid_time: datetime | None,
+        as_of_system_time: datetime | None,
+    ) -> tuple[list[BiTemporalFactDTO], set[str]]:
+        db_rev_fn = getattr(self._store, "fetch_db_revision", None)
+        current_rev: Hashable | None = None
+        if callable(db_rev_fn):
+            current_rev = await db_rev_fn(workspace_id)
+        else:
+            rev_fn = getattr(self._store, "revision", None)
+            if callable(rev_fn):
+                raw_rev = rev_fn(workspace_id)
+                current_rev = await raw_rev if inspect.isawaitable(raw_rev) else raw_rev
+
+        cache_key = (workspace_id, as_of_valid_time, as_of_system_time)
+        if current_rev is not None:
+            cached = self._facts_cache.get(cache_key)
+            if cached is not None and cached[0] == current_rev:
+                self._facts_cache.move_to_end(cache_key)
+                return cached[1], cached[2]
+
+        facts = [
+            f
+            for f in await self._store.list_workspace_facts(
+                workspace_id,
+                as_of_valid_time=as_of_valid_time,
+                as_of_system_time=as_of_system_time,
+                verified_only=True,
+            )
+            if _is_verified_fact(f)
+        ]
+        for fact in facts:
+            self._index_fact_append_only(fact)
+        active_note_ids = {self._note_key(f) for f in facts}
+        if current_rev is not None:
+            self._facts_cache[cache_key] = (current_rev, facts, active_note_ids)
+            self._facts_cache.move_to_end(cache_key)
+            while len(self._facts_cache) > self._max_cached_workspaces:
+                self._facts_cache.popitem(last=False)
+        return facts, active_note_ids
+
     async def retrieve(
         self,
         *,
@@ -871,32 +948,23 @@ class AMemRetriever:
     ) -> list[ScoredMemoryFact]:
         if limit <= 0:
             raise ValueError("limit must be positive")
-        facts = [
-            f
-            for f in await self._store.list_workspace_facts(
-                workspace_id,
-                as_of_valid_time=as_of_valid_time,
-                as_of_system_time=as_of_system_time,
-                verified_only=True,
-            )
-            if _is_verified_fact(f)
-        ]
+        facts, active_note_ids = await self._load_indexed_facts(
+            workspace_id,
+            as_of_valid_time,
+            as_of_system_time,
+        )
         if not facts:
             return []
-
-        for fact in facts:
-            self._index_fact_append_only(fact)
 
         q_dim = len(query_embedding)
         query_tokens = _extract_tokens(query_text) if query_text else frozenset()
         seed_set = {s.strip() for s in seed_entities if s.strip()}
-        active_note_ids = {self._note_key(f) for f in facts}
 
         base_vec: dict[str, float] = {}
         base_tag: dict[str, float] = {}
         for fact in facts:
             nid = self._note_key(fact)
-            vec = _get_fact_vector(self._store, fact, q_dim)
+            vec = self._cached_fact_vector(fact, q_dim)
             v_sim = max(0.0, _cosine_similarity(query_embedding, vec)) if q_dim else 0.0
             base_vec[nid] = v_sim
             kw_set = self._note_kw_sets.get(nid, frozenset())

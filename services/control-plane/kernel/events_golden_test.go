@@ -1,7 +1,10 @@
 package kernel_test
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"testing"
@@ -285,4 +288,92 @@ func indexOf(s, sub string) int {
 		}
 	}
 	return -1
+}
+
+func TestCloudEventRFC8785UnicodeAndFloatEdgeCases(t *testing.T) {
+	secret := []byte("intermind-v19-rfc8785-edge-secret-32b")
+	ws := contracts.WorkspaceID("01944000-0000-7000-8000-000000000001")
+	ts := time.Date(2026, 12, 25, 3, 53, 41, 987654321, time.UTC)
+
+	ev := kernel.CloudEvent{
+		SpecVersion:     kernel.CloudEventSpecVersion,
+		ID:              "evt_rfc8785_edges_01",
+		Source:          "urn:intermind:control-plane:topology",
+		Type:            "intermind.topology.entity.updated",
+		Subject:         "urn:k8s:prod/line\u2028sep\u2029<ok>&1",
+		DataContentType: kernel.CloudEventContentJSON,
+		Time:            ts,
+		WorkspaceID:     ws,
+		Data: map[string]any{
+			"observed_at":   ts.Format(time.RFC3339Nano),
+			"line_sep":      "a\u2028b\u2029c",
+			"cjk_emoji":     "中文拓扑🔥🚀",
+			"html_chars":    "<tag>&\"quoted\"\\slash\t\n\x01",
+			"e20":           1e20,
+			"e21":           1e21,
+			"em6":           1e-6,
+			"em7":           1e-7,
+			"neg_zero":      math.Copysign(0, -1),
+			"one_float":     1.0,
+			"tenth":         0.1,
+			"pi":            3.141592653589793,
+			"neg_em6":       -1e-6,
+			"safe_int_max":  int64(9007199254740991),
+			"safe_int_min":  int64(-9007199254740991),
+		},
+	}
+
+	wantCanonicalData := `{"cjk_emoji":"中文拓扑🔥🚀","e20":100000000000000000000,"e21":1e+21,"em6":0.000001,"em7":1e-7,"html_chars":"<tag>&\"quoted\"\\slash\t\n\u0001","line_sep":"a` + "\u2028" + `b` + "\u2029" + `c","neg_em6":-0.000001,"neg_zero":0,"observed_at":"2026-12-25T03:53:41.987654321Z","one_float":1,"pi":3.141592653589793,"safe_int_max":9007199254740991,"safe_int_min":-9007199254740991,"tenth":0.1}`
+	wantDigestBytes := sha256.Sum256([]byte(wantCanonicalData))
+	wantDataSHA := hex.EncodeToString(wantDigestBytes[:])
+
+	payload, gotDataSHA, gotTime, err := kernel.CanonicalCloudEventPayload(ev)
+	if err != nil {
+		t.Fatalf("CanonicalCloudEventPayload failed: %v", err)
+	}
+	if gotTime != "2026-12-25T03:53:41.987654Z" {
+		t.Fatalf("unexpected time_utc_us: got %q", gotTime)
+	}
+	if gotDataSHA != wantDataSHA {
+		t.Fatalf("RFC 8785 data_sha256 mismatch:\n got: %s\nwant: %s", gotDataSHA, wantDataSHA)
+	}
+	for _, forbiddenEscape := range []string{`\u2028`, `\u2029`, `\u003c`, `\u003e`, `\u0026`} {
+		if containsSubstr(string(payload), forbiddenEscape) {
+			t.Fatalf("canonical payload must emit raw UTF-8 and not %s: %s", forbiddenEscape, string(payload))
+		}
+	}
+
+	// Sign, marshal to wire JSON, unmarshal back, and verify signature + identical hash.
+	kernel.SignCloudEvent(&ev, secret)
+	if !kernel.VerifyCloudEventSignature(ev, secret) {
+		t.Fatal("expected signed RFC 8785 edge-case event to verify")
+	}
+
+	wireBytes, err := json.Marshal(ev)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var roundTripped kernel.CloudEvent
+	if err := json.Unmarshal(wireBytes, &roundTripped); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if !kernel.VerifyCloudEventSignature(roundTripped, secret) {
+		t.Fatal("expected round-tripped RFC 8785 edge-case event to verify")
+	}
+
+	// Raw JSON with literal -0.0, 1.0, 1e+05, \u2028, \u2029 must canonicalize identically.
+	rawEv := roundTripped
+	rawEv.Data = json.RawMessage(`{"tenth":0.1,"safe_int_min":-9007199254740991,"safe_int_max":9007199254740991,"pi":3.141592653589793,"one_float":1.0,"observed_at":"2026-12-25T03:53:41.987654321Z","neg_zero":-0.0,"neg_em6":-1e-06,"line_sep":"a\u2028b\u2029c","html_chars":"\u003ctag\u003e\u0026\"quoted\"\\slash\t\n\u0001","em7":1e-07,"em6":1e-6,"e21":1e+21,"e20":1e20,"cjk_emoji":"中文拓扑🔥🚀"}`)
+	if !kernel.VerifyCloudEventSignature(rawEv, secret) {
+		t.Fatal("expected json.RawMessage with unnormalized floats/escapes to produce identical RFC 8785 signature")
+	}
+
+	// NaN and +Inf MUST fail canonicalization cleanly.
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		badEv := ev
+		badEv.Data = map[string]any{"bad": bad}
+		if _, _, _, err := kernel.CanonicalCloudEventPayload(badEv); err == nil {
+			t.Fatalf("expected error for non-finite float %v", bad)
+		}
+	}
 }

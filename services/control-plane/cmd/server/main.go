@@ -45,9 +45,10 @@ const (
 	envGatewayYamuxAddr     = "GATEWAY_YAMUX_LISTEN_ADDR"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.8.0"
+	serviceVersion = "1.9.0"
 
-	minProductionSecretBytes = 16
+	minProductionSecretBytes       = 32
+	minProductionSecretUniqueBytes = 8
 )
 
 type sliceModule interface {
@@ -140,13 +141,28 @@ func validateProductionSecret(envName, value string) error {
 	if len(value) < minProductionSecretBytes {
 		return fmt.Errorf("production boot refused: %s must be at least %d bytes", envName, minProductionSecretBytes)
 	}
+	unique := make(map[byte]struct{}, len(value))
+	for i := 0; i < len(value); i++ {
+		unique[value[i]] = struct{}{}
+	}
+	if len(unique) < minProductionSecretUniqueBytes {
+		return fmt.Errorf(
+			"production boot refused: %s has insufficient entropy (%d unique bytes, require at least %d)",
+			envName,
+			len(unique),
+			minProductionSecretUniqueBytes,
+		)
+	}
 	lower := strings.ToLower(value)
 	for _, forbidden := range []string{
 		"dev_only_local",
+		"dev_only",
 		"override_me",
 		"replace_with",
 		"changeme",
 		"example",
+		"default_",
+		"placeholder",
 	} {
 		if strings.Contains(lower, forbidden) {
 			return fmt.Errorf("production boot refused: %s contains a forbidden dev/placeholder secret value", envName)
@@ -158,7 +174,7 @@ func validateProductionSecret(envName, value string) error {
 // ValidateProductionConfig enforces fail-closed production boot requirements (M2-09, H3-03).
 // When INTERMIND_ENV=production, DATABASE_URL, auth signing secret (INTERMIND_AUTH_SECRET or
 // CONTROL_PLANE_AUTH_SECRET), INTERMIND_COMPLIANCE_HMAC_KEY, INTERMIND_EVENT_SIGNING_SECRET,
-// and INTERMIND_CONSOLE_CHAIN_KEY MUST all be configured and strong (>= 16 bytes, non-placeholder).
+// and INTERMIND_CONSOLE_CHAIN_KEY MUST all be configured and strong (>= 32 bytes, non-trivial entropy, non-placeholder).
 func ValidateProductionConfig(getenv func(string) string) error {
 	if getenv == nil {
 		getenv = func(string) string { return "" }

@@ -19,7 +19,7 @@ def _evidence() -> list[EvidenceRef]:
             evidenceId="ev_pg_sat",
             source="monty.code_mode",
             entityUrn="urn:pg:prod:checkout/cluster/checkout-db",
-            summary="pg_active_conns_ratio=0.98",
+            summary="pg_active_conns_ratio=0.98 impacting urn:http:prod:checkout/ingress/api",
             tainted=False,
         ),
     ]

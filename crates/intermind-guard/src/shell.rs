@@ -239,7 +239,8 @@ fn builtin_sensitive_regexes() -> &'static [Regex] {
             r"(?i)(^|/)\.azure($|/)",
             r"(?i)(^|/)\.kube($|/)",
             r"(?i)(^|/)\.aws($|/)",
-            r"(?i)(^|/)\.(?:bashrc|profile|bash_profile)($|/)",
+            r"(?i)(^|/)\.(?:bashrc|profile|bash_profile|bash_login|zshrc|zprofile)($|/)",
+            r"(?i)(^|/)etc/(?:bash\.bashrc|zshrc|profile(?:\.d)?)($|/)",
             r"(?i)(^|/)\.bash_history($|/)",
             r"(?i)(^|/)\.zsh_history($|/)",
             r"(?i)(^|/)\.(?:python_history|sqlite_history)($|/)",
@@ -1913,4 +1914,49 @@ fn extract_backtick_group(chars: &[char], start: usize) -> Option<(String, usize
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GuardPolicy;
+
+    #[test]
+    fn shell_blocks_h3_10_residual_profile_paths_and_allows_sshd_config() {
+        let policy = GuardPolicy::default().shell;
+
+        for cmd in [
+            "cat ~/.bash_login",
+            "cat /root/.bash_login",
+            "cat ~/.zshrc",
+            "cat /home/ops/.zshrc",
+            "cat ~/.zprofile",
+            "cat /root/.zprofile",
+            "cat /etc/bash.bashrc",
+            "cat /etc/zshrc",
+            "cat /etc/profile",
+            "cat /etc/profile.d",
+            "cat /etc/profile.d/custom.sh",
+        ] {
+            let res = validate_shell(cmd, &policy);
+            assert!(
+                !res.allowed,
+                "expected H3-10 residual sensitive profile path to be denied: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_SENSITIVE_PATH"),
+                "expected SHELL_SENSITIVE_PATH for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+
+        let sshd = validate_shell("cat /etc/ssh/sshd_config", &policy);
+        assert!(
+            sshd.allowed,
+            "expected read-only cat /etc/ssh/sshd_config to remain allowed, got {:?}",
+            sshd.violations
+        );
+    }
 }

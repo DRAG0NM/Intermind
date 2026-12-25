@@ -880,6 +880,61 @@ pub(crate) fn effective_readonly_only(
     }
 }
 
+/// Validate that production secrets meet minimum length, non-placeholder, and entropy
+/// requirements when `INTERMIND_ENV` is `"production"` or `"prod"` (case-insensitive).
+pub(crate) fn validate_production_secrets(
+    env_mode: &str,
+    api_token: &str,
+    hmac_key: &str,
+) -> Result<(), String> {
+    let mode = env_mode.trim().to_ascii_lowercase();
+    if mode != "production" && mode != "prod" {
+        return Ok(());
+    }
+    validate_secret_strength("INTERMIND_GUARD_API_TOKEN", api_token)?;
+    validate_secret_strength("INTERMIND_GUARD_HMAC_KEY", hmac_key)?;
+    Ok(())
+}
+
+fn validate_secret_strength(name: &str, raw: &str) -> Result<(), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!(
+            "{name} must be set and non-empty in production mode"
+        ));
+    }
+    if trimmed.len() < 32 {
+        return Err(format!(
+            "{name} must be at least 32 bytes in production mode (got {} bytes)",
+            trimmed.len()
+        ));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const PLACEHOLDER_PATTERNS: &[&str] = &[
+        "replace_with",
+        "changeme",
+        "example",
+        "dev_only",
+        "default_",
+        "placeholder",
+    ];
+    for pat in PLACEHOLDER_PATTERNS {
+        if lower.contains(pat) {
+            return Err(format!(
+                "{name} must not contain placeholder substring '{pat}' in production mode"
+            ));
+        }
+    }
+    let distinct_chars: std::collections::HashSet<char> = trimmed.chars().collect();
+    if distinct_chars.len() < 8 {
+        return Err(format!(
+            "{name} has insufficient entropy in production mode ({} distinct characters, minimum 8 required)",
+            distinct_chars.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Fail-closed HMAC key loader: refuses to start if `INTERMIND_GUARD_HMAC_KEY` is missing
 /// or empty unless `INTERMIND_DEV_ALLOW_EPHEMERAL_KEY=true` generates a random 32-byte key.
 pub(crate) fn resolve_hmac_key(
@@ -965,7 +1020,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fail-closed: refuse to start if policy file is missing or invalid YAML.
     let policy = Arc::new(GuardPolicy::from_file(&policy_path)?);
 
+    let env_mode = env::var("INTERMIND_ENV").unwrap_or_default();
+    let env_api_token = env::var("INTERMIND_GUARD_API_TOKEN").unwrap_or_default();
     let env_hmac_key = env::var("INTERMIND_GUARD_HMAC_KEY").ok();
+    validate_production_secrets(
+        &env_mode,
+        &env_api_token,
+        env_hmac_key.as_deref().unwrap_or_default(),
+    )?;
+
     let allow_ephemeral = parse_env_bool("INTERMIND_DEV_ALLOW_EPHEMERAL_KEY");
     let hmac_key = Arc::new(resolve_hmac_key(env_hmac_key.as_deref(), allow_ephemeral)?);
 
@@ -1157,6 +1220,72 @@ mod tests {
         body: Option<&str>,
     ) -> (u16, String) {
         send_http_request_with_auth(addr, method, path, body, None).await
+    }
+
+    #[test]
+    fn validate_production_secrets_enforces_strength_in_prod_and_bypasses_non_prod() {
+        let strong_token = "9f8e7d6c5b4a39281706f5e4d3c2b1a0_guard_tok";
+        let strong_hmac = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0";
+
+        // Valid 32+ byte high-entropy secrets succeed in production / prod (case-insensitive).
+        for mode in ["production", "prod", "PRODUCTION", "Prod", "  production  "] {
+            assert!(
+                validate_production_secrets(mode, strong_token, strong_hmac).is_ok(),
+                "expected strong secrets to pass in mode '{mode}'"
+            );
+        }
+
+        // Empty secrets rejected in production.
+        assert!(validate_production_secrets("production", "", strong_hmac).is_err());
+        assert!(validate_production_secrets("production", "   ", strong_hmac).is_err());
+        assert!(validate_production_secrets("prod", strong_token, "").is_err());
+
+        // Short (<32 byte) secrets rejected in production.
+        let short_secret = "aB3$eF7*iJ1@mN5!qR9^uV2&yZ6(012"; // 31 bytes
+        assert_eq!(short_secret.len(), 31);
+        assert!(validate_production_secrets("production", short_secret, strong_hmac).is_err());
+        assert!(validate_production_secrets("prod", strong_token, short_secret).is_err());
+
+        // Placeholder substrings rejected (case-insensitive) for both secrets.
+        for placeholder in [
+            "REPLACE_WITH_REAL_PRODUCTION_GUARD_API_TOKEN_9876543210",
+            "super_secret_CHANGEME_value_1234567890abcdef",
+            "my_Example_production_secret_key_0123456789abcdef",
+            "intermind_DEV_ONLY_key_0123456789abcdef987654",
+            "DEFAULT_guard_secret_token_0123456789abcdef",
+            "this_is_a_PLACEHOLDER_token_0123456789abcdef",
+        ] {
+            assert!(
+                validate_production_secrets("production", placeholder, strong_hmac).is_err(),
+                "expected placeholder api_token rejected: {placeholder}"
+            );
+            assert!(
+                validate_production_secrets("prod", strong_token, placeholder).is_err(),
+                "expected placeholder hmac_key rejected: {placeholder}"
+            );
+        }
+
+        // Low-entropy / repeated-character secrets (< 8 distinct characters) rejected.
+        let repeated_single = "a".repeat(64);
+        let repeated_few = "a1b2c3d".repeat(6); // 7 distinct chars, 42 bytes
+        let eight_distinct = "a1b2c3d4".repeat(4); // 8 distinct chars, 32 bytes
+        assert!(validate_production_secrets("production", &repeated_single, strong_hmac).is_err());
+        assert!(validate_production_secrets("production", strong_token, &repeated_single).is_err());
+        assert!(validate_production_secrets("prod", &repeated_few, strong_hmac).is_err());
+        assert!(validate_production_secrets("prod", strong_token, &repeated_few).is_err());
+        assert!(validate_production_secrets("production", &eight_distinct, strong_hmac).is_ok());
+
+        // Non-production modes bypass production secret checks.
+        for mode in ["", "dev", "development", "staging", "test", "local"] {
+            assert!(
+                validate_production_secrets(mode, "", "").is_ok(),
+                "expected non-prod mode '{mode}' to bypass empty secret check"
+            );
+            assert!(
+                validate_production_secrets(mode, "short", "REPLACE_WITH_DEV_KEY").is_ok(),
+                "expected non-prod mode '{mode}' to bypass weak/placeholder secret check"
+            );
+        }
     }
 
     #[test]

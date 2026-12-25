@@ -77,6 +77,7 @@ fn blocked_functions() -> &'static HashSet<&'static str> {
             "pg_sleep_until",
             "pg_ls_dir",
             "pg_ls_logdir",
+            "pg_logdir_ls",
             "pg_ls_waldir",
             "pg_ls_tmpdir",
             "pg_ls_archive_statusdir",
@@ -126,6 +127,7 @@ fn blocked_functions() -> &'static HashSet<&'static str> {
             "sleep",
             "benchmark",
             "load_file",
+            "load_extension",
         ]
         .into_iter()
         .collect()
@@ -1242,5 +1244,40 @@ fn statement_kind(stmt: &Statement) -> &'static str {
         Statement::Call(_) => "CALL",
         Statement::Execute { .. } => "EXECUTE",
         _ => "OTHER",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GuardPolicy;
+
+    #[test]
+    fn sql_blocks_h3_09_residual_pg_logdir_ls_and_load_extension() {
+        let policy = GuardPolicy::default().sql;
+
+        for (stmt, dialect) in [
+            ("SELECT pg_logdir_ls()", "postgres"),
+            ("SELECT pg_catalog.pg_logdir_ls()", "postgres"),
+            ("SELECT PG_CATALOG.PG_LOGDIR_LS()", "postgres"),
+            ("SELECT * FROM pg_catalog.pg_logdir_ls() AS d", "postgres"),
+            ("SELECT load_extension('/tmp/evil.so')", "postgres"),
+            ("SELECT load_extension('/tmp/evil.so')", "generic"),
+            ("SELECT LOAD_EXTENSION('/tmp/evil.so')", "generic"),
+            ("SELECT main.load_extension('/tmp/evil.so')", "generic"),
+        ] {
+            let res = validate_sql(stmt, dialect, true, &policy);
+            assert!(
+                !res.allowed,
+                "expected residual dangerous function to be denied ({dialect}): {stmt}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SQL_FORBIDDEN_FUNCTION"),
+                "expected SQL_FORBIDDEN_FUNCTION for ({dialect}) {stmt}, got {:?}",
+                res.violations
+            );
+        }
     }
 }

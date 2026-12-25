@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -19,6 +22,10 @@ const (
 	// CloudEventSignatureExtension is the CloudEvents extension attribute carrying
 	// the canonical HMAC-SHA256 envelope signature.
 	CloudEventSignatureExtension = "im_event_sig"
+
+	// maxSafeIEEE754Int is 2^53 - 1, the upper bound of exact IEEE-754 integers (RFC 8785).
+	maxSafeIEEE754Int = int64(9007199254740991)
+	minSafeIEEE754Int = -maxSafeIEEE754Int
 )
 
 // SignCloudEvent computes the canonical v2 HMAC-SHA256 signature over
@@ -61,7 +68,7 @@ func VerifyCloudEventSignature(ev CloudEvent, secret []byte) bool {
 }
 
 // CanonicalCloudEventPayload returns the canonical v2 JSON array bytes, the compact
-// sorted-key UTF-8 data SHA-256 hex digest, and the UTC microsecond timestamp string.
+// RFC 8785 (JCS) UTF-8 data SHA-256 hex digest, and the UTC microsecond timestamp string.
 func CanonicalCloudEventPayload(ev CloudEvent) (payload []byte, dataSHA256 string, timeUTCUs string, err error) {
 	dataBytes, err := canonicalizeData(ev.Data)
 	if err != nil {
@@ -74,7 +81,7 @@ func CanonicalCloudEventPayload(ev CloudEvent) (payload []byte, dataSHA256 strin
 		timeUTCUs = ev.Time.UTC().Truncate(time.Microsecond).Format("2006-01-02T15:04:05.000000Z")
 	}
 
-	canonicalFields := []string{
+	canonicalFields := []any{
 		"v2",
 		ev.ID,
 		ev.WorkspaceID.String(),
@@ -87,12 +94,10 @@ func CanonicalCloudEventPayload(ev CloudEvent) (payload []byte, dataSHA256 strin
 		dataSHA256,
 	}
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(canonicalFields); err != nil {
+	if err := canonicalizeJSONValue(&buf, canonicalFields); err != nil {
 		return nil, "", "", fmt.Errorf("encode canonical cloudevent payload: %w", err)
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), dataSHA256, timeUTCUs, nil
+	return buf.Bytes(), dataSHA256, timeUTCUs, nil
 }
 
 func computeCloudEventSignature(ev CloudEvent, secret []byte) (string, bool) {
@@ -106,10 +111,10 @@ func computeCloudEventSignature(ev CloudEvent, secret []byte) (string, bool) {
 }
 
 // canonicalizeData serializes v (map[string]any, struct, or json.RawMessage) through
-// json.Marshal -> json.Unmarshal into any (preserving exact wire strings such as nested
-// RFC3339Nano timestamps like observed_at and exact JSON numbers) -> sorted-key json.Encoder
-// with HTML escaping disabled so Go and Python produce identical SHA-256 digests over the
-// exact wire JSON representation (C3-01).
+// json.Marshal -> json.NewDecoder (with UseNumber) -> dedicated RFC 8785 (JCS) canonical
+// JSON encoder so Go and Python produce byte-identical SHA-256 digests across U+2028/U+2029,
+// non-ASCII UTF-8, HTML characters (<>&), nested RFC3339Nano timestamps, and IEEE-754 floats
+// (1e20, 1e21, 1e-6, 1e-7, -0.0, 1.0) (C3-01).
 func canonicalizeData(v any) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -122,10 +127,220 @@ func canonicalizeData(v any) ([]byte, error) {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(normalized); err != nil {
+	if err := canonicalizeJSONValue(&buf, normalized); err != nil {
 		return nil, err
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	return buf.Bytes(), nil
+}
+
+// canonicalizeJSONValue encodes v into buf using RFC 8785 (JCS) canonical JSON rules:
+//   - Object keys sorted lexicographically with no whitespace.
+//   - Strings emitted as raw UTF-8 (no escaping of <, >, &, U+2028, U+2029; only
+//     \", \\, \b, \f, \n, \r, \t and control bytes < 0x20 as lowercase \u00xx).
+//   - Numbers formatted per RFC 8785 §3.2.2.3 / ECMAScript Number.toString().
+func canonicalizeJSONValue(buf *bytes.Buffer, v any) error {
+	switch val := v.(type) {
+	case nil:
+		buf.WriteString("null")
+		return nil
+	case bool:
+		if val {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case string:
+		canonicalizeJSONString(buf, val)
+		return nil
+	case json.Number:
+		return canonicalizeJSONNumber(buf, val.String())
+	case float64:
+		return canonicalizeFloat64(buf, val)
+	case float32:
+		return canonicalizeFloat64(buf, float64(val))
+	case int:
+		return canonicalizeInt64(buf, int64(val))
+	case int8:
+		return canonicalizeInt64(buf, int64(val))
+	case int16:
+		return canonicalizeInt64(buf, int64(val))
+	case int32:
+		return canonicalizeInt64(buf, int64(val))
+	case int64:
+		return canonicalizeInt64(buf, val)
+	case uint:
+		return canonicalizeUint64(buf, uint64(val))
+	case uint8:
+		return canonicalizeUint64(buf, uint64(val))
+	case uint16:
+		return canonicalizeUint64(buf, uint64(val))
+	case uint32:
+		return canonicalizeUint64(buf, uint64(val))
+	case uint64:
+		return canonicalizeUint64(buf, val)
+	case []any:
+		buf.WriteByte('[')
+		for i, elem := range val {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := canonicalizeJSONValue(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case map[string]any:
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			canonicalizeJSONString(buf, k)
+			buf.WriteByte(':')
+			if err := canonicalizeJSONValue(buf, val[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	default:
+		return fmt.Errorf("unsupported canonical JSON type %T", v)
+	}
+}
+
+const lowerHexDigits = "0123456789abcdef"
+
+func canonicalizeJSONString(buf *bytes.Buffer, s string) {
+	buf.WriteByte('"')
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		switch b {
+		case '"':
+			buf.WriteString(`\"`)
+		case '\\':
+			buf.WriteString(`\\`)
+		case '\b':
+			buf.WriteString(`\b`)
+		case '\f':
+			buf.WriteString(`\f`)
+		case '\n':
+			buf.WriteString(`\n`)
+		case '\r':
+			buf.WriteString(`\r`)
+		case '\t':
+			buf.WriteString(`\t`)
+		default:
+			if b < 0x20 {
+				buf.WriteString(`\u00`)
+				buf.WriteByte(lowerHexDigits[b>>4])
+				buf.WriteByte(lowerHexDigits[b&0x0f])
+			} else {
+				buf.WriteByte(b)
+			}
+		}
+	}
+	buf.WriteByte('"')
+}
+
+func canonicalizeInt64(buf *bytes.Buffer, n int64) error {
+	if n >= minSafeIEEE754Int && n <= maxSafeIEEE754Int {
+		buf.WriteString(strconv.FormatInt(n, 10))
+		return nil
+	}
+	return canonicalizeFloat64(buf, float64(n))
+}
+
+func canonicalizeUint64(buf *bytes.Buffer, n uint64) error {
+	if n <= uint64(maxSafeIEEE754Int) {
+		buf.WriteString(strconv.FormatUint(n, 10))
+		return nil
+	}
+	return canonicalizeFloat64(buf, float64(n))
+}
+
+func canonicalizeJSONNumber(buf *bytes.Buffer, raw string) error {
+	if i, err := strconv.ParseInt(raw, 10, 64); err == nil && i >= minSafeIEEE754Int && i <= maxSafeIEEE754Int {
+		buf.WriteString(strconv.FormatInt(i, 10))
+		return nil
+	}
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil {
+		return fmt.Errorf("parse json number %q: %w", raw, err)
+	}
+	return canonicalizeFloat64(buf, f)
+}
+
+func canonicalizeFloat64(buf *bytes.Buffer, f float64) error {
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("non-finite float %v is not valid in canonical JSON", f)
+	}
+	if f == 0 {
+		buf.WriteByte('0')
+		return nil
+	}
+	if f < 0 {
+		buf.WriteByte('-')
+		f = -f
+	}
+	sci := strconv.FormatFloat(f, 'e', -1, 64)
+	eIdx := strings.IndexByte(sci, 'e')
+	if eIdx < 0 {
+		return fmt.Errorf("unexpected scientific float format %q", sci)
+	}
+	mantissa := sci[:eIdx]
+	exp, err := strconv.Atoi(sci[eIdx+1:])
+	if err != nil {
+		return fmt.Errorf("parse float exponent %q: %w", sci, err)
+	}
+	digits := strings.TrimRight(strings.ReplaceAll(mantissa, ".", ""), "0")
+	if digits == "" {
+		buf.WriteByte('0')
+		return nil
+	}
+	n := len(digits)
+	k := exp + 1
+
+	if exp >= -6 && exp < 21 {
+		switch {
+		case k >= n:
+			buf.WriteString(digits)
+			for i := 0; i < k-n; i++ {
+				buf.WriteByte('0')
+			}
+		case k > 0:
+			buf.WriteString(digits[:k])
+			buf.WriteByte('.')
+			buf.WriteString(digits[k:])
+		default:
+			buf.WriteString("0.")
+			for i := 0; i < -k; i++ {
+				buf.WriteByte('0')
+			}
+			buf.WriteString(digits)
+		}
+		return nil
+	}
+
+	if n == 1 {
+		buf.WriteString(digits)
+	} else {
+		buf.WriteString(digits[:1])
+		buf.WriteByte('.')
+		buf.WriteString(digits[1:])
+	}
+	if exp >= 0 {
+		buf.WriteString("e+")
+		buf.WriteString(strconv.Itoa(exp))
+	} else {
+		buf.WriteString("e-")
+		buf.WriteString(strconv.Itoa(-exp))
+	}
+	return nil
 }

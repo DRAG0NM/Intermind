@@ -7,15 +7,26 @@ Mirrors ``v2/contracts/events/cloudevent.schema.json``,
 
 from __future__ import annotations
 
+import copy
+import decimal
 import hashlib
 import hmac
 import json
+import math
 import re
 from collections.abc import Mapping
 from datetime import datetime, timezone
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, Self, TypeVar
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ModelWrapValidatorHandler,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
 TOPOLOGY_ENTITY_UPSERTED_TYPE = "topology.entity.upserted.v1"
 TELEMETRY_ALERT_OBSERVED_TYPE = "telemetry.alert.observed.v1"
@@ -27,6 +38,10 @@ _EVENT_TYPE_RE = r"^[a-z0-9_]+\.[a-z0-9_]+\.[a-z0-9_]+\.v[0-9]+$"
 _SUBJECT_RE = r"^intermind\.v1\.[a-zA-Z0-9_-]+\.[a-z0-9_]+\.[a-z0-9_]+$"
 _URN_RE = r"^urn:[a-z0-9-]+:"
 _FRAC_TRUNC_RE = re.compile(r"(\.\d{6})\d+")
+
+_SAFE_INT_MAX = 9007199254740991
+_SAFE_INT_MIN = -9007199254740991
+_JCS_DECIMAL_CTX = decimal.Context(prec=50, Emin=-999999, Emax=999999)
 
 TEvent = TypeVar("TEvent", bound="CloudEventEnvelope")
 
@@ -90,10 +105,89 @@ class CloudEventEnvelope(BaseModel):
     extensions: dict[str, Any] | None = None
     data: dict[str, Any]
 
+    _raw_wire_data: Any = PrivateAttr(default=None)
+    _raw_wire_time: str | None = PrivateAttr(default=None)
+
     @field_validator("time", mode="before")
     @classmethod
     def _normalize_time(cls, value: Any) -> Any:
         return _coerce_utc_datetime(value)
+
+    @model_validator(mode="wrap")
+    @classmethod
+    def _capture_raw_wire_fields(
+        cls,
+        value: Any,
+        handler: ModelWrapValidatorHandler[Self],
+    ) -> Self:
+        raw_data: Any = None
+        raw_time: str | None = None
+        if isinstance(value, Mapping):
+            if "data" in value and not isinstance(value["data"], BaseModel):
+                raw_data = copy.deepcopy(value["data"])
+            raw_t = value.get("time")
+            if isinstance(raw_t, str) and raw_t.strip():
+                raw_time = raw_t.strip()
+        elif isinstance(value, CloudEventEnvelope):
+            raw_data = copy.deepcopy(value._raw_wire_data)
+            raw_time = value._raw_wire_time
+        model = handler(value)
+        if raw_data is not None:
+            object.__setattr__(model, "_raw_wire_data", raw_data)
+        if raw_time is not None:
+            object.__setattr__(model, "_raw_wire_time", raw_time)
+        return model
+
+    @classmethod
+    def model_validate_json(
+        cls,
+        json_data: str | bytes | bytearray,
+        *args: Any,
+        **kwargs: Any,
+    ) -> Self:
+        model = super().model_validate_json(json_data, *args, **kwargs)
+        try:
+            text = (
+                bytes(json_data).decode("utf-8")
+                if isinstance(json_data, (bytes, bytearray))
+                else json_data
+            )
+            decoded = json.loads(text)
+            if isinstance(decoded, Mapping):
+                if "data" in decoded:
+                    object.__setattr__(model, "_raw_wire_data", decoded["data"])
+                raw_t = decoded.get("time")
+                if isinstance(raw_t, str) and raw_t.strip():
+                    object.__setattr__(model, "_raw_wire_time", raw_t.strip())
+        except Exception:
+            pass
+        return model
+
+    def model_copy(
+        self,
+        *,
+        update: Mapping[str, Any] | None = None,
+        deep: bool = False,
+    ) -> Self:
+        copied = super().model_copy(update=update, deep=deep)
+        if update:
+            if "data" in update:
+                new_data = update["data"]
+                object.__setattr__(
+                    copied,
+                    "_raw_wire_data",
+                    copy.deepcopy(new_data) if isinstance(new_data, Mapping) else None,
+                )
+            if "time" in update:
+                new_time = update["time"]
+                object.__setattr__(
+                    copied,
+                    "_raw_wire_time",
+                    new_time.strip()
+                    if isinstance(new_time, str) and new_time.strip()
+                    else None,
+                )
+        return copied
 
 
 class TopologyRelation(BaseModel):
@@ -175,22 +269,114 @@ class TelemetryAlertObservedEvent(CloudEventEnvelope):
     data: TelemetryAlertObservedData  # type: ignore[assignment]
 
 
-def _canonicalize_data_for_hashing(value: Any) -> Any:
-    """Prepare ``data`` for compact sorted-key UTF-8 JSON hashing without mutating strings.
+def _canonicalize_json_string(value: str) -> str:
+    """Serialize a JSON string per RFC 8785 §3.2.2.2 (raw UTF-8, minimal control escapes).
 
-    Preserves raw JSON strings (including nanosecond RFC3339 timestamps such as
-    ``observed_at``) verbatim so ``data_sha256`` matches Go's ``canonicalJSONBytes``
-    bit-for-bit (C3-01).
+    NEVER escapes ``<``, ``>``, ``&``, ``U+2028``, or ``U+2029``.
     """
+    out: list[str] = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif code < 0x20:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def _canonicalize_json_float(value: float) -> str:
+    """Serialize an IEEE-754 double per RFC 8785 §3.2.2.3 / ECMAScript Number.toString()."""
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number is forbidden by RFC 8785: {value!r}")
+    if value == 0.0:
+        return "0"
+    if value.is_integer() and _SAFE_INT_MIN <= value <= _SAFE_INT_MAX:
+        return str(int(value))
+
+    sign = "-" if value < 0.0 else ""
+    abs_f = abs(float(value))
+    dec = decimal.Decimal(repr(abs_f)).normalize(_JCS_DECIMAL_CTX)
+    digits = "".join(str(d) for d in dec.as_tuple().digits)
+    exp = dec.adjusted()
+    n = len(digits)
+    k = exp + 1
+
+    if -6 <= exp < 21:
+        if k >= n:
+            return sign + digits + ("0" * (k - n))
+        if k > 0:
+            return sign + digits[:k] + "." + digits[k:]
+        return sign + "0." + ("0" * (-k)) + digits
+
+    significand = digits if n == 1 else f"{digits[0]}.{digits[1:]}"
+    exp_str = f"e+{exp}" if exp >= 0 else f"e-{abs(exp)}"
+    return sign + significand + exp_str
+
+
+def _canonicalize_json_number(value: int | float | decimal.Decimal) -> str:
+    """Serialize an integer, float, or Decimal per RFC 8785 §3.2.2.3."""
+    if isinstance(value, decimal.Decimal):
+        if not value.is_finite():
+            raise ValueError(f"Non-finite JSON number is forbidden by RFC 8785: {value!r}")
+        return _canonicalize_json_float(float(value))
+    if isinstance(value, int):
+        if _SAFE_INT_MIN <= value <= _SAFE_INT_MAX:
+            return str(value)
+        try:
+            as_float = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"Integer overflows IEEE-754 double: {value!r}") from exc
+        return _canonicalize_json_float(as_float)
+    return _canonicalize_json_float(value)
+
+
+def canonicalize_json_value(value: Any) -> str:
+    """Canonicalize an arbitrary JSON value per RFC 8785 (JCS) §3.2.2.3 (C3-01).
+
+    Matches Go Track 1 byte-for-byte:
+    - Object keys sorted lexicographically with ``:`` and ``,`` separators and no whitespace.
+    - Raw UTF-8 strings preserving ``<``, ``>``, ``&``, ``U+2028``, ``U+2029``, CJK, and emoji.
+    - ECMAScript ``Number.toString()`` number serialization (rejecting NaN/Inf).
+    """
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float, decimal.Decimal)):
+        return _canonicalize_json_number(value)
+    if isinstance(value, str):
+        return _canonicalize_json_string(value)
     if isinstance(value, BaseModel):
-        return _canonicalize_data_for_hashing(value.model_dump(mode="json"))
+        return canonicalize_json_value(value.model_dump(mode="json"))
     if isinstance(value, datetime):
-        return ensure_utc(value).isoformat().replace("+00:00", "Z")
+        return _canonicalize_json_string(ensure_utc(value).isoformat().replace("+00:00", "Z"))
     if isinstance(value, Mapping):
-        return {str(k): _canonicalize_data_for_hashing(v) for k, v in value.items()}
+        items = sorted(((str(k), v) for k, v in value.items()), key=lambda kv: kv[0])
+        parts = [f"{_canonicalize_json_string(k)}:{canonicalize_json_value(v)}" for k, v in items]
+        return "{" + ",".join(parts) + "}"
     if isinstance(value, (list, tuple)):
-        return [_canonicalize_data_for_hashing(item) for item in value]
-    return value
+        return "[" + ",".join(canonicalize_json_value(item) for item in value) + "]"
+    return _canonicalize_json_string(str(value))
+
+
+def canonicalize_cloudevent_data(data: Any) -> bytes:
+    """Serialize CloudEvent ``data`` to canonical RFC 8785 (JCS) UTF-8 bytes (C3-01)."""
+    return canonicalize_json_value(data if data is not None else {}).encode("utf-8")
 
 
 def _extract_signature_value(event: CloudEventEnvelope | Mapping[str, Any]) -> str:
@@ -231,8 +417,13 @@ def extract_cloudevent_signing_fields(
         subject = (event.subject or "").strip()
         specversion = (event.specversion or "").strip()
         datacontenttype = (event.datacontenttype or "").strip()
-        time_utc_us = normalize_time_utc_us(event.time)
-        raw_data: Any = event.data
+        raw_time_source: Any = (
+            event._raw_wire_time if event._raw_wire_time is not None else event.time
+        )
+        time_utc_us = normalize_time_utc_us(raw_time_source)
+        raw_data: Any = (
+            event._raw_wire_data if event._raw_wire_data is not None else event.data
+        )
     elif isinstance(event, Mapping):
         event_id = str(event.get("id") or "").strip()
         workspace_id = str(
@@ -248,14 +439,7 @@ def extract_cloudevent_signing_fields(
     else:
         raise TypeError("event must be a CloudEventEnvelope or mapping")
 
-    canonical_data = _canonicalize_data_for_hashing(raw_data if raw_data is not None else {})
-    data_bytes = json.dumps(
-        canonical_data,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        default=str,
-    ).encode("utf-8")
+    data_bytes = canonicalize_cloudevent_data(raw_data)
     data_sha256 = hashlib.sha256(data_bytes).hexdigest()
     sig_str = _extract_signature_value(event)
     return (
@@ -296,7 +480,7 @@ def compute_cloudevent_signature(
         data_sha256,
         _,
     ) = extract_cloudevent_signing_fields(event)
-    canonical_tuple = json.dumps(
+    canonical_tuple = canonicalize_json_value(
         [
             "v2",
             event_id,
@@ -308,9 +492,7 @@ def compute_cloudevent_signature(
             datacontenttype,
             time_utc_us,
             data_sha256,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=False,
+        ]
     ).encode("utf-8")
     return hmac.new(
         clean_secret.encode("utf-8"),
@@ -368,7 +550,7 @@ def verify_cloudevent_signature(
     if not candidate:
         return False
 
-    canonical_tuple = json.dumps(
+    canonical_tuple = canonicalize_json_value(
         [
             "v2",
             event_id,
@@ -380,9 +562,7 @@ def verify_cloudevent_signature(
             datacontenttype,
             time_utc_us,
             data_sha256,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=False,
+        ]
     ).encode("utf-8")
     expected = hmac.new(
         clean_secret.encode("utf-8"),

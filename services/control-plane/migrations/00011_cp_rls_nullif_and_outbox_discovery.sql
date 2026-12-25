@@ -89,12 +89,27 @@ CREATE POLICY outbox_pending_workspaces_cp_roles ON cp.outbox_pending_workspaces
     USING (current_user IN ('cp_role', 'cp_migrator', 'postgres'))
     WITH CHECK (current_user IN ('cp_role', 'cp_migrator', 'postgres'));
 
--- Backfill any pre-existing unpublished workspaces visible to the migrating role.
-INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at)
-SELECT DISTINCT o.workspace_id, NOW()
-FROM cp.outbox_events o
-WHERE o.published_at IS NULL
-ON CONFLICT (workspace_id) DO UPDATE SET updated_at = EXCLUDED.updated_at;
+-- Backfill any pre-existing unpublished workspaces into cp.outbox_pending_workspaces.
+-- Prefer the postgres-owned SECURITY DEFINER helper cp.backfill_pending_outbox_workspaces()
+-- (installed by 00_init_schemas_roles.sql / 01_upgrade_v16_ownership.sql) so real v1.6 -> v1.9
+-- upgrades executed as cp_migrator (NOBYPASSRLS) backfill pre-existing unpublished rows
+-- cleanly under FORCE RLS; fall back to direct INSERT only when the helper is absent.
+-- +goose StatementBegin
+DO $$
+BEGIN
+    IF to_regprocedure('cp.backfill_pending_outbox_workspaces()') IS NOT NULL THEN
+        PERFORM cp.backfill_pending_outbox_workspaces();
+    ELSE
+        INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at)
+        SELECT DISTINCT o.workspace_id, COALESCE(MAX(o.created_at), NOW())
+        FROM cp.outbox_events o
+        WHERE o.published_at IS NULL
+        GROUP BY o.workspace_id
+        ON CONFLICT (workspace_id) DO UPDATE
+            SET updated_at = LEAST(cp.outbox_pending_workspaces.updated_at, EXCLUDED.updated_at);
+    END IF;
+END $$;
+-- +goose StatementEnd
 
 -- 3. Trigger keeping cp.outbox_pending_workspaces populated on ALL cp.outbox_events inserts.
 -- +goose StatementBegin

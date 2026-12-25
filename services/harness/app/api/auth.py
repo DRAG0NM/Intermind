@@ -20,6 +20,7 @@ from app.shared.types import ErrorCode
 ASGIApp = Callable[[dict[str, Any], Callable[[], Awaitable[dict[str, Any]]], Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[None]]
 
 DEFAULT_MAX_BODY_BYTES = 1_048_576  # 1 MiB
+ADMIN_ROLES: frozenset[str] = frozenset({"admin"})
 OPERATOR_ROLES: frozenset[str] = frozenset({"operator", "admin", "sre"})
 READER_ROLES: frozenset[str] = frozenset({"viewer", "demo_reader", "operator", "admin", "sre"})
 

@@ -413,16 +413,24 @@ func TestValidateProductionConfigFailClosed(t *testing.T) {
 		}
 	}
 
-	// Placeholder dev/.env.example secrets (case-insensitive) MUST be rejected across all secret keys (H3-03).
+	// Placeholder dev/.env.example secrets, <32-byte secrets, and low-entropy secrets MUST be rejected (H3-03).
 	badSecretValues := []string{
 		"dev_only_local_auth_secret_override_me",
 		"DEV_ONLY_LOCAL_SIGNING_KEY_123456",
-		"some_prefix_OVERRIDE_ME_suffix_99",
-		"REPLACE_WITH_RANDOM_32BYTE_SECRET",
-		"replace_with_prod_secret_value_01",
-		"ChangeMe_SuperSecret_Value_123456",
-		"intermind_example_secret_token_99",
+		"prefix_dev_only_key_9f8e7d6c5b4a3210",
+		"some_prefix_OVERRIDE_ME_suffix_990011",
+		"REPLACE_WITH_RANDOM_32BYTE_SECRET_99",
+		"replace_with_prod_secret_value_01234",
+		"ChangeMe_SuperSecret_Value_123456789",
+		"intermind_example_secret_token_99887",
+		"default_intermind_secret_key_0123456",
+		"super_placeholder_token_9f8e7d6c5b4a",
 		"too-short-15byt",
+		"short-16-byte-ok",
+		"thirty-one-bytes-is-still-short",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		"abababababababababababababababab",
+		"12345671234567123456712345671234",
 	}
 	for _, key := range []string{
 		kernel.IntermindAuthSecretEnvVar,
@@ -502,7 +510,7 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
 		t.Fatalf("decode /livez response: %v", err)
 	}
-	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.8.0" {
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.9.0" {
 		t.Fatalf("unexpected /livez payload: %+v", livezResp)
 	}
 

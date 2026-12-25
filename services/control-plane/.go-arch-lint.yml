@@ -47,7 +47,20 @@ components:
   mod_http:
     in: modules/*/internal/http/**
   mod_entry:
-    in: modules/*
+    in:
+      - modules/iam
+      - modules/pki
+      - modules/asset
+      - modules/gateway
+      - modules/topology
+      - modules/telemetry
+      - modules/compliance
+      - modules/kubernetes
+      - modules/database
+      - modules/nginx
+      - modules/console
+      - modules/plugin
+      - modules/health
   cmd_server:
     in: cmd/server/**
 

@@ -27,9 +27,13 @@ from uuid import UUID
 
 from app.investigation.tnr_saga import (
     IdempotencyConflictError,
+    TNRReconciliationConflictError,
+    TNRReconciliationNotFoundError,
+    TNRReconciliationResolution,
     TNRSagaResult,
     TNRSagaStep,
     TNRState,
+    build_reconciled_tnr_result,
 )
 from app.shared.cloudevents import ensure_utc
 from app.shared.db import _validate_workspace_id
@@ -604,6 +608,111 @@ class PgTNRLedgerStore:
                                 self._owner_instance,
                             ),
                         )
+
+    async def reconcile_execution(
+        self,
+        workspace_id: str | UUID,
+        idempotency_key: str,
+        *,
+        resolution: TNRReconciliationResolution,
+        actor_id: str,
+        note: str = "",
+    ) -> TNRSagaResult:
+        """Transition a ``reconciliation_required`` row in ``harness.tnr_ledger`` to a terminal state (H3-07).
+
+        - ``confirmed_applied`` -> ``TNRState.SUCCEEDED``
+        - ``confirmed_not_applied`` -> ``TNRState.ROLLED_BACK``
+
+        Raises ``TNRReconciliationNotFoundError`` (404) if missing and
+        ``TNRReconciliationConflictError`` (409) if the row is not currently in
+        ``TNRState.RECONCILIATION_REQUIRED``.
+        """
+        clean_key = idempotency_key.strip()
+        if not clean_key:
+            raise ValueError("idempotency_key must not be empty")
+        clean_actor = actor_id.strip()
+        if not clean_actor:
+            raise ValueError("actor_id must not be empty")
+        if resolution not in ("confirmed_applied", "confirmed_not_applied"):
+            raise ValueError(
+                f"Invalid reconciliation resolution '{resolution}'; "
+                "expected 'confirmed_applied' or 'confirmed_not_applied'"
+            )
+
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    canonical_ws = await self._set_local_workspace(cur, workspace_id)
+                    await cur.execute(
+                        "SELECT txn_id, state, simulated, result_json "
+                        "FROM harness.tnr_ledger "
+                        "WHERE workspace_id = %s AND idempotency_key = %s "
+                        "FOR UPDATE",
+                        (canonical_ws, clean_key),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        raise TNRReconciliationNotFoundError(
+                            f"TNR ledger entry '{clean_key}' not found in workspace '{canonical_ws}'"
+                        )
+
+                    existing_txn_id = str(row[0])
+                    existing_state = str(row[1])
+                    existing_simulated = bool(row[2])
+                    existing_result = _parse_result_json(row[3])
+
+                    if existing_state != TNRState.RECONCILIATION_REQUIRED.value:
+                        raise TNRReconciliationConflictError(
+                            f"TNR ledger entry '{clean_key}' is in state '{existing_state}', "
+                            f"not '{TNRState.RECONCILIATION_REQUIRED.value}'"
+                        )
+
+                    if existing_result is None:
+                        existing_result = TNRSagaResult(
+                            txn_id=existing_txn_id,
+                            workspace_id=canonical_ws,
+                            capability="unknown",
+                            idempotency_key=clean_key,
+                            target_version="unknown",
+                            state=TNRState.RECONCILIATION_REQUIRED,
+                            escalated_to_human=True,
+                            simulated=existing_simulated,
+                        )
+                    elif existing_result.state != TNRState.RECONCILIATION_REQUIRED:
+                        existing_result = existing_result.model_copy(
+                            update={"state": TNRState.RECONCILIATION_REQUIRED}
+                        )
+
+                    reconciled = build_reconciled_tnr_result(
+                        existing_result,
+                        resolution=resolution,
+                        actor_id=clean_actor,
+                        note=note,
+                    )
+                    payload_json = json.dumps(reconciled.model_dump(mode="json"))
+                    await cur.execute(
+                        "UPDATE harness.tnr_ledger "
+                        "SET state = %s, "
+                        "    result_json = %s::jsonb, "
+                        "    lease_epoch = lease_epoch + 1, "
+                        "    updated_at = NOW() "
+                        "WHERE workspace_id = %s "
+                        "  AND idempotency_key = %s "
+                        "  AND state = %s",
+                        (
+                            reconciled.state.value,
+                            payload_json,
+                            canonical_ws,
+                            clean_key,
+                            TNRState.RECONCILIATION_REQUIRED.value,
+                        ),
+                    )
+                    if cur.rowcount != 1:
+                        raise TNRReconciliationConflictError(
+                            f"TNR ledger entry '{clean_key}' state changed concurrently during reconciliation"
+                        )
+                    return reconciled
 
     # ------------------------------------------------------------------
     # Persistent HITL TNR proposals (harness.tnr_proposals)

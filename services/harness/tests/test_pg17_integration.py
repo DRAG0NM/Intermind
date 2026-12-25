@@ -28,6 +28,8 @@ from app.investigation.public import (
     PgTNRLedgerStore,
     TNRContract,
     TNRLedgerLeaseLostError,
+    TNRReconciliationConflictError,
+    TNRReconciliationNotFoundError,
     TNRSagaResult,
     TNRSagaRunner,
     TNRState,
@@ -998,6 +1000,157 @@ async def test_pg17_tnr_expired_lease_never_fires_second_external_mutation() -> 
         )
         assert res_pre_b.state == TNRState.SUCCEEDED
         assert executed_pre == ["B"]
+    finally:
+        await store_a.close()
+        await store_b.close()
+
+
+async def test_pg17_tnr_reconcile_execution_transitions_and_rls() -> None:
+    """H3-07 (v1.9.0): Live PG 17 reconcile_execution transitions RECONCILIATION_REQUIRED -> SUCCEEDED / ROLLED_BACK with RLS & conflict enforcement."""
+    from app.investigation.tnr_saga import compute_request_fingerprint
+
+    ws_a = str(uuid4())
+    ws_b = str(uuid4())
+    idem_applied = f"idem_rec_applied_{uuid4().hex[:10]}"
+    idem_not_applied = f"idem_rec_not_applied_{uuid4().hex[:10]}"
+
+    store_a = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-A",
+        lease_seconds=30.0,
+        min_size=1,
+        max_size=4,
+    )
+    store_b = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-B",
+        lease_seconds=30.0,
+        min_size=1,
+        max_size=4,
+    )
+    await store_a.open()
+    await store_b.open()
+    try:
+        pool_a = store_a._require_pool()
+
+        async def _force_reconciliation_required(idem_key: str, txn_id: str) -> None:
+            fp = compute_request_fingerprint(
+                workspace_id=ws_a,
+                capability="k8s.rollout_rollback",
+                target_version="checkout-api:rev41",
+                args_hash=compute_args_hash(),
+            )
+            claim_a = await store_a.claim_or_load(
+                workspace_id=ws_a,
+                idempotency_key=idem_key,
+                request_fingerprint=fp,
+                txn_id=txn_id,
+                simulated=False,
+            )
+            assert claim_a.acquired is True
+            await store_a.mark_execution_started(
+                workspace_id=ws_a,
+                idempotency_key=idem_key,
+                owner_instance="worker-A",
+                lease_epoch=claim_a.lease_epoch,
+            )
+            async with pool_a.connection() as conn:
+                async with conn.transaction():
+                    async with conn.cursor() as cur:
+                        await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                        await cur.execute(
+                            "UPDATE harness.tnr_ledger "
+                            "SET lease_expires_at = NOW() - INTERVAL '5 seconds' "
+                            "WHERE workspace_id = %s AND idempotency_key = %s",
+                            (ws_a, idem_key),
+                        )
+            claim_b = await store_b.claim_or_load(
+                workspace_id=ws_a,
+                idempotency_key=idem_key,
+                request_fingerprint=fp,
+                txn_id=txn_id,
+                simulated=False,
+                capability="k8s.rollout_rollback",
+                target_version="checkout-api:rev41",
+            )
+            assert claim_b.acquired is False
+            assert claim_b.reconciliation_required is True
+
+        await _force_reconciliation_required(idem_applied, "tnr_pg_rec_1")
+        await _force_reconciliation_required(idem_not_applied, "tnr_pg_rec_2")
+
+        # 1. Cross-workspace RLS check: WS_B cannot see or reconcile WS_A's row -> NotFound.
+        with pytest.raises(TNRReconciliationNotFoundError):
+            await store_b.reconcile_execution(
+                ws_b,
+                idem_applied,
+                resolution="confirmed_applied",
+                actor_id="admin-ws-b",
+                note="cross-tenant attempt",
+            )
+
+        # 2. confirmed_applied -> SUCCEEDED with audit metadata persisted in PG result_json.
+        res_applied = await store_b.reconcile_execution(
+            ws_a,
+            idem_applied,
+            resolution="confirmed_applied",
+            actor_id="admin-alice",
+            note="Verified rev41 live in production k8s cluster",
+        )
+        assert res_applied.state == TNRState.SUCCEEDED
+        assert res_applied.reconciled_by == "admin-alice"
+        assert res_applied.reconciled_at is not None
+        assert res_applied.reconciliation_resolution == "confirmed_applied"
+        assert res_applied.reconciliation_note == "Verified rev41 live in production k8s cluster"
+
+        # 3. Re-reconciling a now-SUCCEEDED row MUST raise TNRReconciliationConflictError.
+        with pytest.raises(TNRReconciliationConflictError):
+            await store_b.reconcile_execution(
+                ws_a,
+                idem_applied,
+                resolution="confirmed_not_applied",
+                actor_id="admin-bob",
+                note="duplicate attempt",
+            )
+
+        # 4. confirmed_not_applied -> ROLLED_BACK with audit metadata persisted in PG result_json.
+        res_not_applied = await store_b.reconcile_execution(
+            ws_a,
+            idem_not_applied,
+            resolution="confirmed_not_applied",
+            actor_id="admin-bob",
+            note="Confirmed external mutation never reached k8s API",
+        )
+        assert res_not_applied.state == TNRState.ROLLED_BACK
+        assert res_not_applied.reconciled_by == "admin-bob"
+        assert res_not_applied.reconciled_at is not None
+        assert res_not_applied.reconciliation_resolution == "confirmed_not_applied"
+
+        # 5. Verify raw SQL state & result_json persisted cleanly in harness.tnr_ledger.
+        async with pool_a.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await _maybe_set_non_superuser_role(cur)
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "SELECT idempotency_key, state, result_json->>'reconciled_by', "
+                        "       result_json->>'reconciliation_note' "
+                        "FROM harness.tnr_ledger "
+                        "WHERE idempotency_key = ANY(%s::text[]) "
+                        "ORDER BY idempotency_key",
+                        ([idem_applied, idem_not_applied],),
+                    )
+                    rows = {r[0]: (r[1], r[2], r[3]) for r in await cur.fetchall()}
+                    assert rows[idem_applied] == (
+                        "succeeded",
+                        "admin-alice",
+                        "Verified rev41 live in production k8s cluster",
+                    )
+                    assert rows[idem_not_applied] == (
+                        "rolled_back",
+                        "admin-bob",
+                        "Confirmed external mutation never reached k8s API",
+                    )
     finally:
         await store_a.close()
         await store_b.close()

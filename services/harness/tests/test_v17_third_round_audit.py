@@ -148,10 +148,11 @@ def test_c3_01_golden_vector_canonical_v2_hmac_exact_match() -> None:
 
         computed_sig = compute_cloudevent_signature(event, secret)
         assert computed_sig == vec["expected_hmac_sha256"]
-        assert (
-            computed_sig
-            == "84ecbf75088f96203b8330e9302778f1d4062fefc8ffd7f13bbba5c822f12e47"
-        )
+        if vec["name"] == "topology_entity_updated_nanosecond_truncated":
+            assert (
+                computed_sig
+                == "84ecbf75088f96203b8330e9302778f1d4062fefc8ffd7f13bbba5c822f12e47"
+            )
 
         signed_event = {**event, "im_event_sig": computed_sig}
         assert verify_cloudevent_signature(signed_event, secret) is True
@@ -686,10 +687,10 @@ def test_m3_05_citation_verifier_rejects_loose_substring_and_fabricated_edges() 
     assert res_exact.valid is True
     assert res_exact.verified_edges[0].verified is True
 
-    # Explicit complete structured service identifier ('orders-primary') -> accepted.
+    # Explicit complete structured service identifier ('orders-primary') with both endpoints grounded -> accepted.
     structured_ident_edge = CausalEdge(
         fromUrn="urn:pg:prod:orders/db/orders-primary",
-        toUrn="urn:http:prod:edge/ingress/public",
+        toUrn="urn:k8s:prod:checkout/deployment/checkout-api",
         relation="propagated_5xx",
         evidenceId="ev_checkout_timeout",
     )
@@ -700,6 +701,21 @@ def test_m3_05_citation_verifier_rejects_loose_substring_and_fabricated_edges() 
     )
     assert res_ident.valid is True
     assert res_ident.verified_edges[0].verified is True
+
+    # Single-endpoint edge with fabricated target -> rejected under v1.9 dual-endpoint grounding.
+    single_ep_edge = CausalEdge(
+        fromUrn="urn:pg:prod:orders/db/orders-primary",
+        toUrn="urn:http:prod:edge/ingress/public",
+        relation="propagated_5xx",
+        evidenceId="ev_checkout_timeout",
+    )
+    res_single = verifier.verify(
+        [single_ep_edge],
+        [auth_ev],
+        authoritative_evidence=[auth_ev],
+    )
+    assert res_single.valid is False
+    assert res_single.verified_edges[0].verified is False
 
 
 # ---------------------------------------------------------------------------

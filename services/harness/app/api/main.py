@@ -20,11 +20,11 @@ import json
 import logging
 import os
 import secrets
-from collections import OrderedDict
-from collections.abc import AsyncIterator, Callable
+from collections import Counter, OrderedDict
+from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from ag_ui.core import (
@@ -47,6 +47,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from app.api.auth import (
+    ADMIN_ROLES,
     OPERATOR_ROLES,
     READER_ROLES,
     BodySizeLimitMiddleware,
@@ -93,6 +94,8 @@ from app.investigation.public import (
     TNRExecutionContext,
     TNRExecutor,
     TNRExecutorMode,
+    TNRReconciliationConflictError,
+    TNRReconciliationNotFoundError,
     TNRSagaResult,
     TNRSagaRunner,
     TNRState,
@@ -123,6 +126,91 @@ _DEMO_WORKSPACE_ID = UUID("01944000-0000-7000-8000-000000000001")
 _DEFAULT_LIVE_MONTY_CODE = (
     "{'metric_keys': list(prefetch.keys()), 'metric_count': len(prefetch), 'metrics': prefetch}"
 )
+_MIN_PRODUCTION_SECRET_BYTES = 32
+_MIN_PRODUCTION_UNIQUE_CHARS = 6
+_FORBIDDEN_SECRET_PATTERNS: tuple[str, ...] = (
+    "replace_with",
+    "replace-with",
+    "changeme",
+    "change_me",
+    "change-me",
+    "example",
+    "dev_only",
+    "dev-only",
+    "default_",
+    "default-",
+    "placeholder",
+    "insecure",
+)
+_PRODUCTION_SECRET_SPECS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("INTERMIND_AUTH_SECRET", ("INTERMIND_AUTH_SECRET",)),
+    ("INTERMIND_EVENT_SIGNING_SECRET", ("INTERMIND_EVENT_SIGNING_SECRET",)),
+    ("INTERMIND_GUARD_API_TOKEN", ("INTERMIND_GUARD_API_TOKEN",)),
+    (
+        "INTERMIND_APPROVAL_HMAC_SECRET",
+        ("INTERMIND_APPROVAL_HMAC_SECRET", "INTERMIND_HITL_APPROVAL_SECRET"),
+    ),
+    (
+        "INTERMIND_HARNESS_CARD_HMAC_SECRET",
+        ("INTERMIND_HARNESS_CARD_HMAC_SECRET", "INTERMIND_EVAL_SIGNING_SECRET"),
+    ),
+)
+
+
+class ProductionSecretValidationError(ValueError):
+    """Raised when production startup detects missing, short, placeholder, or low-entropy secrets."""
+
+
+def _validate_single_production_secret(name: str, raw_value: str) -> str | None:
+    value = (raw_value or "").strip()
+    if not value:
+        return f"{name} is missing or empty"
+    if len(value.encode("utf-8")) < _MIN_PRODUCTION_SECRET_BYTES:
+        return f"{name} must be at least {_MIN_PRODUCTION_SECRET_BYTES} bytes (got {len(value.encode('utf-8'))})"
+    lowered = value.lower()
+    for marker in _FORBIDDEN_SECRET_PATTERNS:
+        if marker in lowered:
+            return f"{name} contains forbidden placeholder pattern '{marker}'"
+    if len(set(value)) < _MIN_PRODUCTION_UNIQUE_CHARS:
+        return f"{name} has insufficient entropy (too few distinct characters)"
+    most_common_count = Counter(value).most_common(1)[0][1]
+    if most_common_count / len(value) > 0.5:
+        return f"{name} has low entropy (repeated character dominates secret)"
+    return None
+
+
+def validate_production_secrets(
+    env: Mapping[str, str] | None = None,
+    *,
+    overrides: Mapping[str, str | None] | None = None,
+) -> None:
+    """Enforce >=32-byte non-placeholder high-entropy secrets when ``INTERMIND_ENV=production``."""
+    source_env: Mapping[str, str] = os.environ if env is None else env
+    env_mode = (source_env.get("INTERMIND_ENV") or "").strip().lower()
+    if env_mode not in {"production", "prod"}:
+        return
+
+    override_map = overrides or {}
+    violations: list[str] = []
+    for canonical_name, env_keys in _PRODUCTION_SECRET_SPECS:
+        raw_val = ""
+        if canonical_name in override_map and override_map[canonical_name] is not None:
+            raw_val = str(override_map[canonical_name])
+        else:
+            for key in env_keys:
+                candidate = source_env.get(key)
+                if candidate is not None and candidate.strip():
+                    raw_val = candidate
+                    break
+        err = _validate_single_production_secret(canonical_name, raw_val)
+        if err is not None:
+            violations.append(err)
+
+    if violations:
+        raise ProductionSecretValidationError(
+            "Production secret validation failed (INTERMIND_ENV=production): "
+            + "; ".join(violations)
+        )
 
 
 class TemporalRollbackRequest(BaseModel):
@@ -194,6 +282,16 @@ class TNRExecuteRequest(BaseModel):
     simulate_rollback_failure: bool = Field(default=False, alias="simulateRollbackFailure")
 
 
+class TNRReconcileRequest(BaseModel):
+    """Request body for POST /api/v1/remediation/tnr/{idempotency_key}/reconcile (H3-07)."""
+
+    model_config = ConfigDict(populate_by_name=True, extra="forbid")
+
+    resolution: Literal["confirmed_applied", "confirmed_not_applied"]
+    note: str = Field(default="", max_length=1024)
+    workspace_id: str | None = Field(default=None, alias="workspaceId", max_length=64)
+
+
 class SleepConsolidationRequest(BaseModel):
     """Request body for POST /api/v1/memory/sleep/run."""
 
@@ -233,6 +331,10 @@ def _serialize_tnr_result(result: TNRSagaResult) -> dict[str, object]:
         "approvedBy": result.approved_by,
         "simulated": result.simulated,
         "incidentMitigated": incident_mitigated,
+        "reconciledBy": result.reconciled_by,
+        "reconciledAt": result.reconciled_at,
+        "reconciliationResolution": result.reconciliation_resolution,
+        "reconciliationNote": result.reconciliation_note,
     }
 
 
@@ -613,12 +715,14 @@ async def _stream_live_investigation_events(
             if pg_inc_repo is not None:
                 await pg_inc_repo.upsert_incident(incident)
 
+    neighbors = incident.prefetch.topology_neighbors if incident.prefetch else []
+    neighbor_clause = f" neighbors={', '.join(neighbors)}" if neighbors else ""
     raw_prefetch_ev = EvidenceRef(
         evidenceId=f"ev_prefetch_{incident_id}",
         source="paste.prefetch",
         entityUrn=incident.primary_urn,
         summary=(
-            f"Prefetched metrics for {incident.primary_urn}: "
+            f"Prefetched metrics for {incident.primary_urn}{neighbor_clause}: "
             f"{json.dumps(incident.prefetch.metrics_summary if incident.prefetch else {})}"
         ),
         tainted=True,
@@ -848,7 +952,14 @@ def create_app(
     tnr_executor: TNRExecutor | None = None,
     sse_heartbeat_interval_sec: float | None = None,
 ) -> FastAPI:
-    """Create and configure the hardened Intermind v1.8 Harness FastAPI application."""
+    """Create and configure the hardened Intermind v1.9 Harness FastAPI application."""
+    validate_production_secrets(
+        overrides={
+            "INTERMIND_AUTH_SECRET": auth_secret,
+            "INTERMIND_APPROVAL_HMAC_SECRET": hitl_secret,
+            "INTERMIND_HARNESS_CARD_HMAC_SECRET": eval_signing_secret,
+        }
+    )
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
@@ -856,7 +967,8 @@ def create_app(
         hitl_secret if hitl_secret is not None else (settings.hitl_approval_secret or secrets.token_hex(32))
     )
     saga_runner: TNRSagaRunner = tnr_runner or TNRSagaRunner(
-        hitl_registry=HITLApprovalRegistry(secret=effective_hitl_secret)
+        hitl_registry=HITLApprovalRegistry(secret=effective_hitl_secret),
+        timeout_ms=settings.tnr_timeout_ms,
     )
     registry: ChatOpsAdapterRegistry = chatops_registry or ChatOpsAdapterRegistry()
     webhook_secret: str = (
@@ -911,6 +1023,7 @@ def create_app(
                 control_plane_token=settings.control_plane_token,
                 auth_secret=effective_auth_secret,
                 prometheus_url=settings.prometheus_url,
+                timeout_sec=settings.tnr_timeout_ms / 1000.0,
             )
             app_instance.state.tnr_executor = managed_tnr_executor
             app_instance.state.tnr_executor_mode = "live_control_plane"
@@ -1065,7 +1178,7 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.8.0",
+        version="1.9.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -1078,6 +1191,7 @@ def create_app(
     fastapi_app.state.incident_service = incidents
     fastapi_app.state.incident_pg_repo = incidents.pg_repo
     fastapi_app.state.tnr_runner = saga_runner
+    fastapi_app.state.tnr_timeout_ms = saga_runner.timeout_ms
     fastapi_app.state.tnr_pg_store = saga_runner.pg_ledger_store
     fastapi_app.state.tnr_executor = tnr_executor
     fastapi_app.state.tnr_executor_mode: TNRExecutorMode = (
@@ -1125,7 +1239,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.8.0",
+            "version": "1.9.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1769,6 +1883,55 @@ def create_app(
             if updated_inc is not None and fastapi_app.state.incident_pg_repo is not None:
                 await fastapi_app.state.incident_pg_repo.upsert_incident(updated_inc)
         return _serialize_tnr_result(result)
+
+    @fastapi_app.post("/api/v1/remediation/tnr/{idempotency_key}/reconcile")
+    async def reconcile_tnr_execution(
+        request: Request,
+        idempotency_key: str,
+        body: TNRReconcileRequest,
+    ) -> dict[str, object]:
+        """Admin-only operational reconciliation for stuck ``reconciliation_required`` TNR sagas (H3-07)."""
+        principal = authenticate_request(
+            request,
+            allowed_roles=ADMIN_ROLES,
+            allow_demo_readonly=False,
+        )
+        ws = enforce_workspace_match(principal, body.workspace_id)
+        try:
+            reconciled = await fastapi_app.state.tnr_runner.reconcile_execution(
+                ws,
+                idempotency_key,
+                resolution=body.resolution,
+                actor_id=principal.actor_id,
+                note=body.note,
+            )
+        except TNRReconciliationNotFoundError as exc:
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": ErrorCode.TNR_CONTRACT_VIOLATION.value,
+                    "error": "tnr_execution_not_found",
+                    "message": str(exc),
+                },
+            ) from exc
+        except TNRReconciliationConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": ErrorCode.TNR_CONTRACT_VIOLATION.value,
+                    "error": "tnr_reconciliation_conflict",
+                    "message": str(exc),
+                },
+            ) from exc
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": ErrorCode.COMMON_INVALID_ARGUMENT.value,
+                    "message": str(exc),
+                },
+            ) from exc
+        return _serialize_tnr_result(reconciled)
 
     @fastapi_app.post("/api/v1/chatops/{provider}/cards/preview")
     async def preview_chatops_card(

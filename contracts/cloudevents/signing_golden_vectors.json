@@ -44,6 +44,38 @@
       "expected_data_sha256": "cc9fae726f3966d34f19bff108da43fc3523347d5af1e05784d9c7e3f90d92d4",
       "expected_canonical_payload": "[\"v2\",\"evt_golden_01\",\"01944000-0000-7000-8000-000000000001\",\"urn:intermind:control-plane:topology\",\"intermind.topology.entity.updated\",\"urn:k8s:prod:checkout/deployment/checkout-api\",\"1.0\",\"application/json\",\"2026-12-23T04:41:32.677989Z\",\"cc9fae726f3966d34f19bff108da43fc3523347d5af1e05784d9c7e3f90d92d4\"]",
       "expected_hmac_sha256": "84ecbf75088f96203b8330e9302778f1d4062fefc8ffd7f13bbba5c822f12e47"
+    },
+    {
+      "name": "v19_rfc8785_unicode_and_float_edges",
+      "secret": "intermind-v19-jcs-golden-secret-32b",
+      "event": {
+        "specversion": "1.0",
+        "id": "evt_golden_v19_jcs_01",
+        "source": "urn:intermind:control-plane:topology",
+        "type": "intermind.topology.entity.updated",
+        "subject": "urn:k8s:prod:checkout/deployment/api<v1>&stage=2",
+        "datacontenttype": "application/json",
+        "time": "2026-12-25T03:53:41.987654321Z",
+        "workspaceid": "01944000-0000-7000-8000-000000000001",
+        "data": {
+          "observed_at": "2026-12-25T03:53:41.987654321Z",
+          "text_line_sep": "line1\u2028line2\u2029line3",
+          "text_cjk_emoji": "中文拓扑🔥🚀",
+          "text_html": "a<b&c>d",
+          "num_e20": 1e20,
+          "num_e21": 1e21,
+          "num_em6": 1e-6,
+          "num_em7": 1e-7,
+          "num_neg_zero": -0.0,
+          "num_one_float": 1.0,
+          "num_tenth": 0.1,
+          "num_pi": 3.141592653589793
+        }
+      },
+      "expected_time_utc_us": "2026-12-25T03:53:41.987654Z",
+      "expected_data_sha256": "df6d2b6b022d3da2c90cad85d3d71fe5d2d5c9b8a3bd08f45be4ae3e49967ad8",
+      "expected_canonical_payload": "[\"v2\",\"evt_golden_v19_jcs_01\",\"01944000-0000-7000-8000-000000000001\",\"urn:intermind:control-plane:topology\",\"intermind.topology.entity.updated\",\"urn:k8s:prod:checkout/deployment/api<v1>&stage=2\",\"1.0\",\"application/json\",\"2026-12-25T03:53:41.987654Z\",\"df6d2b6b022d3da2c90cad85d3d71fe5d2d5c9b8a3bd08f45be4ae3e49967ad8\"]",
+      "expected_hmac_sha256": "1f15bdff1279f7004bafc23ba06db24dd15eecbff634320f378b02db5799aa50"
     }
   ]
 }

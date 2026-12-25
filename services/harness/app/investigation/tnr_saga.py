@@ -25,13 +25,16 @@ import hashlib
 import hmac
 import json
 import math
+import os
 import secrets
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import StrEnum
 from typing import Any, Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -65,12 +68,42 @@ class SelfApprovalForbiddenError(HITLApprovalRequiredError):
     """Raised when a proposer attempts to approve their own TNR proposal (H2-09)."""
 
 
+class TNRReconciliationNotFoundError(LookupError):
+    """Raised when reconciling a TNR idempotency key that does not exist in the workspace ledger."""
+
+
+class TNRReconciliationConflictError(ValueError):
+    """Raised when reconciling a TNR ledger entry that is not in ``reconciliation_required`` state."""
+
+
 DEFAULT_MAX_LEDGER_ENTRIES = 1024
 DEFAULT_LEDGER_TTL_SEC = 3600.0
 DEFAULT_MAX_POLL_INTERVAL_SEC = 30.0
+DEFAULT_TNR_TIMEOUT_MS = 15000
 
 
 InvariantOp = Literal["<", "<=", ">", ">=", "==", "!="]
+TNRReconciliationResolution = Literal["confirmed_applied", "confirmed_not_applied"]
+
+
+def resolve_tnr_timeout_ms(timeout_ms: int | float | None = None) -> float:
+    """Resolve effective TNR execution timeout in ms (explicit override > INTERMIND_TNR_TIMEOUT_MS > 15000)."""
+    if timeout_ms is not None:
+        if isinstance(timeout_ms, bool):
+            raise ValueError("timeout_ms must be a positive number")
+        val = float(timeout_ms)
+        if not math.isfinite(val) or val <= 0.0:
+            raise ValueError("timeout_ms must be a positive finite number")
+        return val
+    raw = os.getenv("INTERMIND_TNR_TIMEOUT_MS", "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if math.isfinite(parsed) and parsed > 0.0:
+                return parsed
+        except ValueError:
+            pass
+    return float(DEFAULT_TNR_TIMEOUT_MS)
 
 
 def compute_args_hash(args: dict[str, Any] | None = None) -> str:
@@ -548,6 +581,80 @@ class TNRSagaResult(BaseModel):
     error_code: ErrorCode | None = None
     reason: str = ""
     simulated: bool = False
+    reconciled_by: str | None = None
+    reconciled_at: str | None = None
+    reconciliation_resolution: TNRReconciliationResolution | None = None
+    reconciliation_note: str | None = None
+
+
+def build_reconciled_tnr_result(
+    existing: TNRSagaResult,
+    *,
+    resolution: TNRReconciliationResolution,
+    actor_id: str,
+    note: str = "",
+    reconciled_at: datetime | None = None,
+) -> TNRSagaResult:
+    """Build an audited terminal ``TNRSagaResult`` transitioning out of ``RECONCILIATION_REQUIRED`` (H3-07)."""
+    clean_actor = actor_id.strip()
+    if not clean_actor:
+        raise ValueError("actor_id is required for reconciliation")
+    if resolution not in ("confirmed_applied", "confirmed_not_applied"):
+        raise ValueError(
+            f"Invalid reconciliation resolution '{resolution}'; expected 'confirmed_applied' or 'confirmed_not_applied'"
+        )
+    if existing.state != TNRState.RECONCILIATION_REQUIRED:
+        raise TNRReconciliationConflictError(
+            f"TNR ledger entry '{existing.idempotency_key}' is in state '{existing.state.value}', "
+            f"not '{TNRState.RECONCILIATION_REQUIRED.value}'"
+        )
+
+    clean_note = (note or "").strip()
+    ts = reconciled_at or datetime.now(timezone.utc)
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    reconciled_at_iso = ts.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    if resolution == "confirmed_applied":
+        target_state = TNRState.SUCCEEDED
+        reason = (
+            f"Admin '{clean_actor}' reconciled execution as confirmed_applied"
+            + (f": {clean_note}" if clean_note else ".")
+        )
+        rollback_triggered = False
+    else:
+        target_state = TNRState.ROLLED_BACK
+        reason = (
+            f"Admin '{clean_actor}' reconciled execution as confirmed_not_applied (saga closed)"
+            + (f": {clean_note}" if clean_note else ".")
+        )
+        rollback_triggered = True
+
+    steps = list(existing.steps)
+    steps.append(
+        TNRSagaStep(
+            phase="operator_reconciliation",
+            status="ok",
+            detail=(
+                f"resolution={resolution} actor={clean_actor} at={reconciled_at_iso}"
+                + (f" note={clean_note}" if clean_note else "")
+            ),
+        )
+    )
+    return existing.model_copy(
+        update={
+            "state": target_state,
+            "escalated_to_human": False,
+            "rollback_triggered": rollback_triggered,
+            "error_code": None,
+            "reason": reason,
+            "steps": steps,
+            "reconciled_by": clean_actor,
+            "reconciled_at": reconciled_at_iso,
+            "reconciliation_resolution": resolution,
+            "reconciliation_note": clean_note,
+        }
+    )
 
 
 @dataclass
@@ -555,6 +662,96 @@ class _IdempotencyRecord:
     fingerprint: str
     result: TNRSagaResult
     created_at: float
+
+
+class TNRLedgerStore:
+    """In-memory bounded TNR idempotency ledger supporting operational reconciliation (H3-07)."""
+
+    def __init__(
+        self,
+        *,
+        max_entries: int = DEFAULT_MAX_LEDGER_ENTRIES,
+        ttl_sec: float = DEFAULT_LEDGER_TTL_SEC,
+    ) -> None:
+        if max_entries < 1:
+            raise ValueError("max_entries must be >= 1")
+        if ttl_sec <= 0.0:
+            raise ValueError("ttl_sec must be > 0.0")
+        self._max_entries = int(max_entries)
+        self._ttl_sec = float(ttl_sec)
+        self._entries: OrderedDict[tuple[str, str], _IdempotencyRecord] = OrderedDict()
+
+    @property
+    def entries(self) -> OrderedDict[tuple[str, str], _IdempotencyRecord]:
+        return self._entries
+
+    def evict(self, now: float | None = None) -> None:
+        current = time.monotonic() if now is None else now
+        expired = [
+            key
+            for key, rec in self._entries.items()
+            if (current - rec.created_at) > self._ttl_sec
+        ]
+        for key in expired:
+            self._entries.pop(key, None)
+        while len(self._entries) > self._max_entries:
+            self._entries.popitem(last=False)
+
+    def store_entry(
+        self,
+        workspace_id: str | UUID,
+        idempotency_key: str,
+        fingerprint: str,
+        result: TNRSagaResult,
+    ) -> None:
+        key = (str(workspace_id).strip(), idempotency_key.strip())
+        now = time.monotonic()
+        self._entries[key] = _IdempotencyRecord(
+            fingerprint=fingerprint,
+            result=result,
+            created_at=now,
+        )
+        self._entries.move_to_end(key)
+        self.evict(now)
+
+    def get_entry(
+        self,
+        workspace_id: str | UUID,
+        idempotency_key: str,
+    ) -> _IdempotencyRecord | None:
+        self.evict()
+        key = (str(workspace_id).strip(), idempotency_key.strip())
+        return self._entries.get(key)
+
+    async def reconcile_execution(
+        self,
+        workspace_id: str | UUID,
+        idempotency_key: str,
+        *,
+        resolution: TNRReconciliationResolution,
+        actor_id: str,
+        note: str = "",
+    ) -> TNRSagaResult:
+        """Transition a ``RECONCILIATION_REQUIRED`` ledger entry to a terminal audited state (H3-07)."""
+        clean_ws = str(workspace_id).strip()
+        clean_key = idempotency_key.strip()
+        if not clean_key:
+            raise ValueError("idempotency_key must not be empty")
+        self.evict()
+        key = (clean_ws, clean_key)
+        record = self._entries.get(key)
+        if record is None:
+            raise TNRReconciliationNotFoundError(
+                f"TNR ledger entry '{clean_key}' not found in workspace '{clean_ws}'"
+            )
+        reconciled = build_reconciled_tnr_result(
+            record.result,
+            resolution=resolution,
+            actor_id=actor_id,
+            note=note,
+        )
+        self.store_entry(clean_ws, clean_key, record.fingerprint, reconciled)
+        return reconciled
 
 
 DryRunFn = Callable[[str], Awaitable[dict[str, Any]]]
@@ -572,7 +769,9 @@ class TNRSagaRunner:
         self,
         *,
         hitl_registry: HITLApprovalRegistry | None = None,
+        ledger_store: TNRLedgerStore | None = None,
         pg_ledger_store: Any | None = None,
+        timeout_ms: int | float | None = None,
         observation_samples: int = 1,
         poll_interval_sec: float = 0.0,
         max_poll_interval_sec: float = DEFAULT_MAX_POLL_INTERVAL_SEC,
@@ -591,14 +790,19 @@ class TNRSagaRunner:
         if ledger_ttl_sec <= 0.0:
             raise ValueError("ledger_ttl_sec must be > 0.0")
         self._hitl_registry = hitl_registry or HITLApprovalRegistry()
+        self._ledger_store = ledger_store or TNRLedgerStore(
+            max_entries=int(max_ledger_entries),
+            ttl_sec=float(ledger_ttl_sec),
+        )
         self._pg_ledger_store = pg_ledger_store
+        self._timeout_ms: float = resolve_tnr_timeout_ms(timeout_ms)
         self._observation_samples = observation_samples
         self._poll_interval_sec = poll_interval_sec
         self._max_poll_interval_sec = max_poll_interval_sec
         self._sleep_fn: SleepFn = sleep_fn or asyncio.sleep
         self._max_ledger_entries = int(max_ledger_entries)
         self._ledger_ttl_sec = float(ledger_ttl_sec)
-        self._ledger: OrderedDict[tuple[str, str], _IdempotencyRecord] = OrderedDict()
+        self._ledger: OrderedDict[tuple[str, str], _IdempotencyRecord] = self._ledger_store.entries
         self._key_locks: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
 
     @property
@@ -606,12 +810,56 @@ class TNRSagaRunner:
         return self._hitl_registry
 
     @property
+    def ledger_store(self) -> TNRLedgerStore:
+        return self._ledger_store
+
+    @property
     def pg_ledger_store(self) -> Any | None:
         return self._pg_ledger_store
+
+    @property
+    def timeout_ms(self) -> float:
+        return self._timeout_ms
 
     def set_pg_ledger_store(self, store: Any | None) -> None:
         """Attach or detach a PostgreSQL-backed TNR ledger/proposal store."""
         self._pg_ledger_store = store
+
+    async def reconcile_execution(
+        self,
+        workspace_id: str | UUID,
+        idempotency_key: str,
+        *,
+        resolution: TNRReconciliationResolution,
+        actor_id: str,
+        note: str = "",
+    ) -> TNRSagaResult:
+        """Reconcile a stuck ``RECONCILIATION_REQUIRED`` execution via PG or in-memory ledger (H3-07)."""
+        clean_ws = str(workspace_id).strip()
+        clean_key = idempotency_key.strip()
+        ledger_key = (clean_ws, clean_key)
+        async with self._get_key_lock(ledger_key):
+            if self._pg_ledger_store is not None:
+                reconciled = await self._pg_ledger_store.reconcile_execution(
+                    clean_ws,
+                    clean_key,
+                    resolution=resolution,
+                    actor_id=actor_id,
+                    note=note,
+                )
+                existing_mem = self._ledger_store.get_entry(clean_ws, clean_key)
+                if existing_mem is not None:
+                    self._ledger_store.store_entry(
+                        clean_ws, clean_key, existing_mem.fingerprint, reconciled
+                    )
+                return reconciled
+            return await self._ledger_store.reconcile_execution(
+                clean_ws,
+                clean_key,
+                resolution=resolution,
+                actor_id=actor_id,
+                note=note,
+            )
 
     async def _persist_ledger_result(
         self,
@@ -632,26 +880,10 @@ class TNRSagaRunner:
             )
 
     def _evict_ledger(self, now: float | None = None) -> None:
-        current = time.monotonic() if now is None else now
-        expired = [
-            key
-            for key, rec in self._ledger.items()
-            if (current - rec.created_at) > self._ledger_ttl_sec
-        ]
-        for key in expired:
-            self._ledger.pop(key, None)
-        while len(self._ledger) > self._max_ledger_entries:
-            self._ledger.popitem(last=False)
+        self._ledger_store.evict(now)
 
     def _store_ledger(self, key: tuple[str, str], fingerprint: str, result: TNRSagaResult) -> None:
-        now = time.monotonic()
-        self._ledger[key] = _IdempotencyRecord(
-            fingerprint=fingerprint,
-            result=result,
-            created_at=now,
-        )
-        self._ledger.move_to_end(key)
-        self._evict_ledger(now)
+        self._ledger_store.store_entry(key[0], key[1], fingerprint, result)
 
     def _prune_key_locks(self) -> None:
         if len(self._key_locks) <= self._max_ledger_entries:
@@ -691,6 +923,7 @@ class TNRSagaRunner:
         approval_token: str | None = None,
         allow_reconcile_retry: bool = False,
         simulated: bool = False,
+        timeout_ms: int | float | None = None,
     ) -> TNRSagaResult:
         """Run the hardened TNR state machine with singleflight, HITL, and fail-closed compensation."""
         result = await self._run_impl(
@@ -709,6 +942,7 @@ class TNRSagaRunner:
             approval_token=approval_token,
             allow_reconcile_retry=allow_reconcile_retry,
             simulated=simulated,
+            timeout_ms=timeout_ms,
         )
         if not result.idempotent_replay:
             metrics_registry.record_tnr_run(state=result.state.value)
@@ -732,6 +966,7 @@ class TNRSagaRunner:
         approval_token: str | None = None,
         allow_reconcile_retry: bool = False,
         simulated: bool = False,
+        timeout_ms: int | float | None = None,
     ) -> TNRSagaResult:
         clean_key = idempotency_key.strip()
         clean_target = target_version.strip()
@@ -1049,9 +1284,17 @@ class TNRSagaRunner:
                         lease_epoch=pg_lease_epoch,
                     )
 
-            # 3. Execute idempotent mutation.
+            # 3. Execute idempotent mutation (bounded by configurable timeout_ms).
+            effective_exec_timeout_sec = (
+                resolve_tnr_timeout_ms(timeout_ms) / 1000.0
+                if timeout_ms is not None
+                else self._timeout_ms / 1000.0
+            )
             try:
-                exec_res = await execute_fn(clean_key, clean_target)
+                exec_res = await asyncio.wait_for(
+                    execute_fn(clean_key, clean_target),
+                    timeout=effective_exec_timeout_sec,
+                )
                 if isinstance(exec_res, dict) and isinstance(exec_res.get("simulated"), bool):
                     effective_simulated = effective_simulated or exec_res["simulated"]
                 if exec_res.get("ok") is False:
@@ -1064,7 +1307,12 @@ class TNRSagaRunner:
                     )
                 )
             except BaseException as exc:
-                steps.append(TNRSagaStep(phase="execute", status="failed", detail=str(exc)))
+                err_detail = (
+                    f"execute timed out after {int(round(effective_exec_timeout_sec * 1000.0))}ms"
+                    if isinstance(exc, TimeoutError)
+                    else str(exc)
+                )
+                steps.append(TNRSagaStep(phase="execute", status="failed", detail=err_detail))
                 comp_res = await self._compensate(
                     ledger_key=ledger_key,
                     fingerprint=fingerprint,
@@ -1077,7 +1325,7 @@ class TNRSagaRunner:
                     invariant_results=[],
                     steps=steps,
                     rollback_fn=rollback_fn,
-                    trigger_reason=f"Execution failed: {exc}",
+                    trigger_reason=f"Execution failed: {err_detail}",
                     approved_by=approved_by,
                     simulated=effective_simulated,
                     has_pg_claim=pg_claimed,

@@ -162,8 +162,8 @@ func TestPgOutboxStoreListUnpublishedEnforcesRLSAndTwoPhaseClaimLease(t *testing
 	claimExp := now.Add(30 * time.Second)
 	tx := &stubPgOutboxTx{
 		queryFn: func(sql string, _ ...any) (pgx.Rows, error) {
-			if strings.Contains(sql, "list_pending_outbox_workspaces") {
-				return &stubPgRows{data: [][]any{{ws.String()}}}, nil
+			if strings.Contains(sql, "list_pending_outbox_workspaces_after") {
+				return &stubPgRows{data: [][]any{{ws.String(), now}}}, nil
 			}
 			return &stubPgRows{
 				data: [][]any{
@@ -210,8 +210,8 @@ func TestPgOutboxStoreListUnpublishedEnforcesRLSAndTwoPhaseClaimLease(t *testing
 	if len(tx.queryCalls) != 2 {
 		t.Fatalf("expected 2 query calls (discover + claim), got %d", len(tx.queryCalls))
 	}
-	if !strings.Contains(tx.queryCalls[0].sql, "cp.list_pending_outbox_workspaces") {
-		t.Fatalf("expected workspace discovery query first, got:\n%s", tx.queryCalls[0].sql)
+	if !strings.Contains(tx.queryCalls[0].sql, "cp.list_pending_outbox_workspaces_after") {
+		t.Fatalf("expected paginated workspace discovery query first, got:\n%s", tx.queryCalls[0].sql)
 	}
 	sql := strings.ToUpper(tx.queryCalls[1].sql)
 	for _, want := range []string{
@@ -316,4 +316,72 @@ func TestPgOutboxStoreAppendMarkPublishedRowsAffectedAndRecordFailureUnderRLS(t 
 	if !nextRetry.Equal(wantNext) {
 		t.Fatalf("expected next_retry_at=%s, got %s", wantNext, nextRetry)
 	}
+}
+
+func TestPgOutboxStoreDiscoverPendingWorkspacesKeysetPagination(t *testing.T) {
+	baseTime := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)
+	page1 := make([][]any, 0, 100)
+	for i := 0; i < 100; i++ {
+		id := "01944000-0000-7000-8000-" + padHex12(i+1)
+		page1 = append(page1, []any{id, baseTime.Add(time.Duration(i) * time.Second)})
+	}
+	page2 := make([][]any, 0, 51)
+	for i := 100; i < 151; i++ {
+		id := "01944000-0000-7000-8000-" + padHex12(i+1)
+		page2 = append(page2, []any{id, baseTime.Add(time.Duration(i) * time.Second)})
+	}
+
+	callIdx := 0
+	tx := &stubPgOutboxTx{
+		queryFn: func(sql string, args ...any) (pgx.Rows, error) {
+			if !strings.Contains(sql, "cp.list_pending_outbox_workspaces_after") {
+				return nil, errors.New("unexpected query: " + sql)
+			}
+			callIdx++
+			if callIdx == 1 {
+				if args[0] != nil || args[1] != nil || args[2] != 100 {
+					return nil, errors.New("expected nil cursor and limit=100 on page 1")
+				}
+				return &stubPgRows{data: page1}, nil
+			}
+			if callIdx == 2 {
+				gotTS, okTS := args[0].(time.Time)
+				gotWS, okWS := args[1].(string)
+				if !okTS || !okWS || !gotTS.Equal(baseTime.Add(99*time.Second)) || gotWS != "01944000-0000-7000-8000-"+padHex12(100) {
+					return nil, errors.New("unexpected cursor on page 2")
+				}
+				return &stubPgRows{data: page2}, nil
+			}
+			return &stubPgRows{}, nil
+		},
+	}
+
+	store := &PgOutboxStore{
+		db:         &stubPgOutboxPool{tx: tx},
+		workspaces: make(map[contracts.WorkspaceID]struct{}),
+		recordWS:   make(map[string]contracts.WorkspaceID),
+	}
+	got, err := store.DiscoverPendingWorkspaces(context.Background(), 0)
+	if err != nil {
+		t.Fatalf("DiscoverPendingWorkspaces failed: %v", err)
+	}
+	if len(got) != 151 {
+		t.Fatalf("expected 151 paginated workspaces, got %d", len(got))
+	}
+	if callIdx != 2 {
+		t.Fatalf("expected exactly 2 paginated queries, got %d", callIdx)
+	}
+	if got[150] != contracts.WorkspaceID("01944000-0000-7000-8000-"+padHex12(151)) {
+		t.Fatalf("unexpected last workspace: %s", got[150])
+	}
+}
+
+func padHex12(n int) string {
+	const digits = "0123456789abcdef"
+	var b [12]byte
+	for i := 11; i >= 0; i-- {
+		b[i] = digits[n&0xf]
+		n >>= 4
+	}
+	return string(b[:])
 }

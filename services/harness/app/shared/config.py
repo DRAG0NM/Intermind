@@ -12,6 +12,7 @@ DEFAULT_LLM_BASE_URL = "https://api.openai.com/v1"
 DEFAULT_LLM_MODEL = "gpt-4o-mini"
 DEFAULT_LLM_TIMEOUT_SEC = 30.0
 DEFAULT_LLM_MAX_RETRIES = 2
+DEFAULT_TNR_TIMEOUT_MS = 15000
 
 _TRUTHY = frozenset({"1", "true", "yes"})
 
@@ -50,6 +51,18 @@ class HarnessSettings:
     control_plane_url: str = ""
     control_plane_token: str = ""
     prometheus_url: str = ""
+    tnr_timeout_ms: int = DEFAULT_TNR_TIMEOUT_MS
+
+
+def _parse_positive_int_env(name: str, default: int) -> int:
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        parsed = int(raw)
+        return parsed if parsed > 0 else default
+    except ValueError:
+        return default
 
 
 def load_settings() -> HarnessSettings:
@@ -86,8 +99,14 @@ def load_settings() -> HarnessSettings:
         # Fail-closed: empty by default; webhook verification rejects requests when unset.
         chatops_webhook_secret=os.getenv("INTERMIND_CHATOPS_WEBHOOK_SECRET", "").strip(),
         auth_secret=os.getenv("INTERMIND_AUTH_SECRET", "").strip(),
-        hitl_approval_secret=os.getenv("INTERMIND_HITL_APPROVAL_SECRET", "").strip(),
-        eval_signing_secret=os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip(),
+        hitl_approval_secret=(
+            os.getenv("INTERMIND_APPROVAL_HMAC_SECRET", "").strip()
+            or os.getenv("INTERMIND_HITL_APPROVAL_SECRET", "").strip()
+        ),
+        eval_signing_secret=(
+            os.getenv("INTERMIND_HARNESS_CARD_HMAC_SECRET", "").strip()
+            or os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
+        ),
         metrics_token=os.getenv("INTERMIND_METRICS_TOKEN", "").strip(),
         event_signing_secret=os.getenv("INTERMIND_EVENT_SIGNING_SECRET", "").strip(),
         event_signing_strict=os.getenv("INTERMIND_EVENT_SIGNING_STRICT", "").strip().lower()
@@ -116,4 +135,5 @@ def load_settings() -> HarnessSettings:
         control_plane_url=os.getenv("INTERMIND_CONTROL_PLANE_URL", "").strip().rstrip("/"),
         control_plane_token=os.getenv("INTERMIND_CONTROL_PLANE_TOKEN", "").strip(),
         prometheus_url=os.getenv("INTERMIND_PROMETHEUS_URL", "").strip().rstrip("/"),
+        tnr_timeout_ms=_parse_positive_int_env("INTERMIND_TNR_TIMEOUT_MS", DEFAULT_TNR_TIMEOUT_MS),
     )

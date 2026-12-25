@@ -18,10 +18,12 @@ import (
 )
 
 const (
-	defaultOutboxBatchSize = 100
-	defaultBaseBackoff     = 500 * time.Millisecond
-	defaultMaxBackoff      = 30 * time.Second
-	defaultClaimLease      = 30 * time.Second
+	defaultOutboxBatchSize    = 100
+	defaultDiscoveryPageSize  = 100
+	maxDiscoveryWorkspacesCap = 10000
+	defaultBaseBackoff        = 500 * time.Millisecond
+	defaultMaxBackoff         = 30 * time.Second
+	defaultClaimLease         = 30 * time.Second
 
 	sqlAppendOutbox = `
 INSERT INTO cp.outbox_events (
@@ -98,7 +100,7 @@ FOR UPDATE`
 
 	sqlSetWorkspaceConfig = `SELECT set_config('app.current_workspace_id', $1, true)`
 
-	sqlListPendingOutboxWorkspaces = `SELECT workspace_id::text FROM cp.list_pending_outbox_workspaces($1)`
+	sqlListPendingOutboxWorkspacesAfter = `SELECT workspace_id::text, updated_at FROM cp.list_pending_outbox_workspaces_after($1, $2, $3)`
 
 	sqlUpsertPendingOutboxWorkspace = `
 INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at)
@@ -500,50 +502,92 @@ func (s *PgOutboxStore) ClaimBatch(
 	return records, nil
 }
 
-// DiscoverPendingWorkspaces queries cp.list_pending_outbox_workspaces (backed by
-// cp.outbox_pending_workspaces under role-scoped FORCE RLS) so a fresh or restarted
-// PgOutboxStore automatically discovers all workspaces with unpublished outbox events
-// under cp_role (NOBYPASSRLS) without waiting for RegisterWorkspace() calls (H3-04).
+// DiscoverPendingWorkspaces keyset-paginates through cp.list_pending_outbox_workspaces_after
+// in pages of 100 (up to maxWorkspaces, capped at 10,000) so 100+ stale pointers in
+// cp.outbox_pending_workspaces can never starve newly appended workspaces under cp_role (H3-04).
 func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int) ([]contracts.WorkspaceID, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("pg outbox store pool is nil")
 	}
-	if limit <= 0 {
-		limit = defaultOutboxBatchSize
+	maxWorkspaces := limit
+	if maxWorkspaces <= 0 {
+		maxWorkspaces = maxDiscoveryWorkspacesCap
 	}
+	if maxWorkspaces > maxDiscoveryWorkspacesCap {
+		maxWorkspaces = maxDiscoveryWorkspacesCap
+	}
+
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("begin outbox workspace discovery tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	rows, err := tx.Query(ctx, sqlListPendingOutboxWorkspaces, limit)
-	if err != nil {
-		return nil, fmt.Errorf("list pending outbox workspaces: %w", err)
-	}
-	defer rows.Close()
-
 	discovered := make([]contracts.WorkspaceID, 0)
-	for rows.Next() {
-		var wsRaw string
-		if err := rows.Scan(&wsRaw); err != nil {
-			return nil, fmt.Errorf("scan pending outbox workspace_id: %w", err)
+	seen := make(map[contracts.WorkspaceID]struct{})
+	var (
+		cursorUpdatedAt   any
+		cursorWorkspaceID any
+	)
+
+	for len(discovered) < maxWorkspaces {
+		pageSize := defaultDiscoveryPageSize
+		if rem := maxWorkspaces - len(discovered); rem < pageSize {
+			pageSize = rem
 		}
-		ws := contracts.WorkspaceID(strings.TrimSpace(wsRaw))
-		if err := ws.ValidateUUID(); err == nil {
-			discovered = append(discovered, ws)
+
+		rows, err := tx.Query(ctx, sqlListPendingOutboxWorkspacesAfter, cursorUpdatedAt, cursorWorkspaceID, pageSize)
+		if err != nil {
+			return nil, fmt.Errorf("list pending outbox workspaces: %w", err)
 		}
+
+		pageCount := 0
+		var (
+			lastUpdatedAt   time.Time
+			lastWorkspaceID string
+		)
+		for rows.Next() {
+			var (
+				wsRaw     string
+				updatedAt time.Time
+			)
+			if err := rows.Scan(&wsRaw, &updatedAt); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("scan pending outbox workspace_id: %w", err)
+			}
+			pageCount++
+			wsTrimmed := strings.TrimSpace(wsRaw)
+			lastUpdatedAt = updatedAt
+			lastWorkspaceID = wsTrimmed
+			ws := contracts.WorkspaceID(wsTrimmed)
+			if err := ws.ValidateUUID(); err == nil {
+				if _, dup := seen[ws]; !dup {
+					seen[ws] = struct{}{}
+					discovered = append(discovered, ws)
+				}
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("iterate pending outbox workspaces: %w", err)
+		}
+		rows.Close()
+
+		if pageCount < pageSize || lastWorkspaceID == "" {
+			break
+		}
+		cursorUpdatedAt = lastUpdatedAt
+		cursorWorkspaceID = lastWorkspaceID
 	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate pending outbox workspaces: %w", err)
-	}
+
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit outbox workspace discovery tx: %w", err)
 	}
 	return discovered, nil
 }
 
-// ListUnpublished discovers pending workspaces from PostgreSQL, merges them with
+// ListUnpublished discovers pending workspaces from PostgreSQL (paginating up to 10,000
+// workspaces so stale pointers never starve newer workspaces), merges them with
 // registered workspaces, and claims up to limit eligible unpublished rows using
 // per-workspace RLS transactions and two-phase claim leases.
 func (s *PgOutboxStore) ListUnpublished(ctx context.Context, _ time.Time, limit int) ([]OutboxRecord, error) {
@@ -553,25 +597,27 @@ func (s *PgOutboxStore) ListUnpublished(ctx context.Context, _ time.Time, limit 
 	if limit <= 0 {
 		limit = defaultOutboxBatchSize
 	}
-	discovered, err := s.DiscoverPendingWorkspaces(ctx, limit)
+	discovered, err := s.DiscoverPendingWorkspaces(ctx, maxDiscoveryWorkspacesCap)
 	if err != nil {
 		return nil, err
 	}
+	targets := make([]contracts.WorkspaceID, 0, len(discovered))
 	seen := make(map[contracts.WorkspaceID]struct{}, len(discovered))
 	for _, ws := range discovered {
-		seen[ws] = struct{}{}
+		if _, dup := seen[ws]; !dup {
+			seen[ws] = struct{}{}
+			targets = append(targets, ws)
+		}
 	}
 	for _, ws := range s.listTargetWorkspaces(ctx) {
-		seen[ws] = struct{}{}
+		if _, dup := seen[ws]; !dup {
+			seen[ws] = struct{}{}
+			targets = append(targets, ws)
+		}
 	}
-	if len(seen) == 0 {
+	if len(targets) == 0 {
 		return []OutboxRecord{}, nil
 	}
-	targets := make([]contracts.WorkspaceID, 0, len(seen))
-	for ws := range seen {
-		targets = append(targets, ws)
-	}
-	sort.Slice(targets, func(i, j int) bool { return targets[i] < targets[j] })
 
 	owner := s.effectiveOwner()
 	leaseSecs := s.effectiveLeaseSeconds()

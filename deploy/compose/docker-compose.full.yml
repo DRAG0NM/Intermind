@@ -46,12 +46,13 @@ services:
 
   guard-server:
     environment:
+      INTERMIND_ENV: "production"
       INTERMIND_GUARD_HMAC_KEY: "${INTERMIND_GUARD_HMAC_KEY:?set INTERMIND_GUARD_HMAC_KEY in .env}"
       INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:?set INTERMIND_GUARD_API_TOKEN in .env}"
 
   control-plane:
     environment:
-      # Always activate Go's fail-closed strong-secret boot guard in strict full mode (H3-03).
+      # Always activate fail-closed strong-secret boot guards in strict full mode (H3-03).
       INTERMIND_ENV: "production"
       DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:?set INTERMIND_CP_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
       NATS_URL: "nats://${INTERMIND_NATS_TOKEN:?set INTERMIND_NATS_TOKEN in .env}@nats:4222"
@@ -63,6 +64,7 @@ services:
 
   harness:
     environment:
+      INTERMIND_ENV: "production"
       DATABASE_URL: "postgresql://harness_role:${INTERMIND_HARNESS_DB_PASSWORD:?set INTERMIND_HARNESS_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-intermind}"
       NATS_TOKEN: "${INTERMIND_NATS_TOKEN:?set INTERMIND_NATS_TOKEN in .env}"
       INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:?set INTERMIND_GUARD_API_TOKEN in .env}"

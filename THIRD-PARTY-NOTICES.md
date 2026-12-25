@@ -1,7 +1,8 @@
 # Third-Party Legal Notices & License Inventory
 
-**Product**: Intermind v1.8.0  
-**Document Scope**: First-party licensing statement and third-party dependency license notices across the Rust workspace, Go control plane, Python AI harness, and Web console.
+**Product**: Intermind v1.9.0  
+**Document Scope**: First-party licensing statement, third-party dependency license notices, and deterministic CycloneDX 1.5 SBOM reference across the Rust workspace, Go control plane, Python AI harness, and Web console.
+**Machine-Readable SBOM**: [docs/compliance/sbom.cdx.json](./docs/compliance/sbom.cdx.json) (CycloneDX 1.5 JSON, generated from `Cargo.lock`, `services/control-plane/go.mod`, `services/harness/uv.lock`, and `apps/web/pnpm-lock.yaml`).
 
 ---
 
@@ -121,9 +122,19 @@ Intermind first-party source code is licensed under the **PolyForm Noncommercial
 
 ---
 
-## 8. Regenerating Full Transitive License Inventories
+## 8. Regenerating the CycloneDX 1.5 SBOM & Transitive License Inventories
 
-Before publishing release binaries or container images, maintainers can regenerate full transitive dependency and license reports across all four stacks:
+Intermind ships a deterministic, stdlib-only **CycloneDX 1.5 JSON SBOM** generator covering all four language stacks (`Cargo.lock`, `services/control-plane/go.mod`, `services/harness/uv.lock`, and `apps/web/pnpm-lock.yaml`):
+
+```bash
+# Regenerate docs/compliance/sbom.cdx.json
+python3 scripts/generate_sbom.py
+
+# Verify zero SBOM drift in CI
+python3 scripts/generate_sbom.py --check
+```
+
+Before publishing release binaries or container images, maintainers can also regenerate per-stack transitive license reports:
 
 ```bash
 # Rust workspace transitive licenses

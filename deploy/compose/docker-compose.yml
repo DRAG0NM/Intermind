@@ -124,8 +124,10 @@ services:
   # Rust guard-server + Go control-plane + Python harness + React/Nginx web
   # backed by PostgreSQL 17 + PgBouncer + authenticated NATS JetStream.
   # One-shot migrate-cp + migrate-harness apply all SQL/Alembic migrations
-  # before control-plane and harness start (H3-01). All secrets MUST be set
-  # explicitly via deploy/compose/.env (see .env.example) (H3-03).
+  # before control-plane and harness start (H3-01). All 13 secrets MUST be set
+  # explicitly via deploy/compose/.env (validate with `python3 scripts/validate_env.py`)
+  # — base-only `--profile full` fails closed at Compose validation time if ANY
+  # required secret is missing, and sets INTERMIND_ENV=production (H3-03).
   # All host ports bind strictly to loopback (127.0.0.1).
   # ---------------------------------------------------------------------------
   migrate-cp:
@@ -150,10 +152,16 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    # Fail-closed guard for base-only `--profile full` (H3-03): evaluates to `im_full_ok`
+    # only when all required DB role passwords are set; non-empty prefix keeps `--profile demo/dev`
+    # and multi-file `-f` overrides schema-valid.
+    networks:
+      - default
+      - "im_${INTERMIND_DB_PASSWORD:+fu}${INTERMIND_CP_MIGRATOR_DB_PASSWORD:+ll}${INTERMIND_PGBOUNCER_DB_PASSWORD:+_o}${INTERMIND_SLEEP_DB_PASSWORD:+k}"
     command: ["--migrate-only"]
     environment:
       # Runs as dedicated schema-owner `cp_migrator` (H3-01) so runtime `cp_role` stays DML-only.
-      # No hardcoded default password in --profile full; set in .env (use docker-compose.full.yml for strict Compose-time enforcement).
+      # No hardcoded default password in --profile full; set in .env (use docker-compose.full.yml for explicit variable-name diagnostics).
       DATABASE_URL: "postgresql://cp_migrator:${INTERMIND_CP_MIGRATOR_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
 
   migrate-harness:
@@ -178,6 +186,9 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    networks:
+      - default
+      - "im_${INTERMIND_HARNESS_DB_PASSWORD:+full_ok}"
     command: ["/app/.venv/bin/alembic", "upgrade", "head"]
     environment:
       INTERMIND_HARNESS_DATABASE_URL: "postgresql+psycopg://harness_role:${INTERMIND_HARNESS_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}"
@@ -201,7 +212,11 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+    networks:
+      - default
+      - "im_${INTERMIND_GUARD_HMAC_KEY:+full}${INTERMIND_GUARD_API_TOKEN:+_ok}"
     environment:
+      INTERMIND_ENV: "production"
       INTERMIND_GUARD_ADDR: "tcp://0.0.0.0:50051"
       INTERMIND_GUARD_HTTP_ADDR: "0.0.0.0:50052"
       INTERMIND_GUARD_POLICY: "/app/contracts/policies/guard-policy.yaml"
@@ -245,7 +260,11 @@ services:
         condition: service_healthy
       guard-server:
         condition: service_healthy
+    networks:
+      - default
+      - "im_${INTERMIND_CP_DB_PASSWORD:+f}${INTERMIND_NATS_TOKEN:+u}${INTERMIND_GUARD_API_TOKEN:+l}${INTERMIND_AUTH_SECRET:+l}${INTERMIND_EVENT_SIGNING_SECRET:+_}${INTERMIND_COMPLIANCE_HMAC_KEY:+o}${INTERMIND_CONSOLE_CHAIN_KEY:+k}"
     environment:
+      INTERMIND_ENV: "production"
       CONTROL_PLANE_HOST: "0.0.0.0"
       CONTROL_PLANE_PORT: "8080"
       DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
@@ -296,7 +315,11 @@ services:
         condition: service_healthy
       control-plane:
         condition: service_healthy
+    networks:
+      - default
+      - "im_${INTERMIND_HARNESS_DB_PASSWORD:+fu}${INTERMIND_NATS_TOKEN:+l}${INTERMIND_GUARD_API_TOKEN:+l}${INTERMIND_AUTH_SECRET:+_o}${INTERMIND_EVENT_SIGNING_SECRET:+k}"
     environment:
+      INTERMIND_ENV: "production"
       INTERMIND_OFFLINE_VCR_DEMO: "false"
       INTERMIND_DEFAULT_WORKSPACE_ID: "${INTERMIND_DEFAULT_WORKSPACE_ID:-01944000-0000-7000-8000-000000000001}"
       DATABASE_URL: "postgresql://harness_role:${INTERMIND_HARNESS_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}"
@@ -425,6 +448,9 @@ services:
       interval: 10s
       timeout: 3s
       retries: 6
+
+networks:
+  im_full_ok: {}
 
 volumes:
   pg_data:
