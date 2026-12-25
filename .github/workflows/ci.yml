@@ -517,8 +517,7 @@ jobs:
           EOF
 
           # Direction 1: Go emits raw signed CloudEvent JSON -> piped directly to Python HarnessEventsWorker.handle_raw_message
-          (cd services/control-plane && go run "$TMP_GO_DIR/wire_interop.go" emit) | \
-          (cd services/harness && uv run python - <<'PY'
+          cat > "$TMP_GO_DIR/verify_go_wire.py" <<'PY'
           import asyncio, os, sys
           from app.api.events_worker import HarnessEventsWorker
           from app.incident.public import IncidentService, TelemetryAlertConsumer
@@ -543,7 +542,9 @@ jobs:
 
           asyncio.run(main())
           PY
-          )
+
+          (cd services/control-plane && go run "$TMP_GO_DIR/wire_interop.go" emit) | \
+          (cd services/harness && uv run python "$TMP_GO_DIR/verify_go_wire.py")
 
           # Direction 2: Python emits raw signed CloudEvent JSON -> piped directly to Go VerifyCloudEventSignature
           (cd services/harness && uv run python - <<'PY'
@@ -719,7 +720,7 @@ jobs:
                       alert_consumer=TelemetryAlertConsumer(IncidentService()),
                       event_signing_secret=secret,
                   )
-                  res = await worker.dispatch_message(msg.subject, msg.data)
+                  res = await worker.handle_raw_message(msg.data, subject=msg.subject)
                   await msg.ack()
                   assert res["sourceVerified"] is True, f"Expected sourceVerified=True, got {res}"
                   assert res["tainted"] is False, f"Expected tainted=False, got {res}"
