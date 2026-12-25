@@ -27,6 +27,14 @@ const (
 	DefaultSVIDTTL = 1 * time.Hour
 	// MaxSVIDTTL enforces short-lived mTLS identities.
 	MaxSVIDTTL = 24 * time.Hour
+	// MaxSVIDSANCount caps DNS and IP SAN entries per SVID.
+	MaxSVIDSANCount = 16
+	// MaxDNSNameLen is the RFC 1035 maximum length for a DNS name.
+	MaxDNSNameLen = 253
+	// MaxDNSLabelLen is the RFC 1035 maximum length for a single DNS label.
+	MaxDNSLabelLen = 63
+	// MaxAgentIDLen caps SPIFFE agent identifier length.
+	MaxAgentIDLen = 128
 )
 
 // SPIFFEID represents spiffe://<trust-domain>/ns/<workspace_id>/sa/<agent_id>.
@@ -173,16 +181,17 @@ func (ca *CertificateAuthority) IssueSVID(
 	if err := ws.Validate(); err != nil {
 		return tls.Certificate{}, nil, fmt.Errorf("invalid svid workspace_id: %w", err)
 	}
-	if agentID == "" {
-		return tls.Certificate{}, nil, errors.New("agent_id is required")
+	if err := validateAgentID(agentID); err != nil {
+		return tls.Certificate{}, nil, err
 	}
-	if ttl == 0 {
-		ttl = DefaultSVIDTTL
+	if ttl <= 0 {
+		return tls.Certificate{}, nil, fmt.Errorf("svid ttl must be positive, got %s", ttl)
 	}
 	if ttl > MaxSVIDTTL {
 		return tls.Certificate{}, nil, fmt.Errorf("svid ttl %s exceeds max %s", ttl, MaxSVIDTTL)
 	}
-	return ca.issueLeafWithWindow(ws, agentID, time.Now().UTC().Add(-30*time.Second), time.Now().UTC().Add(ttl), dnsNames, ips)
+	now := time.Now().UTC()
+	return ca.issueLeafWithWindow(ws, agentID, now.Add(-30*time.Second), now.Add(ttl), dnsNames, ips)
 }
 
 // IssueSVIDWithWindow mints an SVID with explicit NotBefore/NotAfter (useful for testing expiry).
@@ -193,6 +202,12 @@ func (ca *CertificateAuthority) IssueSVIDWithWindow(
 	dnsNames []string,
 	ips []net.IP,
 ) (tls.Certificate, *x509.Certificate, error) {
+	if err := ws.Validate(); err != nil {
+		return tls.Certificate{}, nil, fmt.Errorf("invalid svid workspace_id: %w", err)
+	}
+	if err := validateAgentID(agentID); err != nil {
+		return tls.Certificate{}, nil, err
+	}
 	return ca.issueLeafWithWindow(ws, agentID, notBefore, notAfter, dnsNames, ips)
 }
 
@@ -203,6 +218,13 @@ func (ca *CertificateAuthority) issueLeafWithWindow(
 	dnsNames []string,
 	ips []net.IP,
 ) (tls.Certificate, *x509.Certificate, error) {
+	if !notAfter.After(notBefore) {
+		return tls.Certificate{}, nil, errors.New("svid notAfter must be after notBefore")
+	}
+	cleanDNS, cleanIPs, err := validateSVIDSANs(dnsNames, ips)
+	if err != nil {
+		return tls.Certificate{}, nil, err
+	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return tls.Certificate{}, nil, fmt.Errorf("generate leaf ed25519 key: %w", err)
@@ -227,8 +249,8 @@ func (ca *CertificateAuthority) issueLeafWithWindow(
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		URIs:                  []*url.URL{spiffeID.URI()},
-		DNSNames:              dnsNames,
-		IPAddresses:           ips,
+		DNSNames:              cleanDNS,
+		IPAddresses:           cleanIPs,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.caCert, pub, ca.caKey)
 	if err != nil {
@@ -288,6 +310,92 @@ func VerifySPIFFESVID(cert *x509.Certificate, rootPool *x509.CertPool, expectedT
 		return SPIFFEID{}, errors.New("svid missing spiffe URI SAN")
 	}
 	return *matched, nil
+}
+
+func validateAgentID(agentID string) error {
+	if agentID == "" {
+		return errors.New("agent_id is required")
+	}
+	if len(agentID) > MaxAgentIDLen {
+		return fmt.Errorf("agent_id exceeds max length %d", MaxAgentIDLen)
+	}
+	for i := 0; i < len(agentID); i++ {
+		c := agentID[i]
+		if c <= 0x20 || c == 0x7f || c == '/' || c == '\\' || c == '?' || c == '#' || c == '%' {
+			return fmt.Errorf("agent_id %q contains invalid character", agentID)
+		}
+	}
+	return nil
+}
+
+func validateSVIDSANs(dnsNames []string, ips []net.IP) ([]string, []net.IP, error) {
+	if len(dnsNames) > MaxSVIDSANCount {
+		return nil, nil, fmt.Errorf("dns SAN count %d exceeds max %d", len(dnsNames), MaxSVIDSANCount)
+	}
+	if len(ips) > MaxSVIDSANCount {
+		return nil, nil, fmt.Errorf("ip SAN count %d exceeds max %d", len(ips), MaxSVIDSANCount)
+	}
+	var cleanDNS []string
+	if len(dnsNames) > 0 {
+		cleanDNS = make([]string, len(dnsNames))
+		for i, name := range dnsNames {
+			if err := validateDNSName(name); err != nil {
+				return nil, nil, err
+			}
+			cleanDNS[i] = name
+		}
+	}
+	var cleanIPs []net.IP
+	if len(ips) > 0 {
+		cleanIPs = make([]net.IP, len(ips))
+		for i, ip := range ips {
+			if ip == nil || (ip.To4() == nil && ip.To16() == nil) {
+				return nil, nil, fmt.Errorf("invalid ip SAN at index %d", i)
+			}
+			cp := make(net.IP, len(ip))
+			copy(cp, ip)
+			cleanIPs[i] = cp
+		}
+	}
+	return cleanDNS, cleanIPs, nil
+}
+
+func validateDNSName(name string) error {
+	if name == "" {
+		return errors.New("dns SAN must not be empty")
+	}
+	if strings.ContainsRune(name, '*') {
+		return fmt.Errorf("wildcard dns SAN %q is forbidden", name)
+	}
+	if len(name) > MaxDNSNameLen {
+		return fmt.Errorf("dns SAN length %d exceeds max %d", len(name), MaxDNSNameLen)
+	}
+	if name[0] == '.' || name[len(name)-1] == '.' {
+		return fmt.Errorf("dns SAN %q must not have leading or trailing dot", name)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if !isAlpha && !isDigit && c != '-' && c != '.' {
+			return fmt.Errorf("dns SAN %q contains invalid character", name)
+		}
+	}
+	labels := strings.Split(name, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > MaxDNSLabelLen {
+			return fmt.Errorf("dns SAN %q contains invalid label length", name)
+		}
+		first, last := label[0], label[len(label)-1]
+		if !isAlnum(first) || !isAlnum(last) {
+			return fmt.Errorf("dns SAN %q contains invalid label boundary", name)
+		}
+	}
+	return nil
+}
+
+func isAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 func randomSerial() (*big.Int, error) {

@@ -18,6 +18,7 @@ from app.chatops.models import ChatOpsAction, ChatOpsCardDTO, ChatOpsProvider
 DEFAULT_MAX_SKEW_SECONDS = 300
 DEFAULT_NONCE_CACHE_MAX_SIZE = 10_000
 _STRICT_UINT_RE = re.compile(r"^[0-9]{1,18}$")
+_SHA256_HEX_RE = re.compile(r"[0-9a-fA-F]{64}")
 _MARKDOWN_ESCAPE_RE = re.compile(r"([\\`*_\[\]()#+\-!>|~<])")
 _DEFAULT_ALLOWED_CALLBACK_HOSTS: frozenset[str] = frozenset({"intermind.local"})
 _CALLBACK_ALLOWLIST_ENV = "INTERMIND_CHATOPS_ALLOWED_CALLBACK_HOSTS"
@@ -106,11 +107,36 @@ class ReplayNonceCache:
         self._ttl_seconds = ttl_seconds
         self._max_size = max_size
         self._entries: OrderedDict[tuple[str, str], float] = OrderedDict()
+        self._monotonic = True
+        self._last_exp = -math.inf
 
     def _evict_expired(self, now: float) -> None:
-        expired_keys = [key for key, exp in self._entries.items() if exp <= now]
-        for key in expired_keys:
-            self._entries.pop(key, None)
+        if not self._entries:
+            self._monotonic = True
+            self._last_exp = -math.inf
+            return
+        if not self._monotonic:
+            expired_keys = [key for key, exp in self._entries.items() if exp <= now]
+            for key in expired_keys:
+                self._entries.pop(key, None)
+            prev_exp = -math.inf
+            is_sorted = True
+            for exp in self._entries.values():
+                if exp < prev_exp:
+                    is_sorted = False
+                    break
+                prev_exp = exp
+            if is_sorted:
+                self._monotonic = True
+                self._last_exp = prev_exp
+            return
+        while self._entries:
+            oldest_key, oldest_exp = next(iter(self._entries.items()))
+            if oldest_exp > now:
+                break
+            self._entries.pop(oldest_key, None)
+        if not self._entries:
+            self._last_exp = -math.inf
 
     def check_and_record(
         self,
@@ -120,12 +146,14 @@ class ReplayNonceCache:
         now: float | None = None,
     ) -> bool:
         """Return True and record the nonce if unseen; False if empty or already replayed."""
+        if not isinstance(provider, str) or not isinstance(nonce, str):
+            return False
         clean_provider = provider.strip().lower()
         clean_nonce = nonce.strip()
         if not clean_nonce:
             return False
         current = time.time() if now is None else now
-        if not math.isfinite(current):
+        if isinstance(current, bool) or not math.isfinite(current):
             return False
         self._evict_expired(current)
         cache_key = (clean_provider, clean_nonce)
@@ -133,7 +161,15 @@ class ReplayNonceCache:
             return False
         while len(self._entries) >= self._max_size:
             self._entries.popitem(last=False)
-        self._entries[cache_key] = current + self._ttl_seconds
+        if not self._entries:
+            self._monotonic = True
+            self._last_exp = -math.inf
+        exp = current + self._ttl_seconds
+        if self._entries and exp < self._last_exp:
+            self._monotonic = False
+        else:
+            self._last_exp = exp
+        self._entries[cache_key] = exp
         return True
 
 
@@ -185,7 +221,20 @@ def verify_callback_hmac(
     now: float | None = None,
 ) -> bool:
     """Verify constant-time HMAC-SHA256 callback signature with strict replay protection."""
-    if not secret or not timestamp or not signature:
+    if not isinstance(secret, str) or not secret.strip():
+        return False
+    if not isinstance(timestamp, str) or not timestamp or not isinstance(signature, str) or not signature:
+        return False
+    if not isinstance(nonce, str) or not isinstance(provider, str) or not isinstance(route, str):
+        return False
+    if not isinstance(body_bytes, (bytes, bytearray, memoryview)):
+        return False
+    if (
+        isinstance(max_skew_seconds, bool)
+        or not isinstance(max_skew_seconds, (int, float))
+        or not math.isfinite(max_skew_seconds)
+        or max_skew_seconds < 0
+    ):
         return False
 
     ts_value = _parse_strict_unix_timestamp(timestamp)
@@ -193,19 +242,19 @@ def verify_callback_hmac(
         return False
 
     clean_nonce = nonce.strip()
-    if require_nonce and not clean_nonce:
+    if (require_nonce or nonce_cache is not None) and not clean_nonce:
         return False
 
     current_ts = time.time() if now is None else now
-    if not math.isfinite(current_ts):
+    if isinstance(current_ts, bool) or not isinstance(current_ts, (int, float)) or not math.isfinite(current_ts):
         return False
-    if abs(int(current_ts) - ts_value) > max_skew_seconds:
+    if abs(current_ts - ts_value) > max_skew_seconds:
         return False
 
     candidate = signature.strip()
     if candidate.lower().startswith("sha256="):
         candidate = candidate[7:]
-    if not candidate:
+    if not _SHA256_HEX_RE.fullmatch(candidate):
         return False
 
     expected = compute_callback_hmac(
@@ -219,7 +268,7 @@ def verify_callback_hmac(
     if not hmac.compare_digest(expected, candidate.lower()):
         return False
 
-    if nonce_cache is not None and clean_nonce:
+    if nonce_cache is not None:
         if not nonce_cache.check_and_record(provider, clean_nonce, now=current_ts):
             return False
 

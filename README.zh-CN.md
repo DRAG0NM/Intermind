@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.12.0" src="https://img.shields.io/badge/release-v1.12.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.13.0" src="https://img.shields.io/badge/release-v1.13.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-396%20tests%20%2F%2032%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-410%20tests%20%2F%2033%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -224,7 +224,7 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 
 以下数据均在 Docker Linux/amd64 环境下实测，并由 `.github/workflows/ci.yml` 持续校验：
 
-| 指标 | `v1.12.0` 实测 | 门禁 / 目标 | 验证入口 |
+| 指标 | `v1.13.0` 实测 | 门禁 / 目标 | 验证入口 |
 | :--- | :---: | :---: | :--- |
 | **`wasmi` L1 Wasm 冷启动与 3-op WIT ABI** | **`61.1 µs`** 中位（`p95 144 µs`，`wasmi 0.41.3`） | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
 | **`AsyncMonty` 预热沙箱池** | **`0.56 ms`** 中位（`p95 0.96 ms`，启动预热） | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
@@ -241,15 +241,15 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 <details>
 <summary>查看 9 项自动化 CI 校验（定义于 <code>.github/workflows/ci.yml</code>）</summary>
 
-| 校验项 | 工具 | `v1.12.0` 结果 |
+| 校验项 | 工具 | `v1.13.0` 结果 |
 | :--- | :--- | :--- |
 | **1. 命名与契约** | `scripts/check_naming.py` + `buf lint` | 全仓 0 违规；Protobuf 与 RFC 8785 CloudEvents 黄金向量通过 |
 | **2. Compose、密钥与 SBOM** | `docker compose config` + `validate_env.py` + `generate_sbom.py --check` | Base-only 与 Overlay `full` 15 密钥 fail-closed；拒绝 `.env.example`；CycloneDX 1.5 SBOM 一致 |
-| **3. Rust 工作区** | `cargo test --workspace --locked`（`RUSTFLAGS="-D warnings"`） | **108 通过**（`guard` 48 含 ANSI-C `$'...'` 解码、容器/K8s 密钥封禁与 `/metrics`，`plugin-host` 19，`agent` 41） |
-| **4. Go 控制面** | `go test -race ./...` + `go-arch-lint` + 原生模糊测试 | **32 个测试包通过**（`-race`，`X-Request-ID`、1 MiB 体积限流、有界 `/metrics` 与 Nginx 基线快照）；`OK` |
-| **5. Python 研判、真机 PG17 与 Rust Guard** | `tach` + `pytest` + `evals` + 真机联动 | 全模块通过；**197 实机全通过**（181 离线含严格 base64url 验签与有界 `/metrics` + 14 PG 17 + 2 Rust Guard） |
+| **3. Rust 工作区** | `cargo test --workspace --locked`（`RUSTFLAGS="-D warnings"`） | **112 通过**（`guard` 51 含 18 项 PG 17 函数与可写 CTE 拦截、`plugin-host` 20 含 Wasm32 `u32` 边界/256 KiB 上限、`agent` 41） |
+| **4. Go 控制面** | `go test -race ./...` + `go-arch-lint` + 原生模糊测试 | **33 个测试包通过**（`-race`，PKI SVID TTL/SAN/工作空间隔离与 Plugin 套接字级 SSRF 防护）；`OK` |
+| **5. Python 研判、真机 PG17 与 Rust Guard** | `tach` + `pytest` + `evals` + 真机联动 | 全模块通过；**203 实机全通过**（187 离线含严格 HITL base64url 与 O(1) ChatOps 防重放缓存 + 14 PG 17 + 2 Rust Guard） |
 | **6. 混沌靶场** | `pytest deploy/chaos-lab` | **19 通过**（5 场景恢复 + 恶化自动回滚双路径） |
-| **7. 前端与 6 语种** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **72 通过**；`pnpm audit` **0 漏洞**；94 模块 0 违规；入口 `139 kB`（gzip `40.2 kB`） |
+| **7. 前端与 6 语种** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **76 通过**；`pnpm audit` **0 漏洞**；95 模块 0 违规；入口 `140 kB`（gzip `40.4 kB`） |
 | **8. 真机 PG 17 与 NATS 集成（CI）** | `pgvector/pgvector:pg17` + `nats:2.10-alpine` | `cp_migrator` 12 Go + 6 Alembic 迁移、9 项 Go 实机测试、双向 Go↔Python Wire 验签、实时 NATS JetStream、14 项 Python PG 17 测试 |
 | **9. 跨进程实时 Guard 与 K8s/Nginx TNR（CI）** | 真实 Rust `guard-server` + Go `control-plane` + Python `uvicorn` Harness + K8s/Nginx/PromQL | 2/2 实时 Rust Guard 测试 + `/metrics` + 真实 TCP Path A（K8s 恢复）、Path B（K8s 自动回滚）与 Path C（Nginx 磁盘按字节自动回滚，`simulated=false`） |
 
@@ -299,7 +299,8 @@ intermind/
 - **`v1.9.0`：** 在 Go 与 Python 两侧落地 RFC 8785（JCS）规范化 JSON 签名，彻底消除 `U+2028`/`U+2029` 与浮点（`1e20`/`1e-7`/`-0.0`/`1.0`）跨语言验签边界差异并修复 typed-model 纳秒截断陷阱（CI 双向真实进程互验）；落地真实 `v1.6` 旧库 `cp_role → cp_migrator` 属主交接脚本（`01_upgrade_v16_ownership.sql`）与 `SECURITY DEFINER` Outbox 回填并在隔离 PG 17 真机验证；新增 Outbox 游标分页（`00012`）实测 150 陈旧指针零饥饿；开放仅 `admin` 可调用的 `POST /api/v1/remediation/tnr/{idempotency_key}/reconcile` 运维对账接口与可配置 `INTERMIND_TNR_TIMEOUT_MS`（默认 15s）；加固 `CitationVerifier` 跨命名空间与双端接地校验；全三语言（Go/Python/Rust）统一 ≥32 字节高熵密钥校验 + Base-only `--profile full` fail-closed + `scripts/validate_env.py`；补充 Rust `pg_logdir_ls`/`load_extension`/Shell 配置文件封禁、确定性 CycloneDX 1.5 SBOM（`docs/compliance/sbom.cdx.json`）、确定性 `go-arch-lint`，以及 CI 实时 NATS JetStream + 全 9 项 Go PG 17 真机集成校验。
 - **`v1.10.0`：** 实装生产级 `AtomicFileNginxReloader`（`nginx -t` 预检、防符号链接/路径穿越、原子临时文件替换、重载失败自动按字节回滚与快照恢复）、Kubernetes 按工作空间作用域凭据提供器（`KUBE_WORKSPACE_TOKENS`、动态轮转 `KUBE_WORKSPACE_TOKEN_DIR`、fail-closed `KUBE_REQUIRE_WORKSPACE_TOKEN`）、独立真模型盲评运行器 `evals.live_llm_eval`（严格剥离 Ground Truth、记录真实 Token 与延迟，并纳入 `HarnessCard` 签名溯源 `evaluation_provenance`）、`GET /api/v1/remediation/tnr/status`、跨进程 TCP 实时 TNR 自动回滚校验脚本（`scripts/e2e_live_tnr.py`），以及第 9 项并行 CI 任务 `live-fullstack-tnr`（实机 Rust `guard-server` + Go `control-plane` + Python `uvicorn` Harness 跑通恢复与自动回滚双路径且 `simulated=false`）。
 - **`v1.11.0`：** Rust 供应链与边缘探针加固（升级 `pyo3 0.24.2` 解决 `RUSTSEC-2025-0020`、升级 `time 0.3.45`、WAL 落盘后再推进序号并实测断电半帧/CRC 损坏恢复、收紧 64 位 BPF ELF 节头校验与签名先于解析顺序、显式锁定 TLS 1.2/1.3 与 SNI）、Go 生产态自动切换 `gin.ReleaseMode`、经 57,000+ 次 Go 原生模糊测试捕获并修复 `VerifySignedToken` 严格 `base64.RawURLEncoding.Strict()` 防签名可延展性、Python 确定性并发与对抗模糊压力测试（91 组 RFC 8785 语料、20 并发双时态与 10 并发 TNR 单飞/对账竞态），以及 6 语种前端实装 `reconciliation_required` 管理员人工对账卡片与 `HarnessCard` 评测溯源横幅（**72/72** Vitest，`0` CVE）。
-- **`v1.12.0`（当前版本）：** Rust `intermind-guard` 实现完整 ANSI-C `$'...'` 转义解码（`\xHH`/`\uHHHH`/`\NNN`/`\cX`）关闭路径正则绕过、封禁容器与 K8s 凭据路径（`/var/run/secrets`、`/run/secrets`、`/etc/kubernetes/*.conf`、`/etc/kubernetes/pki`、`/etc/ssl/private`）并暴露无锁 Prometheus `GET /metrics`；Python 对齐 Go 实现严格规范 raw-base64url 验签；Go 控制面与 Python 研判层统一落地防 CRLF 注入的 `X-Request-ID` 透传、全局 1 MiB 请求体上限与 2048 序列有界 `/metrics`；新增 Path C 跨进程实时 Nginx `AtomicFileNginxReloader` 磁盘配置自动回滚（`simulated=false`，按字节恢复原 `.conf`）并接入 CI `live-fullstack-tnr`。
+- **`v1.12.0`：** Rust `intermind-guard` 实现完整 ANSI-C `$'...'` 转义解码（`\xHH`/`\uHHHH`/`\NNN`/`\cX`）关闭路径正则绕过、封禁容器与 K8s 凭据路径（`/var/run/secrets`、`/run/secrets`、`/etc/kubernetes/*.conf`、`/etc/kubernetes/pki`、`/etc/ssl/private`）并暴露无锁 Prometheus `GET /metrics`；Python 对齐 Go 实现严格规范 raw-base64url 验签；Go 控制面与 Python 研判层统一落地防 CRLF 注入的 `X-Request-ID` 透传、全局 1 MiB 请求体上限与 2048 序列有界 `/metrics`；新增 Path C 跨进程实时 Nginx `AtomicFileNginxReloader` 磁盘配置自动回滚（`simulated=false`，按字节恢复原 `.conf`）并接入 CI `live-fullstack-tnr`。
+- **`v1.13.0`（当前版本）：** Rust SQL AST 扩充 18 项 PG 17 复制/维护/日志路径高危函数并全量校验可写 CTE/`SELECT INTO`/`COPY`/`DO`/`LOCK TABLE` 阻断，`intermind-plugin-host` 落地 Wasm32 `u32` 回绕边界校验与 `256 KiB` 独立输出上限（`112/112 --locked`）；Python 收紧 `tnr_saga.py` HITL 审批令牌严格规范 raw-base64url 验签、优化 `ReplayNonceCache` 为 O(1) 队头淘汰并加固 ChatOps HMAC 校验（`203` 实机测试）；Go 加固 PKI SVID TTL 上限（≤24h 防 `int64` 溢出）、SAN/`agent_id` 校验与跨工作空间 `403` 隔离，并为 Plugin 健康检查补全套接字级 `net.Dialer.Control` SSRF/DNS 重绑定/重定向防护（`33` 测试包 `-race`）；前端 `sw.js` 显式绕过 `Authorization`/`no-store`/`/metrics` 缓存并为 AG-UI SSE 客户端增加 `4 MiB` 缓冲上限与定时器清理（`76/76` Vitest）。
 
 ---
 
@@ -373,10 +374,10 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 ## 引用与许可协议
 
 ```bibtex
-@software{intermind_v1_12_2026,
+@software{intermind_v1_13_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.12.0},
+  version = {1.13.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
@@ -385,4 +386,4 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 
 本仓库全部代码采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（`PolyForm-Noncommercial-1.0.0`，非商业源码可用许可）：允许个人学习、学术研究、教学及非商业用途免费使用与修改，**禁止任何形式的商业用途**；如需商业授权，请联系作者另行获取书面许可。第三方依赖许可证、声明与 CycloneDX 1.5 SBOM 详见 [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md) 与 [`docs/compliance/sbom.cdx.json`](./docs/compliance/sbom.cdx.json)。
 
-<p align="center"><sub>Intermind · v1.12.0</sub></p>
+<p align="center"><sub>Intermind · v1.13.0</sub></p>

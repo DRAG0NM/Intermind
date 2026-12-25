@@ -1,5 +1,5 @@
-/* Intermind v1.1 service worker: network-first navigation + bounded versioned shell cache */
-const CACHE_NAME = 'intermind-shell-v1.1';
+/* Intermind v1.13 service worker: network-first navigation + bounded versioned shell cache */
+const CACHE_NAME = 'intermind-shell-v1.13';
 const MAX_CACHE_ENTRIES = 50;
 const SHELL_ASSETS = [
   '/',
@@ -7,6 +7,13 @@ const SHELL_ASSETS = [
   '/manifest.webmanifest',
   '/intermind-icon.svg',
 ];
+const BYPASS_PATHS = ['/sw.js', '/healthz', '/metrics', '/cp-livez', '/cp-healthz'];
+
+function isCacheableResponse(response) {
+  if (!response.ok || response.type !== 'basic') return false;
+  const cacheControl = response.headers.get('cache-control') || '';
+  return !/no-store|private/i.test(cacheControl);
+}
 
 async function trimCache(cacheName, maxEntries) {
   const cache = await caches.open(cacheName);
@@ -36,18 +43,21 @@ self.addEventListener('activate', (event) => {
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
+  if (request.headers.has('authorization')) return;
 
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
-  if (url.pathname === '/sw.js') return;
+  if (BYPASS_PATHS.some((path) => url.pathname === path || url.pathname.startsWith(`${path}/`))) {
+    return;
+  }
   if ((request.headers.get('accept') || '').includes('text/event-stream')) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(
       fetch(request)
         .then((response) => {
-          if (response.ok) {
+          if (isCacheableResponse(response)) {
             const copy = response.clone();
             void caches
               .open(CACHE_NAME)
@@ -72,7 +82,7 @@ self.addEventListener('fetch', (event) => {
     caches.match(request).then((cached) => {
       if (cached) return cached;
       return fetch(request).then((response) => {
-        if (response.ok) {
+        if (isCacheableResponse(response)) {
           const copy = response.clone();
           void caches
             .open(CACHE_NAME)

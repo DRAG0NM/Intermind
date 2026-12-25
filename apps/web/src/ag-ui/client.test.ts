@@ -1,0 +1,329 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { IntermindAgUiClient, MAX_SSE_BUFFER_BYTES } from './client';
+import {
+  EventType,
+  type InvestigationState,
+  type TnrInterruptPayload,
+  type ToolTraceStep,
+} from './types';
+
+function makeBaseState(): InvestigationState {
+  return {
+    hypotheses: [{ id: 'H1', title: 'Base hypothesis', status: 'proposed', confidence: 0.4 }],
+    causalChain: [],
+    verdict: null,
+  };
+}
+
+function makeChunkedSseResponse(chunks: Uint8Array[]): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk);
+      }
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status: 200,
+    headers: { 'content-type': 'text/event-stream' },
+  });
+}
+
+describe('IntermindAgUiClient hardening', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('parses multi-frame chunked SSE with LF and CRLF boundaries, Last-Event-ID, tool calls, TNR interrupt, and RUN_FINISHED', async () => {
+    const encoder = new TextEncoder();
+    const interruptPayload: TnrInterruptPayload = {
+      txn_id: 'txn-901',
+      action: 'rollback_deployment',
+      target: 'urn:k8s:prod:checkout/deployment/checkout-api',
+      idempotency_key: 'idem-901',
+      snapshot_id: 'snap-42',
+      observation_window_sec: 120,
+    };
+
+    const fullPayload =
+      `id: 10\ndata: ${JSON.stringify({ type: EventType.TOOL_CALL_START, toolCallId: 'tc-1', toolCallName: 'query_metrics' })}\n` +
+      `\nid: 11\r\ndata: ${JSON.stringify({ type: EventType.TOOL_CALL_END, toolCallId: 'tc-1' })}\r\n\r\n` +
+      `id: 12\ndata: ${JSON.stringify({ type: EventType.CUSTOM, name: 'intermind.tnr_interrupt', value: interruptPayload })}\r\n\r\n` +
+      `id: 13\ndata: ${JSON.stringify({ type: EventType.RUN_FINISHED, threadId: 'thr-1', runId: 'run-1' })}\n\n`;
+
+    // Split mid-frame and mid-delimiter to exercise streaming buffer reassembly.
+    const rawBytes = encoder.encode(fullPayload);
+    const chunks: Uint8Array[] = [];
+    for (let offset = 0; offset < rawBytes.byteLength; offset += 19) {
+      chunks.push(rawBytes.slice(offset, offset + 19));
+    }
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(makeChunkedSseResponse(chunks))
+      .mockResolvedValueOnce(
+        makeChunkedSseResponse([
+          encoder.encode(
+            `id: 14\ndata: ${JSON.stringify({ type: EventType.RUN_FINISHED, threadId: 'thr-1', runId: 'run-2' })}\n\n`,
+          ),
+        ]),
+      );
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const toolTraces: ToolTraceStep[][] = [];
+    const interrupts: TnrInterruptPayload[] = [];
+    const eventCounts: number[] = [];
+    const onComplete = vi.fn();
+    const onError = vi.fn();
+
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState: vi.fn(),
+      onToolTrace: (steps) => toolTraces.push(steps.map((s) => ({ ...s }))),
+      onInterrupt: (payload) => interrupts.push(payload),
+      onEventCount: (count) => eventCounts.push(count),
+      onComplete,
+      onError,
+    });
+
+    const ok = await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-300/stream',
+      body: { threadId: 'thr-1', runId: 'run-1' },
+    });
+
+    expect(ok).toBe(true);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onComplete).toHaveBeenCalledTimes(1);
+    expect(client.getLastEventId()).toBe('13');
+
+    expect(toolTraces).toHaveLength(2);
+    expect(toolTraces[0]).toEqual([{ id: 'tc-1', name: 'query_metrics', status: 'running' }]);
+    expect(toolTraces[1]).toHaveLength(1);
+    expect(toolTraces[1][0].id).toBe('tc-1');
+    expect(toolTraces[1][0].status).toBe('completed');
+    expect(toolTraces[1][0].durationMs).toBeGreaterThanOrEqual(120);
+
+    expect(interrupts).toEqual([interruptPayload]);
+    expect(eventCounts[eventCounts.length - 1]).toBe(4);
+
+    // Reconnect automatically forwards Last-Event-ID from the prior stream.
+    const reconnectOk = await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-300/stream',
+      body: { threadId: 'thr-1', runId: 'run-2' },
+    });
+
+    expect(reconnectOk).toBe(true);
+    expect(client.getLastEventId()).toBe('14');
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      'http://harness.test/api/v1/investigations/INC-300/stream',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          'Last-Event-ID': '13',
+        }),
+      }),
+    );
+
+    client.dispose();
+  });
+
+  it('fails cleanly via onError when an unterminated SSE stream exceeds MAX_SSE_BUFFER_BYTES', async () => {
+    const chunkSize = 1024 * 1024; // 1 MiB per chunk
+    const maxChunks = 6; // exceeds 4 MiB without any \n\n boundary
+    let emitted = 0;
+    let canceled = false;
+    const filler = new Uint8Array(chunkSize).fill(0x61); // 'a'
+
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (emitted === 0) {
+          controller.enqueue(new TextEncoder().encode('data: '));
+        }
+        if (emitted < maxChunks) {
+          emitted += 1;
+          controller.enqueue(filler);
+          return;
+        }
+        controller.close();
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const onError = vi.fn();
+    const onComplete = vi.fn();
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState: vi.fn(),
+      onError,
+      onComplete,
+    });
+
+    const ok = await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-OOM/stream',
+      body: { threadId: 'thr-oom', runId: 'run-oom' },
+    });
+
+    expect(ok).toBe(false);
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toContain(String(MAX_SSE_BUFFER_BYTES));
+    expect(canceled).toBe(true);
+    expect(emitted).toBeLessThan(maxChunks);
+
+    client.dispose();
+  });
+
+  it('fails cleanly when trailing unterminated data after a valid frame exceeds MAX_SSE_BUFFER_BYTES', async () => {
+    const encoder = new TextEncoder();
+    const validFrame = encoder.encode(
+      `id: 1\ndata: ${JSON.stringify({ type: EventType.TOOL_CALL_START, toolCallId: 'tc-ok', toolCallName: 'ping' })}\n\n`,
+    );
+    const oversizedTail = new Uint8Array(MAX_SSE_BUFFER_BYTES + 128).fill(0x78); // 'x'
+    let canceled = false;
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const combined = new Uint8Array(validFrame.byteLength + oversizedTail.byteLength);
+        combined.set(validFrame, 0);
+        combined.set(oversizedTail, validFrame.byteLength);
+        controller.enqueue(combined);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(stream, {
+          status: 200,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+      ) as unknown as typeof fetch,
+    );
+
+    const onError = vi.fn();
+    const onComplete = vi.fn();
+    const onToolTrace = vi.fn();
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState: vi.fn(),
+      onToolTrace,
+      onError,
+      onComplete,
+    });
+
+    const ok = await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-TAIL/stream',
+      body: { threadId: 'thr-tail', runId: 'run-tail' },
+    });
+
+    expect(ok).toBe(false);
+    expect(onComplete).not.toHaveBeenCalled();
+    expect(onToolTrace).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0].message).toContain(String(MAX_SSE_BUFFER_BYTES));
+    expect(canceled).toBe(true);
+
+    client.dispose();
+  });
+
+  it('abortActiveStream cleanly aborts active AbortController, closes EventSource, and clears eventCountTimer', async () => {
+    vi.useFakeTimers();
+
+    // 1. Verify fetch AbortController + throttled eventCountTimer cleanup
+    let capturedSignal: AbortSignal | undefined;
+    const fetchMock = vi.fn((_url: string, init?: RequestInit) => {
+      capturedSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        capturedSignal?.addEventListener(
+          'abort',
+          () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+          { once: true },
+        );
+      });
+    });
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const onEventCount = vi.fn();
+    const onError = vi.fn();
+    const onComplete = vi.fn();
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState: vi.fn(),
+      onEventCount,
+      onError,
+      onComplete,
+    });
+
+    const pendingFetch = client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-ABORT/stream',
+      body: { threadId: 'thr-a', runId: 'run-a' },
+    });
+
+    // Trigger a throttled eventCountTimer via processEnvelope
+    client.processEnvelope({
+      seq: 1,
+      event: { type: EventType.RUN_STARTED, threadId: 'thr-a', runId: 'run-a' },
+    });
+    expect(vi.getTimerCount()).toBe(1);
+    expect(capturedSignal?.aborted).toBe(false);
+
+    client.abortActiveStream();
+
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const fetchOk = await pendingFetch;
+    expect(fetchOk).toBe(false);
+    expect(onError).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+
+    vi.advanceTimersByTime(500);
+    expect(onEventCount).not.toHaveBeenCalled();
+
+    // 2. Verify EventSource close + timer cleanup
+    let esClosed = 0;
+    class MockEventSource {
+      addEventListener() {}
+      close() {
+        esClosed += 1;
+      }
+    }
+    vi.stubGlobal('EventSource', MockEventSource as unknown as typeof EventSource);
+
+    const pendingEs = client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-ES-ABORT/stream',
+      body: { threadId: 'thr-b', runId: 'run-b' },
+      transport: 'eventsource',
+    });
+
+    client.processEnvelope({
+      seq: 2,
+      event: { type: EventType.RUN_STARTED, threadId: 'thr-b', runId: 'run-b' },
+    });
+    expect(vi.getTimerCount()).toBe(1);
+
+    client.abortActiveStream();
+
+    expect(esClosed).toBeGreaterThanOrEqual(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    const esOk = await pendingEs;
+    expect(esOk).toBe(false);
+
+    vi.advanceTimersByTime(500);
+    expect(onEventCount).not.toHaveBeenCalled();
+
+    client.dispose();
+  });
+});

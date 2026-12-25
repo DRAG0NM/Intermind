@@ -29,14 +29,21 @@ use crate::wit_contract::{WitContract, WitOperation};
 
 pub const DEFAULT_FUEL_BUDGET: u64 = 1_000_000;
 pub const DEFAULT_MAX_MEMORY_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 256 * 1024; // 256 KiB
 pub const DEFAULT_MAX_TABLE_ELEMENTS: u32 = 1_024;
 pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 256 * 1024; // 256 KiB
 pub const MAX_MODULE_BYTES: usize = 512 * 1024; // 512 KiB
+
+fn default_max_output_bytes() -> usize {
+    DEFAULT_MAX_OUTPUT_BYTES
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SandboxLimits {
     pub fuel_budget: u64,
     pub max_memory_bytes: usize,
+    #[serde(default = "default_max_output_bytes")]
+    pub max_output_bytes: usize,
     pub max_table_elements: u32,
     pub max_wasm_stack_bytes: usize,
     pub max_module_bytes: usize,
@@ -50,6 +57,7 @@ impl Default for SandboxLimits {
         Self {
             fuel_budget: DEFAULT_FUEL_BUDGET,
             max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_table_elements: DEFAULT_MAX_TABLE_ELEMENTS,
             max_wasm_stack_bytes: DEFAULT_MAX_WASM_STACK_BYTES,
             max_module_bytes: MAX_MODULE_BYTES,
@@ -108,6 +116,11 @@ pub enum PluginError {
     FuelExhausted { fuel_budget: u64 },
     #[error("plugin linear memory limit exceeded (limit={limit_bytes} bytes, requested={requested_bytes} bytes)")]
     MemoryLimitExceeded {
+        limit_bytes: usize,
+        requested_bytes: usize,
+    },
+    #[error("plugin output payload size {requested_bytes} bytes exceeds maximum {limit_bytes} bytes")]
+    OutputTooLarge {
         limit_bytes: usize,
         requested_bytes: usize,
     },
@@ -553,24 +566,28 @@ impl PluginHost {
             PluginError::Execution(e.to_string())
         })?;
 
-        if in_ptr_i32 < 0 {
+        let in_ptr_u32 = u32::try_from(in_ptr_i32).map_err(|_| {
             self.metrics.record_denial();
-            return Err(PluginError::MemoryBoundsViolation(format!(
+            PluginError::MemoryBoundsViolation(format!(
                 "guest alloc({input_len_i32}) returned negative pointer {in_ptr_i32}"
-            )));
-        }
-        let in_ptr = in_ptr_i32 as usize;
-        let mem_size_after_alloc = memory.data_size(&store);
-        let in_end = in_ptr.checked_add(input_bytes.len()).ok_or_else(|| {
-            self.metrics.record_denial();
-            PluginError::MemoryBoundsViolation("input pointer + length overflow".to_string())
+            ))
         })?;
-        if in_end > mem_size_after_alloc {
+        let in_len_u32 = u32::try_from(input_bytes.len()).map_err(|_| {
             self.metrics.record_denial();
-            return Err(PluginError::MemoryBoundsViolation(format!(
-                "input slice [{in_ptr}..{in_end}) exceeds linear memory size {mem_size_after_alloc}"
-            )));
-        }
+            PluginError::MemoryLimitExceeded {
+                limit_bytes: self.limits.max_memory_bytes,
+                requested_bytes: input_bytes.len(),
+            }
+        })?;
+        let mem_size_after_alloc = memory.data(&store).len();
+        let (in_ptr, _in_end) =
+            match checked_guest_range("input", in_ptr_u32, in_len_u32, mem_size_after_alloc) {
+                Ok(range) => range,
+                Err(err) => {
+                    self.metrics.record_denial();
+                    return Err(err);
+                }
+            };
 
         memory.write(&mut store, in_ptr, input_bytes).map_err(|e| {
             self.metrics.record_denial();
@@ -590,39 +607,44 @@ impl PluginHost {
             })?;
 
         let packed_u64 = packed as u64;
-        let out_ptr = (packed_u64 >> 32) as u32 as usize;
-        let out_len = (packed_u64 & 0xFFFF_FFFF) as u32 as usize;
-
-        if out_len > self.limits.max_memory_bytes {
+        let out_ptr_u32 = (packed_u64 >> 32) as u32;
+        let out_len_u32 = (packed_u64 & 0xFFFF_FFFF) as u32;
+        let out_len = usize::try_from(out_len_u32).map_err(|_| {
             self.metrics.record_denial();
-            return Err(PluginError::MemoryLimitExceeded {
-                limit_bytes: self.limits.max_memory_bytes,
+            PluginError::OutputTooLarge {
+                limit_bytes: self.limits.max_output_bytes.min(self.limits.max_memory_bytes),
+                requested_bytes: usize::MAX,
+            }
+        })?;
+
+        let max_output_bytes = self.limits.max_output_bytes.min(self.limits.max_memory_bytes);
+        if out_len > max_output_bytes {
+            self.metrics.record_denial();
+            return Err(PluginError::OutputTooLarge {
+                limit_bytes: max_output_bytes,
                 requested_bytes: out_len,
             });
         }
-        let mem_size_after_call = memory.data_size(&store);
-        let out_end = out_ptr.checked_add(out_len).ok_or_else(|| {
-            self.metrics.record_denial();
-            PluginError::MemoryBoundsViolation("output pointer + length overflow".to_string())
-        })?;
-        if out_end > mem_size_after_call {
-            self.metrics.record_denial();
-            return Err(PluginError::MemoryBoundsViolation(format!(
-                "output slice [{out_ptr}..{out_end}) exceeds linear memory size {mem_size_after_call}"
-            )));
-        }
 
-        let mut out_buf = vec![0u8; out_len];
-        memory.read(&store, out_ptr, &mut out_buf).map_err(|e| {
-            self.metrics.record_denial();
-            PluginError::MemoryBoundsViolation(format!("memory read failed: {e}"))
-        })?;
+        let mem_data = memory.data(&store);
+        let (out_ptr, out_end) =
+            match checked_guest_range("output", out_ptr_u32, out_len_u32, mem_data.len()) {
+                Ok(range) => range,
+                Err(err) => {
+                    self.metrics.record_denial();
+                    return Err(err);
+                }
+            };
+
+        let out_buf = mem_data[out_ptr..out_end].to_vec();
 
         let execution_time = exec_start.elapsed();
         let total_time = total_start.elapsed();
 
-        let output = String::from_utf8(out_buf)
-            .map_err(|e| PluginError::InvalidOutput(e.to_string()))?;
+        let output = String::from_utf8(out_buf).map_err(|e| {
+            self.metrics.record_denial();
+            PluginError::InvalidOutput(e.to_string())
+        })?;
 
         let fuel_remaining = store.get_fuel().unwrap_or(0);
         let fuel_consumed = self.limits.fuel_budget.saturating_sub(fuel_remaining);
@@ -729,6 +751,36 @@ impl PluginHost {
         let plugin = host.compile_bytes_with_digest(func_name, wasm_bytes, expected_sha256_hex)?;
         host.call_json(&plugin, func_name, input_json)
     }
+}
+
+pub(crate) fn checked_guest_range(
+    label: &str,
+    ptr: u32,
+    len: u32,
+    mem_len: usize,
+) -> Result<(usize, usize), PluginError> {
+    let _end_u32 = ptr.checked_add(len).ok_or_else(|| {
+        PluginError::MemoryBoundsViolation(format!(
+            "{label} pointer + length overflows wasm32 address space (ptr={ptr}, len={len})"
+        ))
+    })?;
+    let start = usize::try_from(ptr).map_err(|_| {
+        PluginError::MemoryBoundsViolation(format!("{label} pointer {ptr} exceeds host usize"))
+    })?;
+    let len_usize = usize::try_from(len).map_err(|_| {
+        PluginError::MemoryBoundsViolation(format!("{label} length {len} exceeds host usize"))
+    })?;
+    let end = start.checked_add(len_usize).ok_or_else(|| {
+        PluginError::MemoryBoundsViolation(format!(
+            "{label} pointer + length overflows usize (ptr={start}, len={len_usize})"
+        ))
+    })?;
+    if end > mem_len {
+        return Err(PluginError::MemoryBoundsViolation(format!(
+            "{label} slice [{start}..{end}) exceeds linear memory size {mem_len}"
+        )));
+    }
+    Ok((start, end))
 }
 
 pub fn sha256_hex(bytes: &[u8]) -> String {

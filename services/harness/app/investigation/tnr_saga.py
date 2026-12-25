@@ -26,6 +26,7 @@ import hmac
 import json
 import math
 import os
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -138,13 +139,26 @@ def _normalize_actor_id(actor_id: str) -> str:
     return actor_id.strip().lower()
 
 
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
 def _b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _b64url_decode(encoded: str) -> bytes:
+    """Strictly decode canonical unpadded RFC 4648 base64url (matches Go RawURLEncoding.Strict)."""
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("empty base64url input")
+    if not _B64URL_RE.fullmatch(encoded):
+        raise ValueError("invalid base64url character")
+    if len(encoded) % 4 == 1:
+        raise ValueError("invalid base64url length")
     padding = "=" * (-len(encoded) % 4)
-    return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+    decoded = base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+    if _b64url_encode(decoded) != encoded:
+        raise ValueError("non-canonical base64url trailing bits")
+    return decoded
 
 
 @dataclass
@@ -417,28 +431,33 @@ class HITLApprovalRegistry:
 
         Returns the authenticated ``approved_by`` actor ID on success.
         """
-        if not token or not token.strip():
+        if not isinstance(token, str) or not token or not token.strip():
             raise HITLApprovalRequiredError(
                 "Missing required HITL approval token for write execution"
             )
-        parts = token.strip().split(".")
+        if token != token.strip():
+            raise HITLApprovalRequiredError("Malformed HITL approval token")
+        parts = token.split(".")
         if len(parts) != 2:
             raise HITLApprovalRequiredError("Malformed HITL approval token")
         payload_b64, sig_b64 = parts
+        if not payload_b64 or not sig_b64:
+            raise HITLApprovalRequiredError("Malformed HITL approval token")
+        try:
+            payload_bytes = _b64url_decode(payload_b64)
+            candidate_sig = _b64url_decode(sig_b64)
+        except Exception as exc:
+            raise HITLApprovalRequiredError("Invalid HITL approval token encoding") from exc
         expected_sig = hmac.new(
             self._secret.encode("utf-8"),
             payload_b64.encode("ascii"),
             hashlib.sha256,
         ).digest()
-        try:
-            candidate_sig = _b64url_decode(sig_b64)
-        except Exception as exc:
-            raise HITLApprovalRequiredError("Invalid HITL approval token encoding") from exc
         if not hmac.compare_digest(expected_sig, candidate_sig):
             raise HITLApprovalRequiredError("Invalid HITL approval token signature")
 
         try:
-            payload = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+            payload = json.loads(payload_bytes.decode("utf-8"))
         except Exception as exc:
             raise HITLApprovalRequiredError("Invalid HITL approval token payload") from exc
         if not isinstance(payload, dict):

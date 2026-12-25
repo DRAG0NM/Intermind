@@ -162,6 +162,15 @@ func ActorFromGin(c *gin.Context) (contracts.ActorContext, bool) {
 	return actor, ok
 }
 
+// WorkspaceIDFromGin extracts the authenticated WorkspaceID stored by WorkspaceActorMiddleware.
+func WorkspaceIDFromGin(c *gin.Context) (contracts.WorkspaceID, bool) {
+	actor, ok := ActorFromGin(c)
+	if !ok || actor.WorkspaceID == "" {
+		return "", false
+	}
+	return actor.WorkspaceID, true
+}
+
 // WorkspaceActorMiddleware authenticates requests exclusively via an HMAC-SHA256
 // signed Authorization: Bearer <token> header. Raw identity headers
 // (X-Workspace-ID, X-Actor-ID, X-Actor-Roles, X-Biscuit-Token) are never trusted.

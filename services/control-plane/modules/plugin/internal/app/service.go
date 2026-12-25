@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/plugin/internal/domain"
@@ -163,12 +164,28 @@ func (defaultHealthChecker) Check(_ context.Context, reg domain.PluginRegistrati
 // HTTPHealthChecker probes live L2 plugin HTTPS /healthz endpoints with SSRF protection.
 type HTTPHealthChecker struct {
 	client               *http.Client
+	dialer               *net.Dialer
 	allowInsecureForTest bool
 	resolver             func(ctx context.Context, host string) ([]net.IP, error)
 }
 
 func NewHTTPHealthChecker(timeout time.Duration) *HTTPHealthChecker {
 	return NewHTTPHealthCheckerWithOptions(timeout, false)
+}
+
+func ssrfDialControl(_ string, address string, _ syscall.RawConn) error {
+	ipStr, _, err := net.SplitHostPort(address)
+	if err != nil {
+		return fmt.Errorf("invalid dial address %q: %w", address, err)
+	}
+	if strings.ContainsRune(ipStr, '%') {
+		return fmt.Errorf("blocked SSRF target address with zone %q", address)
+	}
+	ip := net.ParseIP(ipStr)
+	if ip == nil || isBlockedSSRFIP(ip) {
+		return fmt.Errorf("blocked SSRF target IP %q", ipStr)
+	}
+	return nil
 }
 
 func NewHTTPHealthCheckerWithOptions(timeout time.Duration, allowInsecureForTest bool) *HTTPHealthChecker {
@@ -189,8 +206,13 @@ func NewHTTPHealthCheckerWithOptions(timeout time.Duration, allowInsecureForTest
 			return ips, nil
 		},
 	}
-	dialer := &net.Dialer{Timeout: timeout}
+	dialer := &net.Dialer{
+		Timeout: timeout,
+		Control: ssrfDialControl,
+	}
+	checker.dialer = dialer
 	transport := &http.Transport{
+		Proxy: nil,
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
@@ -218,13 +240,20 @@ func (c *HTTPHealthChecker) resolveAndValidateHost(ctx context.Context, host str
 	if host == "" {
 		return nil, errors.New("empty endpoint hostname")
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if strings.ContainsRune(host, '%') {
+		return nil, fmt.Errorf("blocked SSRF target host with zone %q", host)
+	}
+	norm := strings.TrimRight(strings.ToLower(host), ".")
+	if norm == "" {
+		return nil, errors.New("empty endpoint hostname")
+	}
+	if ip := net.ParseIP(norm); ip != nil {
 		if isBlockedSSRFIP(ip) {
 			return nil, fmt.Errorf("blocked SSRF target IP %s", ip.String())
 		}
 		return []net.IP{ip}, nil
 	}
-	if strings.EqualFold(host, "localhost") || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+	if norm == "localhost" || strings.HasSuffix(norm, ".localhost") {
 		return nil, fmt.Errorf("blocked SSRF target host %q", host)
 	}
 	resolve := c.resolver
@@ -241,7 +270,7 @@ func (c *HTTPHealthChecker) resolveAndValidateHost(ctx context.Context, host str
 			return ips, nil
 		}
 	}
-	ips, err := resolve(ctx, host)
+	ips, err := resolve(ctx, norm)
 	if err != nil {
 		return nil, fmt.Errorf("resolve endpoint host %q: %w", host, err)
 	}
@@ -345,6 +374,8 @@ func (c *HTTPHealthChecker) Check(ctx context.Context, reg domain.PluginRegistra
 	u.Path = strings.TrimRight(healthPath, "/")
 	if u.Path == "" {
 		u.Path = "/healthz"
+	} else if !strings.HasPrefix(u.Path, "/") {
+		u.Path = "/" + u.Path
 	}
 	u.RawQuery = ""
 	u.Fragment = ""

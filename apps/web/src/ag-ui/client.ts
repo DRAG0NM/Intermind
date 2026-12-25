@@ -8,6 +8,7 @@ import {
 } from './types';
 
 const EVENT_COUNT_THROTTLE_MS = 80;
+export const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB
 
 const NAMED_AG_UI_EVENTS: readonly string[] = [
   EventType.RUN_STARTED,
@@ -254,19 +255,40 @@ export class IntermindAgUiClient {
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
+      const encoder = new TextEncoder();
       let buffer = '';
+      let bufferBytes = 0;
 
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const boundary = findLastSseBoundary(buffer);
-        if (boundary.index === -1) continue;
-        const complete = buffer.slice(0, boundary.index + boundary.length);
-        buffer = buffer.slice(boundary.index + boundary.length);
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          bufferBytes += value ? value.byteLength : 0;
+          buffer += decoder.decode(value, { stream: true });
+          const boundary = findLastSseBoundary(buffer);
+          if (boundary.index === -1) {
+            if (bufferBytes > MAX_SSE_BUFFER_BYTES) {
+              return await this.failOversizedSseBuffer(reader);
+            }
+            continue;
+          }
+          const complete = buffer.slice(0, boundary.index + boundary.length);
+          buffer = buffer.slice(boundary.index + boundary.length);
+          bufferBytes = buffer.length > 0 ? encoder.encode(buffer).byteLength : 0;
 
-        for (const frame of parseSseChunk(complete)) {
-          this.handleSseFrame(frame.data, frame.id);
+          if (bufferBytes > MAX_SSE_BUFFER_BYTES) {
+            return await this.failOversizedSseBuffer(reader);
+          }
+
+          for (const frame of parseSseChunk(complete)) {
+            this.handleSseFrame(frame.data, frame.id);
+          }
+        }
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // Ignore releaseLock errors when the stream is already closed or canceled.
         }
       }
 
@@ -409,7 +431,8 @@ export class IntermindAgUiClient {
     this.batcher.dispose();
   }
 
-  private abortActiveStream(): void {
+  abortActiveStream(): void {
+    this.clearEventCountTimer();
     if (this.activeAbortController) {
       this.activeAbortController.abort();
       this.activeAbortController = null;
@@ -422,6 +445,18 @@ export class IntermindAgUiClient {
       }
       this.activeEventSource = null;
     }
+  }
+
+  private async failOversizedSseBuffer(
+    reader: ReadableStreamDefaultReader<Uint8Array>,
+  ): Promise<false> {
+    const err = new Error(
+      `AG-UI SSE buffer exceeded ${MAX_SSE_BUFFER_BYTES} bytes without frame boundary`,
+    );
+    await reader.cancel(err.message).catch(() => {});
+    this.abortActiveStream();
+    this.callbacks.onError?.(err);
+    return false;
   }
 
   private scheduleEventCountEmit(): void {

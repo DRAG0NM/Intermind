@@ -68,6 +68,24 @@ fn blocked_functions() -> &'static HashSet<&'static str> {
             "pg_replication_slot_advance",
             "pg_create_logical_replication_slot",
             "pg_create_physical_replication_slot",
+            "pg_drop_replication_slot",
+            "pg_copy_logical_replication_slot",
+            "pg_copy_physical_replication_slot",
+            "pg_logical_slot_get_changes",
+            "pg_logical_slot_peek_changes",
+            "pg_logical_slot_get_binary_changes",
+            "pg_logical_slot_peek_binary_changes",
+            "pg_sync_replication_slots",
+            "pg_stat_clear_snapshot",
+            "pg_stat_reset_slru",
+            "pg_stat_reset_replication_slot",
+            "pg_stat_reset_subscription_stats",
+            "pg_current_logfile",
+            "brin_summarize_new_values",
+            "brin_summarize_range",
+            "brin_desummarize_range",
+            "gin_clean_pending_list",
+            "pg_prewarm",
             "master_pos_wait",
             "source_pos_wait",
             "wait_for_executed_gtid_set",
@@ -1278,6 +1296,154 @@ mod tests {
                 "expected SQL_FORBIDDEN_FUNCTION for ({dialect}) {stmt}, got {:?}",
                 res.violations
             );
+        }
+    }
+
+    #[test]
+    fn sql_blocks_pg17_side_effect_replication_maintenance_and_logfile_functions() {
+        let policy = GuardPolicy::default().sql;
+
+        let functions = [
+            ("pg_drop_replication_slot", "'slot_a'"),
+            ("pg_copy_logical_replication_slot", "'src', 'dst'"),
+            ("pg_copy_physical_replication_slot", "'src', 'dst'"),
+            ("pg_logical_slot_get_changes", "'slot_a', NULL, NULL"),
+            ("pg_logical_slot_peek_changes", "'slot_a', NULL, NULL"),
+            ("pg_logical_slot_get_binary_changes", "'slot_a', NULL, NULL"),
+            (
+                "pg_logical_slot_peek_binary_changes",
+                "'slot_a', NULL, NULL",
+            ),
+            ("pg_sync_replication_slots", ""),
+            ("pg_stat_clear_snapshot", ""),
+            ("pg_stat_reset_slru", "'checkpointer'"),
+            ("pg_stat_reset_replication_slot", "'slot_a'"),
+            ("pg_stat_reset_subscription_stats", "NULL"),
+            ("pg_current_logfile", ""),
+            ("brin_summarize_new_values", "'idx_brin'"),
+            ("brin_summarize_range", "'idx_brin', 0"),
+            ("brin_desummarize_range", "'idx_brin', 0"),
+            ("gin_clean_pending_list", "'idx_gin'"),
+            ("pg_prewarm", "'users'"),
+        ];
+
+        for (func, args) in functions {
+            for stmt in [
+                format!("SELECT {func}({args})"),
+                format!("SELECT pg_catalog.{func}({args})"),
+                format!("SELECT {}({args})", func.to_ascii_uppercase()),
+                format!("SELECT * FROM {func}({args}) AS t"),
+            ] {
+                let res = validate_sql(&stmt, "postgres", true, &policy);
+                assert!(
+                    !res.allowed,
+                    "expected PG17 function to be denied: {stmt}, got {res:?}"
+                );
+                assert!(
+                    res.violations
+                        .iter()
+                        .any(|v| v.rule_id == "SQL_FORBIDDEN_FUNCTION"),
+                    "expected SQL_FORBIDDEN_FUNCTION for {stmt}, got {:?}",
+                    res.violations
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sql_blocks_readonly_escape_statements_and_writable_ctes() {
+        let policy = GuardPolicy::default().sql;
+
+        let escapes = [
+            // Writable CTEs
+            (
+                "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+                "postgres",
+            ),
+            (
+                "WITH u AS (UPDATE users SET role = 'admin' RETURNING *) SELECT * FROM u",
+                "postgres",
+            ),
+            (
+                "WITH i AS (INSERT INTO users (name) VALUES ('x') RETURNING *) SELECT * FROM i",
+                "postgres",
+            ),
+            (
+                "SELECT * FROM (WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d) t",
+                "postgres",
+            ),
+            (
+                "WITH d AS (DELETE FROM users RETURNING *) TABLE d",
+                "postgres",
+            ),
+            (
+                "SELECT 1 WHERE EXISTS (WITH u AS (UPDATE users SET active = false RETURNING 1) SELECT * FROM u)",
+                "postgres",
+            ),
+            (
+                "SELECT (WITH i AS (INSERT INTO users VALUES (1) RETURNING id) SELECT id FROM i)",
+                "postgres",
+            ),
+            (
+                "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+                "generic",
+            ),
+            // SELECT INTO / OUTFILE
+            ("SELECT * INTO backup_users FROM users", "postgres"),
+            ("SELECT * INTO TEMPORARY backup_users FROM users", "postgres"),
+            ("SELECT * INTO backup_users FROM users", "generic"),
+            ("SELECT * INTO OUTFILE '/tmp/users.csv' FROM users", "mysql"),
+            ("SELECT id INTO @uid FROM users LIMIT 1", "mysql"),
+            // Privileged / side-effect statements
+            ("COPY users TO PROGRAM 'id'", "postgres"),
+            ("COPY users FROM '/etc/passwd'", "postgres"),
+            ("DO $$ BEGIN END $$", "postgres"),
+            ("PREPARE p AS SELECT 1", "postgres"),
+            ("EXECUTE p", "postgres"),
+            ("SET search_path = public", "postgres"),
+            ("SET @x = 1", "mysql"),
+            ("LISTEN chan", "postgres"),
+            ("NOTIFY chan, 'payload'", "postgres"),
+            ("LOCK TABLE users IN ACCESS EXCLUSIVE MODE", "postgres"),
+            ("EXPLAIN SELECT * INTO backup_users FROM users", "postgres"),
+        ];
+
+        for (stmt, dialect) in escapes {
+            let res = validate_sql(stmt, dialect, true, &policy);
+            assert!(
+                !res.allowed,
+                "expected readonly escape to be denied ({dialect}): {stmt}, got {res:?}"
+            );
+            assert!(
+                !res.violations.is_empty(),
+                "expected violation details for ({dialect}): {stmt}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_allows_normal_readonly_cte_select_with_limit() {
+        let policy = GuardPolicy::default().sql;
+        for (stmt, dialect) in [
+            (
+                "WITH cte AS (SELECT id, name FROM users WHERE active = true) SELECT * FROM cte LIMIT 10",
+                "postgres",
+            ),
+            (
+                "WITH cte AS (SELECT id FROM users) SELECT * FROM cte LIMIT 10",
+                "mysql",
+            ),
+            (
+                "WITH cte AS (SELECT id FROM users) SELECT * FROM cte",
+                "postgres",
+            ),
+        ] {
+            let res = validate_sql(stmt, dialect, true, &policy);
+            assert!(
+                res.allowed,
+                "expected valid readonly CTE SELECT to be allowed ({dialect}): {stmt}, got {res:?}"
+            );
+            assert!(res.violations.is_empty());
         }
     }
 }

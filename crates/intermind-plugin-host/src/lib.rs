@@ -12,8 +12,8 @@ pub use builtin_plugins::{
 };
 pub use sandbox::{
     sha256_hex, CompiledPlugin, PluginError, PluginExecutionResult, PluginHost, SandboxLimits,
-    DEFAULT_FUEL_BUDGET, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_TABLE_ELEMENTS,
-    DEFAULT_MAX_WASM_STACK_BYTES, MAX_MODULE_BYTES,
+    DEFAULT_FUEL_BUDGET, DEFAULT_MAX_MEMORY_BYTES, DEFAULT_MAX_OUTPUT_BYTES,
+    DEFAULT_MAX_TABLE_ELEMENTS, DEFAULT_MAX_WASM_STACK_BYTES, MAX_MODULE_BYTES,
 };
 pub use trust::{
     compute_envelope_hmac_sha256_hex, PluginHostMetrics, PluginMetricsSnapshot, PluginTrustPolicy,
@@ -1078,5 +1078,126 @@ mod tests {
         )
         .expect_err("invoke_json_signed must reject tampered envelope");
         assert!(matches!(err, PluginError::DigestMismatch { .. }));
+    }
+
+    #[test]
+    fn json_abi_rejects_u32_wraparound_oob_and_oversized_output_lengths() {
+        let limits = SandboxLimits::default();
+
+        // 1. Integer wrap-around: (out_ptr = u32::MAX, out_len = 16).
+        let wrap_wat = r#"
+        (module
+          (memory (export "memory") 1 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 16))
+          (func (export "wrap_out") (param i32 i32) (result i64)
+            (i64.or
+              (i64.shl (i64.extend_i32_u (i32.const -1)) (i64.const 32))
+              (i64.const 16)
+            )
+          )
+        )
+        "#;
+        let err = PluginHost::invoke_json(wrap_wat.as_bytes(), "wrap_out", "{}", &limits)
+            .expect_err("u32::MAX + 16 wrap-around must be rejected");
+        assert!(
+            matches!(err, PluginError::MemoryBoundsViolation(ref msg) if msg.contains("overflow")),
+            "expected MemoryBoundsViolation overflow error, got {err:?}"
+        );
+
+        // 2. Explicit out-of-bounds: (out_ptr = 999999, out_len = 64).
+        let oob_wat = r#"
+        (module
+          (memory (export "memory") 1 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 16))
+          (func (export "oob_out") (param i32 i32) (result i64)
+            (i64.or
+              (i64.shl (i64.const 999999) (i64.const 32))
+              (i64.const 64)
+            )
+          )
+        )
+        "#;
+        let err = PluginHost::invoke_json(oob_wat.as_bytes(), "oob_out", "{}", &limits)
+            .expect_err("(999999, 64) out-of-bounds slice must be rejected");
+        assert!(
+            matches!(err, PluginError::MemoryBoundsViolation(ref msg) if msg.contains("exceeds linear memory size")),
+            "expected MemoryBoundsViolation size error, got {err:?}"
+        );
+
+        // 3. Oversized output payload: out_len = DEFAULT_MAX_OUTPUT_BYTES + 1 (even if memory is large enough).
+        let oversized_len = DEFAULT_MAX_OUTPUT_BYTES + 1;
+        let oversized_wat = format!(
+            r#"
+            (module
+              (memory (export "memory") 8 8)
+              (func (export "alloc") (param i32) (result i32) (i32.const 16))
+              (func (export "huge_out") (param i32 i32) (result i64)
+                (i64.const {oversized_len})
+              )
+            )
+            "#
+        );
+        let err = PluginHost::invoke_json(oversized_wat.as_bytes(), "huge_out", "{}", &limits)
+            .expect_err("oversized output length must be rejected");
+        assert!(
+            matches!(
+                err,
+                PluginError::OutputTooLarge {
+                    limit_bytes,
+                    requested_bytes,
+                } if limit_bytes == DEFAULT_MAX_OUTPUT_BYTES && requested_bytes == oversized_len
+            ),
+            "expected OutputTooLarge, got {err:?}"
+        );
+
+        // 4. Maliciously huge u32::MAX output length (no OOM allocation attempt).
+        let max_len_wat = r#"
+        (module
+          (memory (export "memory") 1 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 16))
+          (func (export "max_len_out") (param i32 i32) (result i64)
+            (i64.extend_i32_u (i32.const -1))
+          )
+        )
+        "#;
+        let err = PluginHost::invoke_json(max_len_wat.as_bytes(), "max_len_out", "{}", &limits)
+            .expect_err("u32::MAX output length must be rejected without OOM");
+        assert!(
+            matches!(
+                err,
+                PluginError::OutputTooLarge {
+                    limit_bytes,
+                    requested_bytes,
+                } if limit_bytes == DEFAULT_MAX_OUTPUT_BYTES && requested_bytes == u32::MAX as usize
+            ),
+            "expected OutputTooLarge for u32::MAX, got {err:?}"
+        );
+
+        // 5. Custom tighter max_output_bytes cap is enforced.
+        let tight_limits = SandboxLimits {
+            max_output_bytes: 32,
+            ..SandboxLimits::default()
+        };
+        let tight_wat = r#"
+        (module
+          (memory (export "memory") 1 1)
+          (func (export "alloc") (param i32) (result i32) (i32.const 16))
+          (func (export "over_cap") (param i32 i32) (result i64)
+            (i64.const 33)
+          )
+        )
+        "#;
+        let err = PluginHost::invoke_json(tight_wat.as_bytes(), "over_cap", "{}", &tight_limits)
+            .expect_err("output length > custom max_output_bytes must be rejected");
+        assert!(
+            matches!(
+                err,
+                PluginError::OutputTooLarge {
+                    limit_bytes: 32,
+                    requested_bytes: 33,
+                }
+            ),
+            "expected OutputTooLarge(32, 33), got {err:?}"
+        );
     }
 }
