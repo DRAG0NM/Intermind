@@ -59,11 +59,25 @@ def validate_dingtalk_callback_url(
 ) -> str:
     """Validate DingTalk callbackUrl against strict HTTPS + host allowlist with no query injection."""
     candidate = url.strip()
+    if not candidate:
+        raise ValueError("DingTalk callbackUrl must not be empty")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in candidate):
+        raise ValueError("DingTalk callbackUrl must not contain whitespace or control characters")
+    if "\\" in candidate:
+        raise ValueError("DingTalk callbackUrl must not contain backslashes")
     parsed = urlparse(candidate)
     if parsed.scheme != "https":
         raise ValueError("DingTalk callbackUrl must use https:// scheme")
     if parsed.username or parsed.password:
         raise ValueError("DingTalk callbackUrl must not include userinfo credentials")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("Invalid port in DingTalk callbackUrl") from exc
+    if port is not None and port != 443:
+        raise ValueError(
+            f"DingTalk callbackUrl port '{port}' is not allowed; expected default HTTPS port 443"
+        )
     host = (parsed.hostname or "").strip().lower()
     allowed = _resolve_allowed_callback_hosts(allowed_hosts)
     if not host or host not in allowed:

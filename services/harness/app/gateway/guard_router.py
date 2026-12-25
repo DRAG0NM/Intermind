@@ -114,12 +114,18 @@ _LOCAL_FORBIDDEN_SHELL_BINARIES: frozenset[str] = frozenset(
     }
 )
 
+MAX_LOCAL_SHELL_BYTES = 16 * 1024
+MAX_LOCAL_SQL_BYTES = 256 * 1024
+
 _SHELL_ARITH_SUBST_RE = re.compile(r"\(\([^)]*(\$\(|`)")
-_SHELL_CMD_SUBST_RE = re.compile(r"(\$\(|`|\$\{)")
+_SHELL_CMD_SUBST_RE = re.compile(r"(\$\(|`|\$\{|\$')")
 _SHELL_FORBIDDEN_OPS_RE = re.compile(r"(;|&&|\|\||\n|\r|<\(|>\()")
 _SHELL_REDIRECT_RE = re.compile(r"(?:^|\s)(?:\d*>>?|<)(?!\s*/dev/null\b)")
 _SHELL_SENSITIVE_PATH_RE = re.compile(
-    r"(?i)(/etc/shadow|/etc/gshadow|/proc/[^/\s]+/environ|/root/\.ssh|id_rsa|id_ed25519)"
+    r"(?i)(/etc/shadow|/etc/gshadow|/proc/[^/\s]+/environ|/root/\.ssh"
+    r"|/var/run/secrets|/run/secrets|/etc/kubernetes/|/etc/ssl/private"
+    r"|/etc/docker/key\.json|/var/lib/kubelet/pki|/etc/etcd/pki|/etc/vault"
+    r"|\.aws|\.kube|\.pgpass|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)(?:_sk)?)"
 )
 _AWK_FORBIDDEN_RE = re.compile(r"(?i)\b(system\s*\(|getline\b|popen\s*\()")
 _SED_EXEC_OR_WRITE_RE = re.compile(
@@ -198,11 +204,25 @@ _REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "aws_access_key",
-        re.compile(r"\b(?P<v>AKIA[0-9A-Z]{16})\b"),
+        re.compile(r"\b(?P<v>(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16})\b"),
     ),
     (
         "api_token",
-        re.compile(r"\b(?P<v>(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}))\b"),
+        re.compile(
+            r"\b(?P<v>(?:github_pat_[A-Za-z0-9_]{22,}"
+            r"|gh[pousr]_[A-Za-z0-9_]{20,}"
+            r"|glpat-[A-Za-z0-9\-_]{20,}"
+            r"|sk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,}"
+            r"|hf_[A-Za-z0-9]{20,}"
+            r"|pypi-[A-Za-z0-9_-]{20,}"
+            r"|npm_[A-Za-z0-9]{20,}))\b"
+        ),
+    ),
+    (
+        "jwt_token",
+        re.compile(
+            r"\b(?P<v>eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b"
+        ),
     ),
 )
 
@@ -214,6 +234,19 @@ def _secret_placeholder(secret_value: str) -> str:
 
 def _local_validate_shell(command: str) -> GuardValidationResult:
     """Deterministic fail-closed local shell validator for zero-key demo mode."""
+    cmd_bytes = len(command.encode("utf-8"))
+    if cmd_bytes > MAX_LOCAL_SHELL_BYTES:
+        viol = GuardViolation(
+            rule_id="SHELL_COMMAND_TOO_LARGE",
+            message=f"shell command exceeds {MAX_LOCAL_SHELL_BYTES} byte limit",
+            token=f"{cmd_bytes}B",
+        )
+        return GuardValidationResult(
+            allowed=False,
+            reason=f"{viol.rule_id}: {viol.message}",
+            violations=(viol,),
+        )
+
     stripped = command.strip()
     if not stripped:
         viol = GuardViolation(
@@ -242,7 +275,7 @@ def _local_validate_shell(command: str) -> GuardValidationResult:
     if _SHELL_CMD_SUBST_RE.search(stripped):
         viol = GuardViolation(
             rule_id="SHELL_CMD_SUBSTITUTION",
-            message="shell command/variable substitution is forbidden",
+            message="shell command/variable substitution or ANSI-C quoting is forbidden",
             token=stripped[:64],
         )
         return GuardValidationResult(
@@ -477,6 +510,19 @@ def _local_validate_sql(
 ) -> GuardValidationResult:
     """Deterministic fail-closed local SQL validator for zero-key demo mode."""
     del dialect
+    sql_bytes = len(sql.encode("utf-8"))
+    if sql_bytes > MAX_LOCAL_SQL_BYTES:
+        viol = GuardViolation(
+            rule_id="SQL_MAX_SIZE_EXCEEDED",
+            message=f"SQL statement exceeds {MAX_LOCAL_SQL_BYTES} byte limit",
+            token=f"{sql_bytes}B",
+        )
+        return GuardValidationResult(
+            allowed=False,
+            reason=f"{viol.rule_id}: {viol.message}",
+            violations=(viol,),
+        )
+
     stripped = sql.strip()
     if not stripped:
         viol = GuardViolation(

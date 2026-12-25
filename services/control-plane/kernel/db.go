@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -22,18 +23,43 @@ const (
 	defaultPGPingTimeout           = 5 * time.Second
 )
 
-// ErrInvalidDatabaseURL is returned when DATABASE_URL is empty or malformed.
-var ErrInvalidDatabaseURL = errors.New("invalid DATABASE_URL")
+var (
+	// ErrInvalidDatabaseURL is returned when DATABASE_URL is empty or malformed.
+	ErrInvalidDatabaseURL = errors.New("invalid DATABASE_URL")
 
-// ValidateDatabaseURL checks that dsn is a non-empty PostgreSQL URL.
+	dsnURLPasswordRe = regexp.MustCompile(`(?i)((?:postgres(?:ql)?|nats(?:s)?)://[^:\s/@]+:)([^/\s"']+)(@)`)
+	dsnKVPasswordRe  = regexp.MustCompile(`(?i)\b(password|passwd)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s&;"']+)`)
+)
+
+// RedactDSN scrubs embedded credentials from PostgreSQL/NATS URLs and libpq-style
+// password/passwd key-value pairs before error strings are returned or logged.
+func RedactDSN(msg string) string {
+	redacted := dsnURLPasswordRe.ReplaceAllString(msg, "${1}[REDACTED]${3}")
+	redacted = dsnKVPasswordRe.ReplaceAllString(redacted, "${1}${2}[REDACTED]")
+	return redacted
+}
+
+func hasASCIIControlChars(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateDatabaseURL checks that dsn is a non-empty PostgreSQL URL without control characters.
 func ValidateDatabaseURL(dsn string) error {
+	if hasASCIIControlChars(dsn) {
+		return fmt.Errorf("%w: connection string contains control characters", ErrInvalidDatabaseURL)
+	}
 	trimmed := strings.TrimSpace(dsn)
 	if trimmed == "" {
 		return fmt.Errorf("%w: empty connection string", ErrInvalidDatabaseURL)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidDatabaseURL, err)
+		return fmt.Errorf("%w: %s", ErrInvalidDatabaseURL, RedactDSN(err.Error()))
 	}
 	switch strings.ToLower(u.Scheme) {
 	case "postgres", "postgresql":
@@ -54,7 +80,7 @@ func OpenPGPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	}
 	cfg, err := pgxpool.ParseConfig(strings.TrimSpace(dsn))
 	if err != nil {
-		return nil, fmt.Errorf("%w: parse pgxpool config: %v", ErrInvalidDatabaseURL, err)
+		return nil, fmt.Errorf("%w: parse pgxpool config: %s", ErrInvalidDatabaseURL, RedactDSN(err.Error()))
 	}
 	if cfg.MaxConns <= 0 {
 		cfg.MaxConns = defaultPGMaxConns
@@ -71,7 +97,7 @@ func OpenPGPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("create pgx pool: %w", err)
+		return nil, fmt.Errorf("create pgx pool: %s", RedactDSN(err.Error()))
 	}
 
 	pingCtx := ctx
@@ -82,7 +108,7 @@ func OpenPGPool(ctx context.Context, dsn string) (*pgxpool.Pool, error) {
 	}
 	if err := pool.Ping(pingCtx); err != nil {
 		pool.Close()
-		return nil, fmt.Errorf("ping postgresql: %w", err)
+		return nil, fmt.Errorf("ping postgresql: %s", RedactDSN(err.Error()))
 	}
 	return pool, nil
 }

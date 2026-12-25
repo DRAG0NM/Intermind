@@ -131,9 +131,42 @@ pub fn ensure_crypto_provider() {
 pub const ALLOWED_TLS_VERSIONS: &[&rustls::SupportedProtocolVersion] =
     &[&rustls::version::TLS13, &rustls::version::TLS12];
 
+/// Validate SNI/server name syntax and tunnel timeout invariants before building TLS/transport state.
+pub fn validate_tunnel_config(cfg: &TunnelConfig) -> Result<(), TunnelError> {
+    if cfg.server_name.is_empty()
+        || cfg
+            .server_name
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_ascii_control())
+    {
+        return Err(TunnelError::InvalidServerName(cfg.server_name.clone()));
+    }
+    ServerName::try_from(cfg.server_name.clone())
+        .map_err(|_| TunnelError::InvalidServerName(cfg.server_name.clone()))?;
+
+    if cfg.quic_connect_timeout.is_zero() {
+        return Err(TunnelError::TlsConfig(
+            "quic_connect_timeout must be greater than zero".into(),
+        ));
+    }
+    if cfg.max_idle_timeout.is_zero() {
+        return Err(TunnelError::TlsConfig(
+            "max_idle_timeout must be greater than zero".into(),
+        ));
+    }
+    if cfg.keep_alive_interval >= cfg.max_idle_timeout {
+        return Err(TunnelError::TlsConfig(format!(
+            "keep_alive_interval ({:?}) must be less than max_idle_timeout ({:?})",
+            cfg.keep_alive_interval, cfg.max_idle_timeout
+        )));
+    }
+    Ok(())
+}
+
 /// Build an mTLS `rustls::ClientConfig` enforcing TLS 1.2+, strict WebPKI root CA
 /// verification (no insecure verifier), SNI, and ALPN `intermind-tunnel/1`.
 pub fn build_rustls_client_config(cfg: &TunnelConfig) -> Result<rustls::ClientConfig, TunnelError> {
+    validate_tunnel_config(cfg)?;
     ensure_crypto_provider();
 
     let mut roots = RootCertStore::empty();
@@ -229,6 +262,7 @@ impl TunnelTransport {
 
     /// Connect explicitly over QUIC (`quinn` + `rustls` mTLS + ALPN `intermind-tunnel/1`).
     pub async fn connect_quic(cfg: &TunnelConfig) -> Result<Self, TunnelError> {
+        validate_tunnel_config(cfg)?;
         let tls_cfg = build_rustls_client_config(cfg)?;
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls_cfg)
             .map_err(|e| TunnelError::TlsConfig(format!("quic crypto config error: {e}")))?;
@@ -270,6 +304,7 @@ impl TunnelTransport {
 
     /// Connect explicitly over TCP + TLS 1.3 + `yamux` fallback transport.
     pub async fn connect_tcp_yamux(cfg: &TunnelConfig) -> Result<Self, TunnelError> {
+        validate_tunnel_config(cfg)?;
         let tls_cfg = build_rustls_client_config(cfg)?;
         let connector = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg));
         let server_name = ServerName::try_from(cfg.server_name.clone())
@@ -897,5 +932,71 @@ mod tests {
             "expected TLS 1.2+ negotiated version, got {negotiated:?}"
         );
         transport.close().await;
+    }
+
+    #[test]
+    fn validate_tunnel_config_rejects_invalid_server_name_and_timeouts() {
+        let pki = generate_test_pki();
+        let base = TunnelConfig::new(
+            "127.0.0.1:4433".parse().unwrap(),
+            "agent.intermind.local",
+            pki.ca_pem,
+            pki.client_cert_pem,
+            pki.client_key_pem,
+        );
+        assert!(validate_tunnel_config(&base).is_ok());
+
+        for bad_name in [
+            "",
+            " ",
+            "agent intermind.local",
+            "agent.intermind.local\n",
+            "agent.intermind.local\0",
+            "agent.intermind.local\t",
+            "bad/name.local",
+            "bad..host",
+        ] {
+            let mut cfg = base.clone();
+            cfg.server_name = bad_name.to_string();
+            assert!(
+                matches!(
+                    validate_tunnel_config(&cfg),
+                    Err(TunnelError::InvalidServerName(_))
+                ),
+                "expected InvalidServerName for {bad_name:?}"
+            );
+            assert!(matches!(
+                build_rustls_client_config(&cfg),
+                Err(TunnelError::InvalidServerName(_))
+            ));
+        }
+
+        let mut zero_connect = base.clone();
+        zero_connect.quic_connect_timeout = Duration::ZERO;
+        assert!(matches!(
+            validate_tunnel_config(&zero_connect),
+            Err(TunnelError::TlsConfig(_))
+        ));
+
+        let mut zero_idle = base.clone();
+        zero_idle.max_idle_timeout = Duration::ZERO;
+        assert!(matches!(
+            validate_tunnel_config(&zero_idle),
+            Err(TunnelError::TlsConfig(_))
+        ));
+
+        let mut eq_keepalive = base.clone();
+        eq_keepalive.keep_alive_interval = eq_keepalive.max_idle_timeout;
+        assert!(matches!(
+            validate_tunnel_config(&eq_keepalive),
+            Err(TunnelError::TlsConfig(_))
+        ));
+
+        let mut gt_keepalive = base;
+        gt_keepalive.keep_alive_interval = gt_keepalive.max_idle_timeout + Duration::from_secs(1);
+        assert!(matches!(
+            validate_tunnel_config(&gt_keepalive),
+            Err(TunnelError::TlsConfig(_))
+        ));
     }
 }

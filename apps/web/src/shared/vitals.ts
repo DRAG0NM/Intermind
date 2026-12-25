@@ -35,6 +35,7 @@ export interface WebVitalsSnapshot {
 }
 
 const DEFAULT_MAX_BUFFER_SIZE = 50;
+const MAX_ALLOWED_BUFFER_SIZE = 1000;
 
 const THRESHOLDS: Record<WebVitalName, readonly [good: number, poor: number]> = {
   LCP: [2500, 4000],
@@ -88,13 +89,14 @@ function pushMetric(
   }
 
   const value = name === 'CLS' ? Number(rawValue.toFixed(4)) : Number(rawValue.toFixed(2));
+  const hasValidDelta = delta !== undefined && Number.isFinite(delta) && delta >= 0;
   const metric: WebVitalMetric = {
     name,
     value,
     rating: rateWebVital(name, value),
     timestamp: Date.now(),
     entryType,
-    ...(delta !== undefined ? { delta: Number(delta.toFixed(4)) } : {}),
+    ...(hasValidDelta ? { delta: Number(delta.toFixed(4)) } : {}),
   };
 
   if (ringBuffer.length >= maxBufferSize) {
@@ -198,7 +200,10 @@ export function stopWebVitalsObserver(): void {
  */
 export function startWebVitalsObserver(options: WebVitalsObserverOptions = {}): () => void {
   if (typeof options.maxBufferSize === 'number' && Number.isFinite(options.maxBufferSize)) {
-    maxBufferSize = Math.max(1, Math.floor(options.maxBufferSize));
+    maxBufferSize = Math.min(
+      MAX_ALLOWED_BUFFER_SIZE,
+      Math.max(1, Math.floor(options.maxBufferSize)),
+    );
     if (ringBuffer.length > maxBufferSize) {
       ringBuffer = ringBuffer.slice(ringBuffer.length - maxBufferSize);
     }
@@ -237,11 +242,16 @@ export function startWebVitalsObserver(options: WebVitalsObserverOptions = {}): 
       let shiftDelta = 0;
       for (const raw of entries) {
         const entry = raw as LayoutShiftEntry;
-        if (!entry.hadRecentInput && typeof entry.value === 'number' && entry.value > 0) {
+        if (
+          !entry.hadRecentInput &&
+          typeof entry.value === 'number' &&
+          Number.isFinite(entry.value) &&
+          entry.value > 0
+        ) {
           shiftDelta += entry.value;
         }
       }
-      if (shiftDelta > 0) {
+      if (Number.isFinite(shiftDelta) && shiftDelta > 0) {
         cumulativeCls += shiftDelta;
         pushMetric('CLS', cumulativeCls, 'layout-shift', shiftDelta);
       }
@@ -257,7 +267,12 @@ export function startWebVitalsObserver(options: WebVitalsObserverOptions = {}): 
         const entry = raw as EventTimingEntry;
         const isInteraction =
           typeof entry.interactionId === 'number' ? entry.interactionId > 0 : entry.duration > 0;
-        if (isInteraction && entry.duration > 0) {
+        if (
+          isInteraction &&
+          typeof entry.duration === 'number' &&
+          Number.isFinite(entry.duration) &&
+          entry.duration > 0
+        ) {
           if (entry.duration >= worstInp) {
             worstInp = entry.duration;
           }
@@ -274,7 +289,7 @@ export function startWebVitalsObserver(options: WebVitalsObserverOptions = {}): 
     (entries) => {
       const first = entries[0] as FirstInputEntry | undefined;
       if (!first || typeof first.processingStart !== 'number') return;
-      const delay = Math.max(0, first.processingStart - first.startTime);
+      const delay = first.processingStart - first.startTime;
       pushMetric('FID', delay, 'first-input');
     },
   );

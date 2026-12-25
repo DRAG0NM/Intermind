@@ -8,6 +8,7 @@
 //!   payloads conforming to `contracts/events/cloudevent.schema.json`.
 
 use std::collections::HashMap;
+use std::io::Read;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +21,8 @@ pub const DEFAULT_PROC_NET_TCP6_PATH: &str = "/proc/net/tcp6";
 pub const CLOUD_EVENT_SPEC_VERSION: &str = "1.0";
 pub const TOPOLOGY_DISCOVERED_EVENT_TYPE: &str = "intermind.topology.discovered.v1";
 pub const RING_EVENT_SIZE: usize = 32;
+pub const MAX_PROC_NET_TCP_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_DISCOVERED_EDGES: usize = 4096;
 
 const TCP_ESTABLISHED_STATE: &str = "01";
 const PROTO_TCP: u8 = 6;
@@ -59,8 +62,28 @@ pub enum ProbeError {
     TruncatedFrame { expected: usize, actual: usize },
     #[error("ring-buffer batch length {actual} is not a multiple of {frame_size} bytes")]
     UnalignedBatch { actual: usize, frame_size: usize },
+    #[error("ring-buffer batch contains {count} events, exceeding max {max}")]
+    BatchTooLarge { count: usize, max: usize },
     #[error("unsupported IP protocol number: {0}")]
     InvalidProtocol(u8),
+}
+
+/// Read a `/proc/net/tcp{,6}` file with a strict byte bound.
+///
+/// If reading hits `max_bytes` mid-line, the trailing partial line after the last `\n`
+/// is trimmed so callers can parse complete entries safely without failing on a cut line.
+pub fn read_bounded_proc_file(path: &Path, max_bytes: usize) -> Result<String, ProbeError> {
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take(max_bytes as u64).read_to_end(&mut buf)?;
+    if buf.len() == max_bytes && max_bytes > 0 && !buf.ends_with(b"\n") {
+        match buf.iter().rposition(|&b| b == b'\n') {
+            Some(pos) => buf.truncate(pos + 1),
+            None => buf.clear(),
+        }
+    }
+    String::from_utf8(buf)
+        .map_err(|e| ProbeError::Parse(format!("invalid UTF-8 in `{}`: {e}", path.display())))
 }
 
 /// Pluggable backend for dependency edge discovery.
@@ -183,6 +206,9 @@ impl ProcNetTcpFallbackProbe {
     ) -> Result<Vec<DependencyEdge>, ProbeError> {
         let mut edges = Vec::new();
         for line in content.lines() {
+            if edges.len() >= MAX_DISCOVERED_EDGES {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with("sl") {
                 continue;
@@ -235,6 +261,9 @@ impl ProcNetTcpFallbackProbe {
     ) -> Result<Vec<DependencyEdge>, ProbeError> {
         let mut edges = Vec::new();
         for line in content.lines() {
+            if edges.len() >= MAX_DISCOVERED_EDGES {
+                break;
+            }
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with("sl") {
                 continue;
@@ -291,26 +320,29 @@ impl EbpfProbeBackend for ProcNetTcpFallbackProbe {
     }
 
     fn collect_edges(&self, observed_at_ms: u64) -> Result<Vec<DependencyEdge>, ProbeError> {
-        let content_v4 = std::fs::read_to_string(&self.proc_path)?;
+        let content_v4 = read_bounded_proc_file(&self.proc_path, MAX_PROC_NET_TCP_BYTES)?;
         let mut edges = Self::parse_proc_net_tcp(
             &content_v4,
             self.default_pid,
             &self.default_service,
             observed_at_ms,
         )?;
-        if let Some(ref path_v6) = self.proc_path_v6 {
-            match std::fs::read_to_string(path_v6) {
-                Ok(content_v6) => {
-                    let mut v6_edges = Self::parse_proc_net_tcp6(
-                        &content_v6,
-                        self.default_pid,
-                        &self.default_service,
-                        observed_at_ms,
-                    )?;
-                    edges.append(&mut v6_edges);
+        if edges.len() < MAX_DISCOVERED_EDGES {
+            if let Some(ref path_v6) = self.proc_path_v6 {
+                match read_bounded_proc_file(path_v6, MAX_PROC_NET_TCP_BYTES) {
+                    Ok(content_v6) => {
+                        let v6_edges = Self::parse_proc_net_tcp6(
+                            &content_v6,
+                            self.default_pid,
+                            &self.default_service,
+                            observed_at_ms,
+                        )?;
+                        let remaining = MAX_DISCOVERED_EDGES - edges.len();
+                        edges.extend(v6_edges.into_iter().take(remaining));
+                    }
+                    Err(ProbeError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => return Err(ProbeError::Io(err)),
             }
         }
         Ok(edges)
@@ -428,7 +460,14 @@ impl AyaRingEventDecoder {
                 frame_size: RING_EVENT_SIZE,
             });
         }
-        let mut out = Vec::with_capacity(bytes.len() / RING_EVENT_SIZE);
+        let count = bytes.len() / RING_EVENT_SIZE;
+        if count > MAX_DISCOVERED_EDGES {
+            return Err(ProbeError::BatchTooLarge {
+                count,
+                max: MAX_DISCOVERED_EDGES,
+            });
+        }
+        let mut out = Vec::with_capacity(count);
         for chunk in bytes.chunks_exact(RING_EVENT_SIZE) {
             out.push(Self::decode(chunk)?);
         }
@@ -760,5 +799,68 @@ mod tests {
         assert_eq!(val["data"]["dst_ip"], "10.0.1.25");
         assert_eq!(val["data"]["dst_port"], 5432);
         assert_eq!(val["data"]["tx_queue_bytes"], 512);
+    }
+
+    #[test]
+    fn parse_proc_net_tcp_caps_at_max_discovered_edges() {
+        let mut content = String::from(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n",
+        );
+        for i in 0..(MAX_DISCOVERED_EDGES + 50) {
+            let port = ((i % 60_000) + 1) as u16;
+            content.push_str(&format!(
+                " {i:3}: 0A00000A:C350 6401A8C0:{port:04X} 01 00000010:00000000 00:00000000 00000000   100        0 {i} 1 0000000000000000 20 4 30 10 -1\n"
+            ));
+        }
+
+        let edges = ProcNetTcpFallbackProbe::parse_proc_net_tcp(
+            &content,
+            1000,
+            "cap-svc",
+            1_700_000_000_000,
+        )
+        .expect("bounded parse should succeed");
+        assert_eq!(edges.len(), MAX_DISCOVERED_EDGES);
+    }
+
+    #[test]
+    fn read_bounded_proc_file_trims_truncated_partial_line() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("tcp");
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue\n";
+        let row1 = "   0: 0A00000A:C350 6401A8C0:1538 01 00000400:00000000\n";
+        let row2 = "   1: 0A00000A:C351 0100007F:01BB 01 00000020:00000010\n";
+        let full = format!("{header}{row1}{row2}");
+        std::fs::write(&path, &full).expect("write tcp");
+
+        // Cap midway through row2 so it gets truncated before its newline.
+        let cap = header.len() + row1.len() + 18;
+        let bounded = read_bounded_proc_file(&path, cap).expect("bounded read should succeed");
+        assert_eq!(bounded, format!("{header}{row1}"));
+
+        let edges = ProcNetTcpFallbackProbe::parse_proc_net_tcp(
+            &bounded,
+            42,
+            "trim-svc",
+            1_700_000_000_000,
+        )
+        .expect("parse trimmed content");
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].dst_ip, "192.168.1.100");
+        assert_eq!(edges[0].dst_port, 5432);
+    }
+
+    #[test]
+    fn ring_event_decoder_rejects_batch_exceeding_max_discovered_edges() {
+        let oversized = vec![0u8; (MAX_DISCOVERED_EDGES + 1) * RING_EVENT_SIZE];
+        let err =
+            AyaRingEventDecoder::decode_batch(&oversized).expect_err("oversized batch must fail");
+        assert!(matches!(
+            err,
+            ProbeError::BatchTooLarge {
+                count,
+                max,
+            } if count == MAX_DISCOVERED_EDGES + 1 && max == MAX_DISCOVERED_EDGES
+        ));
     }
 }

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/nats-io/nats.go"
 )
@@ -28,7 +29,16 @@ const (
 
 	// DefaultMaxInMemoryEvents caps the InMemoryEventPublisher ring buffer to prevent OOM.
 	DefaultMaxInMemoryEvents = 4096
+
+	// MaxCloudEventPayloadBytes caps serialized CloudEvent payloads published to JetStream (1 MiB).
+	MaxCloudEventPayloadBytes = 1 << 20
+
+	// MaxCloudEventSubjectLength caps NATS subject length to prevent injection and bloat.
+	MaxCloudEventSubjectLength = 256
 )
+
+// ErrCloudEventPayloadTooLarge is returned when a marshaled CloudEvent exceeds MaxCloudEventPayloadBytes.
+var ErrCloudEventPayloadTooLarge = errors.New("cloudevent payload exceeds 1 MiB limit")
 
 // DefaultJetStreamConfig returns the canonical bounded StreamConfig for streamName.
 func DefaultJetStreamConfig(streamName string) *nats.StreamConfig {
@@ -45,7 +55,8 @@ func DefaultJetStreamConfig(streamName string) *nats.StreamConfig {
 	}
 }
 
-// ValidateCloudEvent checks required CloudEvents 1.0 fields and subject prefix.
+// ValidateCloudEvent checks required CloudEvents 1.0 fields and validates the NATS subject
+// against prefix violations, wildcards, whitespace, control characters, empty tokens, and excessive length.
 func ValidateCloudEvent(evt CloudEvent) error {
 	if evt.SpecVersion != CloudEventSpecVersion {
 		return fmt.Errorf("cloudevent specversion must be %q, got %q", CloudEventSpecVersion, evt.SpecVersion)
@@ -65,11 +76,32 @@ func ValidateCloudEvent(evt CloudEvent) error {
 	if err := evt.WorkspaceID.Validate(); err != nil {
 		return fmt.Errorf("cloudevent workspaceid invalid: %w", err)
 	}
-	if evt.Subject == "" || !strings.HasPrefix(evt.Subject, SubjectPrefix+".") {
-		return fmt.Errorf("cloudevent subject %q must start with %q", evt.Subject, SubjectPrefix+".")
+	if err := validateEventSubject(evt.Subject); err != nil {
+		return err
 	}
 	if evt.Time.IsZero() {
 		return errors.New("cloudevent time is required")
+	}
+	return nil
+}
+
+func validateEventSubject(subject string) error {
+	if subject == "" || !strings.HasPrefix(subject, SubjectPrefix+".") {
+		return fmt.Errorf("cloudevent subject %q must start with %q", subject, SubjectPrefix+".")
+	}
+	if len(subject) > MaxCloudEventSubjectLength {
+		return fmt.Errorf("cloudevent subject exceeds maximum length of %d bytes", MaxCloudEventSubjectLength)
+	}
+	for _, r := range subject {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return errors.New("cloudevent subject must not contain whitespace or control characters")
+		}
+	}
+	if strings.ContainsAny(subject, "*>") {
+		return errors.New("cloudevent subject must not contain NATS wildcards")
+	}
+	if strings.HasSuffix(subject, ".") || strings.Contains(subject, "..") {
+		return errors.New("cloudevent subject must not contain empty tokens or trailing dot")
 	}
 	return nil
 }
@@ -86,12 +118,15 @@ type NATSJetStreamPublisher struct {
 // NewNATSJetStreamPublisher connects to url, acquires a JetStream context, and ensures
 // the event stream covers intermind.v1.>.
 func NewNATSJetStreamPublisher(url string, opts ...nats.Option) (*NATSJetStreamPublisher, error) {
+	if hasASCIIControlChars(url) {
+		return nil, errors.New("invalid nats url: contains control characters")
+	}
 	if strings.TrimSpace(url) == "" {
 		return nil, errors.New("nats url is required")
 	}
 	conn, err := nats.Connect(url, opts...)
 	if err != nil {
-		return nil, fmt.Errorf("connect nats: %w", err)
+		return nil, fmt.Errorf("connect nats: %s", RedactDSN(err.Error()))
 	}
 	pub, err := NewNATSJetStreamPublisherFromConn(conn)
 	if err != nil {
@@ -163,6 +198,9 @@ func (p *NATSJetStreamPublisher) Publish(ctx context.Context, evt CloudEvent) er
 	payload, err := json.Marshal(evt)
 	if err != nil {
 		return fmt.Errorf("marshal cloudevent: %w", err)
+	}
+	if len(payload) > MaxCloudEventPayloadBytes {
+		return ErrCloudEventPayloadTooLarge
 	}
 
 	msg := nats.NewMsg(evt.Subject)

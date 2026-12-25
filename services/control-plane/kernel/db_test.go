@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,6 +26,9 @@ func TestOpenPGPoolValidation(t *testing.T) {
 		{name: "unsupported scheme", dsn: "mysql://user:pass@localhost:3306/app"},
 		{name: "missing host", dsn: "postgres:///app"},
 		{name: "malformed url", dsn: "://bad"},
+		{name: "trailing newline", dsn: "postgres://admin:SuperSecretPass999@127.0.0.1:1/db\n"},
+		{name: "embedded cr", dsn: "postgres://admin:SuperSecretPass999@127.0.0.1:1/db\r"},
+		{name: "embedded nul", dsn: "postgres://admin:SuperSecretPass999@127.0.0.1:1/db\x00"},
 	}
 
 	for _, tc := range cases {
@@ -38,6 +42,97 @@ func TestOpenPGPoolValidation(t *testing.T) {
 				t.Fatalf("expected ErrInvalidDatabaseURL for %q, got %v", tc.dsn, err)
 			}
 		})
+	}
+}
+
+func TestRedactDSNAndNoPasswordLeak(t *testing.T) {
+	const secret = "SuperSecretPass999"
+
+	redactCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "postgres url",
+			in:   `parse "postgres://admin:` + secret + `@bad host:5432/db": invalid character " " in host name`,
+			want: `parse "postgres://admin:[REDACTED]@bad host:5432/db": invalid character " " in host name`,
+		},
+		{
+			name: "postgresql url",
+			in:   "postgresql://svc_user:" + secret + "@db.internal:5432/app",
+			want: "postgresql://svc_user:[REDACTED]@db.internal:5432/app",
+		},
+		{
+			name: "postgres url with at in password",
+			in:   "postgres://admin:p@ss" + secret + "@db.internal:5432/app",
+			want: "postgres://admin:[REDACTED]@db.internal:5432/app",
+		},
+		{
+			name: "nats url",
+			in:   "connect nats: nats://natsuser:" + secret + "@127.0.0.1:4222 failed",
+			want: "connect nats: nats://natsuser:[REDACTED]@127.0.0.1:4222 failed",
+		},
+		{
+			name: "natss url",
+			in:   "natss://natsuser:" + secret + "@broker.internal:4222",
+			want: "natss://natsuser:[REDACTED]@broker.internal:4222",
+		},
+		{
+			name: "kv password",
+			in:   "host=127.0.0.1 user=admin password=" + secret + " dbname=app",
+			want: "host=127.0.0.1 user=admin password=[REDACTED] dbname=app",
+		},
+		{
+			name: "kv passwd quoted",
+			in:   "user=admin PASSWD='" + secret + "' host=db",
+			want: "user=admin PASSWD=[REDACTED] host=db",
+		},
+		{
+			name: "query param password",
+			in:   "postgres://admin@127.0.0.1:5432/app?password=" + secret + "&sslmode=disable",
+			want: "postgres://admin@127.0.0.1:5432/app?password=[REDACTED]&sslmode=disable",
+		},
+	}
+
+	for _, tc := range redactCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := kernel.RedactDSN(tc.in)
+			if strings.Contains(got, secret) {
+				t.Fatalf("RedactDSN leaked secret: %q", got)
+			}
+			if got != tc.want {
+				t.Fatalf("RedactDSN(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+
+	// Verify ValidateDatabaseURL and OpenPGPool never leak embedded passwords.
+	dsns := []string{
+		"postgres://admin:" + secret + "@bad host:5432/db",
+		"postgres://admin:" + secret + "@127.0.0.1:1/db\n",
+		"postgres://admin:" + secret + "@127.0.0.1:1/db\r\n",
+		"postgres://admin:" + secret + "@127.0.0.1:1/db\x00",
+		"postgres://admin@127.0.0.1:1/db?password=" + secret + "&bad=%zz",
+		"postgres://admin:" + secret + "@127.0.0.1:1/db",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	for _, dsn := range dsns {
+		if err := kernel.ValidateDatabaseURL(dsn); err != nil && strings.Contains(err.Error(), secret) {
+			t.Fatalf("ValidateDatabaseURL(%q) leaked secret in error: %v", dsn, err)
+		}
+		pool, err := kernel.OpenPGPool(ctx, dsn)
+		if pool != nil {
+			pool.Close()
+			t.Fatalf("expected OpenPGPool to fail for %q", dsn)
+		}
+		if err == nil {
+			t.Fatalf("expected error from OpenPGPool for %q", dsn)
+		}
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("OpenPGPool(%q) leaked secret in error: %v", dsn, err)
+		}
 	}
 }
 

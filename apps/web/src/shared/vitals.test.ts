@@ -190,4 +190,59 @@ describe('shared/vitals zero-dependency Web Vitals observer', () => {
     expect(rateWebVital('FID', 100)).toBe('good');
     expect(rateWebVital('FID', 350)).toBe('poor');
   });
+
+  it('rejects NaN, Infinity, -Infinity, and negative metric values without poisoning accumulators', () => {
+    const mock = installMockPerformanceObserver();
+    const reported: WebVitalMetric[] = [];
+
+    startWebVitalsObserver({ onMetric: (m) => reported.push(m) });
+
+    // Invalid LCP values
+    mock.emit('largest-contentful-paint', [{ startTime: Number.NaN }]);
+    mock.emit('largest-contentful-paint', [{ startTime: Number.POSITIVE_INFINITY }]);
+    mock.emit('largest-contentful-paint', [{ startTime: Number.NEGATIVE_INFINITY }]);
+    mock.emit('largest-contentful-paint', [{ startTime: -42 }]);
+
+    // Invalid CLS values followed by a valid CLS shift
+    mock.emit('layout-shift', [
+      { value: Number.NaN, hadRecentInput: false },
+      { value: Number.POSITIVE_INFINITY, hadRecentInput: false },
+      { value: -0.2, hadRecentInput: false },
+    ]);
+    mock.emit('layout-shift', [{ value: 0.05, hadRecentInput: false }]);
+
+    // Invalid INP values followed by a valid interaction
+    mock.emit('event', [{ interactionId: 1, duration: Number.NaN }]);
+    mock.emit('event', [{ interactionId: 2, duration: Number.POSITIVE_INFINITY }]);
+    mock.emit('event', [{ interactionId: 3, duration: -15 }]);
+    mock.emit('event', [{ interactionId: 4, duration: 120 }]);
+
+    // Negative / non-finite FID values
+    mock.emit('first-input', [{ startTime: 200, processingStart: 150 }]);
+    mock.emit('first-input', [{ startTime: 100, processingStart: Number.NaN }]);
+    mock.emit('first-input', [{ startTime: 100, processingStart: Number.POSITIVE_INFINITY }]);
+
+    const snap = getWebVitalsSnapshot();
+    expect(reported).toHaveLength(2);
+    expect(snap.bufferSize).toBe(2);
+    expect(snap.latest.LCP).toBeUndefined();
+    expect(snap.latest.FID).toBeUndefined();
+    expect(snap.latest.CLS).toMatchObject({ name: 'CLS', value: 0.05, delta: 0.05 });
+    expect(snap.latest.INP).toMatchObject({ name: 'INP', value: 120, delta: 120 });
+  });
+
+  it('clamps maxBufferSize upper and lower bounds so buffers remain bounded', () => {
+    installMockPerformanceObserver({ supportedEntryTypes: ['largest-contentful-paint'] });
+
+    startWebVitalsObserver({ maxBufferSize: 1_000_000 });
+    expect(getWebVitalsSnapshot().maxBufferSize).toBe(1000);
+    stopWebVitalsObserver();
+
+    startWebVitalsObserver({ maxBufferSize: -10 });
+    expect(getWebVitalsSnapshot().maxBufferSize).toBe(1);
+    stopWebVitalsObserver();
+
+    startWebVitalsObserver({ maxBufferSize: Number.POSITIVE_INFINITY });
+    expect(getWebVitalsSnapshot().maxBufferSize).toBe(1);
+  });
 });

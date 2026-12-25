@@ -224,7 +224,7 @@ async def test_live_llm_eval_isolation_tokens_and_scoring() -> None:
 
     # Verify HarnessCard provenance and HMAC tamper detection.
     card = report.harness_card
-    assert card.platform_version == "1.18.0"
+    assert card.platform_version == "1.19.0"
     assert card.evaluation_mode == "live_llm_blind_eval"
     assert card.evaluation_provenance == EvaluationProvenance(
         deterministic_vcr_only=False,
@@ -326,7 +326,7 @@ async def test_offline_vcr_harness_card_provenance() -> None:
         tnr_execution_mode="simulated_local",
     )
     assert card.harness_version == "1.0.0"
-    assert card.platform_version == PLATFORM_VERSION == "1.18.0"
+    assert card.platform_version == PLATFORM_VERSION == "1.19.0"
     assert card.evaluation_provenance.deterministic_vcr_only is True
     assert card.evaluation_provenance.llm_tokens_used == 0
     assert card.evaluation_provenance.independent_blind_cases == 0
@@ -487,7 +487,7 @@ async def test_v110_healthz_and_tnr_status_endpoints() -> None:
     pyproject = tomllib.loads(
         (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
     )
-    assert pyproject["project"]["version"] == "1.18.0"
+    assert pyproject["project"]["version"] == "1.19.0"
 
     app = create_app(auth_secret=AUTH_SECRET)
     token = mint_auth_token(
@@ -502,7 +502,7 @@ async def test_v110_healthz_and_tnr_status_endpoints() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.18.0"
+        assert hz.json()["version"] == "1.19.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
@@ -510,7 +510,7 @@ async def test_v110_healthz_and_tnr_status_endpoints() -> None:
         )
         assert tnr_status.status_code == 200
         payload = tnr_status.json()
-        assert payload["version"] == "1.18.0"
+        assert payload["version"] == "1.19.0"
         assert payload["tnr_executor_mode"] == "simulated_local"
         assert payload["tnrExecutorMode"] == "simulated_local"
         assert isinstance(payload["control_plane_configured"], bool)
