@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console/internal/domain"
@@ -23,13 +24,21 @@ const (
 	ConsoleChainKeyEnvVar = "INTERMIND_CONSOLE_CHAIN_KEY"
 	// DefaultMaxInMemorySessions caps the in-memory console session store to prevent OOM (M2-09).
 	DefaultMaxInMemorySessions = 2048
+	// MaxCommandBytes caps the maximum byte length accepted for a single console command.
+	MaxCommandBytes = 8192
+	// MaxTranscriptEntries caps the total number of transcript entries stored per session.
+	MaxTranscriptEntries = 500
+	// MaxBlockedSnippetBytes caps the command snippet recorded in blocked transcript entries.
+	MaxBlockedSnippetBytes = 512
 )
 
 var (
-	ErrSessionNotFound = domain.ErrSessionNotFound
-	ErrSessionClosed   = domain.ErrSessionClosed
-	ErrCommandBlocked  = domain.ErrCommandBlocked
-	ErrChainKeyMissing = errors.New("INTERMIND_CONSOLE_CHAIN_KEY is required when INTERMIND_ENV=production")
+	ErrSessionNotFound         = domain.ErrSessionNotFound
+	ErrSessionClosed           = domain.ErrSessionClosed
+	ErrCommandBlocked          = domain.ErrCommandBlocked
+	ErrChainKeyMissing         = errors.New("INTERMIND_CONSOLE_CHAIN_KEY is required when INTERMIND_ENV=production")
+	ErrCommandTooLarge         = errors.New("console command exceeds maximum length")
+	ErrTranscriptLimitExceeded = errors.New("console session transcript entry limit exceeded")
 )
 
 type SessionRepository interface {
@@ -226,6 +235,9 @@ func (s *Service) ListSessions(ctx context.Context, ws contracts.WorkspaceID) ([
 }
 
 func (s *Service) ExecuteCommand(ctx context.Context, ws contracts.WorkspaceID, sessionID, command string) (ExecResult, error) {
+	if len(command) > MaxCommandBytes {
+		return ExecResult{}, ErrCommandTooLarge
+	}
 	sess, err := s.GetSession(ctx, ws, sessionID)
 	if err != nil {
 		return ExecResult{}, err
@@ -270,9 +282,16 @@ func (s *Service) ExecuteCommand(ctx context.Context, ws contracts.WorkspaceID, 
 		}
 		now := time.Now().UTC()
 		if !decision.Allowed {
+			if len(cur.Entries) >= MaxTranscriptEntries {
+				return ErrTranscriptLimitExceeded
+			}
 			cur.BlockedAttempts++
-			cur.AppendKeyedEntry(s.chainKey, "blocked", fmt.Sprintf("%s [reason=%s]", command, decision.Reason), now)
+			snippet := truncateUTF8(command, MaxBlockedSnippetBytes)
+			cur.AppendKeyedEntry(s.chainKey, "blocked", fmt.Sprintf("%s [reason=%s]", snippet, decision.Reason), now)
 			return nil
+		}
+		if len(cur.Entries)+2 > MaxTranscriptEntries {
+			return ErrTranscriptLimitExceeded
 		}
 		cur.AppendKeyedEntry(s.chainKey, "input", command, now)
 		output = fmt.Sprintf("[simulated:readonly:%s] ok target=%s", cur.Kind, cur.TargetURN)
@@ -486,6 +505,20 @@ func (m *memoryRepo) ListByWorkspace(_ context.Context, ws contracts.WorkspaceID
 		out = append(out, cloneConsoleSession(s))
 	}
 	return out, nil
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 func newUUID() (string, error) {

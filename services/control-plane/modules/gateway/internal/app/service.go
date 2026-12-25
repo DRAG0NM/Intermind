@@ -15,6 +15,15 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
+const (
+	// DefaultMaxInMemoryTunnels caps the in-memory gateway tunnel store to prevent OOM.
+	DefaultMaxInMemoryTunnels = 2048
+	// MaxActiveConnsPerAgent caps concurrent active connections tracked per (workspace, agent).
+	MaxActiveConnsPerAgent = 64
+	// MaxTotalActiveConns caps total concurrent active connections tracked across all agents.
+	MaxTotalActiveConns = 4096
+)
+
 var ErrTunnelNotFound = domain.ErrTunnelNotFound
 
 type TunnelRepository interface {
@@ -38,39 +47,92 @@ type activeConnKey struct {
 }
 
 type Service struct {
-	repo        TunnelRepository
-	connMu      sync.Mutex
-	activeConns map[activeConnKey][]io.Closer
+	repo             TunnelRepository
+	connMu           sync.Mutex
+	activeConns      map[activeConnKey][]io.Closer
+	totalActiveConns int
+	maxConnsPerAgent int
+	maxTotalConns    int
 }
 
 func NewService(repo TunnelRepository) *Service {
 	if repo == nil {
-		repo = newMemoryRepo()
+		repo = newMemoryRepo(DefaultMaxInMemoryTunnels)
 	}
 	return &Service{
-		repo:        repo,
-		activeConns: make(map[activeConnKey][]io.Closer),
+		repo:             repo,
+		activeConns:      make(map[activeConnKey][]io.Closer),
+		maxConnsPerAgent: MaxActiveConnsPerAgent,
+		maxTotalConns:    MaxTotalActiveConns,
 	}
+}
+
+// WithMaxInMemoryTunnels overrides the bounded tunnel limit when using the in-memory repository.
+func (s *Service) WithMaxInMemoryTunnels(maxTunnels int) *Service {
+	if mr, ok := s.repo.(*memoryRepo); ok && maxTunnels > 0 {
+		mr.setMaxTunnels(maxTunnels)
+	}
+	return s
+}
+
+// WithActiveConnLimits overrides per-agent and global active connection caps.
+func (s *Service) WithActiveConnLimits(perAgent, total int) *Service {
+	s.connMu.Lock()
+	if perAgent > 0 {
+		s.maxConnsPerAgent = perAgent
+	}
+	if total > 0 {
+		s.maxTotalConns = total
+	}
+	s.connMu.Unlock()
+	return s
 }
 
 // RegisterActiveConn registers an open transport connection/session for (ws, agentID)
 // so revocation or lease expiry immediately terminates the underlying socket/stream.
+// If the per-agent or global cap is exceeded, closer is closed immediately to avoid FD leaks.
 func (s *Service) RegisterActiveConn(ws contracts.WorkspaceID, agentID string, closer io.Closer) {
-	if closer == nil || ws == "" || agentID == "" {
-		return
+	_ = s.TryRegisterActiveConn(ws, agentID, closer)
+}
+
+// TryRegisterActiveConn attempts to register an open transport connection/session for (ws, agentID).
+// Returns false and immediately closes closer (outside the mutex) if a cap is exceeded or inputs are invalid.
+func (s *Service) TryRegisterActiveConn(ws contracts.WorkspaceID, agentID string, closer io.Closer) bool {
+	if closer == nil {
+		return false
+	}
+	if ws == "" || agentID == "" {
+		_ = closer.Close()
+		return false
 	}
 	key := activeConnKey{ws: ws, agentID: agentID}
 	s.connMu.Lock()
-	defer s.connMu.Unlock()
 	if s.activeConns == nil {
 		s.activeConns = make(map[activeConnKey][]io.Closer)
 	}
 	for _, existing := range s.activeConns[key] {
 		if sameCloser(existing, closer) {
-			return
+			s.connMu.Unlock()
+			return true
 		}
 	}
+	perAgentLimit := s.maxConnsPerAgent
+	if perAgentLimit <= 0 {
+		perAgentLimit = MaxActiveConnsPerAgent
+	}
+	totalLimit := s.maxTotalConns
+	if totalLimit <= 0 {
+		totalLimit = MaxTotalActiveConns
+	}
+	if len(s.activeConns[key]) >= perAgentLimit || s.totalActiveConns >= totalLimit {
+		s.connMu.Unlock()
+		_ = closer.Close()
+		return false
+	}
 	s.activeConns[key] = append(s.activeConns[key], closer)
+	s.totalActiveConns++
+	s.connMu.Unlock()
+	return true
 }
 
 // UnregisterActiveConn removes a previously registered connection closer for (ws, agentID).
@@ -91,6 +153,11 @@ func (s *Service) UnregisterActiveConn(ws contracts.WorkspaceID, agentID string,
 			kept = append(kept, existing)
 		}
 	}
+	removed := len(list) - len(kept)
+	s.totalActiveConns -= removed
+	if s.totalActiveConns < 0 {
+		s.totalActiveConns = 0
+	}
 	for i := len(kept); i < len(list); i++ {
 		list[i] = nil
 	}
@@ -109,11 +176,22 @@ func (s *Service) ActiveConnCount(ws contracts.WorkspaceID, agentID string) int 
 	return len(s.activeConns[key])
 }
 
+// TotalActiveConnCount returns the total number of currently registered active connections across all agents.
+func (s *Service) TotalActiveConnCount() int {
+	s.connMu.Lock()
+	defer s.connMu.Unlock()
+	return s.totalActiveConns
+}
+
 func (s *Service) closeActiveConns(ws contracts.WorkspaceID, agentID string) int {
 	key := activeConnKey{ws: ws, agentID: agentID}
 	s.connMu.Lock()
 	closers := s.activeConns[key]
 	delete(s.activeConns, key)
+	s.totalActiveConns -= len(closers)
+	if s.totalActiveConns < 0 {
+		s.totalActiveConns = 0
+	}
 	s.connMu.Unlock()
 
 	for _, c := range closers {
@@ -246,13 +324,58 @@ func (s *Service) ListTunnels(ctx context.Context, ws contracts.WorkspaceID) ([]
 	return items, nil
 }
 
-type memoryRepo struct {
-	mu      sync.RWMutex
-	tunnels map[contracts.WorkspaceID]map[string]domain.SiteTunnel
+type tunnelOrderKey struct {
+	ws contracts.WorkspaceID
+	id string
 }
 
-func newMemoryRepo() *memoryRepo {
-	return &memoryRepo{tunnels: make(map[contracts.WorkspaceID]map[string]domain.SiteTunnel)}
+type memoryRepo struct {
+	mu         sync.RWMutex
+	maxTunnels int
+	totalCount int
+	order      []tunnelOrderKey
+	tunnels    map[contracts.WorkspaceID]map[string]domain.SiteTunnel
+}
+
+func newMemoryRepo(maxTunnels int) *memoryRepo {
+	if maxTunnels <= 0 {
+		maxTunnels = DefaultMaxInMemoryTunnels
+	}
+	return &memoryRepo{
+		maxTunnels: maxTunnels,
+		tunnels:    make(map[contracts.WorkspaceID]map[string]domain.SiteTunnel),
+	}
+}
+
+func (m *memoryRepo) setMaxTunnels(maxTunnels int) {
+	if maxTunnels <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxTunnels = maxTunnels
+	m.evictExcessLocked()
+}
+
+func (m *memoryRepo) evictExcessLocked() {
+	limit := m.maxTunnels
+	if limit <= 0 {
+		limit = DefaultMaxInMemoryTunnels
+	}
+	for m.totalCount > limit && len(m.order) > 0 {
+		oldest := m.order[0]
+		m.order[0] = tunnelOrderKey{}
+		m.order = m.order[1:]
+		if wsMap, ok := m.tunnels[oldest.ws]; ok {
+			if _, exists := wsMap[oldest.id]; exists {
+				delete(wsMap, oldest.id)
+				m.totalCount--
+				if len(wsMap) == 0 {
+					delete(m.tunnels, oldest.ws)
+				}
+			}
+		}
+	}
 }
 
 func (m *memoryRepo) Save(_ context.Context, t domain.SiteTunnel) error {
@@ -263,7 +386,12 @@ func (m *memoryRepo) Save(_ context.Context, t domain.SiteTunnel) error {
 		wsMap = make(map[string]domain.SiteTunnel)
 		m.tunnels[t.WorkspaceID] = wsMap
 	}
+	if _, exists := wsMap[t.ID]; !exists {
+		m.order = append(m.order, tunnelOrderKey{ws: t.WorkspaceID, id: t.ID})
+		m.totalCount++
+	}
 	wsMap[t.ID] = t
+	m.evictExcessLocked()
 	return nil
 }
 

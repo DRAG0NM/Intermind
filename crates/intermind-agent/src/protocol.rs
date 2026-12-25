@@ -32,6 +32,8 @@ pub const FRAME_HEADER_LEN: usize = 6;
 pub enum ProtocolError {
     #[error("unknown frame kind byte: {0}")]
     UnknownFrameKind(u8),
+    #[error("unknown frame flags byte: 0x{0:02x}")]
+    UnknownFlags(u8),
     #[error("frame payload size {0} exceeds maximum {1}")]
     FrameTooLarge(usize, usize),
     #[error("truncated frame: expected {expected} bytes, got {actual}")]
@@ -358,16 +360,27 @@ impl WireEnvelope {
         }
 
         let raw_slice = &frame[FRAME_HEADER_LEN..total];
-        let env = if flags & FLAG_ZSTD_DICT != 0 {
-            let c = codec.ok_or_else(|| {
-                ProtocolError::Compression(CompressionError::MissingDictionary)
-            })?;
-            let decoded = c.decompress(raw_slice, MAX_DECOMPRESSED_FRAME_BYTES)?;
-            Self::decode_payload(kind, &decoded)?
-        } else {
-            Self::decode_payload(kind, raw_slice)?
-        };
+        let env = decode_frame_payload(kind, flags, raw_slice, codec)?;
         Ok((env, total))
+    }
+}
+
+fn decode_frame_payload(
+    kind: FrameKind,
+    flags: u8,
+    raw_slice: &[u8],
+    codec: Option<&DictCodec>,
+) -> Result<WireEnvelope, ProtocolError> {
+    if flags & !FLAG_ZSTD_DICT != 0 {
+        return Err(ProtocolError::UnknownFlags(flags));
+    }
+    if flags & FLAG_ZSTD_DICT != 0 {
+        let c = codec
+            .ok_or_else(|| ProtocolError::Compression(CompressionError::MissingDictionary))?;
+        let decoded = c.decompress(raw_slice, MAX_DECOMPRESSED_FRAME_BYTES)?;
+        WireEnvelope::decode_payload(kind, &decoded)
+    } else {
+        WireEnvelope::decode_payload(kind, raw_slice)
     }
 }
 
@@ -406,15 +419,7 @@ where
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
-    if flags & FLAG_ZSTD_DICT != 0 {
-        let c = codec.ok_or_else(|| {
-            ProtocolError::Compression(CompressionError::MissingDictionary)
-        })?;
-        let decoded = c.decompress(&payload, MAX_DECOMPRESSED_FRAME_BYTES)?;
-        WireEnvelope::decode_payload(kind, &decoded)
-    } else {
-        WireEnvelope::decode_payload(kind, &payload)
-    }
+    decode_frame_payload(kind, flags, &payload, codec)
 }
 
 /// Write a framed envelope to any `futures_util::io::AsyncWrite` stream (e.g. `yamux::Stream`).
@@ -450,13 +455,27 @@ where
     }
     let mut payload = vec![0u8; len];
     reader.read_exact(&mut payload).await?;
-    if flags & FLAG_ZSTD_DICT != 0 {
-        let c = codec.ok_or_else(|| {
-            ProtocolError::Compression(CompressionError::MissingDictionary)
-        })?;
-        let decoded = c.decompress(&payload, MAX_DECOMPRESSED_FRAME_BYTES)?;
-        WireEnvelope::decode_payload(kind, &decoded)
-    } else {
-        WireEnvelope::decode_payload(kind, &payload)
+    decode_frame_payload(kind, flags, &payload, codec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_framed_rejects_unknown_flags() {
+        let env = WireEnvelope::Ack(FrameAck {
+            ack_seq: 1,
+            ok: true,
+            message: "ok".to_string(),
+        });
+        let mut framed = env.encode_framed(None).unwrap();
+        framed[1] = 0x02;
+        let err = WireEnvelope::decode_framed(&framed, None)
+            .expect_err("unknown flag bit must be rejected");
+        assert!(
+            matches!(err, ProtocolError::UnknownFlags(0x02)),
+            "unexpected error: {err:?}"
+        );
     }
 }

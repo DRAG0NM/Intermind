@@ -101,6 +101,8 @@ var allowedCredSchemes = map[string]struct{}{
 
 var envVarNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
+var embeddedUserPassPattern = regexp.MustCompile(`[^\s/:]+:[^\s/@]+@`)
+
 var forbiddenPlaintextHints = []string{
 	"password=", "passwd=", "pwd=", "secret=", "api_key=", "token=",
 	"-----BEGIN ", "postgres://", "postgresql://", "mysql://", "redis://",
@@ -122,6 +124,9 @@ func ValidateCredentialRef(ref string) error {
 		if strings.Contains(lower, strings.ToLower(hint)) {
 			return fmt.Errorf("credential_ref must not contain plaintext secret material (%q)", hint)
 		}
+	}
+	if embeddedUserPassPattern.MatchString(ref) {
+		return errors.New("credential_ref must not contain embedded user:pass@ credentials")
 	}
 	u, err := url.Parse(ref)
 	if err != nil {

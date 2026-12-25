@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
+import math
 import time
 import weakref
 from collections.abc import Callable
@@ -25,6 +27,11 @@ from app.shared.types import TaintedValue
 
 DEFAULT_POOL_CONCURRENCY = 4
 DEFAULT_EXECUTION_TIMEOUT_SEC = 5.0
+MAX_SANDBOX_CODE_BYTES = 64 * 1024
+MIN_EXECUTION_TIMEOUT_SEC = 0.05
+MAX_EXECUTION_TIMEOUT_SEC = 30.0
+MAX_PREFETCH_BYTES = 1024 * 1024
+MAX_SANDBOX_OUTPUT_BYTES = 512 * 1024
 
 
 class _WarmMontyPool:
@@ -124,6 +131,28 @@ def _wrap_readonly_stub(
     return _sync_wrapped
 
 
+def _sandbox_error_result(
+    *,
+    status: str,
+    error_msg: str,
+    duration_seconds: float,
+) -> dict[str, Any]:
+    metrics_registry.record_monty_execution(
+        outcome=status,
+        duration_seconds=duration_seconds,
+    )
+    return {
+        "status": status,
+        "error": error_msg,
+        "tainted": True,
+        "tainted_value": TaintedValue(
+            value={"error": error_msg},
+            tainted=True,
+            source="monty.code_mode",
+        ),
+    }
+
+
 async def run_codemode_sandbox(
     code: str,
     prefetched_context: dict[str, Any],
@@ -132,52 +161,105 @@ async def run_codemode_sandbox(
     timeout_sec: float = DEFAULT_EXECUTION_TIMEOUT_SEC,
 ) -> dict[str, Any]:
     """Execute read-only diagnostic code inside the warm ``AsyncMonty`` pool."""
+    started = time.perf_counter()
+
+    if not isinstance(code, str) or not code.strip():
+        return _sandbox_error_result(
+            status="sandbox_rejected",
+            error_msg="sandbox code must be a non-empty string",
+            duration_seconds=time.perf_counter() - started,
+        )
+    code_bytes = len(code.encode("utf-8"))
+    if code_bytes > MAX_SANDBOX_CODE_BYTES:
+        return _sandbox_error_result(
+            status="sandbox_rejected",
+            error_msg=(
+                f"sandbox code size ({code_bytes} bytes) exceeds "
+                f"{MAX_SANDBOX_CODE_BYTES} byte limit"
+            ),
+            duration_seconds=time.perf_counter() - started,
+        )
+
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec)
+        or timeout_sec <= 0
+        or timeout_sec > MAX_EXECUTION_TIMEOUT_SEC
+    ):
+        return _sandbox_error_result(
+            status="sandbox_rejected",
+            error_msg=(
+                f"sandbox timeout_sec must be finite and in "
+                f"(0, {MAX_EXECUTION_TIMEOUT_SEC}]"
+            ),
+            duration_seconds=time.perf_counter() - started,
+        )
+    effective_timeout_sec = max(MIN_EXECUTION_TIMEOUT_SEC, float(timeout_sec))
+
+    try:
+        prefetch_bytes = len(
+            json.dumps(prefetched_context, default=str).encode("utf-8")
+        )
+    except (TypeError, ValueError) as exc:
+        return _sandbox_error_result(
+            status="sandbox_rejected",
+            error_msg=f"prefetched_context could not be serialized: {type(exc).__name__}",
+            duration_seconds=time.perf_counter() - started,
+        )
+    if prefetch_bytes > MAX_PREFETCH_BYTES:
+        return _sandbox_error_result(
+            status="sandbox_rejected",
+            error_msg=(
+                f"prefetched_context size ({prefetch_bytes} bytes) exceeds "
+                f"{MAX_PREFETCH_BYTES} byte limit"
+            ),
+            duration_seconds=time.perf_counter() - started,
+        )
+
     raw_stubs = readonly_mcp_stubs or {}
     wrapped_stubs = {
         name: _wrap_readonly_stub(name, fn) for name, fn in raw_stubs.items()
     }
 
     pool = _get_loop_pool()
-    started = time.perf_counter()
     try:
         raw_summary = await pool.run(
             code=code,
             prefetched_context=prefetched_context,
             wrapped_stubs=wrapped_stubs,
-            timeout_sec=timeout_sec,
+            timeout_sec=effective_timeout_sec,
         )
     except TimeoutError:
-        metrics_registry.record_monty_execution(
-            outcome="sandbox_timeout",
+        return _sandbox_error_result(
+            status="sandbox_timeout",
+            error_msg=f"sandbox execution timed out after {effective_timeout_sec}s",
             duration_seconds=time.perf_counter() - started,
         )
-        error_msg = f"sandbox execution timed out after {timeout_sec}s"
-        return {
-            "status": "sandbox_timeout",
-            "error": error_msg,
-            "tainted": True,
-            "tainted_value": TaintedValue(
-                value={"error": error_msg},
-                tainted=True,
-                source="monty.code_mode",
-            ),
-        }
     except (MontyCrashedError, MontyError) as exc:
-        metrics_registry.record_monty_execution(
-            outcome="sandbox_crashed",
+        return _sandbox_error_result(
+            status="sandbox_crashed",
+            error_msg=str(exc),
             duration_seconds=time.perf_counter() - started,
         )
-        error_msg = str(exc)
-        return {
-            "status": "sandbox_crashed",
-            "error": error_msg,
-            "tainted": True,
-            "tainted_value": TaintedValue(
-                value={"error": error_msg},
-                tainted=True,
-                source="monty.code_mode",
+
+    try:
+        output_bytes = len(json.dumps(raw_summary, default=str).encode("utf-8"))
+    except (TypeError, ValueError) as exc:
+        return _sandbox_error_result(
+            status="sandbox_output_too_large",
+            error_msg=f"sandbox output could not be serialized: {type(exc).__name__}",
+            duration_seconds=time.perf_counter() - started,
+        )
+    if output_bytes > MAX_SANDBOX_OUTPUT_BYTES:
+        return _sandbox_error_result(
+            status="sandbox_output_too_large",
+            error_msg=(
+                f"sandbox output size ({output_bytes} bytes) exceeds "
+                f"{MAX_SANDBOX_OUTPUT_BYTES} byte limit"
             ),
-        }
+            duration_seconds=time.perf_counter() - started,
+        )
 
     metrics_registry.record_monty_execution(
         outcome="ok",

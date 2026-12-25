@@ -5,7 +5,9 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +17,43 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/database/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
+
+const (
+	// DefaultInspectTimeout caps live read-only diagnostic calls against target databases.
+	DefaultInspectTimeout = 5 * time.Second
+)
+
+var (
+	dsnCredRegex = regexp.MustCompile(`(?i)\b(postgres(?:ql)?|mysql|redis)://[^\s/]*:[^\s/@]*@`)
+	kvCredRegex  = regexp.MustCompile(`(?i)\b(password|passwd)(\s*=\s*)(?:'[^']*'|"[^"]*"|[^\s;&,]+)`)
+)
+
+// RedactCredentials masks embedded passwords in DSN URIs and password/passwd key-value pairs.
+func RedactCredentials(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	redacted := dsnCredRegex.ReplaceAllString(msg, "${1}://[REDACTED]@")
+	redacted = kvCredRegex.ReplaceAllString(redacted, "${1}${2}[REDACTED]")
+	return redacted
+}
+
+func sanitizeInspectorError(err error) error {
+	if err == nil {
+		return nil
+	}
+	if err == context.DeadlineExceeded || err == context.Canceled {
+		return err
+	}
+	msg := RedactCredentials(err.Error())
+	if errors.Is(err, context.DeadlineExceeded) {
+		return fmt.Errorf("%s (%w)", msg, context.DeadlineExceeded)
+	}
+	if errors.Is(err, context.Canceled) {
+		return fmt.Errorf("%s (%w)", msg, context.Canceled)
+	}
+	return errors.New(msg)
+}
 
 var (
 	ErrInstanceNotFound       = domain.ErrInstanceNotFound
@@ -64,6 +103,7 @@ type Service struct {
 	repo             DBInstanceRepository
 	guard            kernel.GuardClient
 	inspector        LiveDBInspector
+	inspectTimeout   time.Duration
 	mu               sync.RWMutex
 	targetInspectors map[string]LiveDBInspector
 }
@@ -74,8 +114,29 @@ func NewService(repo DBInstanceRepository) *Service {
 	}
 	return &Service{
 		repo:             repo,
+		inspectTimeout:   DefaultInspectTimeout,
 		targetInspectors: make(map[string]LiveDBInspector),
 	}
+}
+
+// WithInspectTimeout overrides the default timeout applied to live diagnostic inspector calls.
+func (s *Service) WithInspectTimeout(timeout time.Duration) *Service {
+	if timeout > 0 {
+		s.mu.Lock()
+		s.inspectTimeout = timeout
+		s.mu.Unlock()
+	}
+	return s
+}
+
+func (s *Service) effectiveInspectTimeout() time.Duration {
+	s.mu.RLock()
+	t := s.inspectTimeout
+	s.mu.RUnlock()
+	if t <= 0 {
+		return DefaultInspectTimeout
+	}
+	return t
 }
 
 // WithGuard attaches an optional out-of-process intermind-guard client.
@@ -178,9 +239,11 @@ func (s *Service) InspectPool(ctx context.Context, ws contracts.WorkspaceID, urn
 		return domain.PoolStats{}, err
 	}
 	if insp := s.inspectorFor(inst.URN); insp != nil && inst.Engine == domain.EnginePostgres {
-		stats, err := insp.InspectPoolStats(ctx, inst)
+		inspectCtx, cancel := context.WithTimeout(ctx, s.effectiveInspectTimeout())
+		defer cancel()
+		stats, err := insp.InspectPoolStats(inspectCtx, inst)
 		if err != nil {
-			return domain.PoolStats{}, err
+			return domain.PoolStats{}, sanitizeInspectorError(err)
 		}
 		stats.Simulated = false
 		return stats, nil
@@ -221,9 +284,11 @@ func (s *Service) InspectActiveQueries(ctx context.Context, ws contracts.Workspa
 		}
 	}
 	if insp := s.inspectorFor(inst.URN); insp != nil && inst.Engine == domain.EnginePostgres {
-		queries, err := insp.InspectActiveQueries(ctx, string(tmpl))
+		inspectCtx, cancel := context.WithTimeout(ctx, s.effectiveInspectTimeout())
+		defer cancel()
+		queries, err := insp.InspectActiveQueries(inspectCtx, string(tmpl))
 		if err != nil {
-			return ActiveQueriesResult{}, err
+			return ActiveQueriesResult{}, sanitizeInspectorError(err)
 		}
 		return ActiveQueriesResult{
 			Template:  string(tmpl),

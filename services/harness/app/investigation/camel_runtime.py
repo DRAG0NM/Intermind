@@ -60,6 +60,7 @@ _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 _WRITE_RISK_LEVELS = frozenset({"write", "destructive", "admin"})
+_MAX_TRAVERSAL_DEPTH = 32
 
 
 def normalize_for_inspection(text: str) -> str:
@@ -126,7 +127,11 @@ def _find_tainted_and_injected_paths(
     *,
     tainted_literals: Sequence[str] = (),
     check_injections: bool = False,
+    depth: int = 0,
 ) -> None:
+    if depth > _MAX_TRAVERSAL_DEPTH:
+        tainted_paths.append(f"{path}(max_depth_exceeded)")
+        return
     if isinstance(value, TaintedValue):
         if value.tainted:
             tainted_paths.append(path)
@@ -137,7 +142,18 @@ def _find_tainted_and_injected_paths(
                 tainted_paths,
                 tainted_literals=tainted_literals,
                 check_injections=True,
+                depth=depth + 1,
             )
+        return
+    if isinstance(value, (bytes, bytearray)):
+        if check_injections:
+            decoded = bytes(value).decode("utf-8", errors="replace")
+            normalized = normalize_for_inspection(decoded)
+            if detect_prompt_injection(normalized):
+                tainted_paths.append(f"{path}(injection)")
+            for lit in tainted_literals:
+                if lit and normalize_for_inspection(lit) in normalized:
+                    tainted_paths.append(f"{path}(tainted_literal)")
         return
     if isinstance(value, str):
         if check_injections:
@@ -147,6 +163,34 @@ def _find_tainted_and_injected_paths(
             for lit in tainted_literals:
                 if lit and normalize_for_inspection(lit) in normalized:
                     tainted_paths.append(f"{path}(tainted_literal)")
+        return
+    if isinstance(value, BaseModel):
+        for field_name in type(value).model_fields:
+            _find_tainted_and_injected_paths(
+                getattr(value, field_name, None),
+                f"{path}.{field_name}",
+                tainted_paths,
+                tainted_literals=tainted_literals,
+                check_injections=check_injections,
+                depth=depth + 1,
+            )
+        extra = value.model_extra
+        if isinstance(extra, Mapping):
+            for extra_key, extra_item in extra.items():
+                if (
+                    check_injections
+                    and isinstance(extra_key, str)
+                    and detect_prompt_injection(extra_key)
+                ):
+                    tainted_paths.append(f"{path}.{extra_key}(key_injection)")
+                _find_tainted_and_injected_paths(
+                    extra_item,
+                    f"{path}.{extra_key}",
+                    tainted_paths,
+                    tainted_literals=tainted_literals,
+                    check_injections=check_injections,
+                    depth=depth + 1,
+                )
         return
     if isinstance(value, Mapping):
         if value.get("tainted") is True:
@@ -161,6 +205,7 @@ def _find_tainted_and_injected_paths(
                 tainted_paths,
                 tainted_literals=tainted_literals,
                 check_injections=check_injections,
+                depth=depth + 1,
             )
         return
     if isinstance(value, (list, tuple, set)):
@@ -171,6 +216,7 @@ def _find_tainted_and_injected_paths(
                 tainted_paths,
                 tainted_literals=tainted_literals,
                 check_injections=check_injections,
+                depth=depth + 1,
             )
 
 

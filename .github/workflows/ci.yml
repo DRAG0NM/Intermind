@@ -29,6 +29,9 @@ jobs:
       - name: Run naming purity gate
         run: python3 scripts/check_naming.py
 
+      - name: Run L2 FinOps MCP plugin unit & HTTP tests
+        run: python3 -m unittest discover -s plugins/l2-finops-billing-mcp -p "test_*.py" -v
+
       - name: Set up Buf CLI
         uses: bufbuild/buf-action@v1
         with:

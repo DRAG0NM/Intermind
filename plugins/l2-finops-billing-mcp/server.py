@@ -22,9 +22,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 PLUGIN_ID = "l2-finops-billing-mcp"
-PLUGIN_VERSION = "1.0.0"
+PLUGIN_VERSION = "1.14.0"
 TOOL_NAME = "finops.cloud_cost_summary"
 AUTH_SECRET_ENV = "INTERMIND_PLUGIN_AUTH_SECRET"
+MIN_AUTH_SECRET_LENGTH = 32
 MAX_BODY_BYTES = 64 * 1024  # 64 KiB
 SOCKET_TIMEOUT_SECONDS = 10
 
@@ -80,6 +81,10 @@ _BASE_COSTS_USD = [
 def resolve_auth_secret(env_secret: str | None, dev_ephemeral: bool) -> tuple[str, bool]:
     secret = (env_secret or "").strip()
     if secret:
+        if len(secret) < MIN_AUTH_SECRET_LENGTH:
+            raise RuntimeError(
+                f"{AUTH_SECRET_ENV} must be at least {MIN_AUTH_SECRET_LENGTH} characters"
+            )
         return secret, False
     if dev_ephemeral:
         return secrets.token_hex(32), True
@@ -155,7 +160,7 @@ def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
 
 def handle_rpc(payload: dict[str, Any]) -> dict[str, Any]:
     req_id = payload.get("id")
-    if req_id is not None and not isinstance(req_id, (str, int)):
+    if req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
         return _rpc_error(None, -32600, "Invalid JSON-RPC request id")
 
     method = payload.get("method")
@@ -227,6 +232,7 @@ class MCPHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         self.wfile.write(raw)
@@ -296,6 +302,12 @@ class MCPHandler(BaseHTTPRequestHandler):
                 return
 
             raw = self.rfile.read(length) if length > 0 else b"{}"
+            if length > 0 and len(raw) != length:
+                self._send_json(
+                    400,
+                    _rpc_error(None, -32600, "Incomplete request body"),
+                )
+                return
             try:
                 payload = json.loads(raw.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -323,11 +335,15 @@ class MCPHandler(BaseHTTPRequestHandler):
 
 
 def create_server(host: str, port: int, auth_secret: str) -> ThreadingHTTPServer:
+    class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+
     class ConfiguredHandler(MCPHandler):
         pass
 
     ConfiguredHandler.auth_secret = auth_secret
-    return ThreadingHTTPServer((host, port), ConfiguredHandler)
+    return ReusableThreadingHTTPServer((host, port), ConfiguredHandler)
 
 
 def main() -> None:

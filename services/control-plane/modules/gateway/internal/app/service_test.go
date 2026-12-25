@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -167,4 +168,150 @@ func TestActiveConnRegistryConcurrentSafety(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestGatewayMemoryRepoEvictsOldestTunnels(t *testing.T) {
+	ctx := context.Background()
+	svc := app.NewService(nil).WithMaxInMemoryTunnels(3)
+	ws := contracts.WorkspaceID("ws_gw_bound")
+
+	ids := make([]string, 0, 5)
+	for i := 0; i < 5; i++ {
+		tun, err := svc.RegisterTunnel(ctx, app.RegisterTunnelInput{
+			WorkspaceID:   ws,
+			AgentID:       fmt.Sprintf("agent-%d", i),
+			SPIFFEURI:     fmt.Sprintf("spiffe://intermind.local/ns/ws_gw_bound/sa/agent-%d", i),
+			Protocol:      domain.ProtocolQUIC,
+			RemoteAddr:    fmt.Sprintf("10.0.0.%d:4433", i+1),
+			CertExpiresAt: time.Now().UTC().Add(time.Hour),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, tun.ID)
+	}
+	list, err := svc.ListTunnels(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 3 {
+		t.Fatalf("expected 3 tunnels after FIFO eviction, got %d", len(list))
+	}
+	present := make(map[string]bool, len(list))
+	for _, tun := range list {
+		present[tun.ID] = true
+	}
+	if present[ids[0]] || present[ids[1]] {
+		t.Fatalf("expected oldest tunnels %s, %s to be evicted", ids[0], ids[1])
+	}
+	if !present[ids[4]] {
+		t.Fatalf("expected newest tunnel %s to remain", ids[4])
+	}
+}
+
+func TestGatewayActiveConnCapsCloseRejectedClosers(t *testing.T) {
+	svc := app.NewService(nil).WithActiveConnLimits(2, 3)
+	ws := contracts.WorkspaceID("ws_gw_caps")
+
+	c1 := &mockCloser{}
+	c2 := &mockCloser{}
+	c3 := &mockCloser{}
+	if !svc.TryRegisterActiveConn(ws, "agent-a", c1) {
+		t.Fatal("expected c1 to register")
+	}
+	if !svc.TryRegisterActiveConn(ws, "agent-a", c2) {
+		t.Fatal("expected c2 to register")
+	}
+	// Idempotent re-registration must succeed and not consume another slot.
+	if !svc.TryRegisterActiveConn(ws, "agent-a", c1) {
+		t.Fatal("expected duplicate c1 registration to return true")
+	}
+	// Exceeds per-agent cap (2): must reject and immediately close c3.
+	if svc.TryRegisterActiveConn(ws, "agent-a", c3) {
+		t.Fatal("expected c3 to be rejected due to per-agent cap")
+	}
+	if c3.closed.Load() != 1 {
+		t.Fatalf("expected rejected per-agent closer c3 to be closed immediately, got %d", c3.closed.Load())
+	}
+
+	// Global cap is 3: agent-b can register 1, second must be rejected and closed.
+	c4 := &mockCloser{}
+	c5 := &mockCloser{}
+	if !svc.TryRegisterActiveConn(ws, "agent-b", c4) {
+		t.Fatal("expected c4 to register under global cap")
+	}
+	if svc.TryRegisterActiveConn(ws, "agent-b", c5) {
+		t.Fatal("expected c5 to be rejected due to global cap")
+	}
+	if c5.closed.Load() != 1 {
+		t.Fatalf("expected rejected global closer c5 to be closed immediately, got %d", c5.closed.Load())
+	}
+	if got := svc.TotalActiveConnCount(); got != 3 {
+		t.Fatalf("expected TotalActiveConnCount=3, got %d", got)
+	}
+
+	// Unregistering frees a slot.
+	svc.UnregisterActiveConn(ws, "agent-a", c1)
+	if got := svc.TotalActiveConnCount(); got != 2 {
+		t.Fatalf("expected TotalActiveConnCount=2 after unregister, got %d", got)
+	}
+	c6 := &mockCloser{}
+	if !svc.TryRegisterActiveConn(ws, "agent-b", c6) {
+		t.Fatal("expected c6 to register after freeing slot")
+	}
+}
+
+func TestGatewayConcurrentRegisterRevokeExpireRace(t *testing.T) {
+	ctx := context.Background()
+	svc := app.NewService(nil).WithActiveConnLimits(8, 32).WithMaxInMemoryTunnels(64)
+	ws := contracts.WorkspaceID("ws_gw_stress")
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	const workers = 16
+	const iterations = 25
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			agent := fmt.Sprintf("agent-%d", id%4)
+			for i := 0; i < iterations; i++ {
+				if i%5 == 0 {
+					_, _ = svc.RegisterTunnel(ctx, app.RegisterTunnelInput{
+						WorkspaceID:   ws,
+						AgentID:       agent,
+						SPIFFEURI:     fmt.Sprintf("spiffe://intermind.local/ns/ws_gw_stress/sa/%s", agent),
+						Protocol:      domain.ProtocolQUIC,
+						RemoteAddr:    fmt.Sprintf("10.0.%d.%d:4433", id, i),
+						CertExpiresAt: time.Now().UTC().Add(time.Duration(i-10) * time.Millisecond),
+					})
+				}
+				c := &mockCloser{}
+				svc.RegisterActiveConn(ws, agent, c)
+				if i%3 == 0 {
+					svc.UnregisterActiveConn(ws, agent, c)
+				}
+				if i%4 == 0 {
+					_, _ = svc.RevokeAgent(ctx, ws, agent)
+				}
+				if i%6 == 0 {
+					_, _ = svc.ExpireTunnels(ctx, ws, time.Now().UTC())
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+
+	// Final sweep revokes all agents and ensures counts return cleanly to zero.
+	for i := 0; i < 4; i++ {
+		if _, err := svc.RevokeAgent(ctx, ws, fmt.Sprintf("agent-%d", i)); err != nil {
+			t.Fatalf("final RevokeAgent failed: %v", err)
+		}
+	}
+	if got := svc.TotalActiveConnCount(); got != 0 {
+		t.Fatalf("expected TotalActiveConnCount=0 after full revocation, got %d", got)
+	}
 }

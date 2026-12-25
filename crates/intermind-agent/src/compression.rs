@@ -5,6 +5,7 @@
 //! to form back-references. Sharing a pre-trained 64KB static dictionary
 //! between `intermind-agent` and the gateway boosts compression ratios 2x-4x.
 
+use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -20,6 +21,12 @@ pub const DEFAULT_DICT_SIZE_BYTES: usize = 64 * 1024;
 /// Default zstd compression level (balanced CPU vs ratio for edge nodes).
 pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 
+/// Maximum allowed compressed input frame size (16 MiB).
+pub const MAX_COMPRESSED_FRAME_BYTES: usize = crate::protocol::MAX_FRAME_PAYLOAD_BYTES;
+
+/// Maximum allowed decompressed output frame size (32 MiB).
+pub const MAX_DECOMPRESSED_FRAME_BYTES: usize = crate::protocol::MAX_DECOMPRESSED_FRAME_BYTES;
+
 #[derive(Debug, Error)]
 pub enum CompressionError {
     #[error("zstd dictionary training failed: {0}")]
@@ -28,6 +35,10 @@ pub enum CompressionError {
     Compress(std::io::Error),
     #[error("zstd decompress failed: {0}")]
     Decompress(std::io::Error),
+    #[error("compressed input size {size} exceeds maximum {limit} bytes")]
+    InputTooLarge { size: usize, limit: usize },
+    #[error("decompressed output exceeds limit of {limit} bytes")]
+    OutputLimitExceeded { limit: usize },
     #[error("frame requires zstd dictionary, but none was configured")]
     MissingDictionary,
     #[error("dictionary must not be empty")]
@@ -130,18 +141,41 @@ impl DictCodec {
         Ok(out)
     }
 
-    /// Decompress a dictionary-compressed frame bounded by `max_output_bytes`.
+    /// Decompress a dictionary-compressed frame using streaming zstd bounded by
+    /// `max_output_bytes` (clamped to [`MAX_DECOMPRESSED_FRAME_BYTES`]).
     pub fn decompress(
         &self,
         input: &[u8],
         max_output_bytes: usize,
     ) -> Result<Vec<u8>, CompressionError> {
-        let mut decompressor =
-            zstd::bulk::Decompressor::with_prepared_dictionary(&self.decoder_dict)
-                .map_err(CompressionError::Decompress)?;
-        decompressor
-            .decompress(input, max_output_bytes)
-            .map_err(CompressionError::Decompress)
+        if input.len() > MAX_COMPRESSED_FRAME_BYTES {
+            return Err(CompressionError::InputTooLarge {
+                size: input.len(),
+                limit: MAX_COMPRESSED_FRAME_BYTES,
+            });
+        }
+        let effective_limit = max_output_bytes.min(MAX_DECOMPRESSED_FRAME_BYTES);
+        let decoder = zstd::stream::read::Decoder::with_prepared_dictionary(
+            input,
+            &self.decoder_dict,
+        )
+        .map_err(CompressionError::Decompress)?;
+        let initial_cap = input
+            .len()
+            .saturating_mul(4)
+            .min(effective_limit)
+            .min(64 * 1024);
+        let mut out = Vec::with_capacity(initial_cap);
+        decoder
+            .take((effective_limit as u64).saturating_add(1))
+            .read_to_end(&mut out)
+            .map_err(CompressionError::Decompress)?;
+        if out.len() > effective_limit {
+            return Err(CompressionError::OutputLimitExceeded {
+                limit: effective_limit,
+            });
+        }
+        Ok(out)
     }
 
     pub fn stats(&self) -> DictStats {
@@ -379,5 +413,67 @@ mod tests {
         let compressed = original.compress(&sample).unwrap();
         let decompressed = reloaded.decompress(&compressed, 64 * 1024).unwrap();
         assert_eq!(decompressed, sample);
+    }
+
+    #[test]
+    fn decompress_rejects_zstd_bomb_above_limit() {
+        let codec = DictCodec::train_default().unwrap();
+        let payload = vec![0u8; 1024 * 1024];
+        let compressed = codec.compress(&payload).unwrap();
+        assert!(
+            compressed.len() < 4096,
+            "expected high-ratio compressed zeros, got {} bytes",
+            compressed.len()
+        );
+
+        let err = codec
+            .decompress(&compressed, 4096)
+            .expect_err("zstd bomb must exceed 4096 limit");
+        assert!(
+            matches!(err, CompressionError::OutputLimitExceeded { limit: 4096 }),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn decompress_enforces_exact_boundary() {
+        let codec = DictCodec::train_default().unwrap();
+        let payload = vec![b'A'; 4097];
+        let compressed = codec.compress(&payload).unwrap();
+
+        let ok = codec
+            .decompress(&compressed, payload.len())
+            .expect("exact boundary must succeed");
+        assert_eq!(ok, payload);
+
+        let err = codec
+            .decompress(&compressed, payload.len() - 1)
+            .expect_err("one byte below output length must fail");
+        assert!(
+            matches!(
+                err,
+                CompressionError::OutputLimitExceeded { limit } if limit == payload.len() - 1
+            ),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn decompress_rejects_input_exceeding_max_compressed_bytes() {
+        let codec = DictCodec::train_default().unwrap();
+        let oversized = vec![0u8; MAX_COMPRESSED_FRAME_BYTES + 1];
+        let err = codec
+            .decompress(&oversized, MAX_DECOMPRESSED_FRAME_BYTES)
+            .expect_err("oversized compressed input must be rejected");
+        assert!(
+            matches!(
+                err,
+                CompressionError::InputTooLarge {
+                    size,
+                    limit,
+                } if size == MAX_COMPRESSED_FRAME_BYTES + 1 && limit == MAX_COMPRESSED_FRAME_BYTES
+            ),
+            "unexpected error: {err:?}"
+        );
     }
 }

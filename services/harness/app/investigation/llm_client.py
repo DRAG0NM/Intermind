@@ -19,6 +19,7 @@ import math
 import re
 import time
 from typing import Any, Literal, Protocol, runtime_checkable
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
@@ -114,9 +115,20 @@ def _parse_retry_after(header_value: str | None) -> float | None:
 
 
 def _normalize_completions_url(base_url: str) -> str:
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in base_url):
+        raise ValueError("LLM base_url must not contain control characters")
     cleaned = base_url.strip().rstrip("/")
     if not cleaned:
         raise ValueError("LLM base_url must not be empty")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7F for c in cleaned):
+        raise ValueError("LLM base_url must not contain whitespace or control characters")
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("LLM base_url scheme must be http or https")
+    if not parsed.hostname:
+        raise ValueError("LLM base_url must include a non-empty hostname")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("LLM base_url must not contain embedded credentials")
     if cleaned.endswith("/chat/completions"):
         return cleaned
     return f"{cleaned}/chat/completions"
@@ -233,16 +245,10 @@ class OpenAICompatibleLLMClient:
             headers["Authorization"] = f"Bearer {self._api_key}"
         return headers
 
-    async def _post_once(
-        self,
-        client: httpx.AsyncClient,
-        payload: dict[str, Any],
-    ) -> httpx.Response:
-        return await client.post(
-            self._endpoint_url,
-            headers=self._build_headers(),
-            json=payload,
-        )
+    def _redact_secret(self, message: str) -> str:
+        if self._api_key and self._api_key in message:
+            return message.replace(self._api_key, "[REDACTED]")
+        return message
 
     async def complete(
         self,
@@ -254,13 +260,23 @@ class OpenAICompatibleLLMClient:
         max_tokens: int = 1024,
     ) -> LLMCompletionResult:
         """Send a chat completion request with strict timeout and bounded 429/5xx retries."""
+        if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+            raise ValueError("max_tokens must be a positive integer")
+        if (
+            isinstance(temperature, bool)
+            or not isinstance(temperature, (int, float))
+            or not math.isfinite(temperature)
+            or not (0.0 <= float(temperature) <= 2.0)
+        ):
+            raise ValueError("temperature must be a finite number between 0.0 and 2.0")
+
         payload: dict[str, Any] = {
             "model": self._model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
             ],
-            "temperature": temperature,
+            "temperature": float(temperature),
             "max_tokens": max_tokens,
         }
         if response_format_json:
@@ -272,11 +288,67 @@ class OpenAICompatibleLLMClient:
         async def _execute_with_client(client: httpx.AsyncClient) -> LLMCompletionResult:
             nonlocal last_error
             for attempt in range(self._max_retries + 1):
+                retry_delay: float | None = None
                 try:
-                    response = await self._post_once(client, payload)
+                    async with client.stream(
+                        "POST",
+                        self._endpoint_url,
+                        headers=self._build_headers(),
+                        json=payload,
+                    ) as response:
+                        if 300 <= response.status_code < 400:
+                            raise LLMClientError(
+                                "LLM provider returned unexpected redirect "
+                                "(redirects disabled for credential safety)",
+                                status_code=response.status_code,
+                                retryable=False,
+                            )
+
+                        if response.status_code in _RETRYABLE_STATUS_CODES:
+                            last_error = LLMClientError(
+                                f"LLM HTTP {response.status_code} from provider",
+                                status_code=response.status_code,
+                                retryable=True,
+                            )
+                            if attempt < self._max_retries:
+                                retry_after = _parse_retry_after(
+                                    response.headers.get("retry-after")
+                                )
+                                retry_delay = (
+                                    retry_after
+                                    if retry_after is not None
+                                    else self._retry_backoff_sec * (2**attempt)
+                                )
+                            else:
+                                raise last_error
+                        elif response.status_code >= 400:
+                            raise LLMClientError(
+                                f"LLM HTTP {response.status_code}: request rejected by provider",
+                                status_code=response.status_code,
+                                retryable=False,
+                            )
+                        else:
+                            buf = bytearray()
+                            async for chunk in response.aiter_bytes():
+                                if len(buf) + len(chunk) > self._max_response_bytes:
+                                    raise LLMClientError(
+                                        f"LLM provider response body exceeded "
+                                        f"{self._max_response_bytes} byte cap",
+                                        status_code=response.status_code,
+                                        retryable=False,
+                                    )
+                                buf.extend(chunk)
+                            status_code = response.status_code
+                except LLMClientError as exc:
+                    if retry_delay is None:
+                        raise LLMClientError(
+                            self._redact_secret(str(exc)),
+                            status_code=exc.status_code,
+                            retryable=exc.retryable,
+                        ) from None
                 except (httpx.TimeoutException, httpx.TransportError) as exc:
                     last_error = LLMClientError(
-                        f"LLM transport error ({type(exc).__name__})",
+                        self._redact_secret(f"LLM transport error ({type(exc).__name__})"),
                         retryable=True,
                     )
                     if attempt < self._max_retries:
@@ -284,52 +356,23 @@ class OpenAICompatibleLLMClient:
                         continue
                     raise last_error from exc
 
-                if response.status_code in _RETRYABLE_STATUS_CODES:
-                    last_error = LLMClientError(
-                        f"LLM HTTP {response.status_code} from provider",
-                        status_code=response.status_code,
-                        retryable=True,
-                    )
-                    if attempt < self._max_retries:
-                        retry_after = _parse_retry_after(
-                            response.headers.get("retry-after")
-                        )
-                        delay = (
-                            retry_after
-                            if retry_after is not None
-                            else self._retry_backoff_sec * (2**attempt)
-                        )
-                        await asyncio.sleep(delay)
-                        continue
-                    raise last_error
-
-                if response.status_code >= 400:
-                    raise LLMClientError(
-                        f"LLM HTTP {response.status_code}: request rejected by provider",
-                        status_code=response.status_code,
-                        retryable=False,
-                    )
-
-                if len(response.content) > self._max_response_bytes:
-                    raise LLMClientError(
-                        f"LLM provider response body exceeded {self._max_response_bytes} byte cap",
-                        status_code=response.status_code,
-                        retryable=False,
-                    )
+                if retry_delay is not None:
+                    await asyncio.sleep(retry_delay)
+                    continue
 
                 try:
-                    data = response.json()
-                except ValueError as exc:
+                    data = json.loads(bytes(buf))
+                except (UnicodeDecodeError, ValueError) as exc:
                     raise LLMClientError(
                         "LLM provider returned non-JSON response body",
-                        status_code=response.status_code,
+                        status_code=status_code,
                         retryable=False,
                     ) from exc
 
                 if not isinstance(data, dict):
                     raise LLMClientError(
                         "LLM provider returned unexpected JSON root type",
-                        status_code=response.status_code,
+                        status_code=status_code,
                         retryable=False,
                     )
 
@@ -368,7 +411,11 @@ class OpenAICompatibleLLMClient:
             return await _execute_with_client(self._http_client)
 
         timeout = httpx.Timeout(self._timeout_sec)
-        async with httpx.AsyncClient(timeout=timeout, transport=self._transport) as client:
+        async with httpx.AsyncClient(
+            timeout=timeout,
+            transport=self._transport,
+            follow_redirects=False,
+        ) as client:
             return await _execute_with_client(client)
 
 

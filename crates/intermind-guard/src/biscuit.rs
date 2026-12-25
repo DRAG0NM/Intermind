@@ -1,6 +1,7 @@
+use std::collections::BTreeSet;
 use std::time::Duration;
 
-use biscuit_auth::builder::BlockBuilder;
+use biscuit_auth::builder::{BlockBuilder, Check, Fact, Term};
 use biscuit_auth::{
     Authorizer, AuthorizerLimits, Biscuit, KeyPair, PublicKey, UnverifiedBiscuit,
 };
@@ -9,6 +10,27 @@ use chrono::{DateTime, Utc};
 use crate::{BiscuitVerificationResult, GuardError};
 
 pub const ERROR_CODE_BISCUIT_INVALID: &str = "IM_AUTH_BISCUIT_INVALID";
+
+/// Maximum allowed base64-encoded Biscuit token size (64 KiB) before decoding.
+pub const MAX_BISCUIT_TOKEN_B64_BYTES: usize = 64 * 1024;
+
+/// Maximum allowed attenuation block depth (excluding the authority block).
+pub const MAX_ATTENUATION_DEPTH: u32 = 16;
+
+/// Static Datalog authorization policy with zero string interpolation.
+const AUTHORIZER_POLICY: &str = r#"
+allow if
+    granted_workspace($ws),
+    req_workspace($ws),
+    granted_resource_prefix($prefix),
+    req_resource($res),
+    $res.starts_with($prefix),
+    granted_operation($op),
+    req_operation($op),
+    expires_at($exp),
+    req_time($t),
+    $t <= $exp;
+"#;
 
 /// Generate a fresh Ed25519 Biscuit root keypair.
 pub fn generate_keypair() -> KeyPair {
@@ -26,24 +48,36 @@ pub fn mint_root_token(
     let mut builder = Biscuit::builder();
 
     builder
-        .add_fact(format!("granted_workspace({:?})", workspace_id).as_str())
+        .add_fact(Fact::new(
+            "granted_workspace".to_string(),
+            vec![Term::Str(workspace_id.to_string())],
+        ))
         .map_err(|e| GuardError::Biscuit(format!("failed to add workspace fact: {e}")))?;
 
     for prefix in resource_prefixes {
         builder
-            .add_fact(format!("granted_resource_prefix({:?})", prefix).as_str())
+            .add_fact(Fact::new(
+                "granted_resource_prefix".to_string(),
+                vec![Term::Str((*prefix).to_string())],
+            ))
             .map_err(|e| GuardError::Biscuit(format!("failed to add resource_prefix fact: {e}")))?;
     }
 
     for op in operations {
         builder
-            .add_fact(format!("granted_operation({:?})", op).as_str())
+            .add_fact(Fact::new(
+                "granted_operation".to_string(),
+                vec![Term::Str((*op).to_string())],
+            ))
             .map_err(|e| GuardError::Biscuit(format!("failed to add operation fact: {e}")))?;
     }
 
     let exp_unix = expires_at.timestamp();
     builder
-        .add_fact(format!("expires_at({exp_unix})").as_str())
+        .add_fact(Fact::new(
+            "expires_at".to_string(),
+            vec![Term::Integer(exp_unix)],
+        ))
         .map_err(|e| GuardError::Biscuit(format!("failed to add expires_at fact: {e}")))?;
 
     let token = builder
@@ -64,46 +98,69 @@ pub fn attenuate_token(
     allowed_operations: Option<&[&str]>,
     expires_at: Option<DateTime<Utc>>,
 ) -> Result<String, GuardError> {
+    if token_b64.len() > MAX_BISCUIT_TOKEN_B64_BYTES {
+        return Err(GuardError::Biscuit(format!(
+            "biscuit token size {} exceeds maximum {} bytes",
+            token_b64.len(),
+            MAX_BISCUIT_TOKEN_B64_BYTES
+        )));
+    }
+
     let unverified = UnverifiedBiscuit::from_base64(token_b64)
         .map_err(|e| GuardError::Biscuit(format!("failed to decode biscuit: {e}")))?;
+
+    let current_depth = unverified.block_count().saturating_sub(1) as u32;
+    if current_depth >= MAX_ATTENUATION_DEPTH {
+        return Err(GuardError::Biscuit(format!(
+            "biscuit attenuation depth {current_depth} has reached maximum {MAX_ATTENUATION_DEPTH}"
+        )));
+    }
 
     let mut block = BlockBuilder::new();
 
     if let Some(ws) = workspace_id {
+        let mut check = Check::try_from("check if req_workspace($ws), $ws == {ws}")
+            .map_err(|e| GuardError::Biscuit(format!("failed to parse workspace check: {e}")))?;
+        check
+            .set("ws", Term::Str(ws.to_string()))
+            .map_err(|e| GuardError::Biscuit(format!("failed to bind workspace param: {e}")))?;
         block
-            .add_check(format!("check if req_workspace($ws), $ws == {:?}", ws).as_str())
+            .add_check(check)
             .map_err(|e| GuardError::Biscuit(format!("failed to add workspace check: {e}")))?;
     }
 
     if let Some(prefix) = resource_prefix {
+        let mut check = Check::try_from("check if req_resource($res), $res.starts_with({prefix})")
+            .map_err(|e| GuardError::Biscuit(format!("failed to parse resource check: {e}")))?;
+        check
+            .set("prefix", Term::Str(prefix.to_string()))
+            .map_err(|e| GuardError::Biscuit(format!("failed to bind resource param: {e}")))?;
         block
-            .add_check(
-                format!(
-                    "check if req_resource($res), $res.starts_with({:?})",
-                    prefix
-                )
-                .as_str(),
-            )
+            .add_check(check)
             .map_err(|e| GuardError::Biscuit(format!("failed to add resource check: {e}")))?;
     }
 
     if let Some(ops) = allowed_operations {
-        let ops_list = ops
-            .iter()
-            .map(|op| format!("{:?}", op))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let ops_set: BTreeSet<Term> = ops.iter().map(|op| Term::Str((*op).to_string())).collect();
+        let mut check = Check::try_from("check if req_operation($op), {ops}.contains($op)")
+            .map_err(|e| GuardError::Biscuit(format!("failed to parse operation check: {e}")))?;
+        check
+            .set("ops", Term::Set(ops_set))
+            .map_err(|e| GuardError::Biscuit(format!("failed to bind operation param: {e}")))?;
         block
-            .add_check(
-                format!("check if req_operation($op), [{ops_list}].contains($op)").as_str(),
-            )
+            .add_check(check)
             .map_err(|e| GuardError::Biscuit(format!("failed to add operation check: {e}")))?;
     }
 
     if let Some(exp) = expires_at {
         let exp_unix = exp.timestamp();
+        let mut check = Check::try_from("check if req_time($t), $t <= {exp}")
+            .map_err(|e| GuardError::Biscuit(format!("failed to parse expiry check: {e}")))?;
+        check
+            .set("exp", Term::Integer(exp_unix))
+            .map_err(|e| GuardError::Biscuit(format!("failed to bind expiry param: {e}")))?;
         block
-            .add_check(format!("check if req_time($t), $t <= {exp_unix}").as_str())
+            .add_check(check)
             .map_err(|e| GuardError::Biscuit(format!("failed to add expiry check: {e}")))?;
     }
 
@@ -183,6 +240,19 @@ pub fn verify_biscuit_at(
     operation: &str,
     now: DateTime<Utc>,
 ) -> BiscuitVerificationResult {
+    if token_b64.len() > MAX_BISCUIT_TOKEN_B64_BYTES {
+        return BiscuitVerificationResult {
+            valid: false,
+            reason: format!(
+                "biscuit token size {} exceeds maximum {} bytes",
+                token_b64.len(),
+                MAX_BISCUIT_TOKEN_B64_BYTES
+            ),
+            error_code: ERROR_CODE_BISCUIT_INVALID.to_string(),
+            attenuation_depth: 0,
+        };
+    }
+
     let biscuit = match Biscuit::from_base64(token_b64, *root_public_key) {
         Ok(b) => b,
         Err(err) => {
@@ -196,34 +266,48 @@ pub fn verify_biscuit_at(
     };
 
     let attenuation_depth = biscuit.block_count().saturating_sub(1) as u32;
+    if attenuation_depth > MAX_ATTENUATION_DEPTH {
+        return BiscuitVerificationResult {
+            valid: false,
+            reason: format!(
+                "biscuit attenuation depth {attenuation_depth} exceeds maximum {MAX_ATTENUATION_DEPTH}"
+            ),
+            error_code: ERROR_CODE_BISCUIT_INVALID.to_string(),
+            attenuation_depth,
+        };
+    }
+
     let now_unix = now.timestamp();
-
     let mut authorizer = Authorizer::new();
-    let code = format!(
-        r#"
-        req_workspace({ws:?});
-        req_resource({res:?});
-        req_operation({op:?});
-        req_time({now_unix});
 
-        allow if
-            granted_workspace($ws),
-            req_workspace($ws),
-            granted_resource_prefix($prefix),
-            req_resource($res),
-            $res.starts_with($prefix),
-            granted_operation($op),
-            req_operation($op),
-            expires_at($exp),
-            req_time($t),
-            $t <= $exp;
-        "#,
-        ws = workspace_id,
-        res = resource_urn,
-        op = operation,
-    );
+    let facts = [
+        Fact::new(
+            "req_workspace".to_string(),
+            vec![Term::Str(workspace_id.to_string())],
+        ),
+        Fact::new(
+            "req_resource".to_string(),
+            vec![Term::Str(resource_urn.to_string())],
+        ),
+        Fact::new(
+            "req_operation".to_string(),
+            vec![Term::Str(operation.to_string())],
+        ),
+        Fact::new("req_time".to_string(), vec![Term::Integer(now_unix)]),
+    ];
 
-    if let Err(err) = authorizer.add_code(&code) {
+    for fact in facts {
+        if let Err(err) = authorizer.add_fact(fact) {
+            return BiscuitVerificationResult {
+                valid: false,
+                reason: format!("failed to add request fact to authorizer: {err}"),
+                error_code: ERROR_CODE_BISCUIT_INVALID.to_string(),
+                attenuation_depth,
+            };
+        }
+    }
+
+    if let Err(err) = authorizer.add_code(AUTHORIZER_POLICY) {
         return BiscuitVerificationResult {
             valid: false,
             reason: format!("failed to build Datalog authorizer: {err}"),
@@ -260,5 +344,181 @@ pub fn verify_biscuit_at(
             error_code: ERROR_CODE_BISCUIT_INVALID.to_string(),
             attenuation_depth,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+
+    #[test]
+    fn datalog_injection_strings_are_treated_as_literals() {
+        let root = generate_keypair();
+        let pub_key = root.public();
+        let now = Utc::now();
+        let exp = now + ChronoDuration::hours(1);
+
+        let payloads = [
+            "\"); allow if true; //",
+            "ws'\"\\\n\r\t; allow if true;",
+            "urn:k8s:prod/\" + \"\\u{0000}\"); deny if false; //",
+            "op_日本語_🚀_\"quoted\"",
+        ];
+
+        let valid_root = mint_root_token(
+            &root,
+            "ws_safe",
+            &["urn:k8s:safe/"],
+            &["read"],
+            exp,
+        )
+        .expect("mint safe root token");
+
+        for payload in payloads {
+            // 1. Untrusted injection strings passed to verify_biscuit_at must NEVER grant access
+            //    and must fail cleanly with authorization denial (not a Datalog parse error).
+            let res_ws = verify_biscuit_at(&valid_root, &pub_key, payload, "urn:k8s:safe/a", "read", now);
+            assert!(!res_ws.valid, "injection in workspace_id must not authorize: {payload:?}");
+            assert!(
+                !res_ws.reason.contains("failed to build Datalog authorizer"),
+                "unexpected Datalog parse error for workspace_id={payload:?}: {}",
+                res_ws.reason
+            );
+
+            let res_res = verify_biscuit_at(&valid_root, &pub_key, "ws_safe", payload, "read", now);
+            assert!(!res_res.valid, "injection in resource_urn must not authorize: {payload:?}");
+            assert!(
+                !res_res.reason.contains("failed to build Datalog authorizer"),
+                "unexpected Datalog parse error for resource_urn={payload:?}: {}",
+                res_res.reason
+            );
+
+            let res_op = verify_biscuit_at(&valid_root, &pub_key, "ws_safe", "urn:k8s:safe/a", payload, now);
+            assert!(!res_op.valid, "injection in operation must not authorize: {payload:?}");
+            assert!(
+                !res_op.reason.contains("failed to build Datalog authorizer"),
+                "unexpected Datalog parse error for operation={payload:?}: {}",
+                res_op.reason
+            );
+
+            // 2. Round-trip with literal special/Unicode strings in mint + attenuate + verify works cleanly.
+            let special_tok = mint_root_token(
+                &root,
+                payload,
+                &[payload],
+                &[payload],
+                exp,
+            )
+            .expect("mint literal special-char token");
+
+            let att = attenuate_token(
+                &special_tok,
+                Some(payload),
+                Some(payload),
+                Some(&[payload]),
+                Some(exp),
+            )
+            .expect("attenuate literal special-char token");
+
+            let ok = verify_biscuit_at(&att, &pub_key, payload, payload, payload, now);
+            assert!(
+                ok.valid,
+                "exact literal match should authorize for {payload:?}, got: {}",
+                ok.reason
+            );
+
+            let mismatch = verify_biscuit_at(&att, &pub_key, "other", payload, payload, now);
+            assert!(!mismatch.valid, "mismatched workspace must fail for {payload:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_token_rejected_before_base64_decode() {
+        let root = generate_keypair();
+        let pub_key = root.public();
+        let oversized = "A".repeat(MAX_BISCUIT_TOKEN_B64_BYTES + 1);
+
+        let verify_res = verify_biscuit_at(
+            &oversized,
+            &pub_key,
+            "ws_prod",
+            "urn:k8s:prod/pod/a",
+            "read",
+            Utc::now(),
+        );
+        assert!(!verify_res.valid);
+        assert_eq!(verify_res.error_code, ERROR_CODE_BISCUIT_INVALID);
+        assert!(
+            verify_res.reason.contains("exceeds maximum"),
+            "unexpected reason: {}",
+            verify_res.reason
+        );
+
+        let att_err = attenuate_token(&oversized, Some("ws_prod"), None, None, None)
+            .expect_err("oversized token must be rejected in attenuate_token");
+        assert!(
+            att_err.to_string().contains("exceeds maximum"),
+            "unexpected error: {att_err}"
+        );
+    }
+
+    #[test]
+    fn attenuation_depth_cap_enforced_in_attenuate_and_verify() {
+        let root = generate_keypair();
+        let pub_key = root.public();
+        let now = Utc::now();
+        let exp = now + ChronoDuration::hours(1);
+
+        let mut token = mint_root_token(&root, "ws_prod", &["urn:k8s:prod/"], &["read"], exp)
+            .expect("mint root token");
+
+        // Attenuate up to exact MAX_ATTENUATION_DEPTH (16) -> must succeed and verify.
+        for depth in 1..=MAX_ATTENUATION_DEPTH {
+            token = attenuate_token(&token, Some("ws_prod"), None, None, None)
+                .unwrap_or_else(|e| panic!("attenuation depth {depth} should succeed: {e}"));
+        }
+
+        let ok = verify_biscuit_at(&token, &pub_key, "ws_prod", "urn:k8s:prod/a", "read", now);
+        assert!(ok.valid, "depth {MAX_ATTENUATION_DEPTH} should verify: {}", ok.reason);
+        assert_eq!(ok.attenuation_depth, MAX_ATTENUATION_DEPTH);
+
+        // Next attenuation (17) must be rejected by attenuate_token.
+        let err = attenuate_token(&token, Some("ws_prod"), None, None, None)
+            .expect_err("attenuation beyond MAX_ATTENUATION_DEPTH must fail");
+        assert!(
+            err.to_string().contains("maximum"),
+            "unexpected error: {err}"
+        );
+
+        // Craft a raw token with depth > MAX_ATTENUATION_DEPTH and confirm verify_biscuit_at rejects it.
+        let mut raw = UnverifiedBiscuit::from_base64(&token).expect("decode token");
+        raw = raw.append(BlockBuilder::new()).expect("append raw block 17");
+        let deep_b64 = raw.to_base64().expect("encode deep token");
+
+        let deep_res = verify_biscuit_at(&deep_b64, &pub_key, "ws_prod", "urn:k8s:prod/a", "read", now);
+        assert!(!deep_res.valid);
+        assert_eq!(deep_res.error_code, ERROR_CODE_BISCUIT_INVALID);
+        assert_eq!(deep_res.attenuation_depth, MAX_ATTENUATION_DEPTH + 1);
+        assert!(
+            deep_res.reason.contains("exceeds maximum"),
+            "unexpected reason: {}",
+            deep_res.reason
+        );
+    }
+
+    #[test]
+    fn empty_allowed_operations_denies_all() {
+        let root = generate_keypair();
+        let pub_key = root.public();
+        let now = Utc::now();
+        let exp = now + ChronoDuration::hours(1);
+
+        let root_tok = mint_root_token(&root, "ws_prod", &["urn:k8s:prod/"], &["read"], exp)
+            .expect("mint root token");
+        let att_tok = attenuate_token(&root_tok, None, None, Some(&[]), None)
+            .expect("attenuate with empty operations");
+        let res = verify_biscuit_at(&att_tok, &pub_key, "ws_prod", "urn:k8s:prod/a", "read", now);
+        assert!(!res.valid, "empty allowed_operations must deny read");
     }
 }

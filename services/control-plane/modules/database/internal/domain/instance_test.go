@@ -86,6 +86,7 @@ func TestValidateCredentialRefStrictSecretHandlePrefixes(t *testing.T) {
 		"spiffe://intermind.local/db/main",
 		"postgres://admin:supersecret@10.0.0.5:5432/app",
 		"vault://user:pass@vault.local/kv/db",
+		"vault://kv/admin:s3cret@db",
 		"secret://prod/db?password=123",
 		"vault://kv/prod/has space",
 		"secret://",

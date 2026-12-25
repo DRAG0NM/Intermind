@@ -8,9 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/console"
@@ -253,5 +256,288 @@ func TestConsoleConcurrentExecPreservesAllTranscriptEntries(t *testing.T) {
 	}
 	if !verify.Valid || verify.EntryCount != workers*2 {
 		t.Fatalf("expected valid chain with %d entries (zero lost updates), got %+v", workers*2, verify)
+	}
+}
+
+type stubGuardClient struct {
+	shellCalls atomic.Int32
+	sqlCalls   atomic.Int32
+	shellFn    func(ctx context.Context, cmd string) (kernel.GuardDecision, error)
+	sqlFn      func(ctx context.Context, q string) (kernel.GuardDecision, error)
+}
+
+func (g *stubGuardClient) CheckShell(ctx context.Context, cmd string) (kernel.GuardDecision, error) {
+	g.shellCalls.Add(1)
+	if g.shellFn != nil {
+		return g.shellFn(ctx, cmd)
+	}
+	return kernel.GuardDecision{Allowed: true}, nil
+}
+
+func (g *stubGuardClient) CheckSQL(ctx context.Context, q string) (kernel.GuardDecision, error) {
+	g.sqlCalls.Add(1)
+	if g.sqlFn != nil {
+		return g.sqlFn(ctx, q)
+	}
+	return kernel.GuardDecision{Allowed: true}, nil
+}
+
+func (g *stubGuardClient) Redact(_ context.Context, text string) (string, error) {
+	return text, nil
+}
+
+func TestConsoleCommandLengthAndBlockedSnippetUTF8Truncation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	secret := []byte("console-cap-test-auth-secret-32b")
+	guard := &stubGuardClient{}
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	mod := console.New(nil, reg).WithGuard(guard)
+
+	router := gin.New()
+	router.Use(kernel.WorkspaceActorMiddleware(secret, true))
+	mod.RegisterRoutes(router)
+
+	tok, err := kernel.MintSignedToken(secret, kernel.SignedTokenClaims{
+		WorkspaceID: "ws_console_cap",
+		ActorID:     "alice",
+		Roles:       []string{"operator"},
+		Exp:         time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/console/sessions", bytes.NewBufferString(`{
+		"target_urn":"urn:host:prod/node/web-01",
+		"kind":"ssh_readonly"
+	}`))
+	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create session failed: %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	oversized := "echo " + strings.Repeat("a", app.MaxCommandBytes)
+	body, _ := json.Marshal(map[string]string{"command": oversized})
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/console/sessions/"+created.ID+"/exec", bytes.NewReader(body))
+	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized command, got %d: %s", w.Code, w.Body.String())
+	}
+	if guard.shellCalls.Load() != 0 {
+		t.Fatalf("expected guard not to be called for oversized command, got %d calls", guard.shellCalls.Load())
+	}
+
+	// Verify service-level sentinel error and UTF-8 blocked snippet truncation.
+	key := []byte("console-utf8-trunc-hmac-key-32by")
+	svc := app.NewService(nil).WithChainKey(key).WithGuard(guard)
+	sess, err := svc.CreateSession(ctx, app.CreateSessionInput{
+		WorkspaceID: "ws_console_cap",
+		TargetURN:   "urn:host:prod/node/web-01",
+		ActorID:     "alice",
+		Kind:        domain.KindSSHReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ExecuteCommand(ctx, "ws_console_cap", sess.ID, oversized); !errors.Is(err, app.ErrCommandTooLarge) {
+		t.Fatalf("expected ErrCommandTooLarge, got %v", err)
+	}
+	if guard.shellCalls.Load() != 0 {
+		t.Fatalf("expected guard not to be called on service-level oversized command, got %d calls", guard.shellCalls.Load())
+	}
+
+	// Multi-byte UTF-8 blocked command (3-byte runes) exceeding MaxBlockedSnippetBytes.
+	blockedMultiByte := "rm -rf " + strings.Repeat("界", 300)
+	if _, err := svc.ExecuteCommand(ctx, "ws_console_cap", sess.ID, blockedMultiByte); !errors.Is(err, app.ErrCommandBlocked) {
+		t.Fatalf("expected ErrCommandBlocked, got %v", err)
+	}
+	loaded, err := svc.GetSession(ctx, "ws_console_cap", sess.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loaded.Entries) != 1 {
+		t.Fatalf("expected 1 blocked entry, got %d", len(loaded.Entries))
+	}
+	content := loaded.Entries[0].Content
+	if !utf8.ValidString(content) {
+		t.Fatalf("expected valid UTF-8 in truncated blocked transcript entry")
+	}
+	snippet, _, found := strings.Cut(content, " [reason=")
+	if !found {
+		t.Fatalf("expected [reason=...] suffix in blocked entry, got %q", content)
+	}
+	if len(snippet) > app.MaxBlockedSnippetBytes {
+		t.Fatalf("expected blocked snippet <= %d bytes, got %d", app.MaxBlockedSnippetBytes, len(snippet))
+	}
+	if ok, reason := loaded.VerifyKeyedTranscriptChain(key); !ok {
+		t.Fatalf("expected intact HMAC chain after truncated blocked entry, got %q", reason)
+	}
+}
+
+func TestConsoleTranscriptEntryCapReturns422AndKeepsHMACChainIntact(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ctx := context.Background()
+	key := []byte("console-transcript-cap-hmac-32by")
+	secret := []byte("console-transcript-cap-auth-32by")
+
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	mod := console.New(nil, reg).WithChainKey(key)
+
+	router := gin.New()
+	router.Use(kernel.WorkspaceActorMiddleware(secret, true))
+	mod.RegisterRoutes(router)
+
+	tok, err := kernel.MintSignedToken(secret, kernel.SignedTokenClaims{
+		WorkspaceID: "ws_console_limit",
+		ActorID:     "alice",
+		Roles:       []string{"operator"},
+		Exp:         time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/console/sessions", bytes.NewBufferString(`{
+		"target_urn":"urn:host:prod/node/web-01",
+		"kind":"ssh_readonly"
+	}`))
+	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create session failed: %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+
+	execHTTP := func(cmd string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"command": cmd})
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/console/sessions/"+created.ID+"/exec", bytes.NewReader(body))
+		r.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+		r.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(rec, r)
+		return rec
+	}
+
+	// Fill to 498 entries via 249 allowed commands (2 entries each).
+	for i := 0; i < (app.MaxTranscriptEntries/2)-1; i++ {
+		if rec := execHTTP("pwd"); rec.Code != http.StatusOK {
+			t.Fatalf("exec %d failed: %d %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	// Add 1 blocked command -> 499 entries.
+	if rec := execHTTP("rm -rf /tmp/x"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for blocked command at 498 entries, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Allowed command needs 2 entries (499+2 > 500) -> HTTP 422.
+	if rec := execHTTP("pwd"); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for allowed command at 499 entries, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// 1 more blocked command fits (499 -> 500).
+	if rec := execHTTP("rm -rf /tmp/y"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for blocked command at 499 entries, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Now at 500 entries: both blocked and allowed commands MUST return 422.
+	if rec := execHTTP("rm -rf /tmp/z"); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for blocked command at 500 entries, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := execHTTP("pwd"); rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 for allowed command at 500 entries, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// HMAC chain must remain intact with exactly MaxTranscriptEntries entries.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/api/v1/console/sessions/"+created.ID+"/verify", nil)
+	req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("verify failed: %d %s", w.Code, w.Body.String())
+	}
+	var verify app.VerifyResult
+	if err := json.Unmarshal(w.Body.Bytes(), &verify); err != nil {
+		t.Fatal(err)
+	}
+	if !verify.Valid || verify.EntryCount != app.MaxTranscriptEntries {
+		t.Fatalf("expected valid HMAC chain with %d entries, got %+v", app.MaxTranscriptEntries, verify)
+	}
+
+	// Service-level ErrTranscriptLimitExceeded check.
+	svc := app.NewService(nil).WithChainKey(key)
+	sess, err := svc.CreateSession(ctx, app.CreateSessionInput{
+		WorkspaceID: "ws_console_limit",
+		TargetURN:   "urn:host:prod/node/web-02",
+		ActorID:     "alice",
+		Kind:        domain.KindSSHReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < app.MaxTranscriptEntries/2; i++ {
+		if _, err := svc.ExecuteCommand(ctx, "ws_console_limit", sess.ID, "pwd"); err != nil {
+			t.Fatalf("service exec %d failed: %v", i, err)
+		}
+	}
+	if _, err := svc.ExecuteCommand(ctx, "ws_console_limit", sess.ID, "pwd"); !errors.Is(err, app.ErrTranscriptLimitExceeded) {
+		t.Fatalf("expected ErrTranscriptLimitExceeded, got %v", err)
+	}
+}
+
+func TestConsoleGuardFailClosed(t *testing.T) {
+	ctx := context.Background()
+	errGuard := &stubGuardClient{
+		shellFn: func(_ context.Context, _ string) (kernel.GuardDecision, error) {
+			return kernel.GuardDecision{}, errors.New("guard daemon unavailable")
+		},
+	}
+	svc := app.NewService(nil).WithGuard(errGuard)
+	sess, err := svc.CreateSession(ctx, app.CreateSessionInput{
+		WorkspaceID: "ws_guard_fc",
+		TargetURN:   "urn:host:prod/node/web-01",
+		ActorID:     "alice",
+		Kind:        domain.KindSSHReadOnly,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ExecuteCommand(ctx, "ws_guard_fc", sess.ID, "ps aux"); !errors.Is(err, app.ErrCommandBlocked) {
+		t.Fatalf("expected fail-closed ErrCommandBlocked when guard errors, got %v", err)
+	}
+
+	denyGuard := &stubGuardClient{
+		sqlFn: func(_ context.Context, _ string) (kernel.GuardDecision, error) {
+			return kernel.GuardDecision{Allowed: false, Reason: "policy denied"}, nil
+		},
+	}
+	svcSQL := app.NewService(nil).WithGuard(denyGuard)
+	sqlSess, err := svcSQL.CreateSession(ctx, app.CreateSessionInput{
+		WorkspaceID: "ws_guard_fc",
+		TargetURN:   "urn:db:prod/pg/main",
+		ActorID:     "alice",
+		Kind:        domain.KindSQLWorkbench,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svcSQL.ExecuteCommand(ctx, "ws_guard_fc", sqlSess.ID, "SELECT 1"); !errors.Is(err, app.ErrCommandBlocked) {
+		t.Fatalf("expected ErrCommandBlocked when guard denies SQL, got %v", err)
 	}
 }

@@ -98,6 +98,14 @@ func (h *Handler) ExecuteCommand(c *gin.Context) {
 		return
 	}
 	res, err := h.svc.ExecuteCommand(c.Request.Context(), actorFromGin(c).WorkspaceID, c.Param("id"), req.Command)
+	if errors.Is(err, app.ErrCommandTooLarge) {
+		writeJSON(c, http.StatusRequestEntityTooLarge, gin.H{"error_code": "CONSOLE_COMMAND_TOO_LARGE", "message": err.Error()})
+		return
+	}
+	if errors.Is(err, app.ErrTranscriptLimitExceeded) {
+		writeJSON(c, http.StatusUnprocessableEntity, gin.H{"error_code": "CONSOLE_TRANSCRIPT_LIMIT_EXCEEDED", "message": err.Error()})
+		return
+	}
 	if errors.Is(err, app.ErrSessionNotFound) {
 		writeJSON(c, http.StatusNotFound, gin.H{"error_code": "CONSOLE_NOT_FOUND", "message": err.Error()})
 		return
