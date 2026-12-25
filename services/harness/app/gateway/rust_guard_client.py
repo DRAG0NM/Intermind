@@ -29,6 +29,7 @@ GUARD_ADDR_ENV = "INTERMIND_GUARD_ADDR"
 GUARD_API_TOKEN_ENV = "INTERMIND_GUARD_API_TOKEN"
 DEFAULT_GUARD_HTTP_ADDR = "http://127.0.0.1:50052"
 DEFAULT_GUARD_TIMEOUT_SEC = 3.0
+MAX_GUARD_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
 _DEFAULT_UDS_BASE_URL = "http://intermind-guard"
 _BISCUIT_INVALID_CODE = "IM_AUTH_BISCUIT_INVALID"
 
@@ -50,6 +51,8 @@ def parse_guard_http_addr(raw: str) -> ParsedGuardAddr:
     trimmed = raw.strip()
     if not trimmed:
         raise ValueError(f"{GUARD_HTTP_ADDR_ENV} is empty")
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in trimmed):
+        raise ValueError(f"guard address must not contain whitespace or control characters: {trimmed!r}")
 
     if trimmed.startswith("unix://"):
         parsed = urlparse(trimmed)
@@ -70,6 +73,8 @@ def parse_guard_http_addr(raw: str) -> ParsedGuardAddr:
         parsed = urlparse(trimmed)
         if not parsed.netloc:
             raise ValueError(f"HTTP guard address must include host: {trimmed!r}")
+        if parsed.username is not None or parsed.password is not None:
+            raise ValueError(f"HTTP guard address must not contain embedded credentials: {trimmed!r}")
         base_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path.rstrip('/')}"
         return ParsedGuardAddr(raw=trimmed, base_url=base_url)
 
@@ -216,6 +221,7 @@ class RustGuardBridgeClient:
                 timeout=timeout_sec,
                 transport=effective_transport,
                 headers=headers,
+                follow_redirects=False,
             )
 
     @property
@@ -253,10 +259,32 @@ class RustGuardBridgeClient:
         except httpx.HTTPError as exc:
             return None, f"intermind-guard request {path} transport error: {exc}"
 
+        if 300 <= response.status_code < 400:
+            return None, (
+                f"intermind-guard {path} returned unexpected redirect HTTP {response.status_code}"
+            )
+
         if response.status_code < 200 or response.status_code >= 300:
             body_preview = response.text.strip()[:256]
             return None, (
                 f"intermind-guard {path} returned HTTP {response.status_code}: {body_preview}"
+            )
+
+        content_length_raw = response.headers.get("content-length")
+        if content_length_raw is not None:
+            try:
+                if int(content_length_raw) > MAX_GUARD_RESPONSE_BYTES:
+                    return None, (
+                        f"intermind-guard {path} response Content-Length exceeds "
+                        f"{MAX_GUARD_RESPONSE_BYTES} bytes"
+                    )
+            except ValueError:
+                pass
+
+        if len(response.content) > MAX_GUARD_RESPONSE_BYTES:
+            return None, (
+                f"intermind-guard {path} response body exceeds "
+                f"{MAX_GUARD_RESPONSE_BYTES} bytes"
             )
 
         try:

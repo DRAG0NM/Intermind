@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -13,8 +14,18 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
+const (
+	// DefaultMaxInMemoryHosts caps the in-memory managed host store to prevent OOM.
+	DefaultMaxInMemoryHosts = 4096
+	// MaxBatchURNs caps the number of URNs allowed in a single BatchGetByURNs request.
+	MaxBatchURNs = 256
+)
+
 // ErrHostNotFound re-exports domain.ErrHostNotFound for callers of app.
 var ErrHostNotFound = domain.ErrHostNotFound
+
+// ErrBatchTooLarge is returned when BatchGetByURNs receives more than MaxBatchURNs items.
+var ErrBatchTooLarge = errors.New("batch URN count exceeds maximum limit")
 
 // ManagedHostRepository defines persistence ports preventing cross-module N+1 lookups.
 type ManagedHostRepository interface {
@@ -46,9 +57,17 @@ type Service struct {
 
 func NewService(repo ManagedHostRepository) *Service {
 	if repo == nil {
-		repo = newMemoryRepo()
+		repo = newMemoryRepo(DefaultMaxInMemoryHosts)
 	}
 	return &Service{repo: repo}
+}
+
+// WithMaxInMemoryHosts overrides the bounded host limit when using the in-memory repository.
+func (s *Service) WithMaxInMemoryHosts(maxHosts int) *Service {
+	if mr, ok := s.repo.(*memoryRepo); ok && maxHosts > 0 {
+		mr.setMaxHosts(maxHosts)
+	}
+	return s
 }
 
 // WithRepository replaces the backing repository (used when wiring pgxpool after construction).
@@ -107,6 +126,9 @@ func (s *Service) BatchGetByURNs(ctx context.Context, ws contracts.WorkspaceID, 
 	if len(urns) == 0 {
 		return []domain.ManagedHost{}, nil
 	}
+	if len(urns) > MaxBatchURNs {
+		return nil, ErrBatchTooLarge
+	}
 	return s.repo.BatchGetByURNs(ctx, ws, urns)
 }
 
@@ -117,13 +139,58 @@ func (s *Service) ListHosts(ctx context.Context, ws contracts.WorkspaceID) ([]do
 	return s.repo.ListByWorkspace(ctx, ws)
 }
 
-type memoryRepo struct {
-	mu    sync.RWMutex
-	hosts map[contracts.WorkspaceID]map[string]domain.ManagedHost
+type hostOrderKey struct {
+	ws  contracts.WorkspaceID
+	urn string
 }
 
-func newMemoryRepo() *memoryRepo {
-	return &memoryRepo{hosts: make(map[contracts.WorkspaceID]map[string]domain.ManagedHost)}
+type memoryRepo struct {
+	mu         sync.RWMutex
+	maxHosts   int
+	totalCount int
+	order      []hostOrderKey
+	hosts      map[contracts.WorkspaceID]map[string]domain.ManagedHost
+}
+
+func newMemoryRepo(maxHosts int) *memoryRepo {
+	if maxHosts <= 0 {
+		maxHosts = DefaultMaxInMemoryHosts
+	}
+	return &memoryRepo{
+		maxHosts: maxHosts,
+		hosts:    make(map[contracts.WorkspaceID]map[string]domain.ManagedHost),
+	}
+}
+
+func (m *memoryRepo) setMaxHosts(maxHosts int) {
+	if maxHosts <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxHosts = maxHosts
+	m.evictExcessLocked()
+}
+
+func (m *memoryRepo) evictExcessLocked() {
+	limit := m.maxHosts
+	if limit <= 0 {
+		limit = DefaultMaxInMemoryHosts
+	}
+	for m.totalCount > limit && len(m.order) > 0 {
+		oldest := m.order[0]
+		m.order[0] = hostOrderKey{}
+		m.order = m.order[1:]
+		if wsMap, ok := m.hosts[oldest.ws]; ok {
+			if _, exists := wsMap[oldest.urn]; exists {
+				delete(wsMap, oldest.urn)
+				m.totalCount--
+				if len(wsMap) == 0 {
+					delete(m.hosts, oldest.ws)
+				}
+			}
+		}
+	}
 }
 
 func (m *memoryRepo) Upsert(_ context.Context, host domain.ManagedHost) error {
@@ -134,7 +201,12 @@ func (m *memoryRepo) Upsert(_ context.Context, host domain.ManagedHost) error {
 		wsMap = make(map[string]domain.ManagedHost)
 		m.hosts[host.WorkspaceID] = wsMap
 	}
+	if _, exists := wsMap[host.URN]; !exists {
+		m.order = append(m.order, hostOrderKey{ws: host.WorkspaceID, urn: host.URN})
+		m.totalCount++
+	}
 	wsMap[host.URN] = host
+	m.evictExcessLocked()
 	return nil
 }
 

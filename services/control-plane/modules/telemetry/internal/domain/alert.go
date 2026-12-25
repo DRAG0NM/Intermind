@@ -20,6 +20,17 @@ type AlertQuery struct {
 	Limit       int
 }
 
+const (
+	// MaxAlertTitleBytes caps alert title length.
+	MaxAlertTitleBytes = 512
+	// MaxAlertSummaryBytes caps alert summary length.
+	MaxAlertSummaryBytes = 4096
+	// MaxAlertLabels caps the number of alert labels.
+	MaxAlertLabels = 64
+	// MaxAlertAnnotations caps the number of alert annotations.
+	MaxAlertAnnotations = 64
+)
+
 // Severity matches contracts/events/telemetry.alert_observed.v1.schema.json.
 type Severity string
 
@@ -91,9 +102,21 @@ func NewAlertObservation(
 	if !severity.Valid() {
 		return AlertObservation{}, fmt.Errorf("invalid severity %q", severity)
 	}
+	if len(title) > MaxAlertTitleBytes {
+		return AlertObservation{}, fmt.Errorf("alert title exceeds maximum length of %d bytes", MaxAlertTitleBytes)
+	}
 	title = strings.TrimSpace(title)
 	if title == "" {
 		return AlertObservation{}, errors.New("alert title is required")
+	}
+	if len(summary) > MaxAlertSummaryBytes {
+		return AlertObservation{}, fmt.Errorf("alert summary exceeds maximum length of %d bytes", MaxAlertSummaryBytes)
+	}
+	if len(labels) > MaxAlertLabels {
+		return AlertObservation{}, fmt.Errorf("alert labels count exceeds maximum of %d", MaxAlertLabels)
+	}
+	if len(annotations) > MaxAlertAnnotations {
+		return AlertObservation{}, fmt.Errorf("alert annotations count exceeds maximum of %d", MaxAlertAnnotations)
 	}
 	if !strings.HasPrefix(targetURN, "urn:") {
 		return AlertObservation{}, fmt.Errorf("target_urn %q must start with 'urn:'", targetURN)
@@ -112,6 +135,9 @@ func NewAlertObservation(
 	if endsAt != nil && !endsAt.IsZero() {
 		t := endsAt.UTC()
 		copiedEnds = &t
+	}
+	if copiedEnds != nil && copiedEnds.Before(startsAt.UTC()) {
+		return AlertObservation{}, errors.New("ends_at must not precede starts_at")
 	}
 	return AlertObservation{
 		ID:           id,

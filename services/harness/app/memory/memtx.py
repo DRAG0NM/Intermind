@@ -29,6 +29,7 @@ from app.memory.models import BiTemporalFactDTO
 from app.shared.metrics import metrics_registry
 from app.shared.types import ErrorCode, MemTXZone, TaintLevel
 
+_MAX_RECURSION_DEPTH = 32
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 _SECRET_FIELD_NAMES = frozenset(
     {
@@ -107,8 +108,33 @@ _CONTROL_OVERRIDE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
 )
 
+class _MaxDepthExceeded(Exception):
+    """Raised internally when a candidate fact exceeds _MAX_RECURSION_DEPTH."""
+
+
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("aws_access_key", re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")),
+    (
+        "github_pat",
+        re.compile(r"\b(?:github_pat_[A-Za-z0-9_]{22,}|gh[pousr]_[A-Za-z0-9_]{20,})\b"),
+    ),
+    (
+        "provider_api_token",
+        re.compile(
+            r"\b(?:glpat-[A-Za-z0-9\-_]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,}|"
+            r"hf_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,})\b"
+        ),
+    ),
+    (
+        "jwt_token",
+        re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+    ),
+    (
+        "dsn_credentials",
+        re.compile(
+            r"(?i)(?:postgres(?:ql)?|mysql|rediss?|mongodb(?:\+srv)?|amqps?)://[^:\s/@]*:[^@\s/]+@"
+        ),
+    ),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9\-._~+/]{16,}=*")),
     (
         "private_key_pem",
@@ -140,17 +166,23 @@ def _redact_secret_text(text: str, *, hmac_key: bytes) -> tuple[str, list[str]]:
     return redacted, matched
 
 
-def _collect_normalized_texts(obj: Any, out: list[str]) -> None:
+def _collect_normalized_texts(obj: Any, out: list[str], *, _depth: int = 0) -> None:
+    if _depth > _MAX_RECURSION_DEPTH:
+        raise _MaxDepthExceeded(f"nesting depth exceeded {_MAX_RECURSION_DEPTH}")
     if isinstance(obj, str):
         out.append(_normalize_for_inspection(obj))
+    elif isinstance(obj, (bytes, bytearray)):
+        out.append(_normalize_for_inspection(bytes(obj).decode("utf-8", errors="replace")))
     elif isinstance(obj, Mapping):
         for k, v in obj.items():
             if isinstance(k, str):
                 out.append(_normalize_for_inspection(k))
-            _collect_normalized_texts(v, out)
+            elif isinstance(k, (bytes, bytearray)):
+                out.append(_normalize_for_inspection(bytes(k).decode("utf-8", errors="replace")))
+            _collect_normalized_texts(v, out, _depth=_depth + 1)
     elif isinstance(obj, (list, tuple, set)):
         for item in obj:
-            _collect_normalized_texts(item, out)
+            _collect_normalized_texts(item, out, _depth=_depth + 1)
 
 
 def _redact_recursive(
@@ -158,7 +190,10 @@ def _redact_recursive(
     *,
     hmac_key: bytes,
     parent_key: str = "",
+    _depth: int = 0,
 ) -> tuple[Any, list[str]]:
+    if _depth > _MAX_RECURSION_DEPTH:
+        raise _MaxDepthExceeded(f"nesting depth exceeded {_MAX_RECURSION_DEPTH}")
     normalized_parent = _normalize_for_inspection(parent_key).strip().lower()
     parent_is_secret = normalized_parent in _SECRET_FIELD_NAMES
 
@@ -168,11 +203,21 @@ def _redact_recursive(
                 f"secret_field:{normalized_parent}"
             ]
         return _redact_secret_text(obj, hmac_key=hmac_key)
+    if isinstance(obj, (bytes, bytearray)):
+        decoded = bytes(obj).decode("utf-8", errors="replace")
+        if parent_is_secret and decoded and not decoded.startswith("<SECRET:"):
+            return _hmac_tag(hmac_key, f"field_{normalized_parent}", decoded), [
+                f"secret_field:{normalized_parent}"
+            ]
+        redacted, hits = _redact_secret_text(decoded, hmac_key=hmac_key)
+        if hits:
+            return redacted, hits
+        return obj, []
     if isinstance(obj, Mapping):
         new_dict: dict[str, Any] = {}
         hits: list[str] = []
         for k, v in obj.items():
-            key_str = str(k)
+            key_str = k.decode("utf-8", errors="replace") if isinstance(k, (bytes, bytearray)) else str(k)
             norm_k = _normalize_for_inspection(key_str).strip().lower()
             # Preserve sensitive parent_key context across nested wrapper dicts
             # (e.g. {"password": {"value": "hunter2plaintext"}}).
@@ -180,7 +225,10 @@ def _redact_recursive(
                 parent_key if parent_is_secret else key_str
             )
             new_v, sub_hits = _redact_recursive(
-                v, hmac_key=hmac_key, parent_key=effective_parent
+                v,
+                hmac_key=hmac_key,
+                parent_key=effective_parent,
+                _depth=_depth + 1,
             )
             new_dict[key_str] = new_v
             hits.extend(sub_hits)
@@ -189,7 +237,12 @@ def _redact_recursive(
         new_list: list[Any] = []
         hits = []
         for item in obj:
-            new_item, sub_hits = _redact_recursive(item, hmac_key=hmac_key, parent_key=parent_key)
+            new_item, sub_hits = _redact_recursive(
+                item,
+                hmac_key=hmac_key,
+                parent_key=parent_key,
+                _depth=_depth + 1,
+            )
             new_list.append(new_item)
             hits.extend(sub_hits)
         return new_list, hits
@@ -197,7 +250,12 @@ def _redact_recursive(
         new_items: list[Any] = []
         hits = []
         for item in obj:
-            new_item, sub_hits = _redact_recursive(item, hmac_key=hmac_key, parent_key=parent_key)
+            new_item, sub_hits = _redact_recursive(
+                item,
+                hmac_key=hmac_key,
+                parent_key=parent_key,
+                _depth=_depth + 1,
+            )
             new_items.append(new_item)
             hits.extend(sub_hits)
         return tuple(new_items), hits
@@ -218,7 +276,17 @@ class MemTXGate:
 
     def _evaluate_impl(self, fact: BiTemporalFactDTO) -> MemTXVerdict:
         texts: list[str] = [_normalize_for_inspection(fact.summary_text)]
-        _collect_normalized_texts(fact.fact_value, texts)
+        try:
+            _collect_normalized_texts(fact.fact_value, texts)
+        except _MaxDepthExceeded:
+            return MemTXVerdict(
+                decision=MemTXDecision.BLOCK,
+                target_zone=MemTXZone.QUARANTINED,
+                taint_level=TaintLevel.BLOCKED,
+                reason="Candidate fact exceeds maximum nesting depth",
+                error_code=ErrorCode.MEMORY_MEMTX_BLOCKED,
+                matched_rules=["max_nesting_depth_exceeded"],
+            )
         combined_text = "\n".join(texts)
 
         # 1. Hard block: explicit blocked taint or prompt-injection control overrides.
@@ -268,10 +336,20 @@ class MemTXGate:
             fact.summary_text,
             hmac_key=self._hmac_key,
         )
-        redacted_value, value_hits = _redact_recursive(
-            fact.fact_value,
-            hmac_key=self._hmac_key,
-        )
+        try:
+            redacted_value, value_hits = _redact_recursive(
+                fact.fact_value,
+                hmac_key=self._hmac_key,
+            )
+        except _MaxDepthExceeded:
+            return MemTXVerdict(
+                decision=MemTXDecision.BLOCK,
+                target_zone=MemTXZone.QUARANTINED,
+                taint_level=TaintLevel.BLOCKED,
+                reason="Candidate fact exceeds maximum nesting depth",
+                error_code=ErrorCode.MEMORY_MEMTX_BLOCKED,
+                matched_rules=["max_nesting_depth_exceeded"],
+            )
 
         all_secret_hits = sorted(set(summary_hits + value_hits))
         if all_secret_hits:

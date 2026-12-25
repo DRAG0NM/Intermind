@@ -41,6 +41,7 @@ TNRExecutorMode = Literal["live_control_plane", "simulated_local"]
 
 _REV_PATTERN = re.compile(r"(?:^|:|@)rev(\d+)$", re.IGNORECASE)
 _VERSION_TAG_PATTERN = re.compile(r"^v?(\d+)$", re.IGNORECASE)
+_PROM_METRIC_NAME_RE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
 
 _K8S_ROLLBACK_CAPABILITIES = frozenset({"k8s.rollout_rollback"})
 _K8S_SCALE_CAPABILITIES = frozenset({"k8s.scale_deployment", "k8s.deployment_scale"})
@@ -212,8 +213,25 @@ def _extract_target_label(ctx: TNRExecutionContext) -> str:
 
 
 def _sanitize_promql_label(value: str) -> str:
-    # Escape backslashes and double quotes to prevent PromQL label injection.
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    # Escape backslashes, double quotes, and common whitespace escapes, and strip
+    # remaining ASCII control characters to prevent PromQL label injection.
+    out: list[str] = []
+    for ch in value:
+        if ch == "\\":
+            out.append("\\\\")
+        elif ch == '"':
+            out.append('\\"')
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ord(ch) < 0x20 or ord(ch) == 0x7F:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def _parse_revision_from_target(target_version: str) -> int | None:
@@ -272,7 +290,10 @@ class PrometheusSLOObserver:
         self._check_control_plane_alerts = bool(check_control_plane_alerts)
         self._timeout_sec = max(0.5, float(timeout_sec))
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=self._timeout_sec)
+        self._client = client or httpx.AsyncClient(
+            timeout=self._timeout_sec,
+            follow_redirects=False,
+        )
 
     @property
     def prometheus_url(self) -> str:
@@ -287,6 +308,8 @@ class PrometheusSLOObserver:
         template = self._promql_queries.get(metric) or DEFAULT_PROMQL_TEMPLATES.get(metric)
         if template:
             return template.replace("$target", safe_target)
+        if not _PROM_METRIC_NAME_RE.fullmatch(metric):
+            raise SLOObservationError(f"Invalid Prometheus metric name: {metric!r}")
         return f'{metric}{{service="{safe_target}"}}'
 
     async def _query_prometheus_metric(self, metric: str, target_label: str) -> float:
@@ -455,7 +478,10 @@ class ControlPlaneTNRExecutor:
         self._token_ttl_sec = max(10, int(token_ttl_sec))
         self._timeout_sec = max(0.5, float(timeout_sec))
         self._owns_client = client is None
-        self._client = client or httpx.AsyncClient(timeout=self._timeout_sec)
+        self._client = client or httpx.AsyncClient(
+            timeout=self._timeout_sec,
+            follow_redirects=False,
+        )
 
         if slo_observer is not None:
             self._slo_observer: SLOObserver = slo_observer

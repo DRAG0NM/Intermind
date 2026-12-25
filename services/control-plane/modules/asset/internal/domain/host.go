@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -40,6 +41,8 @@ var allowedCredentialRefSchemes = map[string]struct{}{
 	"spiffe": {},
 }
 
+var embeddedUserPassPattern = regexp.MustCompile(`[^\s/:]+:[^\s/@]+@`)
+
 var forbiddenPlaintextHints = []string{
 	"-----BEGIN ",
 	"password=",
@@ -67,6 +70,9 @@ func ValidateCredentialRef(ref string) error {
 		if strings.Contains(lower, strings.ToLower(hint)) {
 			return fmt.Errorf("credential_ref must not contain plaintext secret material (%q)", hint)
 		}
+	}
+	if embeddedUserPassPattern.MatchString(ref) {
+		return errors.New("credential_ref must not contain embedded user:pass@ credentials")
 	}
 	u, err := url.Parse(ref)
 	if err != nil {

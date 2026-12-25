@@ -25,10 +25,24 @@ const (
 	IntermindEnvVar = "INTERMIND_ENV"
 	// DefaultMaxBufferedAudits caps in-memory audit logs to prevent OOM.
 	DefaultMaxBufferedAudits = 4096
+	// DefaultMaxBufferedLegalHolds caps in-memory legal holds to prevent OOM.
+	DefaultMaxBufferedLegalHolds = 2048
+	// MinComplianceHMACKeyBytes enforces minimum entropy length in production.
+	MinComplianceHMACKeyBytes = 32
+	// MaxEvidenceBundleFiles caps the number of files allowed in a single evidence bundle.
+	MaxEvidenceBundleFiles = 256
+	// MaxEvidenceBundleTotalBytes caps total raw file bytes allowed in a single evidence bundle.
+	MaxEvidenceBundleTotalBytes = 16 * 1024 * 1024
 )
 
 // ErrComplianceKeyRequired is returned in production when INTERMIND_COMPLIANCE_HMAC_KEY is unset.
 var ErrComplianceKeyRequired = errors.New("INTERMIND_COMPLIANCE_HMAC_KEY is required when INTERMIND_ENV=production")
+
+// ErrComplianceKeyWeak is returned in production when INTERMIND_COMPLIANCE_HMAC_KEY is shorter than 32 bytes.
+var ErrComplianceKeyWeak = errors.New("INTERMIND_COMPLIANCE_HMAC_KEY must be at least 32 bytes when INTERMIND_ENV=production")
+
+// ErrEvidenceBundleTooLarge is returned when an evidence bundle exceeds file count or total byte bounds.
+var ErrEvidenceBundleTooLarge = errors.New("evidence bundle exceeds maximum file count or total byte limit")
 
 type ComplianceRepository interface {
 	AppendAudit(ctx context.Context, entry domain.AuditEntry) error
@@ -63,6 +77,9 @@ func NewServiceWithEnv(repo ComplianceRepository, getenv func(string) string) (*
 	env := strings.ToLower(strings.TrimSpace(getenv(IntermindEnvVar)))
 	if rawKey == "" && env == "production" {
 		return nil, ErrComplianceKeyRequired
+	}
+	if env == "production" && len(rawKey) < MinComplianceHMACKeyBytes {
+		return nil, ErrComplianceKeyWeak
 	}
 
 	var (
@@ -106,6 +123,14 @@ func (s *Service) IsEphemeralKey() bool         { return s.ephemeral }
 func (s *Service) WithRepository(repo ComplianceRepository) *Service {
 	if repo != nil {
 		s.repo = repo
+	}
+	return s
+}
+
+// WithMaxBufferedLegalHolds overrides the bounded in-memory legal hold limit.
+func (s *Service) WithMaxBufferedLegalHolds(maxHolds int) *Service {
+	if mr, ok := s.repo.(*memoryRepo); ok && maxHolds > 0 {
+		mr.setMaxHolds(maxHolds)
 	}
 	return s
 }
@@ -166,6 +191,17 @@ func (s *Service) AssertPurgeAllowed(ctx context.Context, ws contracts.Workspace
 }
 
 func (s *Service) BuildSignedEvidenceBundle(ctx context.Context, ws contracts.WorkspaceID, createdBy string, files []domain.EvidenceFileInput) (domain.EvidenceBundle, error) {
+	if len(files) > MaxEvidenceBundleFiles {
+		return domain.EvidenceBundle{}, ErrEvidenceBundleTooLarge
+	}
+	var totalBytes int64
+	for _, f := range files {
+		n := int64(len(f.Content))
+		if n > MaxEvidenceBundleTotalBytes-totalBytes {
+			return domain.EvidenceBundle{}, ErrEvidenceBundleTooLarge
+		}
+		totalBytes += n
+	}
 	bundleID, err := newUUID()
 	if err != nil {
 		return domain.EvidenceBundle{}, err
@@ -199,11 +235,35 @@ func (s *Service) VerifyEvidenceBundle(bundle domain.EvidenceBundle) error {
 type memoryRepo struct {
 	mu        sync.RWMutex
 	maxAudits int
+	maxHolds  int
 	audits    []domain.AuditEntry
 	holds     []domain.LegalHold
 }
 
-func newMemoryRepo() *memoryRepo { return &memoryRepo{maxAudits: DefaultMaxBufferedAudits} }
+func newMemoryRepo() *memoryRepo {
+	return &memoryRepo{
+		maxAudits: DefaultMaxBufferedAudits,
+		maxHolds:  DefaultMaxBufferedLegalHolds,
+	}
+}
+
+func (m *memoryRepo) setMaxHolds(maxHolds int) {
+	if maxHolds <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxHolds = maxHolds
+	if len(m.holds) > maxHolds {
+		drop := len(m.holds) - maxHolds
+		copy(m.holds, m.holds[drop:])
+		var zero domain.LegalHold
+		for i := len(m.holds) - drop; i < len(m.holds); i++ {
+			m.holds[i] = zero
+		}
+		m.holds = m.holds[:len(m.holds)-drop]
+	}
+}
 
 func (m *memoryRepo) AppendAudit(_ context.Context, entry domain.AuditEntry) error {
 	m.mu.Lock()
@@ -240,6 +300,19 @@ func (m *memoryRepo) ListAudit(_ context.Context, ws contracts.WorkspaceID, limi
 func (m *memoryRepo) SaveLegalHold(_ context.Context, hold domain.LegalHold) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	limit := m.maxHolds
+	if limit <= 0 {
+		limit = DefaultMaxBufferedLegalHolds
+	}
+	if len(m.holds) >= limit {
+		drop := len(m.holds) - limit + 1
+		copy(m.holds, m.holds[drop:])
+		var zero domain.LegalHold
+		for i := len(m.holds) - drop; i < len(m.holds); i++ {
+			m.holds[i] = zero
+		}
+		m.holds = m.holds[:len(m.holds)-drop]
+	}
 	m.holds = append(m.holds, hold)
 	return nil
 }

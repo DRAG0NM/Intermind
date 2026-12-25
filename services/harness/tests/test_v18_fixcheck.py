@@ -609,8 +609,8 @@ async def test_h3_08_viewer_get_stream_does_not_write_incidents_while_operator_a
         # 0. Version check -> 1.13.0
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.14.0"
-        assert test_app.version == "1.14.0"
+        assert hz.json()["version"] == "1.15.0"
+        assert test_app.version == "1.15.0"
 
         # 1. Viewer calls GET /stream -> streams cleanly (200) but NEVER persists to IncidentService or PG!
         viewer_stream = await client.get(

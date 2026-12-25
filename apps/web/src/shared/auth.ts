@@ -24,6 +24,17 @@ export type AuthSessionListener = (session: AuthSession) => void;
 
 const STORAGE_KEY = 'intermind.auth.session.v1';
 export const DEFAULT_WORKSPACE_ID = '01944000-0000-7000-8000-000000000001';
+export const MAX_AUTH_TOKEN_LENGTH = 16384;
+// Reject ASCII control chars (incl. CR/LF), DEL, and whitespace to prevent HTTP header injection.
+const INVALID_TOKEN_CHAR_RE = /[\u0000-\u0020\u007f\s]/;
+
+export function sanitizeBearerToken(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_AUTH_TOKEN_LENGTH) return null;
+  if (INVALID_TOKEN_CHAR_RE.test(trimmed)) return null;
+  return trimmed;
+}
 
 const DEFAULT_SESSION: AuthSession = {
   token: null,
@@ -43,10 +54,7 @@ function readPersistedSession(): AuthSession {
     const raw = globalThis.sessionStorage.getItem(STORAGE_KEY);
     if (!raw) return { ...DEFAULT_SESSION };
     const parsed = JSON.parse(raw) as Partial<AuthSession>;
-    const token =
-      typeof parsed.token === 'string' && parsed.token.trim().length > 0
-        ? parsed.token.trim()
-        : null;
+    const token = sanitizeBearerToken(parsed.token);
     const workspaceId =
       typeof parsed.workspaceId === 'string' && parsed.workspaceId.trim().length > 0
         ? parsed.workspaceId.trim()
@@ -103,11 +111,11 @@ export function getAuthSession(): AuthSession {
 }
 
 export function isAuthenticated(): boolean {
-  return Boolean(currentSession.token && currentSession.token.trim().length > 0);
+  return Boolean(sanitizeBearerToken(currentSession.token));
 }
 
 export function getAuthHeaders(): Record<string, string> {
-  const token = currentSession.token?.trim();
+  const token = sanitizeBearerToken(currentSession.token);
   if (!token) return {};
   return { Authorization: `Bearer ${token}` };
 }
@@ -117,11 +125,7 @@ export function setAuthSession(
   options?: SetAuthSessionOptions,
 ): AuthSession {
   const nextToken =
-    input.token === undefined
-      ? currentSession.token
-      : typeof input.token === 'string' && input.token.trim().length > 0
-        ? input.token.trim()
-        : null;
+    input.token === undefined ? currentSession.token : sanitizeBearerToken(input.token);
   const nextWorkspaceId =
     typeof input.workspaceId === 'string' && input.workspaceId.trim().length > 0
       ? input.workspaceId.trim()

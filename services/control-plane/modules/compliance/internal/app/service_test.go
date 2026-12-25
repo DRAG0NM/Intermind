@@ -3,6 +3,8 @@ package app_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/app"
@@ -109,5 +111,100 @@ func TestComplianceBuildEvidenceBundlePropagatesAuditWriteErrors(t *testing.T) {
 	})
 	if !errors.Is(err, writeErr) {
 		t.Fatalf("expected audit write error to propagate, got %v", err)
+	}
+}
+
+func TestComplianceProductionWeakKeyRejected(t *testing.T) {
+	_, err := app.NewServiceWithEnv(nil, func(k string) string {
+		switch k {
+		case app.IntermindEnvVar:
+			return "production"
+		case app.ComplianceHMACKeyEnvVar:
+			return strings.Repeat("k", app.MinComplianceHMACKeyBytes-1)
+		default:
+			return ""
+		}
+	})
+	if !errors.Is(err, app.ErrComplianceKeyWeak) {
+		t.Fatalf("expected ErrComplianceKeyWeak in production for short key, got %v", err)
+	}
+
+	// Exactly 32 bytes succeeds in production.
+	svc, err := app.NewServiceWithEnv(nil, func(k string) string {
+		switch k {
+		case app.IntermindEnvVar:
+			return "production"
+		case app.ComplianceHMACKeyEnvVar:
+			return strings.Repeat("k", app.MinComplianceHMACKeyBytes)
+		default:
+			return ""
+		}
+	})
+	if err != nil || svc == nil {
+		t.Fatalf("expected 32-byte key to succeed in production, got svc=%v err=%v", svc, err)
+	}
+
+	// Non-production still permits short keys for dev/test convenience.
+	devSvc, err := app.NewServiceWithEnv(nil, func(k string) string {
+		if k == app.ComplianceHMACKeyEnvVar {
+			return "short-dev-key"
+		}
+		return ""
+	})
+	if err != nil || devSvc == nil {
+		t.Fatalf("expected short key to succeed outside production, got err=%v", err)
+	}
+}
+
+func TestComplianceLegalHoldBoundedFIFOEviction(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_comp_holds")
+	svc, err := app.NewServiceWithEnv(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.WithMaxBufferedLegalHolds(3)
+
+	for i := 0; i < 5; i++ {
+		if _, err := svc.CreateLegalHold(ctx, ws, fmt.Sprintf("target-%d", i), "investigation", "secops"); err != nil {
+			t.Fatalf("CreateLegalHold %d failed: %v", i, err)
+		}
+	}
+	holds, err := svc.ListLegalHolds(ctx, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(holds) != 3 {
+		t.Fatalf("expected bounded legal hold buffer length 3, got %d", len(holds))
+	}
+	if holds[0].TargetRef != "target-2" || holds[1].TargetRef != "target-3" || holds[2].TargetRef != "target-4" {
+		t.Fatalf("expected oldest 2 holds evicted, got [%s, %s, %s]", holds[0].TargetRef, holds[1].TargetRef, holds[2].TargetRef)
+	}
+}
+
+func TestComplianceEvidenceBundleSizeBounds(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_comp_bounds")
+	svc, err := app.NewServiceWithEnv(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tooManyFiles := make([]domain.EvidenceFileInput, app.MaxEvidenceBundleFiles+1)
+	for i := range tooManyFiles {
+		tooManyFiles[i] = domain.EvidenceFileInput{
+			Path:    fmt.Sprintf("f-%d.txt", i),
+			Content: []byte("ok"),
+		}
+	}
+	if _, err := svc.BuildSignedEvidenceBundle(ctx, ws, "auditor", tooManyFiles); !errors.Is(err, app.ErrEvidenceBundleTooLarge) {
+		t.Fatalf("expected ErrEvidenceBundleTooLarge for >%d files, got %v", app.MaxEvidenceBundleFiles, err)
+	}
+
+	oversized := []domain.EvidenceFileInput{
+		{Path: "big.bin", Content: make([]byte, app.MaxEvidenceBundleTotalBytes+1)},
+	}
+	if _, err := svc.BuildSignedEvidenceBundle(ctx, ws, "auditor", oversized); !errors.Is(err, app.ErrEvidenceBundleTooLarge) {
+		t.Fatalf("expected ErrEvidenceBundleTooLarge for >%d total bytes, got %v", app.MaxEvidenceBundleTotalBytes, err)
 	}
 }

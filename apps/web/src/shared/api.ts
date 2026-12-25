@@ -6,7 +6,34 @@ import type {
   ReconcileTNRResponse,
   TNRStatusResponse,
 } from './types';
-import { clearAuthSession, getAuthHeaders } from './auth';
+import { clearAuthSession, getAuthHeaders, sanitizeBearerToken } from './auth';
+
+export const MAX_API_JSON_BYTES = 4 * 1024 * 1024;
+const DEFAULT_HARNESS_BASE_URL = 'http://localhost:8000';
+const DEFAULT_CONTROL_PLANE_BASE_URL = 'http://localhost:8080';
+const URL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export function sanitizeBaseUrl(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed || URL_CONTROL_CHAR_RE.test(trimmed)) {
+    return fallback;
+  }
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.includes('\\')) {
+      return fallback;
+    }
+    return trimmed.replace(/\/+$/, '');
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return fallback;
+    }
+    return trimmed.replace(/\/+$/, '');
+  } catch {
+    return fallback;
+  }
+}
 
 export type ApiSource = 'live' | 'demo';
 
@@ -720,13 +747,17 @@ export function getHarnessBaseUrl(override?: string): string {
   const configured =
     import.meta.env.VITE_HARNESS_URL ||
     import.meta.env.VITE_HARNESS_API_URL ||
-    'http://localhost:8000';
-  return (override || configured).replace(/\/+$/, '');
+    DEFAULT_HARNESS_BASE_URL;
+  const safeConfigured = sanitizeBaseUrl(configured, DEFAULT_HARNESS_BASE_URL);
+  if (override === undefined) return safeConfigured;
+  return sanitizeBaseUrl(override, safeConfigured);
 }
 
 export function getControlPlaneBaseUrl(override?: string): string {
-  const configured = import.meta.env.VITE_CONTROL_PLANE_URL || 'http://localhost:8080';
-  return (override || configured).replace(/\/+$/, '');
+  const configured = import.meta.env.VITE_CONTROL_PLANE_URL || DEFAULT_CONTROL_PLANE_BASE_URL;
+  const safeConfigured = sanitizeBaseUrl(configured, DEFAULT_CONTROL_PLANE_BASE_URL);
+  if (override === undefined) return safeConfigured;
+  return sanitizeBaseUrl(override, safeConfigured);
 }
 
 export function isForceDemoMode(override?: boolean): boolean {
@@ -841,6 +872,37 @@ export async function fetchMetricsStatus(
   }
 }
 
+function isContentLengthExceeded(response: Response): number | null {
+  const rawContentLength = response.headers?.get?.('content-length');
+  if (!rawContentLength) return null;
+  const parsedLength = Number.parseInt(rawContentLength.trim(), 10);
+  if (Number.isFinite(parsedLength) && parsedLength > MAX_API_JSON_BYTES) {
+    return parsedLength;
+  }
+  return null;
+}
+
+async function readBoundedJson<T>(response: Response, url: string): Promise<T> {
+  const oversized = isContentLengthExceeded(response);
+  if (oversized !== null) {
+    throw new Error(
+      `Response from ${url} exceeds ${MAX_API_JSON_BYTES} byte limit (Content-Length: ${oversized})`,
+    );
+  }
+  if (typeof response.text === 'function') {
+    const rawText = await response.text();
+    const byteLength =
+      typeof TextEncoder === 'function'
+        ? new TextEncoder().encode(rawText).byteLength
+        : rawText.length;
+    if (byteLength > MAX_API_JSON_BYTES) {
+      throw new Error(`Response from ${url} exceeds ${MAX_API_JSON_BYTES} byte limit`);
+    }
+    return JSON.parse(rawText) as T;
+  }
+  return (await response.json()) as T;
+}
+
 async function fetchJsonWithTimeout<T>(
   url: string,
   init: RequestInit,
@@ -865,7 +927,12 @@ async function fetchJsonWithTimeout<T>(
   }
 
   try {
-    const customToken = options.authToken?.trim();
+    const hasRawCustomToken =
+      typeof options.authToken === 'string' && options.authToken.trim().length > 0;
+    const customToken = sanitizeBearerToken(options.authToken);
+    if (hasRawCustomToken && !customToken) {
+      throw new Error('Invalid bearer token');
+    }
     const sessionAuthHeaders = customToken ? {} : getAuthHeaders();
     const usedSessionToken = !customToken && Boolean(sessionAuthHeaders.Authorization);
     const overrideAuthHeaders: Record<string, string> = customToken
@@ -887,28 +954,30 @@ async function fetchJsonWithTimeout<T>(
         clearAuthSession();
       }
       let detail = `HTTP ${response.status} from ${url}`;
-      try {
-        const errBody = (await response.json()) as {
-          message?: string;
-          detail?: string | { message?: string };
-        };
-        const msg =
-          typeof errBody?.message === 'string'
-            ? errBody.message
-            : typeof errBody?.detail === 'string'
-              ? errBody.detail
-              : typeof errBody?.detail?.message === 'string'
-                ? errBody.detail.message
-                : '';
-        if (msg) {
-          detail = `HTTP ${response.status}: ${msg}`;
+      if (isContentLengthExceeded(response) === null) {
+        try {
+          const errBody = await readBoundedJson<{
+            message?: string;
+            detail?: string | { message?: string };
+          }>(response, url);
+          const msg =
+            typeof errBody?.message === 'string'
+              ? errBody.message
+              : typeof errBody?.detail === 'string'
+                ? errBody.detail
+                : typeof errBody?.detail?.message === 'string'
+                  ? errBody.detail.message
+                  : '';
+          if (msg) {
+            detail = `HTTP ${response.status}: ${msg}`;
+          }
+        } catch {
+          // Ignore non-JSON or oversized error bodies.
         }
-      } catch {
-        // Ignore non-JSON error bodies.
       }
       throw new HttpRequestError(response.status, detail);
     }
-    return (await response.json()) as T;
+    return await readBoundedJson<T>(response, url);
   } finally {
     clearTimeout(timer);
     if (options.signal) {

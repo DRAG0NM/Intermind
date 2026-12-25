@@ -2,6 +2,7 @@
 package http
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -126,6 +127,10 @@ func (h *Handler) CreateEvidenceBundle(c *gin.Context) {
 		inputs = append(inputs, domain.EvidenceFileInput{Path: f.Path, Content: []byte(f.Content)})
 	}
 	bundle, err := h.svc.BuildSignedEvidenceBundle(c.Request.Context(), actor.WorkspaceID, createdBy, inputs)
+	if errors.Is(err, app.ErrEvidenceBundleTooLarge) {
+		writeJSON(c, http.StatusRequestEntityTooLarge, gin.H{"error_code": "EVIDENCE_BUNDLE_TOO_LARGE", "message": err.Error()})
+		return
+	}
 	if err != nil {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "EVIDENCE_BUNDLE_FAILED", "message": err.Error()})
 		return

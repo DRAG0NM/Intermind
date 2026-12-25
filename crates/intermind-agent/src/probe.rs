@@ -11,6 +11,26 @@ pub const DEFAULT_BASELINE_INTERVAL: Duration = Duration::from_secs(15);
 pub const MIN_BURST_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_BURST_INTERVAL: Duration = Duration::from_secs(2);
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
+pub const MAX_TOP_PROCESSES: usize = 100;
+
+/// Sanitize a percentage metric for wire emission: non-finite values become `0.0`,
+/// and finite values are clamped to `[0.0, 100.0]`.
+pub fn sanitize_finite_pct(v: f64) -> f64 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        v.clamp(0.0, 100.0)
+    }
+}
+
+/// Sanitize a non-negative metric for wire emission: non-finite or negative values become `0.0`.
+pub fn sanitize_finite_nonneg(v: f64) -> f64 {
+    if !v.is_finite() || v < 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SamplingMode {
@@ -74,7 +94,9 @@ impl HostMetrics {
         if self.memory_total_bytes == 0 {
             0.0
         } else {
-            (self.memory_used_bytes as f64 / self.memory_total_bytes as f64) * 100.0
+            sanitize_finite_pct(
+                (self.memory_used_bytes as f64 / self.memory_total_bytes as f64) * 100.0,
+            )
         }
     }
 }
@@ -217,15 +239,15 @@ impl AdaptiveSampler {
             workspace_id: workspace_id.to_string(),
             timestamp_ms: now_unix_ms(),
             sampling_mode: self.mode.as_wire_str().to_string(),
-            cpu_usage_pct: metrics.cpu_usage_pct,
+            cpu_usage_pct: sanitize_finite_pct(metrics.cpu_usage_pct),
             memory_used_bytes: metrics.memory_used_bytes,
             memory_total_bytes: metrics.memory_total_bytes,
-            load_avg_1m: metrics.load_avg_1m,
+            load_avg_1m: sanitize_finite_nonneg(metrics.load_avg_1m),
             net_rx_bytes_delta: metrics.net_rx_bytes_delta,
             net_tx_bytes_delta: metrics.net_tx_bytes_delta,
             disk_read_bytes_delta: metrics.disk_read_bytes_delta,
             disk_write_bytes_delta: metrics.disk_write_bytes_delta,
-            error_rate_pct: metrics.error_rate_pct,
+            error_rate_pct: sanitize_finite_pct(metrics.error_rate_pct),
             open_fds: metrics.open_fds,
             labels,
         }
@@ -239,35 +261,42 @@ impl AdaptiveSampler {
         trigger_reason: impl Into<String>,
         top_n: usize,
     ) -> BurstProcessSample {
+        let capped_top_n = top_n.min(MAX_TOP_PROCESSES);
         BurstProcessSample {
             seq,
             agent_id: agent_id.to_string(),
             workspace_id: workspace_id.to_string(),
             timestamp_ms: now_unix_ms(),
             trigger_reason: trigger_reason.into(),
-            top_processes: read_top_processes(top_n),
+            top_processes: read_top_processes(capped_top_n),
         }
     }
 
     fn detect_spike(&self, metrics: &HostMetrics) -> Option<String> {
-        if metrics.cpu_usage_pct >= self.thresholds.cpu_spike_pct {
-            return Some(format!(
-                "cpu_spike:{:.1}%>={:.1}%",
-                metrics.cpu_usage_pct, self.thresholds.cpu_spike_pct
-            ));
+        if metrics.cpu_usage_pct.is_finite() {
+            let cpu_pct = sanitize_finite_pct(metrics.cpu_usage_pct);
+            if cpu_pct >= self.thresholds.cpu_spike_pct {
+                return Some(format!(
+                    "cpu_spike:{:.1}%>={:.1}%",
+                    cpu_pct, self.thresholds.cpu_spike_pct
+                ));
+            }
         }
         let mem_pct = metrics.memory_usage_pct();
-        if mem_pct >= self.thresholds.memory_spike_pct {
+        if mem_pct.is_finite() && mem_pct >= self.thresholds.memory_spike_pct {
             return Some(format!(
                 "memory_spike:{:.1}%>={:.1}%",
                 mem_pct, self.thresholds.memory_spike_pct
             ));
         }
-        if metrics.error_rate_pct >= self.thresholds.error_rate_spike_pct {
-            return Some(format!(
-                "error_rate_spike:{:.2}%>={:.2}%",
-                metrics.error_rate_pct, self.thresholds.error_rate_spike_pct
-            ));
+        if metrics.error_rate_pct.is_finite() {
+            let error_pct = sanitize_finite_pct(metrics.error_rate_pct);
+            if error_pct >= self.thresholds.error_rate_spike_pct {
+                return Some(format!(
+                    "error_rate_spike:{:.2}%>={:.2}%",
+                    error_pct, self.thresholds.error_rate_spike_pct
+                ));
+            }
         }
         None
     }
@@ -330,7 +359,7 @@ fn read_cpu_usage_pct(prev: Option<(u64, u64)>) -> (f64, Option<(u64, u64)>) {
         }
         None => 0.0,
     };
-    (pct.clamp(0.0, 100.0), Some((idle, total)))
+    (sanitize_finite_pct(pct), Some((idle, total)))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -375,6 +404,7 @@ fn read_load_avg_1m() -> f64 {
     std::fs::read_to_string("/proc/loadavg")
         .ok()
         .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .map(sanitize_finite_nonneg)
         .unwrap_or(0.0)
 }
 
@@ -385,6 +415,10 @@ fn read_load_avg_1m() -> f64 {
 
 #[cfg(target_os = "linux")]
 fn read_top_processes(top_n: usize) -> Vec<ProcessEntry> {
+    let top_n = top_n.min(MAX_TOP_PROCESSES);
+    if top_n == 0 {
+        return Vec::new();
+    }
     let mut entries = Vec::new();
     let Ok(read_dir) = std::fs::read_dir("/proc") else {
         return entries;
@@ -511,5 +545,88 @@ mod tests {
         sampler.exit_burst();
         assert!(!sampler.is_burst());
         assert_eq!(sampler.current_interval(), Duration::from_secs(15));
+    }
+
+    #[test]
+    fn telemetry_frame_and_spike_detection_sanitize_non_finite_floats() {
+        let mut sampler = AdaptiveSampler::new(SamplerThresholds::default());
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let metrics = HostMetrics {
+                cpu_usage_pct: bad,
+                load_avg_1m: bad,
+                error_rate_pct: bad,
+                memory_used_bytes: 100,
+                memory_total_bytes: 1000,
+                ..HostMetrics::default()
+            };
+            let frame = sampler.build_telemetry_frame(1, "agent-1", "ws-1", &metrics, Vec::new());
+            assert_eq!(frame.cpu_usage_pct, 0.0);
+            assert_eq!(frame.load_avg_1m, 0.0);
+            assert_eq!(frame.error_rate_pct, 0.0);
+            assert!(frame.cpu_usage_pct.is_finite());
+            assert!(frame.load_avg_1m.is_finite());
+            assert!(frame.error_rate_pct.is_finite());
+
+            sampler.observe_at(&metrics, 1_000);
+            assert!(!sampler.is_burst(), "non-finite metric {bad} must not trigger burst");
+        }
+
+        // Negative and out-of-range finite values are clamped cleanly.
+        let clamped_metrics = HostMetrics {
+            cpu_usage_pct: 145.0,
+            load_avg_1m: -3.25,
+            error_rate_pct: -2.0,
+            memory_used_bytes: 2000,
+            memory_total_bytes: 1000,
+            ..HostMetrics::default()
+        };
+        assert_eq!(clamped_metrics.memory_usage_pct(), 100.0);
+        let frame = sampler.build_telemetry_frame(2, "agent-1", "ws-1", &clamped_metrics, Vec::new());
+        assert_eq!(frame.cpu_usage_pct, 100.0);
+        assert_eq!(frame.load_avg_1m, 0.0);
+        assert_eq!(frame.error_rate_pct, 0.0);
+
+        let zero_mem = HostMetrics {
+            memory_used_bytes: 500,
+            memory_total_bytes: 0,
+            ..HostMetrics::default()
+        };
+        assert_eq!(zero_mem.memory_usage_pct(), 0.0);
+
+        // Even with a 0.0 threshold, NaN/+Inf/-Inf must not trigger a spike.
+        let zero_thresh = AdaptiveSampler::new(SamplerThresholds {
+            cpu_spike_pct: 0.0,
+            memory_spike_pct: 101.0,
+            error_rate_spike_pct: 0.0,
+            ..SamplerThresholds::default()
+        });
+        assert!(zero_thresh
+            .detect_spike(&HostMetrics {
+                cpu_usage_pct: f64::NAN,
+                error_rate_pct: f64::INFINITY,
+                ..HostMetrics::default()
+            })
+            .is_none());
+        assert!(zero_thresh
+            .detect_spike(&HostMetrics {
+                cpu_usage_pct: f64::NEG_INFINITY,
+                error_rate_pct: f64::NAN,
+                ..HostMetrics::default()
+            })
+            .is_none());
+    }
+
+    #[test]
+    fn burst_processes_respect_max_top_processes_cap() {
+        let sampler = AdaptiveSampler::new(SamplerThresholds::default());
+        let sample = sampler.collect_burst_processes(1, "agent-1", "ws-1", "test", usize::MAX);
+        assert!(sample.top_processes.len() <= MAX_TOP_PROCESSES);
+
+        let empty = read_top_processes(0);
+        assert!(empty.is_empty());
+
+        let capped = read_top_processes(MAX_TOP_PROCESSES + 50);
+        assert!(capped.len() <= MAX_TOP_PROCESSES);
     }
 }

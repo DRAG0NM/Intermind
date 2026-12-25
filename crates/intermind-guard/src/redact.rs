@@ -19,19 +19,30 @@ pub const PLACEHOLDER_HEX_LEN: usize = 16;
 const SECRET_PREFIX_MARKERS: &[&str] = &[
     "AKIA",
     "ASIA",
+    "ABIA",
+    "ACCA",
     "ghp_",
     "gho_",
     "ghu_",
     "ghs_",
     "ghr_",
+    "github_pat_",
     "glpat-",
+    "hf_",
+    "pypi-",
+    "npm_",
     "sk-",
+    "sk-proj-",
+    "sk-ant-",
     "xoxb-",
     "xoxp-",
     "xoxa-",
     "xoxr-",
+    "xoxe-",
+    "xoxo-",
     "xoxs-",
     "AIza",
+    "eyJ",
     "-----BEGIN ",
     "Bearer ",
     "bearer ",
@@ -41,6 +52,17 @@ const SECRET_PREFIX_MARKERS: &[&str] = &[
     "http://",
     "rediss://",
     "redis://",
+    "token=",
+    "api_key=",
+    "api-key=",
+    "apikey=",
+    "access_token=",
+    "access-token=",
+    "secret=",
+    "password=",
+    "passwd=",
+    "sig=",
+    "x-amz-signature=",
 ];
 
 fn shared_marker_ac() -> &'static AhoCorasick {
@@ -63,15 +85,28 @@ fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
                 0,
             ),
             (
-                Regex::new(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b").expect("valid AWS key regex"),
+                Regex::new(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
+                    .expect("valid AWS key regex"),
                 0,
             ),
             (
                 Regex::new(
-                    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9\-_]{20,}|sk-[A-Za-z0-9\-_]{20,}|xox[baprs]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{30,})\b",
+                    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9\-_]{20,}|hf_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,}|xox[bapreos]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{30,})\b",
                 )
                 .expect("valid API token regex"),
                 0,
+            ),
+            (
+                Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+                    .expect("valid JWT regex"),
+                0,
+            ),
+            (
+                Regex::new(
+                    r#"(?i)[?&](?:token|api[_-]?key|apikey|access[_-]?token|secret|password|passwd|sig|x-amz-signature)=([^&\s#"'<>]+)"#,
+                )
+                .expect("valid URL query secret regex"),
+                1,
             ),
             (
                 Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9\-._~+/]+=*)").expect("valid Bearer regex"),
@@ -122,7 +157,7 @@ fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
             //   so bypass=true / compass=north / passed=10 do not false-positive.
             (
                 Regex::new(
-                    r#"(?i)(?:^|[^A-Za-z0-9])["']?(?:[A-Za-z0-9_-]*(?:password(?:[_-]?hint)?|passwd|secret(?:[_-]?key)?|api[_-]?key|private[_-]?key|token)|pass(?:[_-]?hint)?|pwd)["']?\s*[:=]\s*["']?([^\s"',;}\]]+)"#,
+                    r#"(?i)(?:^|[^A-Za-z0-9])["']?(?:[A-Za-z0-9_-]*(?:password(?:[_-]?hint)?|passwd|secret(?:[_-]?key)?|api[_-]?key|private[_-]?key|token)|pass(?:[_-]?hint)?|pwd)["']?\s*[:=]\s*["']?([^\s"',;}\]&]+)"#,
                 )
                 .expect("valid unquoted KV secret regex"),
                 1,
@@ -282,9 +317,6 @@ impl Redactor {
         placeholder_ranges: &[(usize, usize)],
         spans: &mut Vec<MatchSpan>,
     ) {
-        let min_len = self.policy.min_secret_length;
-        let threshold = self.policy.shannon_entropy_threshold;
-
         let mut token_start: Option<usize> = None;
         for (idx, ch) in text.char_indices() {
             let is_token_char =
@@ -294,26 +326,68 @@ impl Redactor {
                     token_start = Some(idx);
                 }
             } else if let Some(start) = token_start.take() {
-                let token = &text[start..idx];
-                if !overlaps_or_inside_placeholder(start, idx, placeholder_ranges)
-                    && self.is_high_entropy_secret(token, text, start, idx, min_len, threshold)
-                {
-                    spans.push(MatchSpan {
-                        start,
-                        end: idx,
-                        category: "high_entropy",
-                    });
-                }
+                self.scan_high_entropy_candidate(text, start, idx, placeholder_ranges, spans);
             }
         }
         if let Some(start) = token_start {
-            let token = &text[start..];
-            if !overlaps_or_inside_placeholder(start, text.len(), placeholder_ranges)
-                && self.is_high_entropy_secret(token, text, start, text.len(), min_len, threshold)
+            self.scan_high_entropy_candidate(text, start, text.len(), placeholder_ranges, spans);
+        }
+    }
+
+    fn scan_high_entropy_candidate(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        placeholder_ranges: &[(usize, usize)],
+        spans: &mut Vec<MatchSpan>,
+    ) {
+        let min_len = self.policy.min_secret_length;
+        let threshold = self.policy.shannon_entropy_threshold;
+        let token = &text[start..end];
+
+        // Split on interior `=` so `key=value` pairs (e.g. `X-Amz-Signature=<hex>`)
+        // do not swallow the key name into a high-entropy span, while keeping trailing
+        // base64 padding (`=` / `==`) attached to the token.
+        let bytes = token.as_bytes();
+        let mut seg_start = 0usize;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'=' {
+                if bytes[i..].iter().all(|&b| b == b'=') {
+                    break;
+                }
+                if i > seg_start {
+                    let abs_start = start + seg_start;
+                    let abs_end = start + i;
+                    let seg = &text[abs_start..abs_end];
+                    if !overlaps_or_inside_placeholder(abs_start, abs_end, placeholder_ranges)
+                        && self.is_high_entropy_secret(
+                            seg, text, abs_start, abs_end, min_len, threshold,
+                        )
+                    {
+                        spans.push(MatchSpan {
+                            start: abs_start,
+                            end: abs_end,
+                            category: "high_entropy",
+                        });
+                    }
+                }
+                seg_start = i + 1;
+            }
+            i += 1;
+        }
+
+        if seg_start < token.len() {
+            let abs_start = start + seg_start;
+            let abs_end = end;
+            let seg = &text[abs_start..abs_end];
+            if !overlaps_or_inside_placeholder(abs_start, abs_end, placeholder_ranges)
+                && self.is_high_entropy_secret(seg, text, abs_start, abs_end, min_len, threshold)
             {
                 spans.push(MatchSpan {
-                    start,
-                    end: text.len(),
+                    start: abs_start,
+                    end: abs_end,
                     category: "high_entropy",
                 });
             }
@@ -451,9 +525,14 @@ pub fn shannon_entropy(s: &str) -> f64 {
 }
 
 fn overlaps_or_inside_placeholder(start: usize, end: usize, ranges: &[(usize, usize)]) -> bool {
-    ranges
-        .iter()
-        .any(|&(p_start, p_end)| (start >= p_start && end <= p_end) || (start > p_start && start < p_end))
+    // `ranges` is sorted by start offset and non-overlapping, so at most one
+    // interval can satisfy p_start <= start < p_end (or end <= p_end).
+    let idx = ranges.partition_point(|&(_, p_end)| p_end <= start);
+    if let Some(&(p_start, p_end)) = ranges.get(idx) {
+        (start >= p_start && end <= p_end) || (start > p_start && start < p_end)
+    } else {
+        false
+    }
 }
 
 fn category_priority(cat: &str) -> u8 {
@@ -508,4 +587,156 @@ fn merge_spans(spans: Vec<MatchSpan>, text: &str) -> Vec<MatchSpan> {
         merged.push(span);
     }
     merged
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::policy::GuardPolicy;
+
+    #[test]
+    fn redacts_modern_tokens_jwt_extended_aws_and_query_params_idempotently() {
+        let policy = GuardPolicy::default().redaction;
+        let redactor = Redactor::new(b"session-key-v1150".to_vec(), policy);
+
+        let gh_pat = "github_pat_11ABCDEFG0123456789_abcdefghijklmnop";
+        let aws_abia = "ABIAIOSFODNN7EXAMPLE";
+        let aws_acca = "ACCAIOSFODNN7EXAMPLE";
+        let hf_tok = "hf_aBcDeFgHiJkLmNoPqRsTuVwXyZ012345";
+        let pypi_tok = "pypi-AgEIcHlwaS5vcmcCJGRlYWRiZWVmLTAxMjMtNDU2Ny";
+        let npm_tok = "npm_1234567890abcdefghijklmnopqrstuvwxyz";
+        let sk_proj = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let sk_ant = "sk-ant-api03-AbCdEfGhIjKlMnOpQrStUvWxYz0123";
+        let slack_xoxe = "xoxe-1234567890-abcdef";
+        let slack_xoxo = "xoxo-1234567890-abcdef";
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+
+        for (label, secret) in [
+            ("github_pat", gh_pat),
+            ("aws_abia", aws_abia),
+            ("aws_acca", aws_acca),
+            ("hf", hf_tok),
+            ("pypi", pypi_tok),
+            ("npm", npm_tok),
+            ("sk_proj", sk_proj),
+            ("sk_ant", sk_ant),
+            ("slack_xoxe", slack_xoxe),
+            ("slack_xoxo", slack_xoxo),
+            ("jwt", jwt),
+        ] {
+            let input = format!("leaked {label} value: {secret} end");
+            let first = redactor.redact(&input);
+            assert!(
+                first.contains_secrets,
+                "expected {label} to be detected as secret"
+            );
+            assert!(
+                !first.redacted_text.contains(secret),
+                "expected {label} secret redacted from output: {}",
+                first.redacted_text
+            );
+            assert!(!first.entries.is_empty(), "expected entries for {label}");
+
+            let second = redactor.redact(&first.redacted_text);
+            assert_eq!(
+                second.redacted_text, first.redacted_text,
+                "idempotency failed for {label}"
+            );
+            assert!(
+                !second.contains_secrets,
+                "second pass reported secrets for {label}: {:?}",
+                second
+            );
+            assert!(
+                second.entries.is_empty(),
+                "second pass returned entries for {label}: {:?}",
+                second.entries
+            );
+        }
+
+        // URL query-string secret parameters preserve query keys while redacting values.
+        let url = "https://api.example.com/v1/export?token=supersecretvalue123&X-Amz-Signature=abcdef0123456789";
+        let first_url = redactor.redact(url);
+        assert!(first_url.contains_secrets);
+        assert!(!first_url.redacted_text.contains("supersecretvalue123"));
+        assert!(!first_url.redacted_text.contains("abcdef0123456789"));
+        assert!(
+            first_url.redacted_text.contains("?token=<SECRET:"),
+            "unexpected redacted URL: {}",
+            first_url.redacted_text
+        );
+        assert!(
+            first_url.redacted_text.contains("&X-Amz-Signature=<SECRET:"),
+            "unexpected redacted URL: {}",
+            first_url.redacted_text
+        );
+        assert_eq!(first_url.entries.len(), 2);
+
+        let second_url = redactor.redact(&first_url.redacted_text);
+        assert_eq!(second_url.redacted_text, first_url.redacted_text);
+        assert!(!second_url.contains_secrets);
+        assert!(second_url.entries.is_empty());
+    }
+
+    #[test]
+    fn redacts_additional_query_string_secret_keys_and_preserves_keys() {
+        let policy = GuardPolicy::default().redaction;
+        let redactor = Redactor::new(b"session-key-query".to_vec(), policy);
+
+        for (key, val) in [
+            ("api_key", "k1234567890"),
+            ("api-key", "k0987654321"),
+            ("apikey", "kabcdef1234"),
+            ("access_token", "at_secret_value"),
+            ("secret", "sec_val_99"),
+            ("password", "pw_val_88"),
+            ("passwd", "pwd_val_77"),
+            ("sig", "sig_val_66"),
+        ] {
+            let input = format!("GET https://example.com/items?{key}={val}&page=1");
+            let res = redactor.redact(&input);
+            assert!(res.contains_secrets, "expected {key} query secret detected");
+            assert!(
+                !res.redacted_text.contains(val),
+                "expected value for {key} redacted: {}",
+                res.redacted_text
+            );
+            assert!(
+                res.redacted_text.contains(&format!("?{key}=<SECRET:")),
+                "expected query key {key} preserved: {}",
+                res.redacted_text
+            );
+            assert!(res.redacted_text.contains("&page=1"));
+
+            let again = redactor.redact(&res.redacted_text);
+            assert_eq!(again.redacted_text, res.redacted_text);
+            assert!(!again.contains_secrets);
+            assert!(again.entries.is_empty());
+        }
+    }
+
+    #[test]
+    fn overlaps_or_inside_placeholder_binary_search_matches_expected_bounds() {
+        let ranges = vec![(10, 35), (50, 75), (100, 125)];
+
+        // Before / between / after all ranges
+        assert!(!overlaps_or_inside_placeholder(0, 5, &ranges));
+        assert!(!overlaps_or_inside_placeholder(0, 10, &ranges));
+        assert!(!overlaps_or_inside_placeholder(35, 50, &ranges));
+        assert!(!overlaps_or_inside_placeholder(75, 100, &ranges));
+        assert!(!overlaps_or_inside_placeholder(125, 140, &ranges));
+
+        // Exact match and strict interior
+        assert!(overlaps_or_inside_placeholder(10, 35, &ranges));
+        assert!(overlaps_or_inside_placeholder(10, 34, &ranges));
+        assert!(overlaps_or_inside_placeholder(15, 30, &ranges));
+        assert!(overlaps_or_inside_placeholder(50, 75, &ranges));
+        assert!(overlaps_or_inside_placeholder(60, 80, &ranges));
+        assert!(overlaps_or_inside_placeholder(101, 130, &ranges));
+
+        // Starting before or spanning past start boundary are not skipped
+        assert!(!overlaps_or_inside_placeholder(5, 20, &ranges));
+        assert!(!overlaps_or_inside_placeholder(10, 36, &ranges));
+        assert!(!overlaps_or_inside_placeholder(45, 75, &ranges));
+    }
 }
