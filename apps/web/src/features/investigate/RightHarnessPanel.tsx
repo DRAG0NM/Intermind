@@ -8,6 +8,7 @@ import {
   createTnrProposal,
   executeTnrAction,
   formatPercent,
+  reconcileTNRExecution,
   type ApiSource,
   type TnrActionMode,
   type TnrActionResponse,
@@ -25,7 +26,15 @@ export interface RightHarnessPanelProps {
   onDataSourceChange?: (source: ApiSource) => void;
 }
 
-type HitlDecision = 'pending' | 'approved' | 'dry_run' | 'rejected' | 'simulated' | 'failed';
+type HitlDecision =
+  | 'pending'
+  | 'approved'
+  | 'dry_run'
+  | 'rejected'
+  | 'simulated'
+  | 'failed'
+  | 'reconciliation_required'
+  | 'rolled_back';
 
 export function RightHarnessPanel({
   incidentId = 'INC-2041',
@@ -45,12 +54,80 @@ export function RightHarnessPanel({
   const [tnrError, setTnrError] = useState<string | null>(null);
   const [pendingProposal, setPendingProposal] = useState<TnrProposalResponse | null>(null);
   const [approverToken, setApproverToken] = useState('');
+  const [reconciliationNote, setReconciliationNote] = useState('');
 
   useEffect(() => {
     setPendingProposal(null);
     setApproverToken('');
+    setReconciliationNote('');
     setTnrError(null);
   }, [incidentId, interrupt.txn_id]);
+
+  const activeIdempotencyKey =
+    tnrResult?.idempotencyKey ?? interrupt.idempotency_key ?? interrupt.txn_id;
+
+  const handleReconcile = async (resolution: 'confirmed_applied' | 'confirmed_not_applied') => {
+    setSubmitting(true);
+    setTnrError(null);
+    try {
+      const demoMode = dataMode === 'demo';
+      const note = reconciliationNote.trim();
+      const res = await reconcileTNRExecution(
+        activeIdempotencyKey,
+        {
+          resolution,
+          note,
+        },
+        { demoMode },
+      );
+
+      if (!res.ok) {
+        if (res.status === 403) {
+          setTnrError(t('investigate.hitlReconcileForbidden', { error: res.error }));
+        } else if (res.status === 409) {
+          setTnrError(t('investigate.hitlReconcileConflict', { error: res.error }));
+        } else {
+          setTnrError(res.error);
+        }
+        return;
+      }
+
+      const nextState = res.data.state;
+      const isApplied = nextState === 'succeeded';
+      const nextStatus: HitlDecision = isApplied
+        ? res.data.simulated
+          ? 'simulated'
+          : 'approved'
+        : 'rolled_back';
+
+      setTnrResult((prev) => ({
+        status: nextStatus,
+        state: nextState,
+        mode: prev?.mode ?? 'approve',
+        invariantsVerified: Boolean(res.data.invariantsVerified ?? isApplied),
+        rollbackReady: Boolean(res.data.rollbackReady ?? !isApplied),
+        snapshotId: res.data.snapshotId ?? prev?.snapshotId ?? interrupt.snapshot_id ?? 'snap_auto',
+        simulated: Boolean(res.data.simulated),
+        incidentMitigated: Boolean(res.data.incidentMitigated),
+        txnId: res.data.txnId ?? prev?.txnId ?? interrupt.txn_id,
+        idempotencyKey: res.data.idempotencyKey ?? activeIdempotencyKey,
+        ...(res.data.reconciledBy ? { reconciledBy: res.data.reconciledBy } : {}),
+        ...(res.data.reconciledAt ? { reconciledAt: res.data.reconciledAt } : {}),
+        ...(res.data.reconciliationResolution
+          ? { reconciliationResolution: res.data.reconciliationResolution }
+          : {}),
+        ...(res.data.reconciliationNote ? { reconciliationNote: res.data.reconciliationNote } : {}),
+        invariants: prev?.invariants ?? [],
+        message: res.data.message ?? '',
+      }));
+      setTnrSource(res.source);
+      setDecision(nextStatus);
+      setReconciliationNote('');
+      onDataSourceChange?.(res.source);
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   // Step 1 (live mode): create a server-tracked TNR proposal before approval (H3-08).
   const handleCreateProposal = async () => {
@@ -329,6 +406,74 @@ export function RightHarnessPanel({
             </div>
           )}
 
+          {decision === 'reconciliation_required' && (
+            <div
+              role="region"
+              aria-label={t('investigate.hitlReconcileTitle')}
+              data-testid="tnr-reconciliation-panel"
+              className="rounded-md border border-[var(--status-warning)]/60 bg-[var(--status-warning-soft,var(--accent-primary-soft))]/40 p-2.5 space-y-2 text-[11px]"
+            >
+              <div className="flex items-center gap-1.5 font-semibold text-[var(--status-warning)]">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{t('investigate.hitlReconcileTitle')}</span>
+              </div>
+              <p className="m-0 leading-relaxed text-[var(--text-primary)]">
+                {t('investigate.hitlReconcileDesc')}
+              </p>
+              <div className="flex items-center justify-between gap-2 text-[10px]">
+                <span className="text-[var(--text-secondary)]">
+                  {t('investigate.hitlReconcileKeyLabel')}
+                </span>
+                <span
+                  data-testid="tnr-reconciliation-key"
+                  className="font-mono text-[var(--text-primary)] truncate"
+                  title={activeIdempotencyKey}
+                >
+                  {activeIdempotencyKey}
+                </span>
+              </div>
+              <label className="block space-y-1">
+                <span className="text-[10px] text-[var(--text-secondary)]">
+                  {t('investigate.hitlReconcileNoteLabel')}
+                </span>
+                <input
+                  type="text"
+                  data-testid="tnr-reconciliation-note-input"
+                  value={reconciliationNote}
+                  onChange={(e) => setReconciliationNote(e.target.value)}
+                  placeholder={t('investigate.hitlReconcileNotePlaceholder')}
+                  maxLength={1024}
+                  disabled={submitting}
+                  className="w-full h-7 px-2 rounded border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-[11px] text-[var(--text-primary)] outline-none focus:border-[var(--accent-primary)]"
+                />
+              </label>
+              <div className="flex items-center gap-1.5">
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="flex-1"
+                  data-testid="tnr-reconcile-applied-btn"
+                  disabled={submitting}
+                  onClick={() => void handleReconcile('confirmed_applied')}
+                >
+                  {submitting
+                    ? t('investigate.hitlReconcileSubmitting')
+                    : t('investigate.hitlReconcileConfirmApplied')}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="flex-1"
+                  data-testid="tnr-reconcile-not-applied-btn"
+                  disabled={submitting}
+                  onClick={() => void handleReconcile('confirmed_not_applied')}
+                >
+                  {t('investigate.hitlReconcileConfirmNotApplied')}
+                </Button>
+              </div>
+            </div>
+          )}
+
           {tnrError && (
             <div
               role="alert"
@@ -336,7 +481,11 @@ export function RightHarnessPanel({
               className="rounded px-2 py-1.5 text-[11px] font-medium bg-[var(--status-critical-soft)] text-[var(--status-critical)] flex items-start gap-1.5"
             >
               <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-              <span>{t('investigate.hitlRequestFailed', { error: tnrError })}</span>
+              <span>
+                {decision === 'reconciliation_required'
+                  ? tnrError
+                  : t('investigate.hitlRequestFailed', { error: tnrError })}
+              </span>
             </div>
           )}
 
@@ -346,7 +495,9 @@ export function RightHarnessPanel({
               className={`rounded px-2 py-1.5 text-[11px] font-medium space-y-1 ${
                 decision === 'approved'
                   ? 'bg-[var(--status-healthy-soft)] text-[var(--status-healthy)]'
-                  : decision === 'simulated'
+                  : decision === 'simulated' ||
+                      decision === 'reconciliation_required' ||
+                      decision === 'rolled_back'
                     ? 'bg-[var(--status-warning-soft,var(--accent-primary-soft))] text-[var(--status-warning)]'
                     : decision === 'dry_run'
                       ? 'bg-[var(--accent-primary-soft)] text-[var(--text-primary)]'
@@ -356,16 +507,24 @@ export function RightHarnessPanel({
               <div className="flex items-center justify-between gap-1.5">
                 <span>
                   {decision === 'approved'
-                    ? t('investigate.hitlApprovedState')
-                    : decision === 'simulated'
-                      ? tnrSource === 'live' && tnrResult?.incidentMitigated === false
-                        ? t('investigate.hitlSimulatedNotMitigated')
-                        : t('investigate.hitlSimulatedState')
-                      : decision === 'dry_run'
-                        ? t('investigate.hitlDryRunState')
-                        : decision === 'failed'
-                          ? t('investigate.hitlFailedState')
-                          : t('investigate.hitlRejectedState')}
+                    ? tnrResult?.reconciliationResolution === 'confirmed_applied'
+                      ? t('investigate.hitlReconcileSucceededState')
+                      : t('investigate.hitlApprovedState')
+                    : decision === 'reconciliation_required'
+                      ? t('investigate.hitlReconcileState')
+                      : decision === 'rolled_back'
+                        ? t('investigate.hitlReconcileRolledBackState')
+                        : decision === 'simulated'
+                          ? tnrResult?.reconciliationResolution === 'confirmed_applied'
+                            ? t('investigate.hitlReconcileSucceededState')
+                            : tnrSource === 'live' && tnrResult?.incidentMitigated === false
+                              ? t('investigate.hitlSimulatedNotMitigated')
+                              : t('investigate.hitlSimulatedState')
+                          : decision === 'dry_run'
+                            ? t('investigate.hitlDryRunState')
+                            : decision === 'failed'
+                              ? t('investigate.hitlFailedState')
+                              : t('investigate.hitlRejectedState')}
                 </span>
                 {(tnrSource === 'demo' || tnrResult?.simulated) && (
                   <Badge tone="warning" mono>
@@ -390,48 +549,50 @@ export function RightHarnessPanel({
             </div>
           )}
 
-          <div className="flex items-center gap-1.5">
-            {dataMode === 'live' && !pendingProposal ? (
+          {decision !== 'reconciliation_required' && (
+            <div className="flex items-center gap-1.5">
+              {dataMode === 'live' && !pendingProposal ? (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="flex-1"
+                  data-testid="tnr-propose-btn"
+                  disabled={submitting}
+                  onClick={() => void handleCreateProposal()}
+                >
+                  {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlPropose')}
+                </Button>
+              ) : (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="flex-1"
+                  data-testid="tnr-approve-execute-btn"
+                  disabled={submitting}
+                  onClick={() => void handleTnrAction('approve')}
+                >
+                  {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlApprove')}
+                </Button>
+              )}
               <Button
-                variant="primary"
+                variant="secondary"
                 size="sm"
                 className="flex-1"
-                data-testid="tnr-propose-btn"
                 disabled={submitting}
-                onClick={() => void handleCreateProposal()}
+                onClick={() => void handleTnrAction('dry_run')}
               >
-                {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlPropose')}
+                {t('investigate.hitlDryRun')}
               </Button>
-            ) : (
               <Button
-                variant="primary"
+                variant="ghost"
                 size="sm"
-                className="flex-1"
-                data-testid="tnr-approve-execute-btn"
                 disabled={submitting}
-                onClick={() => void handleTnrAction('approve')}
+                onClick={() => void handleTnrAction('reject')}
               >
-                {submitting ? t('investigate.hitlSubmitting') : t('investigate.hitlApprove')}
+                {t('investigate.hitlReject')}
               </Button>
-            )}
-            <Button
-              variant="secondary"
-              size="sm"
-              className="flex-1"
-              disabled={submitting}
-              onClick={() => void handleTnrAction('dry_run')}
-            >
-              {t('investigate.hitlDryRun')}
-            </Button>
-            <Button
-              variant="ghost"
-              size="sm"
-              disabled={submitting}
-              onClick={() => void handleTnrAction('reject')}
-            >
-              {t('investigate.hitlReject')}
-            </Button>
-          </div>
+            </div>
+          )}
         </div>
       </div>
     </aside>

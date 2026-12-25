@@ -26,9 +26,11 @@ import {
   fetchMetricsStatus,
   fetchNginxUpstreams,
   fetchRegionLeases,
+  fetchTNRStatus,
   postInvestigationTnr,
   postMemoryRollback,
   postSleepConsolidation,
+  reconcileTNRExecution,
   triggerRegionFailover,
 } from './api';
 
@@ -1062,5 +1064,201 @@ describe('shared/api dual-mode client & strict write honesty', () => {
       blockedTotal: 12,
       errorsTotal: 0,
     });
+  });
+
+  it('calls reconcileTNRExecution with URL-encoded idempotencyKey, Bearer header, and strict 403/409 failure handling', async () => {
+    setAuthSession({ token: 'admin-reconcile-tok', actorRole: 'admin' });
+
+    const specialKey = 'idem/inc 2041:rev41';
+    const expectedUrl = `http://harness.test:8000/api/v1/remediation/tnr/${encodeURIComponent(specialKey)}/reconcile`;
+
+    const applyFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        txn_id: 'tnr_01_inc2041',
+        idempotency_key: specialKey,
+        state: 'succeeded',
+        reconciledBy: 'admin-alice',
+        reconciledAt: '2026-12-25T12:00:00Z',
+        reconciliationResolution: 'confirmed_applied',
+        reconciliationNote: 'Verified rollout rev41 live in prod',
+        simulated: false,
+        incidentMitigated: true,
+      }),
+    });
+
+    const appliedRes = await reconcileTNRExecution(
+      specialKey,
+      {
+        resolution: 'confirmed_applied',
+        note: 'Verified rollout rev41 live in prod',
+        workspaceId: 'ws_1',
+      },
+      { harnessUrl: 'http://harness.test:8000', fetchFn: applyFetch as unknown as typeof fetch },
+    );
+    expect(applyFetch).toHaveBeenCalledWith(
+      expectedUrl,
+      expect.objectContaining({
+        method: 'POST',
+        headers: expect.objectContaining({
+          Authorization: 'Bearer admin-reconcile-tok',
+        }),
+        body: JSON.stringify({
+          resolution: 'confirmed_applied',
+          note: 'Verified rollout rev41 live in prod',
+          workspaceId: 'ws_1',
+        }),
+      }),
+    );
+    expect(appliedRes.ok).toBe(true);
+    if (appliedRes.ok) {
+      expect(appliedRes.data.state).toBe('succeeded');
+      expect(appliedRes.data.reconciledBy).toBe('admin-alice');
+      expect(appliedRes.data.reconciliationResolution).toBe('confirmed_applied');
+      expect(appliedRes.data.incidentMitigated).toBe(true);
+    }
+
+    const rollbackFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        txn_id: 'tnr_01_inc2041',
+        state: 'rolled_back',
+        reconciliationResolution: 'confirmed_not_applied',
+        reconciliationNote: 'Confirmed rev42 still active',
+        simulated: false,
+      }),
+    });
+    const rollbackRes = await reconcileTNRExecution(
+      specialKey,
+      { resolution: 'confirmed_not_applied', note: 'Confirmed rev42 still active' },
+      { harnessUrl: 'http://harness.test:8000', fetchFn: rollbackFetch as unknown as typeof fetch },
+    );
+    expect(rollbackRes.ok).toBe(true);
+    if (rollbackRes.ok) {
+      expect(rollbackRes.data.state).toBe('rolled_back');
+      expect(rollbackRes.data.rollbackReady).toBe(true);
+    }
+
+    // Strict no-fallback on HTTP 403 / 409
+    for (const status of [403, 409]) {
+      const errFetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status,
+        json: async () => ({ detail: { message: `error_${status}` } }),
+      });
+      const failRes = await reconcileTNRExecution(
+        specialKey,
+        { resolution: 'confirmed_applied', note: 'attempt' },
+        { harnessUrl: 'http://harness.test:8000', fetchFn: errFetch as unknown as typeof fetch },
+      );
+      expect(failRes.ok).toBe(false);
+      expect(failRes.status).toBe(status);
+      expect(failRes.simulated).toBe(false);
+      expect(failRes.error).toContain(`error_${status}`);
+    }
+  });
+
+  it('fetches TNR status and maps evaluation_provenance + reconciliation_required TNR state', async () => {
+    const offlineFetch = vi.fn().mockRejectedValue(new Error('offline'));
+    const fallbackStatus = await fetchTNRStatus({
+      fetchFn: offlineFetch as unknown as typeof fetch,
+    });
+    expect(fallbackStatus.source).toBe('demo');
+    expect(fallbackStatus.data.tnrExecutorMode).toBe('simulated_local');
+
+    const liveStatusFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        version: '1.11.0',
+        tnr_executor_mode: 'live_control_plane',
+        control_plane_configured: true,
+        prometheus_configured: true,
+      }),
+    });
+    const liveStatus = await fetchTNRStatus({
+      harnessUrl: 'http://harness.test:8000',
+      fetchFn: liveStatusFetch as unknown as typeof fetch,
+    });
+    expect(liveStatus.source).toBe('live');
+    expect(liveStatus.data).toEqual({
+      version: '1.11.0',
+      tnr_executor_mode: 'live_control_plane',
+      tnrExecutorMode: 'live_control_plane',
+      control_plane_configured: true,
+      prometheus_configured: true,
+    });
+
+    const cardFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        harnessCard: {
+          model_id: 'gemini-2.5-pro',
+          prompt_ver: 'v2.0',
+          guard_policy_ver: 'g-2.0',
+          memory_policy_ver: 'm-2.0',
+          pave_causal_score: 0.95,
+          citation_accuracy: 0.99,
+          security_redteam_passed: true,
+          avg_token_savings_pct: 58.2,
+          p95_latency_ms: 1900,
+          platform_version: '1.11.0',
+          evaluation_provenance: {
+            deterministic_vcr_only: false,
+            llm_tokens_used: 18420,
+            independent_blind_cases: 12,
+            tnr_execution_mode: 'live_control_plane',
+          },
+        },
+      }),
+    });
+    const cardRes = await fetchHarnessCard(
+      {
+        modelId: 'fallback',
+        promptVer: 'v0',
+        guardPolicyVer: 'g0',
+        memoryPolicyVer: 'm0',
+        paveCausalScore: 0,
+        citationAccuracy: 0,
+        securityPassRate: 0,
+        avgTokenCost: '$0',
+        p95Latency: '0ms',
+      },
+      { fetchFn: cardFetch as unknown as typeof fetch },
+    );
+    expect(cardRes.source).toBe('live');
+    expect(cardRes.data.platform_version).toBe('1.11.0');
+    expect(cardRes.data.evaluation_provenance).toEqual({
+      deterministic_vcr_only: false,
+      llm_tokens_used: 18420,
+      independent_blind_cases: 12,
+      tnr_execution_mode: 'live_control_plane',
+    });
+
+    const reconFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({
+        txn_id: 'tnr_stuck_1',
+        idempotency_key: 'idem_stuck_1',
+        state: 'reconciliation_required',
+        simulated: false,
+      }),
+    });
+    const reconRes = await executeTnrAction(
+      'INC-2041',
+      {
+        action: 'k8s.rollout_rollback',
+        target: 'checkout-api:rev41',
+        mode: 'approve',
+        idempotencyKey: 'idem_stuck_1',
+      },
+      undefined,
+      { fetchFn: reconFetch as unknown as typeof fetch },
+    );
+    expect(reconRes.ok).toBe(true);
+    if (reconRes.ok) {
+      expect(reconRes.data.status).toBe('reconciliation_required');
+      expect(reconRes.data.idempotencyKey).toBe('idem_stuck_1');
+      expect(reconRes.data.invariantsVerified).toBe(false);
+    }
   });
 });

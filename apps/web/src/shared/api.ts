@@ -1,4 +1,11 @@
-import type { IncidentSummary } from './types';
+import type {
+  EvaluationProvenance,
+  HarnessCard,
+  IncidentSummary,
+  ReconcileTNRRequest,
+  ReconcileTNRResponse,
+  TNRStatusResponse,
+} from './types';
 import { clearAuthSession, getAuthHeaders } from './auth';
 
 export type ApiSource = 'live' | 'demo';
@@ -214,17 +221,17 @@ export interface MemoryRollbackResponse {
   simulated?: boolean;
 }
 
-export interface HarnessCardDto {
-  modelId: string;
-  promptVer: string;
-  guardPolicyVer: string;
-  memoryPolicyVer: string;
-  paveCausalScore: number;
-  citationAccuracy: number;
-  securityPassRate: number;
-  avgTokenCost: string;
-  p95Latency: string;
-  cardSha256?: string;
+export type HarnessCardDto = HarnessCard;
+
+interface RawEvaluationProvenance {
+  deterministic_vcr_only?: boolean;
+  deterministicVcrOnly?: boolean;
+  llm_tokens_used?: number;
+  llmTokensUsed?: number;
+  independent_blind_cases?: number;
+  independentBlindCases?: number;
+  tnr_execution_mode?: string;
+  tnrExecutionMode?: string;
 }
 
 interface BackendHarnessCardInner {
@@ -238,6 +245,10 @@ interface BackendHarnessCardInner {
   avg_token_savings_pct?: number;
   p95_latency_ms?: number;
   card_sha256?: string;
+  platform_version?: string;
+  platformVersion?: string;
+  evaluation_provenance?: RawEvaluationProvenance;
+  evaluationProvenance?: RawEvaluationProvenance;
 }
 
 interface BackendHarnessCardEnvelope {
@@ -253,6 +264,10 @@ interface BackendHarnessCardEnvelope {
   securityPassRate?: number;
   avgTokenCost?: string;
   p95Latency?: string;
+  platform_version?: string;
+  platformVersion?: string;
+  evaluation_provenance?: RawEvaluationProvenance;
+  evaluationProvenance?: RawEvaluationProvenance;
 }
 
 export type TnrActionMode = 'approve' | 'dry_run' | 'reject';
@@ -354,7 +369,15 @@ export interface TnrInvariantCheck {
 }
 
 export interface TnrActionResponse {
-  status: 'approved' | 'dry_run' | 'rejected' | 'simulated' | 'failed';
+  status:
+    | 'approved'
+    | 'dry_run'
+    | 'rejected'
+    | 'simulated'
+    | 'failed'
+    | 'reconciliation_required'
+    | 'rolled_back';
+  state?: string;
   mode: TnrActionMode;
   invariantsVerified: boolean;
   rollbackReady: boolean;
@@ -362,7 +385,13 @@ export interface TnrActionResponse {
   simulated: boolean;
   incidentMitigated: boolean;
   txnId?: string;
+  idempotencyKey?: string;
   approvedBy?: string;
+  reconciledBy?: string;
+  reconciledAt?: string;
+  reconciliationResolution?: string;
+  reconciliationNote?: string;
+  errorCode?: string;
   simulatedErrorRate?: string;
   invariants: TnrInvariantCheck[];
   message: string;
@@ -379,6 +408,8 @@ interface BackendTnrInvariantDto {
 interface BackendTnrResultDto {
   txn_id?: string;
   txnId?: string;
+  idempotency_key?: string;
+  idempotencyKey?: string;
   state?: string;
   dry_run?: boolean;
   dryRun?: boolean;
@@ -388,6 +419,14 @@ interface BackendTnrResultDto {
   invariants?: BackendTnrInvariantDto[];
   approved_by?: string | null;
   approvedBy?: string | null;
+  reconciled_by?: string | null;
+  reconciledBy?: string | null;
+  reconciled_at?: string | null;
+  reconciledAt?: string | null;
+  reconciliation_resolution?: string | null;
+  reconciliationResolution?: string | null;
+  reconciliation_note?: string | null;
+  reconciliationNote?: string | null;
   simulated?: boolean;
   incident_mitigated?: boolean;
   incidentMitigated?: boolean;
@@ -1110,6 +1149,22 @@ export function postMemoryRollback(
   );
 }
 
+function mapEvaluationProvenance(raw?: RawEvaluationProvenance): EvaluationProvenance | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const deterministicRaw = raw.deterministic_vcr_only ?? raw.deterministicVcrOnly;
+  const tokensRaw = raw.llm_tokens_used ?? raw.llmTokensUsed;
+  const blindRaw = raw.independent_blind_cases ?? raw.independentBlindCases;
+  const modeRaw = raw.tnr_execution_mode ?? raw.tnrExecutionMode;
+  const tokens = typeof tokensRaw === 'number' && Number.isFinite(tokensRaw) ? Math.max(0, tokensRaw) : 0;
+  const blind = typeof blindRaw === 'number' && Number.isFinite(blindRaw) ? Math.max(0, blindRaw) : 0;
+  return {
+    deterministic_vcr_only: deterministicRaw !== undefined ? Boolean(deterministicRaw) : true,
+    llm_tokens_used: tokens,
+    independent_blind_cases: blind,
+    tnr_execution_mode: typeof modeRaw === 'string' && modeRaw.trim() ? modeRaw : 'simulated_local',
+  };
+}
+
 function mapHarnessCard(payload: BackendHarnessCardEnvelope): HarnessCardDto {
   if (payload.harnessCard && typeof payload.harnessCard === 'object') {
     const inner = payload.harnessCard;
@@ -1119,6 +1174,10 @@ function mapHarnessCard(payload: BackendHarnessCardEnvelope): HarnessCardDto {
     const latencyMs = typeof inner.p95_latency_ms === 'number' ? inner.p95_latency_ms : 0;
     const tokenSavings =
       typeof inner.avg_token_savings_pct === 'number' ? inner.avg_token_savings_pct : 0;
+    const platformVersion = inner.platform_version ?? inner.platformVersion;
+    const provenance = mapEvaluationProvenance(
+      inner.evaluation_provenance ?? inner.evaluationProvenance,
+    );
     return {
       modelId: inner.model_id,
       promptVer: inner.prompt_ver ?? 'unknown',
@@ -1130,10 +1189,16 @@ function mapHarnessCard(payload: BackendHarnessCardEnvelope): HarnessCardDto {
       avgTokenCost: `-${tokenSavings.toFixed(1)}% tok`,
       p95Latency: `${Math.round(latencyMs)} ms`,
       cardSha256: inner.card_sha256,
+      ...(typeof platformVersion === 'string' ? { platform_version: platformVersion } : {}),
+      ...(provenance ? { evaluation_provenance: provenance } : {}),
     };
   }
 
   if (typeof payload.modelId === 'string' && typeof payload.paveCausalScore === 'number') {
+    const platformVersion = payload.platform_version ?? payload.platformVersion;
+    const provenance = mapEvaluationProvenance(
+      payload.evaluation_provenance ?? payload.evaluationProvenance,
+    );
     return {
       modelId: payload.modelId,
       promptVer: payload.promptVer ?? 'unknown',
@@ -1144,6 +1209,8 @@ function mapHarnessCard(payload: BackendHarnessCardEnvelope): HarnessCardDto {
       securityPassRate: payload.securityPassRate ?? 0,
       avgTokenCost: payload.avgTokenCost ?? 'n/a',
       p95Latency: payload.p95Latency ?? 'n/a',
+      ...(typeof platformVersion === 'string' ? { platform_version: platformVersion } : {}),
+      ...(provenance ? { evaluation_provenance: provenance } : {}),
     };
   }
 
@@ -1241,7 +1308,14 @@ function mapBackendTnrResult(
   const snapshotId = raw.pre_snapshot_id ?? raw.snapshot_id ?? payload.snapshotId ?? 'snap_auto';
   const state = raw.state ?? '';
   const txnId = raw.txn_id ?? raw.txnId ?? payload.txnId;
+  const idempotencyKey = raw.idempotency_key ?? raw.idempotencyKey ?? payload.idempotencyKey;
   const approvedBy = raw.approved_by ?? raw.approvedBy ?? undefined;
+  const reconciledBy = raw.reconciled_by ?? raw.reconciledBy ?? undefined;
+  const reconciledAt = raw.reconciled_at ?? raw.reconciledAt ?? undefined;
+  const reconciliationResolution =
+    raw.reconciliation_resolution ?? raw.reconciliationResolution ?? undefined;
+  const reconciliationNote = raw.reconciliation_note ?? raw.reconciliationNote ?? undefined;
+  const errorCode = raw.error_code ?? undefined;
   const backendSimulated = raw.simulated === true;
   const incidentMitigated =
     typeof raw.incidentMitigated === 'boolean'
@@ -1250,9 +1324,31 @@ function mapBackendTnrResult(
         ? raw.incident_mitigated
         : !backendSimulated && state === 'succeeded';
 
+  if (state === 'reconciliation_required') {
+    return {
+      status: 'reconciliation_required',
+      state: 'reconciliation_required',
+      mode: payload.mode,
+      invariantsVerified: false,
+      rollbackReady: false,
+      snapshotId,
+      simulated: backendSimulated,
+      incidentMitigated: false,
+      ...(txnId ? { txnId } : {}),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(approvedBy ? { approvedBy } : {}),
+      ...(errorCode ? { errorCode } : {}),
+      invariants,
+      message:
+        raw.error_message ??
+        `Reconciliation required (${idempotencyKey ?? txnId ?? 'unknown'}): lease expired after mutation started; automatic retry blocked by at-most-once guard.`,
+    };
+  }
+
   if (state === 'succeeded') {
     return {
       status: backendSimulated || !incidentMitigated ? 'simulated' : 'approved',
+      state: 'succeeded',
       mode: payload.mode,
       invariantsVerified,
       rollbackReady: Boolean(raw.pre_snapshot_id ?? raw.snapshot_id),
@@ -1260,7 +1356,12 @@ function mapBackendTnrResult(
       simulated: backendSimulated,
       incidentMitigated,
       ...(txnId ? { txnId } : {}),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       ...(approvedBy ? { approvedBy } : {}),
+      ...(reconciledBy ? { reconciledBy } : {}),
+      ...(reconciledAt ? { reconciledAt } : {}),
+      ...(reconciliationResolution ? { reconciliationResolution } : {}),
+      ...(reconciliationNote ? { reconciliationNote } : {}),
       invariants,
       message: backendSimulated
         ? `Live API (Simulated) · TNR ${txnId ?? ''} ran in simulated mode (incident not mitigated)`
@@ -1270,6 +1371,7 @@ function mapBackendTnrResult(
   if (state === 'dry_run_ok') {
     return {
       status: 'dry_run',
+      state: 'dry_run_ok',
       mode: 'dry_run',
       invariantsVerified,
       rollbackReady: Boolean(raw.pre_snapshot_id ?? raw.snapshot_id ?? payload.snapshotId),
@@ -1277,13 +1379,15 @@ function mapBackendTnrResult(
       simulated: backendSimulated,
       incidentMitigated: false,
       ...(txnId ? { txnId } : {}),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
       ...(approvedBy ? { approvedBy } : {}),
       invariants,
       message: `Live API · Dry-run verified (${txnId ?? 'dry-run'})`,
     };
   }
   return {
-    status: 'failed',
+    status: state === 'rolled_back' ? 'rolled_back' : 'failed',
+    ...(state ? { state } : {}),
     mode: payload.mode,
     invariantsVerified: false,
     rollbackReady: state === 'rolled_back',
@@ -1291,7 +1395,13 @@ function mapBackendTnrResult(
     simulated: backendSimulated,
     incidentMitigated: false,
     ...(txnId ? { txnId } : {}),
+    ...(idempotencyKey ? { idempotencyKey } : {}),
     ...(approvedBy ? { approvedBy } : {}),
+    ...(reconciledBy ? { reconciledBy } : {}),
+    ...(reconciledAt ? { reconciledAt } : {}),
+    ...(reconciliationResolution ? { reconciliationResolution } : {}),
+    ...(reconciliationNote ? { reconciliationNote } : {}),
+    ...(errorCode ? { errorCode } : {}),
     invariants,
     message: raw.error_message ?? `Live API · TNR finished in state "${state || 'unknown'}"`,
   };
@@ -1489,6 +1599,144 @@ export function postInvestigationTnr(
   options: ApiRequestOptions = {},
 ): Promise<WriteApiResult<TnrActionResponse>> {
   return executeTnrAction(investigationId, payload, options.signal, options);
+}
+
+export function reconcileTNRExecution(
+  idempotencyKey: string,
+  payload: ReconcileTNRRequest,
+  options: ApiRequestOptions = {},
+): Promise<WriteApiResult<ReconcileTNRResponse>> {
+  const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/remediation/tnr/${encodeURIComponent(
+    idempotencyKey,
+  )}/reconcile`;
+  const body = {
+    resolution: payload.resolution,
+    note: payload.note,
+    ...(payload.workspaceId ? { workspaceId: payload.workspaceId } : {}),
+  };
+
+  return postWriteStrict<ReconcileTNRResponse>(
+    async () => {
+      const raw = await fetchJsonWithTimeout<BackendTnrResultDto>(
+        url,
+        {
+          method: 'POST',
+          body: JSON.stringify(body),
+        },
+        options,
+      );
+      const nextState =
+        typeof raw.state === 'string' && raw.state
+          ? raw.state
+          : payload.resolution === 'confirmed_applied'
+            ? 'succeeded'
+            : 'rolled_back';
+      const txnId = raw.txn_id ?? raw.txnId;
+      const resolvedKey = raw.idempotency_key ?? raw.idempotencyKey ?? idempotencyKey;
+      const reconciledBy = raw.reconciled_by ?? raw.reconciledBy ?? undefined;
+      const reconciledAt = raw.reconciled_at ?? raw.reconciledAt ?? undefined;
+      const reconciliationResolution =
+        raw.reconciliation_resolution ?? raw.reconciliationResolution ?? payload.resolution;
+      const reconciliationNote =
+        raw.reconciliation_note ?? raw.reconciliationNote ?? payload.note;
+      const rawInvariants = Array.isArray(raw.invariant_results)
+        ? raw.invariant_results
+        : Array.isArray(raw.invariants)
+          ? raw.invariants
+          : [];
+      const invariantsVerified =
+        rawInvariants.length > 0 && rawInvariants.every((item) => Boolean(item.passed));
+      const backendSimulated = raw.simulated === true;
+      const incidentMitigated =
+        typeof raw.incidentMitigated === 'boolean'
+          ? raw.incidentMitigated
+          : typeof raw.incident_mitigated === 'boolean'
+            ? raw.incident_mitigated
+            : !backendSimulated && nextState === 'succeeded';
+
+      return {
+        ...(txnId ? { txnId } : {}),
+        idempotencyKey: resolvedKey,
+        state: nextState,
+        ...(reconciledBy ? { reconciledBy } : {}),
+        ...(reconciledAt ? { reconciledAt } : {}),
+        reconciliationResolution,
+        reconciliationNote,
+        simulated: backendSimulated,
+        incidentMitigated,
+        invariantsVerified,
+        rollbackReady: nextState === 'rolled_back' || Boolean(raw.pre_snapshot_id ?? raw.snapshot_id),
+        snapshotId: raw.pre_snapshot_id ?? raw.snapshot_id ?? 'snap_auto',
+        message:
+          raw.error_message ??
+          `Reconciled ${resolvedKey} as ${reconciliationResolution} → ${nextState}`,
+      };
+    },
+    () => {
+      const nextState =
+        payload.resolution === 'confirmed_applied' ? 'succeeded' : 'rolled_back';
+      return {
+        idempotencyKey,
+        state: nextState,
+        reconciledBy: 'demo-admin',
+        reconciledAt: new Date().toISOString(),
+        reconciliationResolution: payload.resolution,
+        reconciliationNote: payload.note,
+        simulated: true,
+        incidentMitigated: false,
+        invariantsVerified: nextState === 'succeeded',
+        rollbackReady: nextState === 'rolled_back',
+        message: `Simulated Demo · Reconciled ${idempotencyKey} → ${nextState}`,
+      };
+    },
+    options,
+  );
+}
+
+const DEFAULT_TNR_STATUS: TNRStatusResponse = {
+  version: '1.11.0',
+  tnr_executor_mode: 'simulated_local',
+  tnrExecutorMode: 'simulated_local',
+  control_plane_configured: false,
+  prometheus_configured: false,
+};
+
+interface RawTNRStatusResponse {
+  version?: string;
+  tnr_executor_mode?: string;
+  tnrExecutorMode?: string;
+  control_plane_configured?: boolean;
+  controlPlaneConfigured?: boolean;
+  prometheus_configured?: boolean;
+  prometheusConfigured?: boolean;
+}
+
+export function fetchTNRStatus(
+  options: ApiRequestOptions = {},
+): Promise<ApiResult<TNRStatusResponse>> {
+  const url = `${getHarnessBaseUrl(options.harnessUrl)}/api/v1/remediation/tnr/status`;
+  return requestWithFallback(
+    async () => {
+      const raw = await fetchJsonWithTimeout<RawTNRStatusResponse>(
+        url,
+        { method: 'GET' },
+        options,
+      );
+      const mode =
+        raw?.tnr_executor_mode ?? raw?.tnrExecutorMode ?? DEFAULT_TNR_STATUS.tnr_executor_mode;
+      return {
+        version: typeof raw?.version === 'string' ? raw.version : DEFAULT_TNR_STATUS.version,
+        tnr_executor_mode: mode,
+        tnrExecutorMode: mode,
+        control_plane_configured: Boolean(
+          raw?.control_plane_configured ?? raw?.controlPlaneConfigured,
+        ),
+        prometheus_configured: Boolean(raw?.prometheus_configured ?? raw?.prometheusConfigured),
+      };
+    },
+    () => ({ ...DEFAULT_TNR_STATUS }),
+    options,
+  );
 }
 
 export function fetchCapabilities(

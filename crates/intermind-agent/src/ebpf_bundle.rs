@@ -546,11 +546,18 @@ pub fn validate_elf64_bpf_header(bytes: &[u8]) -> Result<(), EbpfBundleError> {
         }
     }
 
-    let has_valid_shoff = e_shoff >= ELF64_HEADER_SIZE as u64 && e_shoff < len_u64;
-    let has_valid_phoff = e_phoff >= ELF64_HEADER_SIZE as u64 && e_phoff < len_u64;
+    let has_valid_shoff = e_shoff >= ELF64_HEADER_SIZE as u64
+        && e_shoff < len_u64
+        && e_shnum >= 1
+        && e_shentsize >= ELF64_HEADER_SIZE as u64;
+    let has_valid_phoff = e_phoff >= ELF64_HEADER_SIZE as u64
+        && e_phoff < len_u64
+        && e_phnum >= 1
+        && e_phentsize >= 56;
     if !has_valid_shoff && !has_valid_phoff {
         return Err(EbpfBundleError::InvalidElfHeader(
-            "ELF64 BPF object must declare an in-bounds section header (e_shoff >= 64) or program header (e_phoff >= 64)".to_string(),
+            "ELF64 BPF object must declare an in-bounds section header table (e_shoff >= 64, e_shnum >= 1, e_shentsize >= 64) or program header table (e_phoff >= 64, e_phnum >= 1, e_phentsize >= 56)"
+                .to_string(),
         ));
     }
 
@@ -1117,5 +1124,108 @@ mod tests {
             }
             other => panic!("expected ProcNetFallback for kernel < 5.8, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn oversized_elf_payload_exceeding_4mib_is_rejected() {
+        let sk = test_signing_key(0xBC);
+        let payload_len = DEFAULT_MAX_ELF_BYTES + 1 - ELF64_HEADER_SIZE - 64;
+        let oversized_elf = build_minimal_elf64_bpf(&vec![0x95u8; payload_len]);
+        assert_eq!(oversized_elf.len(), DEFAULT_MAX_ELF_BYTES + 1);
+
+        let bundle = sign_ebpf_bundle_for_test(
+            1,
+            5,
+            8,
+            true,
+            1_700_000_000,
+            1_800_000_000,
+            "prod-key-1",
+            &sk,
+            oversized_elf,
+        );
+
+        let mut verifier =
+            EbpfBundleVerifier::new().with_trusted_key("prod-key-1", sk.verifying_key());
+        let err = verifier
+            .verify_and_accept(&bundle, &linux_6_8_caps(), 1_750_000_000)
+            .expect_err("oversized ELF > 4 MiB must be rejected");
+        assert_eq!(
+            err,
+            EbpfBundleError::ElfTooLarge {
+                size_bytes: DEFAULT_MAX_ELF_BYTES + 1,
+                max_bytes: DEFAULT_MAX_ELF_BYTES,
+            }
+        );
+    }
+
+    #[test]
+    fn signature_verified_before_elf_size_digest_or_parse() {
+        let trusted_sk = test_signing_key(0xCD);
+        let rogue_sk = test_signing_key(0xCE);
+
+        // Oversized garbage non-ELF payload paired with a forged/bad signature must fail
+        // at Ed25519 signature verification before ELF size checking, hashing, or parsing.
+        let garbage_oversized = vec![0xDEu8; DEFAULT_MAX_ELF_BYTES + 64];
+        let mut forged = sign_ebpf_bundle_for_test(
+            1,
+            5,
+            8,
+            true,
+            1_700_000_000,
+            1_800_000_000,
+            "prod-key-1",
+            &trusted_sk,
+            garbage_oversized,
+        );
+        // Flip a byte in the signature hex to break signature verification.
+        let mut sig_bytes = hex::decode(&forged.signature_hex).unwrap();
+        sig_bytes[0] ^= 0xFF;
+        forged.signature_hex = hex::encode(sig_bytes);
+
+        let mut verifier =
+            EbpfBundleVerifier::new().with_trusted_key("prod-key-1", trusted_sk.verifying_key());
+        let err = verifier
+            .verify_and_accept(&forged, &linux_6_8_caps(), 1_750_000_000)
+            .expect_err("bad signature must fail before ELF parsing or size check");
+        assert!(matches!(
+            err,
+            EbpfBundleError::SignatureVerificationFailed { ref key_id } if key_id == "prod-key-1"
+        ));
+
+        // Untrusted signer key with malformed non-ELF bytes must fail at UntrustedSigner.
+        let untrusted = sign_ebpf_bundle_for_test(
+            2,
+            5,
+            8,
+            true,
+            1_700_000_000,
+            1_800_000_000,
+            "unknown-key",
+            &rogue_sk,
+            b"NOT_AN_ELF".to_vec(),
+        );
+        let err2 = verifier
+            .verify_and_accept(&untrusted, &linux_6_8_caps(), 1_750_000_000)
+            .expect_err("untrusted signer must fail before ELF parsing");
+        assert!(matches!(
+            err2,
+            EbpfBundleError::UntrustedSigner { ref key_id } if key_id == "unknown-key"
+        ));
+
+        // Also ensure non-64-bit ELFCLASS32 header and zero-entry e_shnum are rejected.
+        let mut elf32 = build_minimal_elf64_bpf(&[0x95; 8]);
+        elf32[4] = 1; // ELFCLASS32
+        assert!(matches!(
+            validate_elf64_bpf_header(&elf32),
+            Err(EbpfBundleError::InvalidElfHeader(_))
+        ));
+
+        let mut zero_shnum = build_minimal_elf64_bpf(&[0x95; 8]);
+        zero_shnum[60..62].copy_from_slice(&0u16.to_le_bytes());
+        assert!(matches!(
+            validate_elf64_bpf_header(&zero_shnum),
+            Err(EbpfBundleError::InvalidElfHeader(_))
+        ));
     }
 }

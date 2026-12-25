@@ -106,6 +106,19 @@
     "hitlRequestFailed": "写操作失败（未变更状态）：{{error}}",
     "hitlTarget": "目标版本",
     "hitlSnapshot": "前置快照",
+    "hitlReconcileTitle": "需要管理员人工对账",
+    "hitlReconcileDesc": "外部变更启动后租约已过期。为防止重复变更，至多一次（at-most-once）保护门禁已阻止自动重试，请管理员确认集群实际状态。",
+    "hitlReconcileKeyLabel": "幂等键",
+    "hitlReconcileNoteLabel": "操作员审计备注",
+    "hitlReconcileNotePlaceholder": "记录已核实的集群状态（例如已检查滚动发布状态）…",
+    "hitlReconcileConfirmApplied": "确认已生效",
+    "hitlReconcileConfirmNotApplied": "确认未生效",
+    "hitlReconcileSubmitting": "对账中…",
+    "hitlReconcileSucceededState": "已对账 · 确认已生效（succeeded）",
+    "hitlReconcileRolledBackState": "已对账 · 确认未生效（rolled_back）",
+    "hitlReconcileState": "等待管理员对账（已阻止自动重试）",
+    "hitlReconcileForbidden": "需要管理员权限（HTTP 403）：{{error}}",
+    "hitlReconcileConflict": "对账状态冲突（HTTP 409）：{{error}}",
     "largeTopoCulling": "已启用视口裁剪（{{count}} 节点）"
   },
   "memory": {
@@ -193,7 +206,16 @@
     "chaosColRollback": "自动回滚",
     "chaosColLatency": "耗时",
     "chaosPassed": "通过",
-    "chaosFailed": "失败"
+    "chaosFailed": "失败",
+    "provenanceLabel": "评测来源",
+    "provenanceModeVcr": "确定性 VCR",
+    "provenanceModeLive": "真实 LLM 盲测",
+    "provenanceTokensZero": "0 tokens（离线 VCR）",
+    "provenanceTokensCount": "{{count}} tokens",
+    "provenanceBlindCases": "{{count}} 个盲测用例",
+    "provenanceTnrLive": "TNR: live_control_plane",
+    "provenanceTnrSimulated": "TNR: simulated_local",
+    "provenanceTnrCustom": "TNR: {{mode}}"
   },
   "shells": {
     "inboxTitle": "聚合告警收件箱",

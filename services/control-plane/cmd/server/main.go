@@ -43,9 +43,10 @@ const (
 	envGatewayListenAddr    = "GATEWAY_LISTEN_ADDR"
 	envGatewayProtocol      = "GATEWAY_PROTOCOL"
 	envGatewayYamuxAddr     = "GATEWAY_YAMUX_LISTEN_ADDR"
+	envGinMode              = "GIN_MODE"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.10.0"
+	serviceVersion = "1.11.0"
 
 	minProductionSecretBytes       = 32
 	minProductionSecretUniqueBytes = 8
@@ -54,6 +55,20 @@ const (
 type sliceModule interface {
 	RegisterRoutes(gin.IRoutes)
 	RegisterCapabilities() error
+}
+
+// configureGinMode switches Gin to ReleaseMode when INTERMIND_ENV is "production"
+// or "prod" (case-insensitive) and GIN_MODE is not explicitly set.
+func configureGinMode(intermindEnv, ginMode string) string {
+	if explicit := strings.TrimSpace(ginMode); explicit != "" {
+		gin.SetMode(explicit)
+		return gin.Mode()
+	}
+	switch strings.ToLower(strings.TrimSpace(intermindEnv)) {
+	case "production", "prod":
+		gin.SetMode(gin.ReleaseMode)
+	}
+	return gin.Mode()
 }
 
 func buildRouter(authSecret []byte, pgOutboxStore *kernel.PgOutboxStore, modules []sliceModule) (*gin.Engine, error) {
@@ -367,6 +382,8 @@ func main() {
 	if err := ValidateProductionConfig(os.Getenv); err != nil {
 		log.Fatalf("%v", err)
 	}
+	ginMode := configureGinMode(os.Getenv(kernel.IntermindEnvVar), os.Getenv(envGinMode))
+	log.Printf("gin mode configured: %s", ginMode)
 
 	authSecret, ephemeral, err := kernel.ResolveAuthSecretFromEnv(os.Getenv)
 	if err != nil {

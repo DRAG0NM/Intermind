@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:08e99695-9c01-5a3c-acb7-58e872cebd47",
+  "serialNumber": "urn:uuid:2b41928e-92ad-5a55-8a1e-a4df6f3cb2f1",
   "version": 1,
   "metadata": {
     "tools": {
@@ -1089,14 +1089,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/deranged@0.3.11",
+      "bom-ref": "pkg:cargo/deranged@0.5.9",
       "name": "deranged",
-      "version": "0.3.11",
-      "purl": "pkg:cargo/deranged@0.3.11",
+      "version": "0.5.9",
+      "purl": "pkg:cargo/deranged@0.5.9",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "b42b6fa04a440b495c8b04d0e71b707c585f83cb9cb28cf8cd0d976c315e31b4"
+          "content": "9e9de72ce2ad1f90dc62fa25f0f430ef85eb4b0d8fa0be4f30373bc40a21d28e"
         }
       ],
       "properties": [
@@ -3757,14 +3757,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/pyo3-build-config@0.23.5",
+      "bom-ref": "pkg:cargo/pyo3-build-config@0.24.2",
       "name": "pyo3-build-config",
-      "version": "0.23.5",
-      "purl": "pkg:cargo/pyo3-build-config@0.23.5",
+      "version": "0.24.2",
+      "purl": "pkg:cargo/pyo3-build-config@0.24.2",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "94f6cbe86ef3bf18998d9df6e0f3fc1050a8c5efa409bf712e661a4366e010fb"
+          "content": "99636d423fa2ca130fa5acde3059308006d46f98caac629418e53f7ebb1e9999"
         }
       ],
       "properties": [
@@ -3780,14 +3780,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/pyo3-ffi@0.23.5",
+      "bom-ref": "pkg:cargo/pyo3-ffi@0.24.2",
       "name": "pyo3-ffi",
-      "version": "0.23.5",
-      "purl": "pkg:cargo/pyo3-ffi@0.23.5",
+      "version": "0.24.2",
+      "purl": "pkg:cargo/pyo3-ffi@0.24.2",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "e9f1b4c431c0bb1c8fb0a338709859eed0d030ff6daa34368d3b152a63dfdd8d"
+          "content": "78f9cf92ba9c409279bc3305b5409d90db2d2c22392d443a87df3a1adad59e33"
         }
       ],
       "properties": [
@@ -3803,14 +3803,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/pyo3-macros-backend@0.23.5",
+      "bom-ref": "pkg:cargo/pyo3-macros-backend@0.24.2",
       "name": "pyo3-macros-backend",
-      "version": "0.23.5",
-      "purl": "pkg:cargo/pyo3-macros-backend@0.23.5",
+      "version": "0.24.2",
+      "purl": "pkg:cargo/pyo3-macros-backend@0.24.2",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "fca6726ad0f3da9c9de093d6f116a93c1a38e417ed73bf138472cf4064f72028"
+          "content": "822ece1c7e1012745607d5cf0bcb2874769f0f7cb34c4cde03b9358eb9ef911a"
         }
       ],
       "properties": [
@@ -3826,14 +3826,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/pyo3-macros@0.23.5",
+      "bom-ref": "pkg:cargo/pyo3-macros@0.24.2",
       "name": "pyo3-macros",
-      "version": "0.23.5",
-      "purl": "pkg:cargo/pyo3-macros@0.23.5",
+      "version": "0.24.2",
+      "purl": "pkg:cargo/pyo3-macros@0.24.2",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "fbc2201328f63c4710f68abdf653c89d8dbc2858b88c5d88b0ff38a75288a9da"
+          "content": "0b999cb1a6ce21f9a6b147dcf1be9ffedf02e0043aec74dc390f3007047cecd9"
         }
       ],
       "properties": [
@@ -3849,14 +3849,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/pyo3@0.23.5",
+      "bom-ref": "pkg:cargo/pyo3@0.24.2",
       "name": "pyo3",
-      "version": "0.23.5",
-      "purl": "pkg:cargo/pyo3@0.23.5",
+      "version": "0.24.2",
+      "purl": "pkg:cargo/pyo3@0.24.2",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "7778bffd85cf38175ac1f545509665d0b9b92a198ca7941f131f85f7a4f9a872"
+          "content": "e5203598f366b11a02b13aa20cab591229ff0a89fd121a308a5df751d5fc9219"
         }
       ],
       "properties": [
@@ -5206,14 +5206,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/target-lexicon@0.12.16",
+      "bom-ref": "pkg:cargo/target-lexicon@0.13.6",
       "name": "target-lexicon",
-      "version": "0.12.16",
-      "purl": "pkg:cargo/target-lexicon@0.12.16",
+      "version": "0.13.6",
+      "purl": "pkg:cargo/target-lexicon@0.13.6",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "61c41af27dd6d1e27b1b16b489db798443478cef1f06a660c96db617ba5de3b1"
+          "content": "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
         }
       ],
       "properties": [
@@ -5367,14 +5367,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/time-core@0.1.2",
+      "bom-ref": "pkg:cargo/time-core@0.1.7",
       "name": "time-core",
-      "version": "0.1.2",
-      "purl": "pkg:cargo/time-core@0.1.2",
+      "version": "0.1.7",
+      "purl": "pkg:cargo/time-core@0.1.7",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "ef927ca75afb808a4d64dd374f00a2adf8d0fcff8e7b184af886c3c87ec4a3f3"
+          "content": "8b36ee98fd31ec7426d599183e8fe26932a8dc1fb76ddb6214d05493377d34ca"
         }
       ],
       "properties": [
@@ -5390,14 +5390,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/time-macros@0.2.19",
+      "bom-ref": "pkg:cargo/time-macros@0.2.25",
       "name": "time-macros",
-      "version": "0.2.19",
-      "purl": "pkg:cargo/time-macros@0.2.19",
+      "version": "0.2.25",
+      "purl": "pkg:cargo/time-macros@0.2.25",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "2834e6017e3e5e4b9834939793b282bc03b37a3336245fa820e35e233e2a85de"
+          "content": "71e552d1249bf61ac2a52db88179fd0673def1e1ad8243a00d9ec9ed71fee3dd"
         }
       ],
       "properties": [
@@ -5413,14 +5413,14 @@
     },
     {
       "type": "library",
-      "bom-ref": "pkg:cargo/time@0.3.37",
+      "bom-ref": "pkg:cargo/time@0.3.45",
       "name": "time",
-      "version": "0.3.37",
-      "purl": "pkg:cargo/time@0.3.37",
+      "version": "0.3.45",
+      "purl": "pkg:cargo/time@0.3.45",
       "hashes": [
         {
           "alg": "SHA-256",
-          "content": "35e7868883861bd0e56d9ac6efcaaca0d6d5d82a2a7ec8209ff492c07cf37b21"
+          "content": "f9e442fc33d7fdb45aa9bfeb312c095964abdf596f7567261062b2a7107aaabd"
         }
       ],
       "properties": [

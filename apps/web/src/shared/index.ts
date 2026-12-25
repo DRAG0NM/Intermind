@@ -17,7 +17,17 @@ export type {
 } from './vitals';
 export { INTERMIND_ERROR_CODES } from './errorCodes';
 export type { IntermindErrorCode } from './errorCodes';
-export type { NavRouteId, ThemeMode, SupportedLocale, IncidentSummary } from './types';
+export type {
+  EvaluationProvenance,
+  HarnessCard,
+  IncidentSummary,
+  NavRouteId,
+  ReconcileTNRRequest,
+  ReconcileTNRResponse,
+  SupportedLocale,
+  ThemeMode,
+  TNRStatusResponse,
+} from './types';
 export {
   DEFAULT_WORKSPACE_ID,
   clearAuthSession,
@@ -57,6 +67,7 @@ export {
   fetchMetricsStatus,
   fetchNginxUpstreams,
   fetchRegionLeases,
+  fetchTNRStatus,
   getControlPlaneBaseUrl,
   getHarnessBaseUrl,
   getHarnessStreamUrl,
@@ -65,6 +76,7 @@ export {
   postInvestigationTnr,
   postMemoryRollback,
   postSleepConsolidation,
+  reconcileTNRExecution,
   triggerRegionFailover,
 } from './api';
 export type {

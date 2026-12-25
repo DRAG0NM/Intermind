@@ -14,12 +14,14 @@ import {
   fetchChaosBenchmark,
   fetchGuardStatus,
   fetchHarnessCard,
+  fetchTNRStatus,
   formatNumber,
   formatPercent,
   type ApiSource,
   type ChaosBenchmarkDto,
   type GuardStatusDto,
   type HarnessCardDto,
+  type TNRStatusResponse,
 } from '@/shared';
 import { EVAL_CASES, HARNESS_CARD, VCR_DIFF_SUMMARY, type EvalCaseRow } from './data';
 import { VcrDiffPanel } from './VcrDiffPanel';
@@ -41,6 +43,7 @@ export function EvalsView({ onDataSourceChange }: EvalsViewProps = {}) {
   const [guardStatus, setGuardStatus] = useState<GuardStatusDto>(() => ({
     ...DEFAULT_GUARD_STATUS,
   }));
+  const [tnrStatus, setTnrStatus] = useState<TNRStatusResponse | null>(null);
   const [selectedCaseId, setSelectedCaseId] = useState<string>('RCA-01');
   const [diffOpen, setDiffOpen] = useState<boolean>(false);
 
@@ -50,18 +53,33 @@ export function EvalsView({ onDataSourceChange }: EvalsViewProps = {}) {
       fetchHarnessCard(HARNESS_CARD, { signal: controller.signal }),
       fetchChaosBenchmark(controller.signal),
       fetchGuardStatus(controller.signal),
-    ]).then(([cardRes, chaosRes, guardRes]) => {
+      fetchTNRStatus({ signal: controller.signal }),
+    ]).then(([cardRes, chaosRes, guardRes, tnrRes]) => {
       if (controller.signal.aborted) return;
       setHarnessCard(cardRes.data);
       setChaosBenchmark(chaosRes.data);
       setChaosSource(chaosRes.source);
       setGuardStatus(guardRes.data);
+      setTnrStatus(tnrRes.data);
       // Report live only when primary evaluation sources succeeded (never for auxiliary guard status alone).
       const primaryLive = cardRes.source === 'live' && chaosRes.source === 'live';
       onDataSourceChange?.(primaryLive ? 'live' : 'demo');
     });
     return () => controller.abort();
   }, [onDataSourceChange]);
+
+  const provenance = harnessCard.evaluation_provenance;
+  const isDeterministicVcr = provenance ? provenance.deterministic_vcr_only : true;
+  const llmTokensUsed = provenance?.llm_tokens_used ?? 0;
+  const independentBlindCases = provenance?.independent_blind_cases ?? 0;
+  const activeTnrMode =
+    provenance?.tnr_execution_mode ?? tnrStatus?.tnrExecutorMode ?? 'simulated_local';
+  const tnrModeLabel =
+    activeTnrMode === 'live_control_plane'
+      ? t('evals.provenanceTnrLive')
+      : activeTnrMode === 'simulated_local'
+        ? t('evals.provenanceTnrSimulated')
+        : t('evals.provenanceTnrCustom', { mode: activeTnrMode });
 
   const isRustGuardBridge = /rust|http|bridge|remote/i.test(guardStatus.mode);
 
@@ -193,7 +211,62 @@ export function EvalsView({ onDataSourceChange }: EvalsViewProps = {}) {
             <Badge tone="warning" mono>
               {harnessCard.memoryPolicyVer}
             </Badge>
+            {harnessCard.platform_version && (
+              <Badge tone="neutral" mono data-testid="harness-platform-version">
+                v{harnessCard.platform_version}
+              </Badge>
+            )}
           </div>
+        </div>
+
+        {/* Evaluation Provenance Banner */}
+        <div
+          data-testid="harness-provenance-banner"
+          className={`flex flex-wrap items-center justify-between gap-2 rounded-md border px-3 py-2 text-[11px] ${
+            isDeterministicVcr
+              ? 'border-[var(--status-warning)]/40 bg-[var(--status-warning-soft,var(--accent-primary-soft))]/30'
+              : 'border-[var(--status-healthy)]/40 bg-[var(--status-healthy-soft)]/40'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold text-[var(--text-secondary)] uppercase tracking-wide text-[10px]">
+              {t('evals.provenanceLabel')}
+            </span>
+            <Badge
+              tone={isDeterministicVcr ? 'warning' : 'healthy'}
+              data-testid="provenance-mode-badge"
+            >
+              {isDeterministicVcr
+                ? t('evals.provenanceModeVcr')
+                : t('evals.provenanceModeLive')}
+            </Badge>
+            <span
+              data-testid="provenance-tokens"
+              className="font-mono text-[var(--text-primary)] tabular-nums"
+            >
+              {llmTokensUsed === 0
+                ? t('evals.provenanceTokensZero')
+                : t('evals.provenanceTokensCount', {
+                    count: formatNumber(llmTokensUsed, i18n.language),
+                  })}
+            </span>
+            <span className="text-[var(--text-secondary)]" aria-hidden="true">
+              ·
+            </span>
+            <span
+              data-testid="provenance-blind-cases"
+              className="font-mono text-[var(--text-primary)] tabular-nums"
+            >
+              {t('evals.provenanceBlindCases', { count: independentBlindCases })}
+            </span>
+          </div>
+          <Badge
+            tone={activeTnrMode === 'live_control_plane' ? 'healthy' : 'warning'}
+            mono
+            data-testid="provenance-tnr-mode-badge"
+          >
+            {tnrModeLabel}
+          </Badge>
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">

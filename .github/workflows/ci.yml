@@ -93,6 +93,8 @@ jobs:
           INTERMIND_EVENT_SIGNING_SECRET: ci_secret_evt_sg_4a8d2f6c9e1b7053a4d8f2c6e9b17503
           INTERMIND_COMPLIANCE_HMAC_KEY: ci_secret_cmp_hm_9e2b5d8a1c7f4063e9b2d5a8c1f74603
           INTERMIND_CONSOLE_CHAIN_KEY: ci_secret_cns_ch_3f7a1c5e8b2d9046f3a7c1e5b8d29406
+          INTERMIND_APPROVAL_HMAC_SECRET: ci_secret_hitl_ap_8b2e5d1a9c4f7036b8e2d5a1c9f47306
+          INTERMIND_HARNESS_CARD_HMAC_SECRET: ci_secret_card_hm_6d9a2c5e8b1f4073d6a9c2e5b8f14703
         run: |
           python3 scripts/validate_env.py --from-env
           docker compose -f deploy/compose/docker-compose.yml --profile full config --quiet

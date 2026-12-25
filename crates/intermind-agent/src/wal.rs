@@ -336,14 +336,15 @@ impl DiskWal {
 
         let seq = self.next_seq;
         let next_after = self.next_seq.checked_add(1).ok_or(WalError::SequenceOverflow)?;
-        self.next_seq = next_after;
-        self.last_appended_seq = seq;
 
         let encoded = encode_record(seq, payload);
         self.active_file.write_all(&encoded)?;
         if self.config.sync_on_append {
             self.active_file.sync_data()?;
         }
+
+        self.next_seq = next_after;
+        self.last_appended_seq = seq;
 
         if self.active.record_count == 0 {
             self.active.min_seq = seq;
@@ -914,5 +915,63 @@ mod tests {
         let records = wal2.replay_unacked().unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].payload, b"survives-concurrent-open");
+    }
+
+    #[test]
+    fn wal_recovers_from_corrupted_crc_and_torn_half_frame() {
+        let dir = tempdir().unwrap();
+        let cfg = WalConfig::new(dir.path());
+
+        let (wal_path, valid_len) = {
+            let mut wal = DiskWal::open(cfg.clone()).unwrap();
+            assert_eq!(wal.append(b"durable-1").unwrap(), 1);
+            assert_eq!(wal.append(b"durable-2").unwrap(), 2);
+            let path = wal.wal_file_path().to_path_buf();
+            let len = fs::metadata(&path).unwrap().len();
+            (path, len)
+        };
+
+        // Build a complete seq=3 frame with a corrupted CRC32 byte, followed by a torn half-frame.
+        let mut bad_crc_frame = encode_record(3, b"corrupt-crc-payload");
+        let last_idx = bad_crc_frame.len() - 1;
+        bad_crc_frame[last_idx] ^= 0x5A;
+
+        let mut torn_half = encode_record(4, b"torn-write-payload-never-finished");
+        torn_half.truncate(HEADER_LEN + 6);
+
+        let expected_tail_bytes = (bad_crc_frame.len() + torn_half.len()) as u64;
+        {
+            let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
+            f.write_all(&bad_crc_frame).unwrap();
+            f.write_all(&torn_half).unwrap();
+            f.sync_all().unwrap();
+        }
+
+        let mut recovered =
+            DiskWal::open(cfg.clone()).expect("WAL must recover from corrupted CRC + torn tail");
+        assert_eq!(
+            recovered.recovered_corrupt_tail_bytes(),
+            expected_tail_bytes
+        );
+        assert_eq!(fs::metadata(&wal_path).unwrap().len(), valid_len);
+
+        let records = recovered.replay_unacked().unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].seq, 1);
+        assert_eq!(records[0].payload, b"durable-1");
+        assert_eq!(records[1].seq, 2);
+        assert_eq!(records[1].payload, b"durable-2");
+
+        // Appending after recovery must reuse seq=3 cleanly and survive another reopen.
+        let s3 = recovered.append(b"clean-after-recovery").unwrap();
+        assert_eq!(s3, 3);
+        drop(recovered);
+
+        let mut reopened = DiskWal::open(cfg).expect("reopen after recovery append succeeds");
+        assert_eq!(reopened.recovered_corrupt_tail_bytes(), 0);
+        let final_records = reopened.replay_unacked().unwrap();
+        assert_eq!(final_records.len(), 3);
+        assert_eq!(final_records[2].seq, 3);
+        assert_eq!(final_records[2].payload, b"clean-after-recovery");
     }
 }

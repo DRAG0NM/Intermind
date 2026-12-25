@@ -106,6 +106,19 @@
     "hitlRequestFailed": "Échec de l'action (état inchangé) : {{error}}",
     "hitlTarget": "Version cible",
     "hitlSnapshot": "Instantané préalable",
+    "hitlReconcileTitle": "Réconciliation requise",
+    "hitlReconcileDesc": "Le bail a expiré après le début de la mutation externe. La réexécution automatique est bloquée par la garde at-most-once jusqu'à confirmation par un administrateur.",
+    "hitlReconcileKeyLabel": "Clé d'idempotence",
+    "hitlReconcileNoteLabel": "Note d'audit opérateur",
+    "hitlReconcileNotePlaceholder": "Documenter l'état vérifié du cluster (ex. statut de déploiement)…",
+    "hitlReconcileConfirmApplied": "Confirmer appliqué",
+    "hitlReconcileConfirmNotApplied": "Confirmer non appliqué",
+    "hitlReconcileSubmitting": "Réconciliation…",
+    "hitlReconcileSucceededState": "Réconcilié · Appliqué confirmé (succeeded)",
+    "hitlReconcileRolledBackState": "Réconcilié · Non appliqué confirmé (rolled_back)",
+    "hitlReconcileState": "En attente de réconciliation admin (relance auto bloquée)",
+    "hitlReconcileForbidden": "Rôle administrateur requis (HTTP 403) : {{error}}",
+    "hitlReconcileConflict": "Conflit de réconciliation (HTTP 409) : {{error}}",
     "largeTopoCulling": "Filtrage de vue actif ({{count}} nœuds)"
   },
   "memory": {
@@ -193,7 +206,16 @@
     "chaosColRollback": "Auto-rollback",
     "chaosColLatency": "Latence",
     "chaosPassed": "Réussi",
-    "chaosFailed": "Échec"
+    "chaosFailed": "Échec",
+    "provenanceLabel": "Provenance d'évaluation",
+    "provenanceModeVcr": "VCR déterministe",
+    "provenanceModeLive": "Éval aveugle LLM live",
+    "provenanceTokensZero": "0 tokens (VCR hors ligne)",
+    "provenanceTokensCount": "{{count}} tokens",
+    "provenanceBlindCases": "{{count}} cas aveugles",
+    "provenanceTnrLive": "TNR: live_control_plane",
+    "provenanceTnrSimulated": "TNR: simulated_local",
+    "provenanceTnrCustom": "TNR: {{mode}}"
   },
   "shells": {
     "inboxTitle": "Boîte d'alertes agrégées",

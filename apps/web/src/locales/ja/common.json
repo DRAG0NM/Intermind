@@ -106,6 +106,19 @@
     "hitlRequestFailed": "書き込み失敗（状態未変更）: {{error}}",
     "hitlTarget": "対象バージョン",
     "hitlSnapshot": "事前スナップショット",
+    "hitlReconcileTitle": "管理者による照合が必要です",
+    "hitlReconcileDesc": "外部変更の開始後にリースが期限切れになりました。at-most-once ガードにより自動再実行はブロックされています。管理者がクラスタ状態を確認してください。",
+    "hitlReconcileKeyLabel": "べき等キー",
+    "hitlReconcileNoteLabel": "運用者監査メモ",
+    "hitlReconcileNotePlaceholder": "確認済みクラスタ状態を記録（例: ロールアウト状態を確認済み）…",
+    "hitlReconcileConfirmApplied": "適用済みとして確認",
+    "hitlReconcileConfirmNotApplied": "未適用として確認",
+    "hitlReconcileSubmitting": "照合中…",
+    "hitlReconcileSucceededState": "照合完了 · 適用済みを確認（succeeded）",
+    "hitlReconcileRolledBackState": "照合完了 · 未適用を確認（rolled_back）",
+    "hitlReconcileState": "管理者の照合待ち（自動再試行をブロック中）",
+    "hitlReconcileForbidden": "管理者権限が必要です（HTTP 403）: {{error}}",
+    "hitlReconcileConflict": "照合の競合（HTTP 409）: {{error}}",
     "largeTopoCulling": "ビューポートカリング有効（{{count}} ノード）"
   },
   "memory": {
@@ -193,7 +206,16 @@
     "chaosColRollback": "自動ロールバック",
     "chaosColLatency": "レイテンシ",
     "chaosPassed": "合格",
-    "chaosFailed": "失敗"
+    "chaosFailed": "失敗",
+    "provenanceLabel": "評価来歴",
+    "provenanceModeVcr": "決定論的 VCR",
+    "provenanceModeLive": "実 LLM ブラインド評価",
+    "provenanceTokensZero": "0 tokens（オフライン VCR）",
+    "provenanceTokensCount": "{{count}} tokens",
+    "provenanceBlindCases": "ブラインド {{count}} 件",
+    "provenanceTnrLive": "TNR: live_control_plane",
+    "provenanceTnrSimulated": "TNR: simulated_local",
+    "provenanceTnrCustom": "TNR: {{mode}}"
   },
   "shells": {
     "inboxTitle": "集約アラート受信トレイ",

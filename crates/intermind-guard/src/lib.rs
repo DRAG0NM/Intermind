@@ -73,7 +73,7 @@ pub mod proto {
 
 #[cfg(feature = "python")]
 mod python_bindings {
-    use super::*;
+    use super::GuardPolicy;
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
 

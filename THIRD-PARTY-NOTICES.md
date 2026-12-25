@@ -1,6 +1,6 @@
 # Third-Party Legal Notices & License Inventory
 
-**Product**: Intermind v1.10.0  
+**Product**: Intermind v1.11.0  
 **Document Scope**: First-party licensing statement, third-party dependency license notices, and deterministic CycloneDX 1.5 SBOM reference across the Rust workspace, Go control plane, Python AI harness, and Web console.
 **Machine-Readable SBOM**: [docs/compliance/sbom.cdx.json](./docs/compliance/sbom.cdx.json) (CycloneDX 1.5 JSON, generated from `Cargo.lock`, `services/control-plane/go.mod`, `services/harness/uv.lock`, and `apps/web/pnpm-lock.yaml`).
 
@@ -48,6 +48,8 @@ Intermind first-party source code is licensed under the **PolyForm Noncommercial
 | `wat` | `=1.228.0` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Permissive | WebAssembly Text format parsing in plugin host |
 | `serde` / `serde_json` | `1` | `MIT OR Apache-2.0` | Permissive | Structured serialization and deserialization |
 | `sha2` / `hmac` | `0.10` / `0.12` | `MIT OR Apache-2.0` | Permissive | SHA-256 digests and HMAC-based redaction / integrity |
+
+> **v1.11.0 Rust Security Upgrades**: Transitive crates upgraded to `pyo3 0.24` (`MIT OR Apache-2.0`) and patched `time` (`MIT OR Apache-2.0`) to resolve upstream security advisories.
 
 ---
 

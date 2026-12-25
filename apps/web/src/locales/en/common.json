@@ -106,6 +106,19 @@
     "hitlRequestFailed": "Write action failed (no state changed): {{error}}",
     "hitlTarget": "Target Version",
     "hitlSnapshot": "Pre-Snapshot",
+    "hitlReconcileTitle": "Reconciliation Required",
+    "hitlReconcileDesc": "Lease expired after external mutation started. Automatic re-execution is blocked by the at-most-once guard until an admin confirms the cluster state.",
+    "hitlReconcileKeyLabel": "Idempotency Key",
+    "hitlReconcileNoteLabel": "Operator Audit Note",
+    "hitlReconcileNotePlaceholder": "Document verified cluster state (e.g. checked rollout status)…",
+    "hitlReconcileConfirmApplied": "Confirm Applied",
+    "hitlReconcileConfirmNotApplied": "Confirm Not Applied",
+    "hitlReconcileSubmitting": "Reconciling…",
+    "hitlReconcileSucceededState": "Reconciled · Confirmed applied (succeeded)",
+    "hitlReconcileRolledBackState": "Reconciled · Confirmed not applied (rolled back)",
+    "hitlReconcileState": "Awaiting admin reconciliation (auto-retry blocked)",
+    "hitlReconcileForbidden": "Admin role required (HTTP 403): {{error}}",
+    "hitlReconcileConflict": "Reconciliation conflict (HTTP 409): {{error}}",
     "largeTopoCulling": "Viewport culling active ({{count}} nodes)"
   },
   "memory": {
@@ -193,7 +206,16 @@
     "chaosColRollback": "Auto-Rollback",
     "chaosColLatency": "Latency",
     "chaosPassed": "Pass",
-    "chaosFailed": "Fail"
+    "chaosFailed": "Fail",
+    "provenanceLabel": "Evaluation Provenance",
+    "provenanceModeVcr": "Deterministic VCR",
+    "provenanceModeLive": "Live LLM Blind Eval",
+    "provenanceTokensZero": "0 tokens (offline VCR)",
+    "provenanceTokensCount": "{{count}} tokens",
+    "provenanceBlindCases": "{{count}} blind cases",
+    "provenanceTnrLive": "TNR: live_control_plane",
+    "provenanceTnrSimulated": "TNR: simulated_local",
+    "provenanceTnrCustom": "TNR: {{mode}}"
   },
   "shells": {
     "inboxTitle": "Aggregated Alert Inbox",

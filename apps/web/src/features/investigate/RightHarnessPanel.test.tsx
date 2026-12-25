@@ -205,4 +205,211 @@ describe('RightHarnessPanel two-step TNR proposal -> approval -> execute flow (H
     // Proposal stays visible so an independent approver can approve without re-proposing
     expect(screen.getByTestId('tnr-proposal-pending')).toBeInTheDocument();
   });
+
+  it('renders reconciliation_required panel and resolves via confirmed_applied', async () => {
+    setAuthSession({ token: 'admin-tok', actorRole: 'admin' });
+
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      .mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const body = init?.body ? JSON.parse(String(init.body)) : {};
+
+        if (url.endsWith('/api/v1/incidents/INC-2041/tnr/proposals')) {
+          return new Response(
+            JSON.stringify({
+              incidentId: 'INC-2041',
+              proposalId: 'prop_recon_1',
+              txnId: 'tnr_01_inc2041',
+              capability: 'k8s.rollout_rollback',
+              targetVersion: 'checkout-api:rev41',
+              status: 'pending_approval',
+              simulated: false,
+            }),
+            { status: 201, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/incidents/INC-2041/tnr/approvals')) {
+          return new Response(
+            JSON.stringify({
+              incidentId: 'INC-2041',
+              proposalId: 'prop_recon_1',
+              txnId: 'tnr_01_inc2041',
+              approvalToken: 'app-tok-recon',
+              simulated: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/investigations/INC-2041/tnr')) {
+          return new Response(
+            JSON.stringify({
+              txn_id: 'tnr_01_inc2041',
+              idempotency_key: 'idem_inc2041_rollback_v41',
+              state: 'reconciliation_required',
+              simulated: false,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/v1/remediation/tnr/idem_inc2041_rollback_v41/reconcile')) {
+          expect(body).toEqual({
+            resolution: 'confirmed_applied',
+            note: 'Verified checkout-api rev41 healthy in cluster',
+          });
+          return new Response(
+            JSON.stringify({
+              txn_id: 'tnr_01_inc2041',
+              idempotency_key: 'idem_inc2041_rollback_v41',
+              state: 'succeeded',
+              reconciledBy: 'admin-alice',
+              reconciliationResolution: 'confirmed_applied',
+              reconciliationNote: 'Verified checkout-api rev41 healthy in cluster',
+              simulated: false,
+              incidentMitigated: true,
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      });
+
+    const user = userEvent.setup();
+    render(
+      <RightHarnessPanel
+        incidentId="INC-2041"
+        verdict={null}
+        toolTrace={[]}
+        eventCount={4}
+        interrupt={SAMPLE_INTERRUPT}
+        dataMode="live"
+        onSelectEvidence={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByTestId('tnr-propose-btn'));
+    await user.click(await screen.findByTestId('tnr-approve-execute-btn'));
+
+    const panel = await screen.findByTestId('tnr-reconciliation-panel');
+    expect(panel).toBeInTheDocument();
+    expect(panel).toHaveTextContent('at-most-once guard');
+    expect(screen.getByTestId('tnr-reconciliation-key')).toHaveTextContent(
+      'idem_inc2041_rollback_v41',
+    );
+    expect(screen.queryByTestId('tnr-approve-execute-btn')).not.toBeInTheDocument();
+
+    await user.type(
+      screen.getByTestId('tnr-reconciliation-note-input'),
+      'Verified checkout-api rev41 healthy in cluster',
+    );
+    await user.click(screen.getByTestId('tnr-reconcile-applied-btn'));
+
+    const feedback = await screen.findByTestId('tnr-decision-feedback');
+    expect(feedback).toHaveTextContent('Reconciled · Confirmed applied (succeeded)');
+    expect(screen.queryByTestId('tnr-reconciliation-panel')).not.toBeInTheDocument();
+    expect(fetchSpy).toHaveBeenCalledTimes(4);
+  });
+
+  it('shows inline 403 error on non-admin reconcile attempt and resolves via confirmed_not_applied', async () => {
+    setAuthSession({ token: 'operator-tok', actorRole: 'operator' });
+
+    let reconcileAttempts = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) : {};
+
+      if (url.endsWith('/api/v1/incidents/INC-2041/tnr/proposals')) {
+        return new Response(
+          JSON.stringify({
+            incidentId: 'INC-2041',
+            proposalId: 'prop_recon_2',
+            txnId: 'tnr_01_inc2041',
+            capability: 'k8s.rollout_rollback',
+            targetVersion: 'checkout-api:rev41',
+            status: 'pending_approval',
+            simulated: false,
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/incidents/INC-2041/tnr/approvals')) {
+        return new Response(
+          JSON.stringify({
+            incidentId: 'INC-2041',
+            proposalId: 'prop_recon_2',
+            txnId: 'tnr_01_inc2041',
+            approvalToken: 'app-tok-recon-2',
+            simulated: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/investigations/INC-2041/tnr')) {
+        return new Response(
+          JSON.stringify({
+            txn_id: 'tnr_01_inc2041',
+            idempotency_key: 'idem_inc2041_rollback_v41',
+            state: 'reconciliation_required',
+            simulated: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      if (url.endsWith('/api/v1/remediation/tnr/idem_inc2041_rollback_v41/reconcile')) {
+        reconcileAttempts += 1;
+        if (reconcileAttempts === 1) {
+          return new Response(
+            JSON.stringify({ detail: { message: 'admin role required' } }),
+            { status: 403, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        expect(body).toEqual({
+          resolution: 'confirmed_not_applied',
+          note: 'Still on rev42',
+        });
+        return new Response(
+          JSON.stringify({
+            txn_id: 'tnr_01_inc2041',
+            idempotency_key: 'idem_inc2041_rollback_v41',
+            state: 'rolled_back',
+            reconciliationResolution: 'confirmed_not_applied',
+            reconciliationNote: 'Still on rev42',
+            simulated: false,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    });
+
+    const user = userEvent.setup();
+    render(
+      <RightHarnessPanel
+        incidentId="INC-2041"
+        verdict={null}
+        toolTrace={[]}
+        eventCount={4}
+        interrupt={SAMPLE_INTERRUPT}
+        dataMode="live"
+        onSelectEvidence={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByTestId('tnr-propose-btn'));
+    await user.click(await screen.findByTestId('tnr-approve-execute-btn'));
+    expect(await screen.findByTestId('tnr-reconciliation-panel')).toBeInTheDocument();
+
+    await user.type(screen.getByTestId('tnr-reconciliation-note-input'), 'Still on rev42');
+    await user.click(screen.getByTestId('tnr-reconcile-not-applied-btn'));
+
+    const errBanner = await screen.findByTestId('tnr-error-banner');
+    expect(errBanner).toHaveTextContent('Admin role required (HTTP 403)');
+    expect(screen.getByTestId('tnr-reconciliation-panel')).toBeInTheDocument();
+
+    // Admin retries and resolves as rolled_back
+    await user.click(screen.getByTestId('tnr-reconcile-not-applied-btn'));
+    const feedback = await screen.findByTestId('tnr-decision-feedback');
+    expect(feedback).toHaveTextContent('Reconciled · Confirmed not applied (rolled back)');
+    expect(screen.queryByTestId('tnr-reconciliation-panel')).not.toBeInTheDocument();
+  });
 });

@@ -1,3 +1,5 @@
+import type { HarnessCard } from '@/shared';
+
 export interface EvalCaseRow {
   id: string;
   name: string;
@@ -24,7 +26,7 @@ export interface VcrDiffSnapshot {
   currentSteps: string[];
 }
 
-export const HARNESS_CARD = {
+export const HARNESS_CARD: HarnessCard = {
   modelId: 'gemini-2.5-pro / vcr-offline',
   promptVer: 'prompt@v1.0.0',
   guardPolicyVer: 'guard-policy@1.0',
@@ -34,6 +36,13 @@ export const HARNESS_CARD = {
   securityPassRate: 1.0,
   avgTokenCost: '$0.042',
   p95Latency: '4.3s',
+  platform_version: '1.11.0',
+  evaluation_provenance: {
+    deterministic_vcr_only: true,
+    llm_tokens_used: 0,
+    independent_blind_cases: 0,
+    tnr_execution_mode: 'simulated_local',
+  },
 };
 
 export const EVAL_CASES: EvalCaseRow[] = [

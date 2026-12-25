@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Fail-closed secret validator for Intermind `--profile full` deployments (H3-03).
 
-Validates all 13 required `INTERMIND_*` secret keys from an env file or the
+Validates all 15 required `INTERMIND_*` secret keys from an env file or the
 current process environment, rejecting missing keys, short values (< 32 chars),
 low-entropy values (< 8 distinct characters), and placeholder/dev-default
 substrings.
@@ -34,6 +34,8 @@ REQUIRED_SECRET_KEYS: tuple[str, ...] = (
     "INTERMIND_GUARD_HMAC_KEY",
     "INTERMIND_COMPLIANCE_HMAC_KEY",
     "INTERMIND_CONSOLE_CHAIN_KEY",
+    "INTERMIND_APPROVAL_HMAC_SECRET",
+    "INTERMIND_HARNESS_CARD_HMAC_SECRET",
 )
 
 MIN_SECRET_LENGTH = 32
@@ -106,7 +108,7 @@ def validate_secrets(env_map: Mapping[str, str]) -> list[str]:
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Validate all 13 required Intermind --profile full secrets "
+            "Validate all 15 required Intermind --profile full secrets "
             "(fail-closed length, entropy, and placeholder checks)."
         )
     )

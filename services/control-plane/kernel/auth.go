@@ -113,7 +113,7 @@ func VerifySignedToken(secret []byte, token string, now time.Time) (SignedTokenC
 	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return SignedTokenClaims{}, ErrInvalidAuthToken
 	}
-	providedSig, err := base64.RawURLEncoding.DecodeString(parts[1])
+	providedSig, err := base64.RawURLEncoding.Strict().DecodeString(parts[1])
 	if err != nil {
 		return SignedTokenClaims{}, ErrInvalidAuthToken
 	}
@@ -123,7 +123,7 @@ func VerifySignedToken(secret []byte, token string, now time.Time) (SignedTokenC
 	if !hmac.Equal(providedSig, expectedSig) {
 		return SignedTokenClaims{}, ErrInvalidAuthToken
 	}
-	raw, err := base64.RawURLEncoding.DecodeString(parts[0])
+	raw, err := base64.RawURLEncoding.Strict().DecodeString(parts[0])
 	if err != nil {
 		return SignedTokenClaims{}, ErrInvalidAuthToken
 	}

@@ -127,7 +127,12 @@ pub fn ensure_crypto_provider() {
     let _ = rustls::crypto::CryptoProvider::install_default((*ring_crypto_provider()).clone());
 }
 
-/// Build an mTLS `rustls::ClientConfig` enforcing custom CA root and ALPN `intermind-tunnel/1`.
+/// Enforce TLS 1.2+ only (TLS 1.3 preferred; legacy SSL/TLS 1.0/1.1 are never enabled).
+pub const ALLOWED_TLS_VERSIONS: &[&rustls::SupportedProtocolVersion] =
+    &[&rustls::version::TLS13, &rustls::version::TLS12];
+
+/// Build an mTLS `rustls::ClientConfig` enforcing TLS 1.2+, strict WebPKI root CA
+/// verification (no insecure verifier), SNI, and ALPN `intermind-tunnel/1`.
 pub fn build_rustls_client_config(cfg: &TunnelConfig) -> Result<rustls::ClientConfig, TunnelError> {
     ensure_crypto_provider();
 
@@ -151,11 +156,12 @@ pub fn build_rustls_client_config(cfg: &TunnelConfig) -> Result<rustls::ClientCo
     let client_key = load_private_key_pem(&cfg.client_key_pem)?;
 
     let mut tls_cfg = rustls::ClientConfig::builder_with_provider(ring_crypto_provider())
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(ALLOWED_TLS_VERSIONS)
         .map_err(|e| TunnelError::TlsConfig(format!("protocol versions error: {e}")))?
         .with_root_certificates(roots)
         .with_client_auth_cert(client_certs, client_key)
         .map_err(|e| TunnelError::TlsConfig(format!("client auth cert error: {e}")))?;
+    tls_cfg.enable_sni = true;
     tls_cfg.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
     Ok(tls_cfg)
 }
@@ -759,5 +765,137 @@ mod tests {
 
         transport.close().await;
         let _ = server_task.await;
+    }
+
+    #[test]
+    fn rustls_client_config_enforces_tls12_plus_sni_and_nonempty_ca() {
+        let pki = generate_test_pki();
+
+        // Only TLS 1.3 and TLS 1.2 may be permitted in production tunnel config.
+        assert_eq!(ALLOWED_TLS_VERSIONS.len(), 2);
+        assert!(ALLOWED_TLS_VERSIONS
+            .iter()
+            .all(|v| v.version == rustls::ProtocolVersion::TLSv1_3
+                || v.version == rustls::ProtocolVersion::TLSv1_2));
+
+        let valid_cfg = TunnelConfig::new(
+            "127.0.0.1:4433".parse().unwrap(),
+            "localhost",
+            pki.ca_pem.clone(),
+            pki.client_cert_pem.clone(),
+            pki.client_key_pem.clone(),
+        );
+        let tls = build_rustls_client_config(&valid_cfg).expect("valid mTLS config builds");
+        assert!(tls.enable_sni);
+        assert_eq!(tls.alpn_protocols, vec![ALPN_PROTOCOL.to_vec()]);
+
+        // Empty CA PEM must fail closed.
+        let mut no_ca = valid_cfg.clone();
+        no_ca.ca_cert_pem.clear();
+        assert!(matches!(
+            build_rustls_client_config(&no_ca),
+            Err(TunnelError::TlsConfig(_))
+        ));
+
+        // Empty client cert PEM must fail closed.
+        let mut no_client_cert = valid_cfg;
+        no_client_cert.client_cert_pem.clear();
+        assert!(matches!(
+            build_rustls_client_config(&no_client_cert),
+            Err(TunnelError::TlsConfig(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn tcp_yamux_rejects_untrusted_ca_and_hostname_mismatch() {
+        let client_pki = generate_test_pki();
+        let rogue_pki = generate_test_pki();
+
+        // 1. Server presents cert signed by rogue CA -> client MUST reject.
+        let rogue_server_tls = Arc::new(build_mtls_server_tls(&rogue_pki));
+        let rogue_acceptor = tokio_rustls::TlsAcceptor::from(rogue_server_tls);
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let rogue_addr = tcp_listener.local_addr().unwrap();
+
+        let rogue_srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = tcp_listener.accept().await {
+                let _ = rogue_acceptor.accept(stream).await;
+            }
+        });
+
+        let cfg = TunnelConfig::new(
+            rogue_addr,
+            "localhost",
+            client_pki.ca_pem.clone(),
+            client_pki.client_cert_pem.clone(),
+            client_pki.client_key_pem.clone(),
+        );
+        assert!(
+            TunnelTransport::connect_tcp_yamux(&cfg).await.is_err(),
+            "client must reject server certificate signed by untrusted CA"
+        );
+        let _ = rogue_srv.await;
+
+        // 2. Server presents cert signed by trusted CA but wrong SNI/hostname -> client MUST reject.
+        let server_tls = Arc::new(build_mtls_server_tls(&client_pki));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+        let tcp_listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = tcp_listener2.local_addr().unwrap();
+
+        let srv2 = tokio::spawn(async move {
+            if let Ok((stream, _)) = tcp_listener2.accept().await {
+                let _ = acceptor.accept(stream).await;
+            }
+        });
+
+        let wrong_sni_cfg = TunnelConfig::new(
+            addr2,
+            "wrong-hostname.invalid",
+            client_pki.ca_pem,
+            client_pki.client_cert_pem,
+            client_pki.client_key_pem,
+        );
+        assert!(
+            TunnelTransport::connect_tcp_yamux(&wrong_sni_cfg)
+                .await
+                .is_err(),
+            "client must reject server certificate with mismatched hostname"
+        );
+        let _ = srv2.await;
+    }
+
+    #[tokio::test]
+    async fn tcp_yamux_negotiates_tls12_plus() {
+        let pki = generate_test_pki();
+        let server_tls = Arc::new(build_mtls_server_tls(&pki));
+        let acceptor = tokio_rustls::TlsAcceptor::from(server_tls);
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp_listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (stream, _) = tcp_listener.accept().await.unwrap();
+            let tls = acceptor.accept(stream).await.unwrap();
+            tls.get_ref().1.protocol_version()
+        });
+
+        let cfg = TunnelConfig::new(
+            addr,
+            "localhost",
+            pki.ca_pem,
+            pki.client_cert_pem,
+            pki.client_key_pem,
+        );
+        let transport = TunnelTransport::connect_tcp_yamux(&cfg)
+            .await
+            .expect("valid TLS 1.2+ connection succeeds");
+        let negotiated = srv.await.unwrap();
+        assert!(
+            matches!(
+                negotiated,
+                Some(rustls::ProtocolVersion::TLSv1_3) | Some(rustls::ProtocolVersion::TLSv1_2)
+            ),
+            "expected TLS 1.2+ negotiated version, got {negotiated:?}"
+        );
+        transport.close().await;
     }
 }

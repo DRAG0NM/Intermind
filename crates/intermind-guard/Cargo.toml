@@ -1,6 +1,6 @@
 [package]
 name = "intermind-guard"
-version = "1.10.0"
+version = "1.11.0"
 edition = "2021"
 description = "Intermind v1 pure-Rust security micro-engine (Shell AST, SQL AST, HMAC Redaction, Biscuit Auth)"
 license = "PolyForm-Noncommercial-1.0.0"
@@ -35,7 +35,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 thiserror = "2"
-chrono = { version = "0.4", default-features = false, features = ["std", "serde"] }
+chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
 
 # Optional gRPC server feature (Unix UDS + cross-platform TCP)
 tonic = { version = "0.12", optional = true }
@@ -45,7 +45,7 @@ tokio-stream = { version = "0.1", optional = true, features = ["net"] }
 getrandom = { version = "0.2", optional = true }
 
 # Optional Python bindings (maturin / PyO3)
-pyo3 = { version = "0.23", optional = true, features = ["extension-module"] }
+pyo3 = { version = "0.24", optional = true, features = ["extension-module"] }
 
 # Optional WASM bindings (wasm-pack / browser)
 wasm-bindgen = { version = "0.2", optional = true }

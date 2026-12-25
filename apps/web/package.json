@@ -2,7 +2,7 @@
   "name": "@intermind/web",
   "license": "PolyForm-Noncommercial-1.0.0",
   "private": true,
-  "version": "1.10.0",
+  "version": "1.11.0",
   "type": "module",
   "scripts": {
     "dev": "vite",

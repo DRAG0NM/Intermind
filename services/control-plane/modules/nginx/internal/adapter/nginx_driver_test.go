@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -359,5 +360,124 @@ exit 0
 	gotBytes, _ = os.ReadFile(targetPath)
 	if string(gotBytes) != v2 {
 		t.Fatalf("expected v2 restored after main config failure, got %q", string(gotBytes))
+	}
+}
+
+func TestAtomicFileNginxReloaderConcurrentApplyAndReload(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock script test runs on POSIX/Linux")
+	}
+
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf.d")
+	if err := os.Mkdir(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mainCfg := filepath.Join(dir, "nginx.conf")
+	if err := os.WriteFile(mainCfg, []byte("include "+confDir+"/*.conf;\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	urn := "urn:nginx:prod/upstream/concurrent-edge"
+	mockBin := filepath.Join(dir, "mock-nginx-concurrent")
+	script := `#!/bin/sh
+if [ "$1" = "-t" ] && [ "$2" = "-c" ]; then
+  if grep -q "MAIN_FAIL" "` + confDir + `"/*.conf 2>/dev/null; then
+    echo "nginx: [emerg] invalid concurrent config" >&2
+    exit 1
+  fi
+  echo "nginx: test is successful" >&2
+  exit 0
+fi
+if [ "$1" = "-s" ] && [ "$2" = "reload" ]; then
+  sleep 0.01
+  echo "signal process started" >&2
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reloader, err := NewAtomicFileNginxReloader(NginxReloaderConfig{
+		ConfigDir:  confDir,
+		MainConfig: mainCfg,
+		BinPath:    mockBin,
+		ReloadMode: NginxReloadModeSignal,
+		Timeout:    5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewAtomicFileNginxReloader failed: %v", err)
+	}
+
+	targetPath, err := reloader.ConfigPathForUpstream(urn)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	validConfigs := []string{
+		"upstream concurrent_edge { server 10.0.0.1:8080; }\n",
+		"upstream concurrent_edge { server 10.0.0.2:8080; }\n",
+		"upstream concurrent_edge { server 10.0.0.3:8080; }\n",
+		"upstream concurrent_edge { server 10.0.0.4:8080; }\n",
+	}
+	if _, err := reloader.ApplyAndReload(context.Background(), urn, validConfigs[0]); err != nil {
+		t.Fatalf("seed ApplyAndReload failed: %v", err)
+	}
+
+	const workers = 8
+	const iters = 4
+	errCh := make(chan error, workers*iters)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < iters; i++ {
+				if (id+i)%3 == 0 {
+					if _, err := reloader.ApplyAndReload(context.Background(), urn, "MAIN_FAIL\n"); err == nil {
+						errCh <- os.ErrInvalid
+					}
+					continue
+				}
+				cfg := validConfigs[(id+i)%len(validConfigs)]
+				if _, err := reloader.ApplyAndReload(context.Background(), urn, cfg); err != nil {
+					errCh <- err
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent ApplyAndReload invariant violation: %v", err)
+	}
+
+	// Final active config must exactly match one of the complete valid configs.
+	finalBytes, err := os.ReadFile(targetPath)
+	if err != nil {
+		t.Fatalf("read final active config: %v", err)
+	}
+	matched := false
+	for _, cfg := range validConfigs {
+		if string(finalBytes) == cfg {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		t.Fatalf("final active config corrupted or left at failed content: %q", string(finalBytes))
+	}
+
+	// No stray temp files should remain in confDir.
+	entries, err := os.ReadDir(confDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".intermind-nginx-") {
+			t.Fatalf("stray temp file left in config dir: %s", entry.Name())
+		}
 	}
 }

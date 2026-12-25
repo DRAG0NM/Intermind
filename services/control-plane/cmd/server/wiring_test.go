@@ -481,6 +481,36 @@ func TestLiveTLSInspectorAndPluginHTTPHealthCheckerWiring(t *testing.T) {
 	}
 }
 
+func TestConfigureGinMode(t *testing.T) {
+	prevMode := gin.Mode()
+	defer gin.SetMode(prevMode)
+
+	cases := []struct {
+		name         string
+		startMode    string
+		intermindEnv string
+		ginMode      string
+		wantMode     string
+	}{
+		{name: "production_defaults_to_release", startMode: gin.DebugMode, intermindEnv: "production", ginMode: "", wantMode: gin.ReleaseMode},
+		{name: "prod_case_insensitive_defaults_to_release", startMode: gin.DebugMode, intermindEnv: "  PROD ", ginMode: "", wantMode: gin.ReleaseMode},
+		{name: "production_respects_explicit_debug", startMode: gin.ReleaseMode, intermindEnv: "production", ginMode: gin.DebugMode, wantMode: gin.DebugMode},
+		{name: "production_respects_explicit_test", startMode: gin.ReleaseMode, intermindEnv: "production", ginMode: gin.TestMode, wantMode: gin.TestMode},
+		{name: "non_prod_preserves_current_mode", startMode: gin.TestMode, intermindEnv: "development", ginMode: "", wantMode: gin.TestMode},
+		{name: "non_prod_respects_explicit_release", startMode: gin.TestMode, intermindEnv: "", ginMode: gin.ReleaseMode, wantMode: gin.ReleaseMode},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gin.SetMode(tc.startMode)
+			got := configureGinMode(tc.intermindEnv, tc.ginMode)
+			if got != tc.wantMode || gin.Mode() != tc.wantMode {
+				t.Fatalf("configureGinMode(%q, %q) = %q (gin.Mode()=%q), want %q", tc.intermindEnv, tc.ginMode, got, gin.Mode(), tc.wantMode)
+			}
+		})
+	}
+}
+
 func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	secret := []byte("livez-wiring-test-auth-secret-32")
@@ -510,7 +540,7 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
 		t.Fatalf("decode /livez response: %v", err)
 	}
-	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.10.0" {
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.11.0" {
 		t.Fatalf("unexpected /livez payload: %+v", livezResp)
 	}
 
