@@ -59,18 +59,28 @@ func NewLiveTLSInspector(timeout time.Duration, rootCAs *x509.CertPool) app.TLSI
 	return adapter.NewLiveTLSInspector(timeout, rootCAs)
 }
 
-// ConfigureFromEnv attaches a live NginxConfigTester when NGINX_BIN is set.
-// It returns (false, nil) when NGINX_BIN is unset (simulator mode).
+// ConfigureFromEnv attaches a live NginxConfigTester when NGINX_BIN is set
+// and/or an AtomicFileNginxReloader when NGINX_CONFIG_DIR is set.
+// It returns (false, nil) when neither is set (simulator mode).
 func (m *Module) ConfigureFromEnv(getenv func(string) string) (bool, error) {
+	configured := false
 	tester, err := adapter.NewNginxConfigTesterFromEnv(getenv)
 	if err != nil {
 		return false, err
 	}
-	if tester == nil {
-		return false, nil
+	if tester != nil {
+		m.svc.WithConfigTester(tester)
+		configured = true
 	}
-	m.svc.WithConfigTester(tester)
-	return true, nil
+	reloader, err := adapter.NewAtomicFileNginxReloaderFromEnv(getenv)
+	if err != nil {
+		return false, err
+	}
+	if reloader != nil {
+		m.svc.WithConfigReloader(reloader)
+		configured = true
+	}
+	return configured, nil
 }
 
 func (m *Module) RegisterRoutes(router gin.IRoutes) {

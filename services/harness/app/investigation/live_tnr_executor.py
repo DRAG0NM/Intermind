@@ -869,8 +869,15 @@ class ControlPlaneTNRExecutor:
         version_tag: str,
     ) -> tuple[str, dict[str, Any]]:
         rb_idem = f"rollback:{ctx.idempotency_key}"
+        nested_snap = (
+            ctx.pre_snapshot_state.get("pre_snapshot")
+            if isinstance(ctx.pre_snapshot_state.get("pre_snapshot"), Mapping)
+            else {}
+        )
         if family == "k8s" and action == "scale":
             raw_prev = ctx.pre_snapshot_state.get("replicas")
+            if raw_prev is None or isinstance(raw_prev, bool):
+                raw_prev = nested_snap.get("replicas")
             if raw_prev is None or isinstance(raw_prev, bool):
                 raise ControlPlaneTNRError(
                     f"Cannot roll back scale operation for snapshot '{snapshot_id}': pre-snapshot missing 'replicas'"
@@ -891,6 +898,8 @@ class ControlPlaneTNRExecutor:
 
         if family == "k8s":
             raw_rev = ctx.pre_snapshot_state.get("revision")
+            if raw_rev is None or isinstance(raw_rev, bool):
+                raw_rev = nested_snap.get("revision")
             prev_rev = int(raw_rev) if isinstance(raw_rev, int) and not isinstance(raw_rev, bool) else 0
             body = {
                 "urn": urn,
@@ -910,6 +919,7 @@ class ControlPlaneTNRExecutor:
         prev_snippet = str(
             ctx.args.get("rollback_config_snippet")
             or ctx.pre_snapshot_state.get("config_snippet")
+            or nested_snap.get("config_snippet")
             or ""
         )
         body = {
@@ -986,10 +996,13 @@ class ControlPlaneTNRExecutor:
             else:
                 raise
 
+        simulated = bool(resp.get("simulated", False)) or (
+            family == "nginx" and resp.get("applied") is False
+        )
         return {
             "ok": True,
             "restored_snapshot": snapshot_id,
-            "simulated": bool(resp.get("simulated", False)),
+            "simulated": simulated,
             "response": resp,
         }
 

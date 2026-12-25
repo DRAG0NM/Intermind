@@ -116,6 +116,7 @@ type Service struct {
 	maxIdempotent  int
 	snapshotOrder  []string
 	snapshots      map[string]domain.ConfigSnapshot
+	activeSnippets map[string]string
 	idemOrder      []string
 	idempotent     map[string]idempotencyEntry
 }
@@ -125,11 +126,12 @@ func NewService(repo UpstreamRepository) *Service {
 		repo = newMemoryRepo()
 	}
 	return &Service{
-		repo:          repo,
-		maxSnapshots:  DefaultMaxSnapshots,
-		maxIdempotent: DefaultMaxIdempotencyEntries,
-		snapshots:     make(map[string]domain.ConfigSnapshot),
-		idempotent:    make(map[string]idempotencyEntry),
+		repo:           repo,
+		maxSnapshots:   DefaultMaxSnapshots,
+		maxIdempotent:  DefaultMaxIdempotencyEntries,
+		snapshots:      make(map[string]domain.ConfigSnapshot),
+		activeSnippets: make(map[string]string),
+		idempotent:     make(map[string]idempotencyEntry),
 	}
 }
 
@@ -318,6 +320,9 @@ func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, 
 	snap := u.Snapshot("nginx-snap-"+id, time.Now().UTC())
 	key := snapKey(ws, snap.SnapshotID)
 	s.mu.Lock()
+	if prevSnippet, ok := s.activeSnippets[upstreamKey(ws, u.URN)]; ok {
+		snap.ConfigSnippet = prevSnippet
+	}
 	limit := s.maxSnapshots
 	if limit <= 0 {
 		limit = DefaultMaxSnapshots
@@ -404,6 +409,11 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 		return ReloadResult{}, err
 	}
 
+	effectiveSnippet := in.ConfigSnippet
+	if strings.TrimSpace(effectiveSnippet) == "" && snap.ConfigSnippet != "" {
+		effectiveSnippet = snap.ConfigSnippet
+	}
+
 	if in.DryRun {
 		return ReloadResult{
 			Status:          "dry_run_ok",
@@ -425,7 +435,7 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 	simulated := true
 	status := "simulated"
 	if s.configReloader != nil {
-		reloadMsg, err := s.configReloader.ApplyAndReload(ctx, u.URN, in.ConfigSnippet)
+		reloadMsg, err := s.configReloader.ApplyAndReload(ctx, u.URN, effectiveSnippet)
 		if err != nil {
 			return ReloadResult{}, fmt.Errorf("live nginx reload: %w", err)
 		}
@@ -435,9 +445,12 @@ func (s *Service) ReloadConfig(ctx context.Context, in ReloadInput) (ReloadResul
 		if strings.TrimSpace(reloadMsg) != "" {
 			testMsg = reloadMsg
 		}
-		if strings.TrimSpace(in.ConfigSnippet) != "" {
-			sum := sha256.Sum256([]byte(in.ConfigSnippet))
+		if strings.TrimSpace(effectiveSnippet) != "" {
+			sum := sha256.Sum256([]byte(effectiveSnippet))
 			u.ConfigHash = hex.EncodeToString(sum[:])
+			s.mu.Lock()
+			s.activeSnippets[upstreamKey(in.WorkspaceID, u.URN)] = effectiveSnippet
+			s.mu.Unlock()
 		}
 		u.Version++
 	}
@@ -484,6 +497,10 @@ func requestFingerprint(ws contracts.WorkspaceID, op, targetURN, targetVersion, 
 
 func snapKey(ws contracts.WorkspaceID, id string) string {
 	return ws.String() + "|" + id
+}
+
+func upstreamKey(ws contracts.WorkspaceID, urn string) string {
+	return ws.String() + "|" + urn
 }
 
 type memoryRepo struct {

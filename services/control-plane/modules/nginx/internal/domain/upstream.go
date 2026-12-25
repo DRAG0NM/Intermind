@@ -70,6 +70,7 @@ type ConfigSnapshot struct {
 	WorkspaceID    contracts.WorkspaceID `json:"workspace_id"`
 	UpstreamURN    string                `json:"upstream_urn"`
 	ConfigHash     string                `json:"config_hash"`
+	ConfigSnippet  string                `json:"config_snippet,omitempty"`
 	Version        int64                 `json:"version"`
 	LastTestPassed bool                  `json:"last_test_passed"`
 	CapturedAt     time.Time             `json:"captured_at"`

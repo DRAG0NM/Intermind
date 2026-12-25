@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
@@ -646,7 +647,8 @@ func (s *Service) ScaleDeployment(ctx context.Context, in ScaleInput) (MutationR
 	}
 
 	if s.driver != nil {
-		if err := s.driver.ScaleDeployment(ctx, dep.Namespace, dep.Name, in.TargetReplicas); err != nil {
+		driverCtx := kernel.WithWorkspaceID(ctx, in.WorkspaceID)
+		if err := s.driver.ScaleDeployment(driverCtx, dep.Namespace, dep.Name, in.TargetReplicas); err != nil {
 			return MutationResult{}, fmt.Errorf("live kubernetes scale deployment: %w", err)
 		}
 	}
@@ -744,7 +746,8 @@ func (s *Service) RollbackDeployment(ctx context.Context, in RollbackInput) (Mut
 	}
 
 	if s.driver != nil {
-		if err := s.driver.RollbackDeployment(ctx, dep.Namespace, dep.Name, RollbackTargetSpec{
+		driverCtx := kernel.WithWorkspaceID(ctx, in.WorkspaceID)
+		if err := s.driver.RollbackDeployment(driverCtx, dep.Namespace, dep.Name, RollbackTargetSpec{
 			Revision: rev.Revision,
 			Image:    rev.Image,
 			Replicas: rev.Replicas,

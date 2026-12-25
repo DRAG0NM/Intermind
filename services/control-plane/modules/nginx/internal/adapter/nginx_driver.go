@@ -4,8 +4,10 @@ package adapter
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -13,17 +15,25 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/nginx/internal/domain"
 )
 
 const (
-	EnvNginxBin = "NGINX_BIN"
+	EnvNginxBin        = "NGINX_BIN"
+	EnvNginxConfigDir  = "NGINX_CONFIG_DIR"
+	EnvNginxMainConfig = "NGINX_MAIN_CONFIG"
+	EnvNginxReloadMode = "NGINX_RELOAD_MODE"
+
+	NginxReloadModeSignal       = "signal"
+	NginxReloadModeValidateOnly = "validate_only"
 
 	defaultTLSDialTimeout   = 5 * time.Second
 	defaultNginxTestTimeout = 5 * time.Second
 	maxNginxOutputBytes     = 64 << 10 // 64 KiB
+	maxUpstreamSlugLen      = 48
 )
 
 // TLSCertDetail contains metadata read from a peer leaf X.509 certificate over TLS.
@@ -343,4 +353,369 @@ func (t *NginxConfigTester) TestConfigSnippet(ctx context.Context, snippet strin
 		return false, "", err
 	}
 	return res.Passed, res.Message, nil
+}
+
+// NginxReloaderConfig configures an AtomicFileNginxReloader.
+type NginxReloaderConfig struct {
+	ConfigDir  string
+	MainConfig string
+	BinPath    string
+	ReloadMode string // "signal" (default) | "validate_only"
+	Timeout    time.Duration
+}
+
+// AtomicFileNginxReloader atomically writes per-upstream nginx configuration files
+// inside a managed config directory, validates them with nginx -t, executes optional
+// nginx -s reload, and automatically restores previous bytes on any failure.
+type AtomicFileNginxReloader struct {
+	configDir  string
+	mainConfig string
+	binPath    string
+	tester     *NginxConfigTester
+	reloadMode string
+	timeout    time.Duration
+	mu         sync.Mutex
+}
+
+// NewAtomicFileNginxReloader validates cfg and returns a ready AtomicFileNginxReloader.
+func NewAtomicFileNginxReloader(cfg NginxReloaderConfig) (*AtomicFileNginxReloader, error) {
+	configDir, err := validateNginxConfigDir(cfg.ConfigDir)
+	if err != nil {
+		return nil, err
+	}
+
+	var mainConfig string
+	if rawMain := strings.TrimSpace(cfg.MainConfig); rawMain != "" {
+		validated, err := validateNginxConfigPath(rawMain)
+		if err != nil {
+			return nil, err
+		}
+		linfo, err := os.Lstat(validated)
+		if err != nil {
+			return nil, fmt.Errorf("lstat nginx main config %q: %w", validated, err)
+		}
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("nginx main config %q must not be a symlink", validated)
+		}
+		mainConfig = validated
+	}
+
+	timeout := cfg.Timeout
+	if timeout <= 0 {
+		timeout = defaultNginxTestTimeout
+	}
+
+	var (
+		binPath string
+		tester  *NginxConfigTester
+	)
+	if rawBin := strings.TrimSpace(cfg.BinPath); rawBin != "" {
+		t, err := NewNginxConfigTester(rawBin, timeout)
+		if err != nil {
+			return nil, err
+		}
+		tester = t
+		binPath = t.binPath
+	}
+
+	reloadMode := strings.ToLower(strings.TrimSpace(cfg.ReloadMode))
+	if reloadMode == "" {
+		reloadMode = NginxReloadModeSignal
+	}
+	switch reloadMode {
+	case NginxReloadModeSignal, NginxReloadModeValidateOnly:
+	default:
+		return nil, fmt.Errorf("unsupported %s %q (expected %q or %q)", EnvNginxReloadMode, cfg.ReloadMode, NginxReloadModeSignal, NginxReloadModeValidateOnly)
+	}
+
+	return &AtomicFileNginxReloader{
+		configDir:  configDir,
+		mainConfig: mainConfig,
+		binPath:    binPath,
+		tester:     tester,
+		reloadMode: reloadMode,
+		timeout:    timeout,
+	}, nil
+}
+
+// NewAtomicFileNginxReloaderFromEnv builds an AtomicFileNginxReloader when NGINX_CONFIG_DIR is set.
+// It returns (nil, nil) when NGINX_CONFIG_DIR is unset so callers can fall back to simulation.
+func NewAtomicFileNginxReloaderFromEnv(getenv func(string) string) (*AtomicFileNginxReloader, error) {
+	if getenv == nil {
+		return nil, nil
+	}
+	configDir := strings.TrimSpace(getenv(EnvNginxConfigDir))
+	if configDir == "" {
+		return nil, nil
+	}
+	return NewAtomicFileNginxReloader(NginxReloaderConfig{
+		ConfigDir:  configDir,
+		MainConfig: getenv(EnvNginxMainConfig),
+		BinPath:    getenv(EnvNginxBin),
+		ReloadMode: getenv(EnvNginxReloadMode),
+		Timeout:    defaultNginxTestTimeout,
+	})
+}
+
+func validateNginxConfigDir(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("nginx config directory is required")
+	}
+	if strings.ContainsAny(trimmed, forbiddenPathChars) {
+		return "", fmt.Errorf("nginx config directory %q contains disallowed characters", raw)
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("nginx config directory %q must not start with '-'", raw)
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("nginx config directory %q must be absolute", raw)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("nginx config directory %q must not contain '..' traversal", raw)
+		}
+	}
+	clean := filepath.Clean(trimmed)
+	info, err := os.Lstat(clean)
+	if err != nil {
+		return "", fmt.Errorf("lstat nginx config directory %q: %w", clean, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return "", fmt.Errorf("nginx config directory %q must not be a symlink", clean)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("nginx config directory %q is not a directory", clean)
+	}
+	return clean, nil
+}
+
+func upstreamConfigFilename(upstreamURN string) (string, error) {
+	trimmed := strings.TrimSpace(upstreamURN)
+	if trimmed == "" {
+		return "", errors.New("upstream URN is required")
+	}
+	if strings.ContainsRune(trimmed, '\x00') {
+		return "", errors.New("upstream URN must not contain NUL bytes")
+	}
+	sum := sha256.Sum256([]byte(trimmed))
+	prefix := hex.EncodeToString(sum[:8])
+
+	lower := strings.ToLower(trimmed)
+	var b strings.Builder
+	lastDash := false
+	for i := 0; i < len(lower); i++ {
+		ch := lower[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if len(slug) > maxUpstreamSlugLen {
+		slug = strings.TrimRight(slug[:maxUpstreamSlugLen], "-")
+	}
+	if slug == "" {
+		slug = "upstream"
+	}
+	filename := fmt.Sprintf("%s_%s.conf", prefix, slug)
+	if strings.Contains(filename, "..") || strings.ContainsAny(filename, `/\`) {
+		return "", fmt.Errorf("computed unsafe nginx config filename %q", filename)
+	}
+	return filename, nil
+}
+
+func (r *AtomicFileNginxReloader) configFilePath(upstreamURN string) (string, error) {
+	if _, err := validateNginxConfigDir(r.configDir); err != nil {
+		return "", err
+	}
+	filename, err := upstreamConfigFilename(upstreamURN)
+	if err != nil {
+		return "", err
+	}
+	target := filepath.Join(r.configDir, filename)
+	rel, err := filepath.Rel(r.configDir, target)
+	if err != nil {
+		return "", fmt.Errorf("compute relative nginx config path: %w", err)
+	}
+	if rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
+		return "", fmt.Errorf("nginx config path %q escapes config directory %q", target, r.configDir)
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to write nginx config symlink %q", target)
+		}
+		if info.IsDir() || !info.Mode().IsRegular() {
+			return "", fmt.Errorf("nginx config target %q is not a regular file", target)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", fmt.Errorf("lstat nginx config target %q: %w", target, err)
+	}
+	return target, nil
+}
+
+func readExistingConfig(target string) (data []byte, exists bool, mode os.FileMode, err error) {
+	info, err := os.Lstat(target)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, 0o600, nil
+		}
+		return nil, false, 0, fmt.Errorf("lstat existing nginx config %q: %w", target, err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, false, 0, fmt.Errorf("refusing to read nginx config symlink %q", target)
+	}
+	if info.IsDir() || !info.Mode().IsRegular() {
+		return nil, false, 0, fmt.Errorf("existing nginx config %q is not a regular file", target)
+	}
+	raw, err := os.ReadFile(target)
+	if err != nil {
+		return nil, false, 0, fmt.Errorf("read existing nginx config %q: %w", target, err)
+	}
+	return raw, true, info.Mode().Perm(), nil
+}
+
+func atomicWriteFile(dir, target string, data []byte, mode os.FileMode) error {
+	if mode == 0 {
+		mode = 0o600
+	}
+	tmp, err := os.CreateTemp(dir, ".intermind-nginx-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp nginx config in %q: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("chmod temp nginx config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp nginx config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp nginx config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp nginx config: %w", err)
+	}
+	if err := os.Rename(tmpPath, target); err != nil {
+		return fmt.Errorf("atomic rename nginx config to %q: %w", target, err)
+	}
+	cleanup = false
+	return nil
+}
+
+func (r *AtomicFileNginxReloader) restoreConfig(target string, prevBytes []byte, hadPrev bool, prevMode os.FileMode) error {
+	if !hadPrev {
+		if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return atomicWriteFile(r.configDir, target, prevBytes, prevMode)
+}
+
+func (r *AtomicFileNginxReloader) signalReload(ctx context.Context) error {
+	runCtx, cancel := context.WithTimeout(ctx, r.timeout)
+	defer cancel()
+
+	// #nosec G204 -- binPath is strictly validated; executed directly with argv, no shell.
+	cmd := exec.CommandContext(runCtx, r.binPath, "-s", "reload")
+	out := &limitedBuffer{max: maxNginxOutputBytes}
+	cmd.Stdout = out
+	cmd.Stderr = out
+
+	if err := cmd.Run(); err != nil {
+		if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+			return fmt.Errorf("nginx -s reload timed out after %s", r.timeout)
+		}
+		msg := strings.TrimSpace(out.buf.String())
+		if msg != "" {
+			return fmt.Errorf("nginx -s reload failed: %w (%s)", err, msg)
+		}
+		return fmt.Errorf("nginx -s reload failed: %w", err)
+	}
+	return nil
+}
+
+// ConfigPathForUpstream returns the deterministic active config file path for upstreamURN.
+func (r *AtomicFileNginxReloader) ConfigPathForUpstream(upstreamURN string) (string, error) {
+	return r.configFilePath(upstreamURN)
+}
+
+// ApplyAndReload validates snippet, atomically writes it into the managed config directory,
+// optionally executes `nginx -s reload`, and restores the exact previous bytes on failure.
+func (r *AtomicFileNginxReloader) ApplyAndReload(ctx context.Context, upstreamURN, snippet string) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	target, err := r.configFilePath(upstreamURN)
+	if err != nil {
+		return "", err
+	}
+
+	// 1. Validate snippet before touching the active file when no mainConfig is configured.
+	if r.tester != nil && r.mainConfig == "" {
+		passed, msg, err := r.tester.TestConfigSnippet(ctx, snippet)
+		if err != nil {
+			return "", fmt.Errorf("nginx -t pre-validation error: %w", err)
+		}
+		if !passed {
+			return "", fmt.Errorf("nginx -t pre-validation failed: %s", msg)
+		}
+	}
+
+	// 2. Backup existing active file bytes in memory for atomic rollback on failure.
+	prevBytes, hadPrev, prevMode, err := readExistingConfig(target)
+	if err != nil {
+		return "", err
+	}
+
+	// 3. Atomically stage and replace the active config file.
+	if err := atomicWriteFile(r.configDir, target, []byte(snippet), 0o600); err != nil {
+		return "", err
+	}
+
+	// 3b. When mainConfig is configured, validate the full config after staging.
+	if r.tester != nil && r.mainConfig != "" {
+		res, testErr := r.tester.TestConfigFile(ctx, r.mainConfig)
+		if testErr != nil || !res.Passed {
+			restoreErr := r.restoreConfig(target, prevBytes, hadPrev, prevMode)
+			var baseErr error
+			if testErr != nil {
+				baseErr = fmt.Errorf("nginx -t main config validation error: %w", testErr)
+			} else {
+				baseErr = fmt.Errorf("nginx -t main config validation failed: %s", res.Message)
+			}
+			if restoreErr != nil {
+				return "", fmt.Errorf("%w (rollback restore failed: %v)", baseErr, restoreErr)
+			}
+			return "", baseErr
+		}
+	}
+
+	// 4. Signal nginx reload when configured for signal mode.
+	if r.reloadMode == NginxReloadModeSignal && r.binPath != "" {
+		if err := r.signalReload(ctx); err != nil {
+			if restoreErr := r.restoreConfig(target, prevBytes, hadPrev, prevMode); restoreErr != nil {
+				return "", fmt.Errorf("%w (rollback restore failed: %v)", err, restoreErr)
+			}
+			return "", err
+		}
+	}
+
+	// 5. Return concise message including active file path and SHA-256 hash.
+	sum := sha256.Sum256([]byte(snippet))
+	return fmt.Sprintf("nginx config applied (%s, path=%s, sha256=%s)", r.reloadMode, target, hex.EncodeToString(sum[:])), nil
 }

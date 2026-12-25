@@ -13,18 +13,24 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/domain"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
 const (
-	EnvKubeAPIURL      = "KUBE_API_URL"
-	EnvKubeBearerToken = "KUBE_BEARER_TOKEN"
-	EnvKubeTokenFile   = "KUBE_TOKEN_FILE"
-	EnvKubeCAFile      = "KUBE_CA_FILE"
+	EnvKubeAPIURL                = "KUBE_API_URL"
+	EnvKubeBearerToken           = "KUBE_BEARER_TOKEN"
+	EnvKubeTokenFile             = "KUBE_TOKEN_FILE"
+	EnvKubeCAFile                = "KUBE_CA_FILE"
+	EnvKubeWorkspaceTokens       = "KUBE_WORKSPACE_TOKENS"
+	EnvKubeWorkspaceTokenDir     = "KUBE_WORKSPACE_TOKEN_DIR"
+	EnvKubeRequireWorkspaceToken = "KUBE_REQUIRE_WORKSPACE_TOKEN"
 
 	defaultInClusterTokenFile = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	defaultInClusterCAFile    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
@@ -35,14 +41,164 @@ const (
 	annotationRestartedAt            = "kubectl.kubernetes.io/restartedAt"
 )
 
+// WorkspaceTokenProvider resolves a workspace-scoped Kubernetes bearer token.
+type WorkspaceTokenProvider interface {
+	TokenForWorkspace(ctx context.Context, workspaceID, namespace string) (string, error)
+}
+
+// ScopedWorkspaceTokenProvider resolves per-workspace Kubernetes bearer tokens from
+// a projected token directory (<workspace_uuid>.token, re-read dynamically for rotation),
+// an explicit workspace token map, and optionally a fallback shared token when not failing closed.
+type ScopedWorkspaceTokenProvider struct {
+	tokenDir              string
+	workspaceTokens       map[string]string
+	fallbackToken         string
+	fallbackTokenFile     string
+	requireWorkspaceToken bool
+}
+
+// NewScopedWorkspaceTokenProvider constructs a ScopedWorkspaceTokenProvider.
+func NewScopedWorkspaceTokenProvider(
+	tokenDir string,
+	workspaceTokens map[string]string,
+	fallbackToken string,
+	fallbackTokenFile string,
+	requireWorkspaceToken bool,
+) *ScopedWorkspaceTokenProvider {
+	cloned := make(map[string]string, len(workspaceTokens))
+	for k, v := range workspaceTokens {
+		ws := strings.TrimSpace(k)
+		tok := strings.TrimSpace(v)
+		if ws != "" && tok != "" {
+			cloned[ws] = tok
+		}
+	}
+	return &ScopedWorkspaceTokenProvider{
+		tokenDir:              strings.TrimSpace(tokenDir),
+		workspaceTokens:       cloned,
+		fallbackToken:         strings.TrimSpace(fallbackToken),
+		fallbackTokenFile:     strings.TrimSpace(fallbackTokenFile),
+		requireWorkspaceToken: requireWorkspaceToken,
+	}
+}
+
+// ParseWorkspaceTokens parses KUBE_WORKSPACE_TOKENS ("ws_uuid_1=tok1;ws_uuid_2=tok2").
+func ParseWorkspaceTokens(raw string) (map[string]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	result := make(map[string]string)
+	if trimmed == "" {
+		return result, nil
+	}
+	for _, entry := range strings.Split(trimmed, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		parts := strings.SplitN(entry, "=", 2)
+		if len(parts) != 2 {
+			return nil, fmt.Errorf("invalid %s entry (expected workspace_id=token)", EnvKubeWorkspaceTokens)
+		}
+		ws := strings.TrimSpace(parts[0])
+		tok := strings.TrimSpace(parts[1])
+		if err := validateWorkspaceTokenID(ws); err != nil {
+			return nil, fmt.Errorf("invalid workspace id in %s: %w", EnvKubeWorkspaceTokens, err)
+		}
+		if tok == "" {
+			return nil, fmt.Errorf("empty token for workspace %q in %s", ws, EnvKubeWorkspaceTokens)
+		}
+		result[ws] = tok
+	}
+	return result, nil
+}
+
+func validateWorkspaceTokenID(ws string) error {
+	if ws == "" {
+		return errors.New("workspace id is required")
+	}
+	if strings.ContainsAny(ws, "/\\ \t\r\n\x00") || ws == "." || ws == ".." || strings.Contains(ws, "..") {
+		return fmt.Errorf("unsafe workspace id %q", ws)
+	}
+	return nil
+}
+
+// TokenForWorkspace resolves a token for workspaceID by checking:
+//  1. <tokenDir>/<workspaceID>.token (re-read live on every call for projected token rotation),
+//  2. explicit workspaceTokens map,
+//  3. fallback shared token/file ONLY when requireWorkspaceToken is false.
+func (p *ScopedWorkspaceTokenProvider) TokenForWorkspace(_ context.Context, workspaceID, _ string) (string, error) {
+	ws := strings.TrimSpace(workspaceID)
+	if ws != "" {
+		if p.tokenDir != "" {
+			if err := validateWorkspaceTokenID(ws); err != nil {
+				return "", fmt.Errorf("invalid kubernetes workspace token id: %w", err)
+			}
+			cleanDir := filepath.Clean(p.tokenDir)
+			tokPath := filepath.Join(cleanDir, ws+".token")
+			rel, err := filepath.Rel(cleanDir, tokPath)
+			if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || strings.ContainsRune(rel, filepath.Separator) {
+				return "", fmt.Errorf("workspace token path for %q escapes %q", ws, p.tokenDir)
+			}
+			raw, err := os.ReadFile(tokPath)
+			if err == nil {
+				if tok := strings.TrimSpace(string(raw)); tok != "" {
+					return tok, nil
+				}
+			} else if !os.IsNotExist(err) {
+				return "", fmt.Errorf("read workspace kubernetes token file %q: %w", tokPath, err)
+			}
+		}
+		if tok, ok := p.workspaceTokens[ws]; ok && tok != "" {
+			return tok, nil
+		}
+	}
+
+	if p.requireWorkspaceToken {
+		return "", fmt.Errorf("missing required scoped kubernetes token for workspace %q (%s=true)", ws, EnvKubeRequireWorkspaceToken)
+	}
+
+	if p.fallbackToken != "" {
+		return p.fallbackToken, nil
+	}
+	if p.fallbackTokenFile == "" {
+		return "", nil
+	}
+	raw, err := os.ReadFile(p.fallbackTokenFile)
+	if err != nil {
+		if os.IsNotExist(err) && p.fallbackTokenFile == defaultInClusterTokenFile {
+			return "", nil
+		}
+		return "", fmt.Errorf("read kubernetes bearer token file %q: %w", p.fallbackTokenFile, err)
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+// WithWorkspaceID attaches a workspace ID to ctx for per-workspace Kubernetes token resolution.
+func WithWorkspaceID(ctx context.Context, workspaceID string) context.Context {
+	return kernel.WithWorkspaceID(ctx, contracts.WorkspaceID(strings.TrimSpace(workspaceID)))
+}
+
+// WorkspaceIDFromContext extracts the workspace ID from ctx (checking both
+// explicit WithWorkspaceID and kernel.ActorFromContext).
+func WorkspaceIDFromContext(ctx context.Context) string {
+	ws, ok := kernel.WorkspaceIDFromContext(ctx)
+	if !ok {
+		return ""
+	}
+	return ws.String()
+}
+
 // KubeClientConfig configures a KubeRESTClient.
 type KubeClientConfig struct {
-	BaseURL     string
-	BearerToken string
-	TokenFile   string
-	CAFile      string
-	HTTPClient  *http.Client
-	Timeout     time.Duration
+	BaseURL               string
+	BearerToken           string
+	TokenFile             string
+	CAFile                string
+	WorkspaceTokens       map[string]string
+	WorkspaceTokenDir     string
+	RequireWorkspaceToken bool
+	TokenProvider         WorkspaceTokenProvider
+	HTTPClient            *http.Client
+	Timeout               time.Duration
 }
 
 // KubeDeployment is a minimal representation of apps/v1 Deployment returned by the Kubernetes API.
@@ -67,11 +223,12 @@ type KubeScaleResult struct {
 
 // KubeRESTClient is a lightweight stdlib-only Kubernetes apps/v1 REST API client.
 type KubeRESTClient struct {
-	baseURL     *url.URL
-	bearerToken string
-	tokenFile   string
-	httpClient  *http.Client
-	nowFn       func() time.Time
+	baseURL       *url.URL
+	bearerToken   string
+	tokenFile     string
+	tokenProvider WorkspaceTokenProvider
+	httpClient    *http.Client
+	nowFn         func() time.Time
 }
 
 // NewKubeRESTClient constructs and validates a KubeRESTClient.
@@ -129,12 +286,24 @@ func NewKubeRESTClient(cfg KubeClientConfig) (*KubeRESTClient, error) {
 		tokenFile = defaultInClusterTokenFile
 	}
 
+	tokenProvider := cfg.TokenProvider
+	if tokenProvider == nil && (strings.TrimSpace(cfg.WorkspaceTokenDir) != "" || len(cfg.WorkspaceTokens) > 0 || cfg.RequireWorkspaceToken) {
+		tokenProvider = NewScopedWorkspaceTokenProvider(
+			cfg.WorkspaceTokenDir,
+			cfg.WorkspaceTokens,
+			cfg.BearerToken,
+			tokenFile,
+			cfg.RequireWorkspaceToken,
+		)
+	}
+
 	return &KubeRESTClient{
-		baseURL:     parsed,
-		bearerToken: strings.TrimSpace(cfg.BearerToken),
-		tokenFile:   tokenFile,
-		httpClient:  httpClient,
-		nowFn:       func() time.Time { return time.Now().UTC() },
+		baseURL:       parsed,
+		bearerToken:   strings.TrimSpace(cfg.BearerToken),
+		tokenFile:     tokenFile,
+		tokenProvider: tokenProvider,
+		httpClient:    httpClient,
+		nowFn:         func() time.Time { return time.Now().UTC() },
 	}, nil
 }
 
@@ -158,15 +327,34 @@ func NewKubeRESTClientFromEnv(getenv func(string) string) (*KubeRESTClient, erro
 			tokenFile = defaultInClusterTokenFile
 		}
 	}
+	wsTokens, err := ParseWorkspaceTokens(getenv(EnvKubeWorkspaceTokens))
+	if err != nil {
+		return nil, err
+	}
+	wsTokenDir := strings.TrimSpace(getenv(EnvKubeWorkspaceTokenDir))
+	requireWSToken := false
+	switch strings.ToLower(strings.TrimSpace(getenv(EnvKubeRequireWorkspaceToken))) {
+	case "", "false", "0":
+	case "true", "1":
+		requireWSToken = true
+	default:
+		return nil, fmt.Errorf("invalid %s value %q (expected true/false or 1/0)", EnvKubeRequireWorkspaceToken, getenv(EnvKubeRequireWorkspaceToken))
+	}
 	return NewKubeRESTClient(KubeClientConfig{
-		BaseURL:     baseURL,
-		BearerToken: bearer,
-		TokenFile:   tokenFile,
-		CAFile:      caFile,
+		BaseURL:               baseURL,
+		BearerToken:           bearer,
+		TokenFile:             tokenFile,
+		CAFile:                caFile,
+		WorkspaceTokens:       wsTokens,
+		WorkspaceTokenDir:     wsTokenDir,
+		RequireWorkspaceToken: requireWSToken,
 	})
 }
 
-func (c *KubeRESTClient) resolveToken() (string, error) {
+func (c *KubeRESTClient) resolveToken(ctx context.Context, namespace string) (string, error) {
+	if c.tokenProvider != nil {
+		return c.tokenProvider.TokenForWorkspace(ctx, WorkspaceIDFromContext(ctx), namespace)
+	}
 	if c.bearerToken != "" {
 		return c.bearerToken, nil
 	}
@@ -275,7 +463,7 @@ type kubeScaleWire struct {
 	} `json:"spec"`
 }
 
-func (c *KubeRESTClient) doJSON(ctx context.Context, method, endpoint, contentType string, body any, out any) error {
+func (c *KubeRESTClient) doJSON(ctx context.Context, namespace, method, endpoint, contentType string, body any, out any) error {
 	var bodyReader io.Reader
 	if body != nil {
 		encoded, err := json.Marshal(body)
@@ -292,7 +480,7 @@ func (c *KubeRESTClient) doJSON(ctx context.Context, method, endpoint, contentTy
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
 	}
-	tok, err := c.resolveToken()
+	tok, err := c.resolveToken(ctx, namespace)
 	if err != nil {
 		return err
 	}
@@ -335,7 +523,7 @@ func (c *KubeRESTClient) GetDeployment(ctx context.Context, namespace, name stri
 	}
 	var wire kubeDeploymentWire
 	endpoint := c.deploymentEndpoint(namespace, name, "")
-	if err := c.doJSON(ctx, http.MethodGet, endpoint, "", nil, &wire); err != nil {
+	if err := c.doJSON(ctx, namespace, http.MethodGet, endpoint, "", nil, &wire); err != nil {
 		return KubeDeployment{}, err
 	}
 	return wire.toDeployment(namespace, name), nil
@@ -359,7 +547,7 @@ func (c *KubeRESTClient) ScaleDeployment(ctx context.Context, namespace, name st
 	}
 	var wire kubeScaleWire
 	endpoint := c.deploymentEndpoint(namespace, name, "/scale")
-	if err := c.doJSON(ctx, http.MethodPatch, endpoint, "application/merge-patch+json", patch, &wire); err != nil {
+	if err := c.doJSON(ctx, namespace, http.MethodPatch, endpoint, "application/merge-patch+json", patch, &wire); err != nil {
 		return KubeScaleResult{}, err
 	}
 	if wire.Spec.Replicas != replicas {
@@ -445,7 +633,7 @@ func (c *KubeRESTClient) RollbackDeployment(
 	}
 	var wire kubeDeploymentWire
 	endpoint := c.deploymentEndpoint(namespace, name, "")
-	if err := c.doJSON(ctx, http.MethodPatch, endpoint, "application/strategic-merge-patch+json", patch, &wire); err != nil {
+	if err := c.doJSON(ctx, namespace, http.MethodPatch, endpoint, "application/strategic-merge-patch+json", patch, &wire); err != nil {
 		return KubeDeployment{}, err
 	}
 	updated := wire.toDeployment(namespace, name)

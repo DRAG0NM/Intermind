@@ -43,7 +43,7 @@ from app.investigation.orchestrator import (
 )
 from app.shared.config import load_settings
 from app.shared.types import EvidenceRef
-from evals.harness_card import HarnessCard, build_harness_card
+from evals.harness_card import EvaluationProvenance, HarnessCard, build_harness_card
 from evals.pave_scorer import EvalCaseResult, PAVEScorer
 
 _EVALS_DIR = Path(__file__).resolve().parent
@@ -442,6 +442,12 @@ async def run_blind_eval(
         model_id=provider.model,
         tool_manifest_hash=tool_manifest_hash,
         evaluation_mode=eval_mode_label,
+        evaluation_provenance=EvaluationProvenance(
+            deterministic_vcr_only=(mode == "offline"),
+            llm_tokens_used=total_tokens,
+            independent_blind_cases=len(graded_results),
+            tnr_execution_mode="simulated_local",
+        ),
         signing_secret=signing_secret,
         generated_at=datetime.now(timezone.utc),
     )

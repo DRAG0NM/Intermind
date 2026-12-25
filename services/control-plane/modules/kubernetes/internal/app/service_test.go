@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/app"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/kubernetes/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
@@ -178,19 +179,27 @@ func TestKubernetesConcurrentCASOnlyOneSucceeds(t *testing.T) {
 }
 
 type stubClusterDriver struct {
-	scaleCalls    int
-	rollbackCalls int
-	lastTarget    app.RollbackTargetSpec
+	scaleCalls     int
+	rollbackCalls  int
+	lastTarget     app.RollbackTargetSpec
+	lastScaleWS    contracts.WorkspaceID
+	lastRollbackWS contracts.WorkspaceID
 }
 
-func (d *stubClusterDriver) ScaleDeployment(_ context.Context, _, _ string, _ int32) error {
+func (d *stubClusterDriver) ScaleDeployment(ctx context.Context, _, _ string, _ int32) error {
 	d.scaleCalls++
+	if ws, ok := kernel.WorkspaceIDFromContext(ctx); ok {
+		d.lastScaleWS = ws
+	}
 	return nil
 }
 
-func (d *stubClusterDriver) RollbackDeployment(_ context.Context, _, _ string, target app.RollbackTargetSpec) error {
+func (d *stubClusterDriver) RollbackDeployment(ctx context.Context, _, _ string, target app.RollbackTargetSpec) error {
 	d.rollbackCalls++
 	d.lastTarget = target
+	if ws, ok := kernel.WorkspaceIDFromContext(ctx); ok {
+		d.lastRollbackWS = ws
+	}
 	return nil
 }
 
@@ -239,7 +248,7 @@ func TestKubernetesSimulatedFlagAndTargetInventoryVerification(t *testing.T) {
 		t.Fatalf("expected 0 cluster driver calls on mismatched namespace, got %d", drv.scaleCalls)
 	}
 
-	// Valid rollback passes target image & replicas to driver and reports simulated=false.
+	// Valid rollback passes target image & replicas to driver, attaches workspaceID to ctx, and reports simulated=false.
 	rbRes, err := svc.RollbackDeployment(ctx, app.RollbackInput{
 		WorkspaceID:    ws,
 		URN:            dep.URN,
@@ -250,6 +259,9 @@ func TestKubernetesSimulatedFlagAndTargetInventoryVerification(t *testing.T) {
 	})
 	if err != nil || rbRes.Simulated || drv.rollbackCalls != 1 || drv.lastTarget.Image != "registry.local/api:v1" || drv.lastTarget.Replicas != 2 {
 		t.Fatalf("unexpected live rollback outcome: res=%+v drv=%+v err=%v", rbRes, drv, err)
+	}
+	if drv.lastRollbackWS != ws {
+		t.Fatalf("expected rollback driver ctx workspaceID=%q, got %q", ws, drv.lastRollbackWS)
 	}
 }
 
@@ -497,6 +509,9 @@ func TestKubernetesWorkspaceNamespaceAuthorizationBinding(t *testing.T) {
 	})
 	if err != nil || scaleRes.Simulated || drv.scaleCalls != 1 {
 		t.Fatalf("expected default namespace live scale to succeed, res=%+v drv=%+v err=%v", scaleRes, drv, err)
+	}
+	if drv.lastScaleWS != ws {
+		t.Fatalf("expected scale driver ctx workspaceID=%q, got %q", ws, drv.lastScaleWS)
 	}
 
 	// Explicitly bound namespace "tenant-alpha" succeeds on Upsert + Rollback!

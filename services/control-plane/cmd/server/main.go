@@ -45,7 +45,7 @@ const (
 	envGatewayYamuxAddr     = "GATEWAY_YAMUX_LISTEN_ADDR"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.9.0"
+	serviceVersion = "1.10.0"
 
 	minProductionSecretBytes       = 32
 	minProductionSecretUniqueBytes = 8
@@ -470,7 +470,7 @@ func main() {
 	if liveK8s, err := k8sMod.ConfigureFromEnv(os.Getenv); err != nil {
 		log.Fatalf("configure kubernetes live driver: %v", err)
 	} else if liveK8s {
-		log.Printf("kubernetes live REST driver enabled (KUBE_API_URL)")
+		log.Printf("kubernetes live REST driver enabled (KUBE_API_URL, scoped workspace tokens supported)")
 	} else {
 		log.Printf("KUBE_API_URL unset; kubernetes module running in simulator mode")
 	}
@@ -478,9 +478,9 @@ func main() {
 	if liveNginx, err := nginxMod.ConfigureFromEnv(os.Getenv); err != nil {
 		log.Fatalf("configure nginx live driver: %v", err)
 	} else if liveNginx {
-		log.Printf("nginx live config tester enabled (NGINX_BIN)")
+		log.Printf("nginx live driver enabled (NGINX_BIN / NGINX_CONFIG_DIR)")
 	} else {
-		log.Printf("NGINX_BIN unset; nginx module running in simulator mode")
+		log.Printf("NGINX_BIN and NGINX_CONFIG_DIR unset; nginx module running in simulator mode")
 	}
 
 	if isLiveTLSInspectorEnabled(os.Getenv) {

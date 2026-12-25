@@ -19,6 +19,7 @@ const (
 )
 
 type actorContextKey struct{}
+type workspaceIDContextKey struct{}
 
 // WithActor attaches an ActorContext to a standard context.Context.
 func WithActor(ctx context.Context, actor contracts.ActorContext) context.Context {
@@ -27,8 +28,31 @@ func WithActor(ctx context.Context, actor contracts.ActorContext) context.Contex
 
 // ActorFromContext extracts the ActorContext from a standard context.Context.
 func ActorFromContext(ctx context.Context) (contracts.ActorContext, bool) {
+	if ctx == nil {
+		return contracts.ActorContext{}, false
+	}
 	actor, ok := ctx.Value(actorContextKey{}).(contracts.ActorContext)
 	return actor, ok
+}
+
+// WithWorkspaceID attaches an explicit WorkspaceID to a standard context.Context.
+func WithWorkspaceID(ctx context.Context, workspaceID contracts.WorkspaceID) context.Context {
+	return context.WithValue(ctx, workspaceIDContextKey{}, workspaceID)
+}
+
+// WorkspaceIDFromContext extracts the WorkspaceID from ctx, checking an explicit
+// WithWorkspaceID binding first and falling back to ActorFromContext.
+func WorkspaceIDFromContext(ctx context.Context) (contracts.WorkspaceID, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	if ws, ok := ctx.Value(workspaceIDContextKey{}).(contracts.WorkspaceID); ok && ws != "" {
+		return ws, true
+	}
+	if actor, ok := ActorFromContext(ctx); ok && actor.WorkspaceID != "" {
+		return actor.WorkspaceID, true
+	}
+	return "", false
 }
 
 // ActorFromGin extracts the ActorContext stored by WorkspaceActorMiddleware.

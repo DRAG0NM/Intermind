@@ -1178,7 +1178,7 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.9.0",
+        version="1.10.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -1239,7 +1239,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.9.0",
+            "version": "1.10.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1424,7 +1424,8 @@ def create_app(
                 cached = fastapi_app.state.harness_card_cache
                 if cached is None:
                     card, cases = await run_eval_suite(
-                        signing_secret=fastapi_app.state.eval_signing_secret
+                        signing_secret=fastapi_app.state.eval_signing_secret,
+                        tnr_execution_mode=fastapi_app.state.tnr_executor_mode,
                     )
                     payload = {
                         "harnessCard": card.model_dump(mode="json"),
@@ -1883,6 +1884,23 @@ def create_app(
             if updated_inc is not None and fastapi_app.state.incident_pg_repo is not None:
                 await fastapi_app.state.incident_pg_repo.upsert_incident(updated_inc)
         return _serialize_tnr_result(result)
+
+    @fastapi_app.get("/api/v1/remediation/tnr/status")
+    async def get_tnr_status(request: Request) -> dict[str, object]:
+        """Report harness version and live vs simulated TNR executor mode (H3-06)."""
+        authenticate_request(
+            request,
+            allowed_roles=READER_ROLES,
+            allow_demo_readonly=True,
+        )
+        return {
+            "version": "1.10.0",
+            "tnr_executor_mode": fastapi_app.state.tnr_executor_mode,
+            "tnrExecutorMode": fastapi_app.state.tnr_executor_mode,
+            "control_plane_configured": fastapi_app.state.tnr_executor is not None
+            or bool(settings.control_plane_url),
+            "prometheus_configured": bool(settings.prometheus_url),
+        }
 
     @fastapi_app.post("/api/v1/remediation/tnr/{idempotency_key}/reconcile")
     async def reconcile_tnr_execution(

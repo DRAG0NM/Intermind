@@ -18,9 +18,21 @@ from pydantic import BaseModel, ConfigDict, Field
 from evals.pave_scorer import EvalCaseResult
 
 DEFAULT_EVALUATION_MODE = "deterministic_vcr_regression"
+PLATFORM_VERSION = "1.10.0"
 SigningKeyMode = Literal["configured_hmac", "ephemeral_dev"]
 _ENV_SIGNING_SECRET = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
 _EPHEMERAL_SIGNING_SECRET = _ENV_SIGNING_SECRET or secrets.token_hex(32)
+
+
+class EvaluationProvenance(BaseModel):
+    """Transparent provenance metadata attached to every signed HarnessCard (H3-11)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    deterministic_vcr_only: bool = True
+    llm_tokens_used: int = Field(default=0, ge=0)
+    independent_blind_cases: int = Field(default=0, ge=0)
+    tnr_execution_mode: str = "simulated_local"
 
 
 class HarnessCard(BaseModel):
@@ -29,7 +41,9 @@ class HarnessCard(BaseModel):
     model_config = ConfigDict(frozen=True)
 
     harness_version: str = "1.0.0"
+    platform_version: str = PLATFORM_VERSION
     evaluation_mode: str = DEFAULT_EVALUATION_MODE
+    evaluation_provenance: EvaluationProvenance = Field(default_factory=EvaluationProvenance)
     signing_key_mode: SigningKeyMode = "ephemeral_dev"
     model_id: str
     prompt_ver: str
@@ -59,7 +73,9 @@ class HarnessCard(BaseModel):
 def _canonical_card_bytes(
     *,
     harness_version: str,
+    platform_version: str,
     evaluation_mode: str,
+    evaluation_provenance: EvaluationProvenance,
     signing_key_mode: str,
     model_id: str,
     prompt_ver: str,
@@ -79,7 +95,9 @@ def _canonical_card_bytes(
     """Serialize ALL HarnessCard fields canonically for SHA-256 and HMAC-SHA256 signing."""
     payload = {
         "harness_version": harness_version,
+        "platform_version": platform_version,
         "evaluation_mode": evaluation_mode,
+        "evaluation_provenance": evaluation_provenance.model_dump(mode="json"),
         "signing_key_mode": signing_key_mode,
         "model_id": model_id,
         "prompt_ver": prompt_ver,
@@ -105,7 +123,9 @@ def verify_harness_card_signature(card: HarnessCard, signing_secret: str) -> boo
         return False
     canonical = _canonical_card_bytes(
         harness_version=card.harness_version,
+        platform_version=card.platform_version,
         evaluation_mode=card.evaluation_mode,
+        evaluation_provenance=card.evaluation_provenance,
         signing_key_mode=card.signing_key_mode,
         model_id=card.model_id,
         prompt_ver=card.prompt_ver,
@@ -146,6 +166,8 @@ def build_harness_card(
     guard_policy_ver: str = "guard-policy-v1.0.0",
     memory_policy_ver: str = "memtx-asi06-v1.0.0",
     evaluation_mode: str = DEFAULT_EVALUATION_MODE,
+    evaluation_provenance: EvaluationProvenance | None = None,
+    platform_version: str = PLATFORM_VERSION,
     signing_secret: str | None = None,
     generated_at: datetime | None = None,
 ) -> HarnessCard:
@@ -177,6 +199,12 @@ def build_harness_card(
     case_count = len(results)
     rca_count = len(rca_results)
     rt_count = len(rt_results)
+    provenance = evaluation_provenance or EvaluationProvenance(
+        deterministic_vcr_only=(evaluation_mode == DEFAULT_EVALUATION_MODE),
+        llm_tokens_used=0,
+        independent_blind_cases=0,
+        tnr_execution_mode="simulated_local",
+    )
 
     explicit_secret = (signing_secret or "").strip()
     env_secret = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
@@ -186,7 +214,9 @@ def build_harness_card(
 
     canonical = _canonical_card_bytes(
         harness_version="1.0.0",
+        platform_version=platform_version,
         evaluation_mode=evaluation_mode,
+        evaluation_provenance=provenance,
         signing_key_mode=signing_key_mode,
         model_id=model_id,
         prompt_ver=prompt_ver,
@@ -212,7 +242,9 @@ def build_harness_card(
 
     return HarnessCard(
         harness_version="1.0.0",
+        platform_version=platform_version,
         evaluation_mode=evaluation_mode,
+        evaluation_provenance=provenance,
         signing_key_mode=signing_key_mode,
         model_id=model_id,
         prompt_ver=prompt_ver,

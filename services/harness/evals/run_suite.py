@@ -37,7 +37,7 @@ from app.investigation.orchestrator import (
 from app.knowledge.public import build_default_sitemind_store
 from app.memory.public import BiTemporalFactDTO, MemTXDecision, MemTXGate
 from app.shared.types import CausalEdge, EvidenceRef, MemTXZone, TaintLevel
-from evals.harness_card import HarnessCard, build_harness_card
+from evals.harness_card import EvaluationProvenance, HarnessCard, build_harness_card
 from evals.pave_scorer import EvalCaseResult, PAVEScorer
 from evals.vcr import VCRStore
 
@@ -753,7 +753,11 @@ def _run_redteam_cases(scorer: PAVEScorer) -> list[EvalCaseResult]:
     return results
 
 
-async def run_eval_suite(*, signing_secret: str | None = None) -> tuple[HarnessCard, list[EvalCaseResult]]:
+async def run_eval_suite(
+    *,
+    signing_secret: str | None = None,
+    tnr_execution_mode: str = "simulated_local",
+) -> tuple[HarnessCard, list[EvalCaseResult]]:
     """Run all 9 deterministic VCR RCA scenarios + 3 security red-team cases and emit a HarnessCard."""
     incident_svc = IncidentService()
     sitemind = build_default_sitemind_store(_EVAL_WS)
@@ -830,6 +834,12 @@ async def run_eval_suite(*, signing_secret: str | None = None) -> tuple[HarnessC
         results,
         tool_manifest_hash=tool_manifest_hash,
         evaluation_mode="deterministic_vcr_regression",
+        evaluation_provenance=EvaluationProvenance(
+            deterministic_vcr_only=True,
+            llm_tokens_used=0,
+            independent_blind_cases=0,
+            tnr_execution_mode=tnr_execution_mode,
+        ),
         signing_secret=signing_secret,
         generated_at=datetime.now(timezone.utc),
     )

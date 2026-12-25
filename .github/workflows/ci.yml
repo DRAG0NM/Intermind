@@ -745,3 +745,229 @@ jobs:
           asyncio.run(main())
           PY
           )
+
+  live-fullstack-tnr:
+    name: Live Full-Stack Guard & TNR Auto-Rollback E2E
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: intermind
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres -d intermind"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.85 toolchain
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+          cache-dependency-path: services/control-plane/go.sum
+
+      - name: Set up uv with Python 3.12
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+          enable-cache: true
+          cache-dependency-glob: services/harness/uv.lock
+
+      - name: Ensure PostgreSQL client (psql) is installed
+        run: |
+          if ! command -v psql >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends postgresql-client
+          fi
+
+      - name: Initialize PG 17 schemas, roles & Go cp.* migrations (for INTERMIND_ENV=production)
+        env:
+          PGPASSWORD: ci_postgres_password
+          CP_ROLE_PASSWORD: ci_cp_password
+          CP_MIGRATOR_PASSWORD: ci_cp_migrator_password
+          HARNESS_ROLE_PASSWORD: ci_harness_password
+          SLEEP_ROLE_PASSWORD: ci_sleep_password
+          PGBOUNCER_DB_PASSWORD: ci_pgbouncer_password
+        run: |
+          set -euo pipefail
+          psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d intermind \
+            -f deploy/compose/init/00_init_schemas_roles.sql
+          for f in services/control-plane/migrations/[0-9][0-9][0-9][0-9][0-9]_*.sql; do
+            awk '/^-- \+goose Down/{exit} {print}' "$f" | \
+              PGPASSWORD=ci_cp_migrator_password psql -v ON_ERROR_STOP=1 \
+              -h 127.0.0.1 -p 5432 -U cp_migrator -d intermind
+          done
+
+      - name: Build Rust guard-server and Go control-plane binaries
+        run: |
+          set -euo pipefail
+          cargo build --package intermind-guard --bin guard-server
+          (cd services/control-plane && go build -o /tmp/intermind-control-plane ./cmd/server)
+
+      - name: Install Python harness dependencies
+        working-directory: services/harness
+        run: uv sync --frozen --dev
+
+      - name: Run live Rust Guard tests + full-stack Go CP + Python Harness TNR auto-rollback E2E
+        env:
+          CI_AUTH_SECRET: ci_secret_auth_hm_5f1c8a3e7b9d2046f5c1a8e3b7d92406
+          CI_EVENT_SIGNING_SECRET: ci_secret_evt_sg_4a8d2f6c9e1b7053a4d8f2c6e9b17503
+          CI_COMPLIANCE_HMAC_KEY: ci_secret_cmp_hm_9e2b5d8a1c7f4063e9b2d5a8c1f74603
+          CI_CONSOLE_CHAIN_KEY: ci_secret_cns_ch_3f7a1c5e8b2d9046f3a7c1e5b8d29406
+          CI_GUARD_API_TOKEN: ci_secret_grd_tk_7c3f6a9e2b5d1084c7f3a6e9b2d51804
+          CI_GUARD_HMAC_KEY: ci_secret_grd_hm_1e9b4d7a3c6f8025e1b9d4a7c3f68205
+          CI_APPROVAL_HMAC_SECRET: ci_secret_hitl_ap_8b2e5d1a9c4f7036b8e2d5a1c9f47306
+          CI_HARNESS_CARD_HMAC_SECRET: ci_secret_card_hm_6d9a2c5e8b1f4073d6a9c2e5b8f14703
+          CI_KUBE_BEARER_TOKEN: ci_kube_ws_tk_2f6c9e1b4d7a8053f2c6e9b1d4a78503
+          CI_WORKSPACE_ID: 01944000-0000-7000-8000-000000000001
+        run: |
+          set -euo pipefail
+          LOG_DIR=$(mktemp -d)
+          PIDS=()
+          cleanup() {
+            local exit_code=$?
+            if [ "$exit_code" -ne 0 ]; then
+              echo "::group::Service logs (failure diagnostics)"
+              for log_file in "$LOG_DIR"/*.log; do
+                if [ -f "$log_file" ]; then
+                  echo "=== $log_file ==="
+                  tail -n 80 "$log_file" || true
+                fi
+              done
+              echo "::endgroup::"
+            fi
+            for pid in "${PIDS[@]:-}"; do
+              if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+                kill "$pid" 2>/dev/null || true
+              fi
+            done
+            for pid in "${PIDS[@]:-}"; do
+              if [ -n "$pid" ]; then
+                wait "$pid" 2>/dev/null || true
+              fi
+            done
+            rm -rf "$LOG_DIR"
+          }
+          trap cleanup EXIT
+
+          # 1. Start live Rust guard-server in strict production mode.
+          INTERMIND_ENV=production \
+          INTERMIND_GUARD_ADDR=tcp://127.0.0.1:50051 \
+          INTERMIND_GUARD_HTTP_ADDR=127.0.0.1:50052 \
+          INTERMIND_GUARD_API_TOKEN="$CI_GUARD_API_TOKEN" \
+          INTERMIND_GUARD_HMAC_KEY="$CI_GUARD_HMAC_KEY" \
+          INTERMIND_GUARD_POLICY="$PWD/contracts/policies/guard-policy.yaml" \
+            ./target/debug/guard-server >"$LOG_DIR/guard.log" 2>&1 &
+          PIDS+=($!)
+
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:50052/healthz | grep -q ok; then
+              break
+            fi
+            if [ "$i" -eq 40 ]; then
+              echo "ERROR: Rust guard-server failed to become healthy"
+              exit 1
+            fi
+            sleep 0.25
+          done
+
+          # 2. Run BOTH live Rust Guard Python tests (0 skipped).
+          (
+            cd services/harness
+            INTERMIND_GUARD_HTTP_ADDR=http://127.0.0.1:50052 \
+            INTERMIND_GUARD_API_TOKEN="$CI_GUARD_API_TOKEN" \
+              uv run pytest -v -rs \
+                tests/test_rust_guard_bridge.py \
+                tests/test_v14_chaos_benchmark_and_guard_router.py \
+                | tee "$LOG_DIR/guard_pytest.log"
+          )
+          if grep -Eq "[0-9]+ skipped" "$LOG_DIR/guard_pytest.log"; then
+            echo "ERROR: Live Rust Guard Python tests unexpectedly skipped!"
+            exit 1
+          fi
+
+          # 3. Start real HTTP Kubernetes apps/v1 + Prometheus PromQL backend servers.
+          python3 scripts/e2e_live_tnr.py \
+            --serve-backends \
+            --kube-port 16443 \
+            --prom-port 19090 \
+            --workspace-id "$CI_WORKSPACE_ID" \
+            --expected-kube-bearer "$CI_KUBE_BEARER_TOKEN" \
+            >"$LOG_DIR/backends.log" 2>&1 &
+          PIDS+=($!)
+
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:16443/healthz >/dev/null && \
+               curl -fsS http://127.0.0.1:19090/healthz >/dev/null; then
+              break
+            fi
+            if [ "$i" -eq 40 ]; then
+              echo "ERROR: Mock K8s/PromQL HTTP backends failed to become healthy"
+              exit 1
+            fi
+            sleep 0.25
+          done
+
+          # 4. Start real compiled Go control-plane in strict production mode.
+          INTERMIND_ENV=production \
+          CONTROL_PLANE_HOST=127.0.0.1 \
+          CONTROL_PLANE_PORT=18080 \
+          DATABASE_URL="postgresql://cp_role:ci_cp_password@127.0.0.1:5432/intermind?sslmode=disable" \
+          INTERMIND_AUTH_SECRET="$CI_AUTH_SECRET" \
+          INTERMIND_COMPLIANCE_HMAC_KEY="$CI_COMPLIANCE_HMAC_KEY" \
+          INTERMIND_EVENT_SIGNING_SECRET="$CI_EVENT_SIGNING_SECRET" \
+          INTERMIND_CONSOLE_CHAIN_KEY="$CI_CONSOLE_CHAIN_KEY" \
+          INTERMIND_GUARD_ADDR=tcp://127.0.0.1:50052 \
+          INTERMIND_GUARD_API_TOKEN="$CI_GUARD_API_TOKEN" \
+          KUBE_API_URL=http://127.0.0.1:16443 \
+          KUBE_WORKSPACE_TOKENS="${CI_WORKSPACE_ID}=${CI_KUBE_BEARER_TOKEN}" \
+          KUBE_REQUIRE_WORKSPACE_TOKEN=true \
+          KUBE_ALLOWED_NAMESPACES="${CI_WORKSPACE_ID}:ws-${CI_WORKSPACE_ID}" \
+            /tmp/intermind-control-plane >"$LOG_DIR/control_plane.log" 2>&1 &
+          PIDS+=($!)
+
+          # 5. Start real Python harness over TCP in strict production mode.
+          (
+            cd services/harness
+            INTERMIND_ENV=production \
+            INTERMIND_OFFLINE_VCR_DEMO=false \
+            INTERMIND_DISABLE_PG=true \
+            INTERMIND_DISABLE_NATS=true \
+            INTERMIND_DISABLE_MONTY_WARMUP=true \
+            INTERMIND_AUTH_SECRET="$CI_AUTH_SECRET" \
+            INTERMIND_EVENT_SIGNING_SECRET="$CI_EVENT_SIGNING_SECRET" \
+            INTERMIND_GUARD_API_TOKEN="$CI_GUARD_API_TOKEN" \
+            INTERMIND_APPROVAL_HMAC_SECRET="$CI_APPROVAL_HMAC_SECRET" \
+            INTERMIND_HARNESS_CARD_HMAC_SECRET="$CI_HARNESS_CARD_HMAC_SECRET" \
+            INTERMIND_GUARD_HTTP_ADDR=http://127.0.0.1:50052 \
+            INTERMIND_CONTROL_PLANE_URL=http://127.0.0.1:18080 \
+            INTERMIND_PROMETHEUS_URL=http://127.0.0.1:19090 \
+              exec uv run uvicorn app.api.main:app --host 127.0.0.1 --port 18000 \
+              >"$LOG_DIR/harness.log" 2>&1
+          ) &
+          PIDS+=($!)
+
+          # 6. Execute live multi-service TNR E2E (Path A: SUCCEEDED, Path B: ROLLED_BACK).
+          python3 scripts/e2e_live_tnr.py \
+            --control-plane-url http://127.0.0.1:18080 \
+            --harness-url http://127.0.0.1:18000 \
+            --auth-secret "$CI_AUTH_SECRET" \
+            --kube-api-control-url http://127.0.0.1:16443 \
+            --prom-control-url http://127.0.0.1:19090 \
+            --expected-kube-bearer "$CI_KUBE_BEARER_TOKEN" \
+            --workspace-id "$CI_WORKSPACE_ID" \
+            --timeout-sec 30
