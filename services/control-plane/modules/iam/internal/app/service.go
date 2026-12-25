@@ -154,7 +154,20 @@ func (m *memoryRepo) ListRoleBindings(_ context.Context, ws contracts.WorkspaceI
 func (m *memoryRepo) SaveRoleBinding(_ context.Context, b domain.RoleBinding) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.bindings[b.WorkspaceID] = append(m.bindings[b.WorkspaceID], b)
+	existing := m.bindings[b.WorkspaceID]
+	actorCount := 0
+	for _, cur := range existing {
+		if cur.ActorID == b.ActorID {
+			if cur.Role == b.Role {
+				return nil // idempotent binding for (workspace, actor, role)
+			}
+			actorCount++
+		}
+	}
+	if actorCount >= domain.MaxRolesPerBinding {
+		return fmt.Errorf("actor %q exceeds maximum %d roles in workspace", b.ActorID, domain.MaxRolesPerBinding)
+	}
+	m.bindings[b.WorkspaceID] = append(existing, b)
 	return nil
 }
 

@@ -9,12 +9,19 @@ use sqlparser::ast::{
     WindowFrameBound, WindowSpec, WindowType,
 };
 use sqlparser::dialect::{Dialect, GenericDialect, MySqlDialect, PostgreSqlDialect};
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
 
 use crate::policy::SqlPolicy;
 use crate::{PolicyViolation, SqlValidationResult};
 
 pub const MAX_SQL_BYTES: usize = 262_144; // 256 KiB
+pub const MAX_SQL_AST_DEPTH: usize = 64;
+/// Maximum allowed lexical parenthesis/subquery nesting depth before invoking `sqlparser`.
+/// Prevents stack overflow in `sqlparser`'s recursive-descent parser on 2 MiB worker stacks.
+pub const MAX_SQL_PAREN_DEPTH: usize = 24;
+/// Maximum allowed consecutive unary/boolean/CASE nesting depth before invoking `sqlparser`.
+pub const MAX_SQL_UNARY_DEPTH: usize = 16;
+const MAX_SQL_PARSER_RECURSION_LIMIT: usize = 20;
 
 fn blocked_functions() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
@@ -228,8 +235,41 @@ pub fn validate_sql(
         }
     };
 
-    let mut statements = match Parser::parse_sql(dialect.as_ref(), trimmed) {
+    if exceeds_lexical_sql_depth(trimmed) {
+        return SqlValidationResult {
+            allowed: false,
+            normalized_sql: String::new(),
+            violations: vec![PolicyViolation {
+                rule_id: "SQL_AST_DEPTH_EXCEEDED".to_string(),
+                message: format!(
+                    "SQL nesting depth exceeded maximum allowed (parens<={MAX_SQL_PAREN_DEPTH}, unary/case<={MAX_SQL_UNARY_DEPTH})"
+                ),
+                token: format!("depth>{MAX_SQL_PAREN_DEPTH}"),
+            }],
+            limit_enforced: false,
+        };
+    }
+
+    let mut statements = match Parser::new(dialect.as_ref())
+        .with_recursion_limit(MAX_SQL_PARSER_RECURSION_LIMIT)
+        .try_with_sql(trimmed)
+        .and_then(|mut parser| parser.parse_statements())
+    {
         Ok(stmts) => stmts,
+        Err(ParserError::RecursionLimitExceeded) => {
+            return SqlValidationResult {
+                allowed: false,
+                normalized_sql: String::new(),
+                violations: vec![PolicyViolation {
+                    rule_id: "SQL_AST_DEPTH_EXCEEDED".to_string(),
+                    message: format!(
+                        "SQL AST nesting depth exceeded maximum allowed ({MAX_SQL_AST_DEPTH})"
+                    ),
+                    token: format!("depth>{MAX_SQL_AST_DEPTH}"),
+                }],
+                limit_enforced: false,
+            };
+        }
         Err(err) => {
             return SqlValidationResult {
                 allowed: false,
@@ -282,7 +322,7 @@ pub fn validate_sql(
     let mut limit_enforced = false;
 
     if readonly_only {
-        check_readonly_statement(&stmt, policy, &mut violations);
+        check_readonly_statement(&stmt, policy, 0, &mut violations);
     }
 
     if violations.is_empty() {
@@ -422,11 +462,173 @@ fn contains_mysql_executable_comment(sql: &str) -> bool {
     false
 }
 
+/// Check lexical nesting depth (parentheses, `CASE ... END`, and consecutive unary operators
+/// like `NOT NOT ...` or `+`/`-`/`~`/`!`) outside string literals and comments in O(N) time
+/// and O(1) stack space so pathological nesting can never overflow `sqlparser`'s thread stack.
+fn exceeds_lexical_sql_depth(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_backtick = false;
+    let mut paren_depth = 0usize;
+    let mut case_depth = 0usize;
+    let mut unary_run = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'"' {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_backtick {
+            if b == b'`' {
+                in_backtick = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'-'
+            && (i + 2 >= bytes.len() || bytes[i + 2].is_ascii_whitespace())
+        {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if word.eq_ignore_ascii_case("not") {
+                unary_run += 1;
+                if unary_run > MAX_SQL_UNARY_DEPTH {
+                    return true;
+                }
+            } else {
+                unary_run = 0;
+                if word.eq_ignore_ascii_case("case") {
+                    case_depth += 1;
+                    if case_depth > MAX_SQL_UNARY_DEPTH {
+                        return true;
+                    }
+                } else if word.eq_ignore_ascii_case("end") {
+                    case_depth = case_depth.saturating_sub(1);
+                }
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                unary_run = 0;
+            }
+            b'"' => {
+                in_double = true;
+                unary_run = 0;
+            }
+            b'`' => {
+                in_backtick = true;
+                unary_run = 0;
+            }
+            b'(' => {
+                paren_depth += 1;
+                if paren_depth > MAX_SQL_PAREN_DEPTH {
+                    return true;
+                }
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                unary_run = 0;
+            }
+            b'+' | b'-' | b'~' | b'!' => {
+                unary_run += 1;
+                if unary_run > MAX_SQL_UNARY_DEPTH {
+                    return true;
+                }
+            }
+            _ => {
+                unary_run = 0;
+            }
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn check_depth_exceeded(depth: usize, violations: &mut Vec<PolicyViolation>) -> bool {
+    if depth > MAX_SQL_AST_DEPTH {
+        if !violations
+            .iter()
+            .any(|v| v.rule_id == "SQL_AST_DEPTH_EXCEEDED")
+        {
+            violations.push(PolicyViolation {
+                rule_id: "SQL_AST_DEPTH_EXCEEDED".to_string(),
+                message: format!(
+                    "SQL AST nesting depth exceeded maximum allowed ({MAX_SQL_AST_DEPTH})"
+                ),
+                token: format!("depth>{MAX_SQL_AST_DEPTH}"),
+            });
+        }
+        return true;
+    }
+    false
+}
+
 fn check_readonly_statement(
     stmt: &Statement,
     policy: &SqlPolicy,
+    depth: usize,
     violations: &mut Vec<PolicyViolation>,
 ) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
+
     let kind = statement_kind(stmt);
     let is_allowed = policy
         .allowed_statements_readonly
@@ -443,7 +645,7 @@ fn check_readonly_statement(
     }
 
     match stmt {
-        Statement::Query(query) => check_query_readonly(query, violations),
+        Statement::Query(query) => check_query_readonly(query, depth + 1, violations),
         Statement::Explain {
             analyze,
             options,
@@ -477,20 +679,20 @@ fn check_readonly_statement(
                     }
                 }
             }
-            check_readonly_statement(statement, policy, violations);
+            check_readonly_statement(statement, policy, depth + 1, violations);
         }
         Statement::ShowTables { show_options, .. }
         | Statement::ShowColumns { show_options, .. }
         | Statement::ShowDatabases { show_options, .. }
         | Statement::ShowSchemas { show_options, .. }
         | Statement::ShowViews { show_options, .. } => {
-            check_show_options_readonly(show_options, violations);
+            check_show_options_readonly(show_options, depth + 1, violations);
         }
         Statement::ShowStatus { filter, .. }
         | Statement::ShowVariables { filter, .. }
         | Statement::ShowFunctions { filter, .. }
         | Statement::ShowCollation { filter, .. } => {
-            check_show_filter_readonly(filter, violations);
+            check_show_filter_readonly(filter, depth + 1, violations);
         }
         _ => {}
     }
@@ -498,31 +700,42 @@ fn check_readonly_statement(
 
 fn check_show_options_readonly(
     opts: &ShowStatementOptions,
+    depth: usize,
     violations: &mut Vec<PolicyViolation>,
 ) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     if let Some(limit_expr) = &opts.limit {
-        check_expr_readonly(limit_expr, violations);
+        check_expr_readonly(limit_expr, depth + 1, violations);
     }
     if let Some(pos) = &opts.filter_position {
         let filter = match pos {
             ShowStatementFilterPosition::Infix(f) | ShowStatementFilterPosition::Suffix(f) => f,
         };
         if let ShowStatementFilter::Where(expr) = filter {
-            check_expr_readonly(expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
         }
     }
 }
 
 fn check_show_filter_readonly(
     filter: &Option<ShowStatementFilter>,
+    depth: usize,
     violations: &mut Vec<PolicyViolation>,
 ) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     if let Some(ShowStatementFilter::Where(expr)) = filter {
-        check_expr_readonly(expr, violations);
+        check_expr_readonly(expr, depth + 1, violations);
     }
 }
 
-fn check_query_readonly(query: &Query, violations: &mut Vec<PolicyViolation>) {
+fn check_query_readonly(query: &Query, depth: usize, violations: &mut Vec<PolicyViolation>) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     if !query.locks.is_empty() {
         violations.push(PolicyViolation {
             rule_id: "SQL_LOCKING_CLAUSE_FORBIDDEN".to_string(),
@@ -534,43 +747,50 @@ fn check_query_readonly(query: &Query, violations: &mut Vec<PolicyViolation>) {
 
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            check_query_readonly(&cte.query, violations);
+            check_query_readonly(&cte.query, depth + 1, violations);
         }
     }
 
-    check_set_expr_readonly(&query.body, violations);
+    check_set_expr_readonly(&query.body, depth + 1, violations);
 
     if let Some(order_by) = &query.order_by {
         for ob in &order_by.exprs {
-            check_expr_readonly(&ob.expr, violations);
+            check_expr_readonly(&ob.expr, depth + 1, violations);
         }
         if let Some(interp) = &order_by.interpolate {
             if let Some(exprs) = &interp.exprs {
                 for ie in exprs {
                     if let Some(e) = &ie.expr {
-                        check_expr_readonly(e, violations);
+                        check_expr_readonly(e, depth + 1, violations);
                     }
                 }
             }
         }
     }
     if let Some(limit) = &query.limit {
-        check_expr_readonly(limit, violations);
+        check_expr_readonly(limit, depth + 1, violations);
     }
     for e in &query.limit_by {
-        check_expr_readonly(e, violations);
+        check_expr_readonly(e, depth + 1, violations);
     }
     if let Some(offset) = &query.offset {
-        check_expr_readonly(&offset.value, violations);
+        check_expr_readonly(&offset.value, depth + 1, violations);
     }
     if let Some(fetch) = &query.fetch {
         if let Some(qty) = &fetch.quantity {
-            check_expr_readonly(qty, violations);
+            check_expr_readonly(qty, depth + 1, violations);
         }
     }
 }
 
-fn check_join_operator_readonly(op: &JoinOperator, violations: &mut Vec<PolicyViolation>) {
+fn check_join_operator_readonly(
+    op: &JoinOperator,
+    depth: usize,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match op {
         JoinOperator::Inner(c)
         | JoinOperator::LeftOuter(c)
@@ -583,51 +803,65 @@ fn check_join_operator_readonly(op: &JoinOperator, violations: &mut Vec<PolicyVi
         | JoinOperator::Semi(c)
         | JoinOperator::Anti(c) => {
             if let JoinConstraint::On(e) = c {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         JoinOperator::AsOf {
             match_condition,
             constraint,
         } => {
-            check_expr_readonly(match_condition, violations);
+            check_expr_readonly(match_condition, depth + 1, violations);
             if let JoinConstraint::On(e) = constraint {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => {}
     }
 }
 
-fn check_window_spec_readonly(spec: &WindowSpec, violations: &mut Vec<PolicyViolation>) {
+fn check_window_spec_readonly(
+    spec: &WindowSpec,
+    depth: usize,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     for e in &spec.partition_by {
-        check_expr_readonly(e, violations);
+        check_expr_readonly(e, depth + 1, violations);
     }
     for ob in &spec.order_by {
-        check_expr_readonly(&ob.expr, violations);
+        check_expr_readonly(&ob.expr, depth + 1, violations);
     }
     if let Some(frame) = &spec.window_frame {
-        check_window_frame_bound_readonly(&frame.start_bound, violations);
+        check_window_frame_bound_readonly(&frame.start_bound, depth + 1, violations);
         if let Some(end_bound) = &frame.end_bound {
-            check_window_frame_bound_readonly(end_bound, violations);
+            check_window_frame_bound_readonly(end_bound, depth + 1, violations);
         }
     }
 }
 
 fn check_window_frame_bound_readonly(
     bound: &WindowFrameBound,
+    depth: usize,
     violations: &mut Vec<PolicyViolation>,
 ) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match bound {
         WindowFrameBound::CurrentRow => {}
         WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) => {
-            check_expr_readonly(e, violations);
+            check_expr_readonly(e, depth + 1, violations);
         }
         WindowFrameBound::Preceding(None) | WindowFrameBound::Following(None) => {}
     }
 }
 
-fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>) {
+fn check_set_expr_readonly(expr: &SetExpr, depth: usize, violations: &mut Vec<PolicyViolation>) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match expr {
         SetExpr::Select(select) => {
             if select.into.is_some() {
@@ -640,25 +874,25 @@ fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>
 
             if let Some(Distinct::On(exprs)) = &select.distinct {
                 for e in exprs {
-                    check_expr_readonly(e, violations);
+                    check_expr_readonly(e, depth + 1, violations);
                 }
             }
 
             if let Some(top) = &select.top {
                 if let Some(TopQuantity::Expr(e)) = &top.quantity {
-                    check_expr_readonly(e, violations);
+                    check_expr_readonly(e, depth + 1, violations);
                 }
             }
 
             for item in &select.projection {
                 match item {
                     SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        check_expr_readonly(e, violations);
+                        check_expr_readonly(e, depth + 1, violations);
                     }
                     SelectItem::QualifiedWildcard(_, opts) | SelectItem::Wildcard(opts) => {
                         if let Some(replace) = &opts.opt_replace {
                             for rep in &replace.items {
-                                check_expr_readonly(&rep.expr, violations);
+                                check_expr_readonly(&rep.expr, depth + 1, violations);
                             }
                         }
                     }
@@ -666,58 +900,58 @@ fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>
             }
 
             for twj in &select.from {
-                check_table_factor_readonly(&twj.relation, violations);
+                check_table_factor_readonly(&twj.relation, depth + 1, violations);
                 for join in &twj.joins {
-                    check_table_factor_readonly(&join.relation, violations);
-                    check_join_operator_readonly(&join.join_operator, violations);
+                    check_table_factor_readonly(&join.relation, depth + 1, violations);
+                    check_join_operator_readonly(&join.join_operator, depth + 1, violations);
                 }
             }
 
             for lv in &select.lateral_views {
-                check_expr_readonly(&lv.lateral_view, violations);
+                check_expr_readonly(&lv.lateral_view, depth + 1, violations);
             }
 
             if let Some(sel) = &select.selection {
-                check_expr_readonly(sel, violations);
+                check_expr_readonly(sel, depth + 1, violations);
             }
             if let Some(prewhere) = &select.prewhere {
-                check_expr_readonly(prewhere, violations);
+                check_expr_readonly(prewhere, depth + 1, violations);
             }
             if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
                 for e in exprs {
-                    check_expr_readonly(e, violations);
+                    check_expr_readonly(e, depth + 1, violations);
                 }
             }
             for e in &select.cluster_by {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
             for e in &select.distribute_by {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
             for e in &select.sort_by {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
             if let Some(having) = &select.having {
-                check_expr_readonly(having, violations);
+                check_expr_readonly(having, depth + 1, violations);
             }
             for nw in &select.named_window {
                 if let NamedWindowExpr::WindowSpec(spec) = &nw.1 {
-                    check_window_spec_readonly(spec, violations);
+                    check_window_spec_readonly(spec, depth + 1, violations);
                 }
             }
             if let Some(qualify) = &select.qualify {
-                check_expr_readonly(qualify, violations);
+                check_expr_readonly(qualify, depth + 1, violations);
             }
         }
-        SetExpr::Query(inner) => check_query_readonly(inner, violations),
+        SetExpr::Query(inner) => check_query_readonly(inner, depth + 1, violations),
         SetExpr::SetOperation { left, right, .. } => {
-            check_set_expr_readonly(left, violations);
-            check_set_expr_readonly(right, violations);
+            check_set_expr_readonly(left, depth + 1, violations);
+            check_set_expr_readonly(right, depth + 1, violations);
         }
         SetExpr::Values(values) => {
             for row in &values.rows {
                 for e in row {
-                    check_expr_readonly(e, violations);
+                    check_expr_readonly(e, depth + 1, violations);
                 }
             }
         }
@@ -732,7 +966,14 @@ fn check_set_expr_readonly(expr: &SetExpr, violations: &mut Vec<PolicyViolation>
     }
 }
 
-fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<PolicyViolation>) {
+fn check_table_factor_readonly(
+    factor: &TableFactor,
+    depth: usize,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match factor {
         TableFactor::Table {
             name,
@@ -744,47 +985,47 @@ fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<Policy
             if let Some(fn_args) = args {
                 check_function_name_readonly(&name.0, violations);
                 for arg in &fn_args.args {
-                    check_function_arg_readonly(arg, violations);
+                    check_function_arg_readonly(arg, depth + 1, violations);
                 }
             }
             for hint in with_hints {
-                check_expr_readonly(hint, violations);
+                check_expr_readonly(hint, depth + 1, violations);
             }
             if let Some(TableVersion::ForSystemTimeAsOf(e)) = version {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         TableFactor::Derived { subquery, .. } => {
-            check_query_readonly(subquery, violations);
+            check_query_readonly(subquery, depth + 1, violations);
         }
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
-            check_table_factor_readonly(&table_with_joins.relation, violations);
+            check_table_factor_readonly(&table_with_joins.relation, depth + 1, violations);
             for join in &table_with_joins.joins {
-                check_table_factor_readonly(&join.relation, violations);
-                check_join_operator_readonly(&join.join_operator, violations);
+                check_table_factor_readonly(&join.relation, depth + 1, violations);
+                check_join_operator_readonly(&join.join_operator, depth + 1, violations);
             }
         }
         TableFactor::TableFunction { expr, .. } => {
-            check_expr_readonly(expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
         }
         TableFactor::UNNEST { array_exprs, .. } => {
             for e in array_exprs {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         TableFactor::Function { name, args, .. } => {
             check_function_name_readonly(&name.0, violations);
             for arg in args {
-                check_function_arg_readonly(arg, violations);
+                check_function_arg_readonly(arg, depth + 1, violations);
             }
         }
         TableFactor::JsonTable { json_expr, .. } => {
-            check_expr_readonly(json_expr, violations);
+            check_expr_readonly(json_expr, depth + 1, violations);
         }
         TableFactor::OpenJsonTable { json_expr, .. } => {
-            check_expr_readonly(json_expr, violations);
+            check_expr_readonly(json_expr, depth + 1, violations);
         }
         TableFactor::Pivot {
             table,
@@ -793,31 +1034,31 @@ fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<Policy
             default_on_null,
             ..
         } => {
-            check_table_factor_readonly(table, violations);
+            check_table_factor_readonly(table, depth + 1, violations);
             for af in aggregate_functions {
-                check_expr_readonly(&af.expr, violations);
+                check_expr_readonly(&af.expr, depth + 1, violations);
             }
             match value_source {
                 sqlparser::ast::PivotValueSource::List(items) => {
                     for item in items {
-                        check_expr_readonly(&item.expr, violations);
+                        check_expr_readonly(&item.expr, depth + 1, violations);
                     }
                 }
                 sqlparser::ast::PivotValueSource::Any(order_by) => {
                     for ob in order_by {
-                        check_expr_readonly(&ob.expr, violations);
+                        check_expr_readonly(&ob.expr, depth + 1, violations);
                     }
                 }
                 sqlparser::ast::PivotValueSource::Subquery(q) => {
-                    check_query_readonly(q, violations);
+                    check_query_readonly(q, depth + 1, violations);
                 }
             }
             if let Some(e) = default_on_null {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         TableFactor::Unpivot { table, .. } => {
-            check_table_factor_readonly(table, violations);
+            check_table_factor_readonly(table, depth + 1, violations);
         }
         TableFactor::MatchRecognize {
             table,
@@ -827,18 +1068,18 @@ fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<Policy
             symbols,
             ..
         } => {
-            check_table_factor_readonly(table, violations);
+            check_table_factor_readonly(table, depth + 1, violations);
             for e in partition_by {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
             for ob in order_by {
-                check_expr_readonly(&ob.expr, violations);
+                check_expr_readonly(&ob.expr, depth + 1, violations);
             }
             for m in measures {
-                check_expr_readonly(&m.expr, violations);
+                check_expr_readonly(&m.expr, depth + 1, violations);
             }
             for s in symbols {
-                check_expr_readonly(&s.definition, violations);
+                check_expr_readonly(&s.definition, depth + 1, violations);
             }
         }
     }
@@ -846,28 +1087,36 @@ fn check_table_factor_readonly(factor: &TableFactor, violations: &mut Vec<Policy
 
 fn check_function_arguments_readonly(
     args: &FunctionArguments,
+    depth: usize,
     violations: &mut Vec<PolicyViolation>,
 ) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match args {
         FunctionArguments::None => {}
-        FunctionArguments::Subquery(q) => check_query_readonly(q, violations),
+        FunctionArguments::Subquery(q) => check_query_readonly(q, depth + 1, violations),
         FunctionArguments::List(arg_list) => {
             for arg in &arg_list.args {
-                check_function_arg_readonly(arg, violations);
+                check_function_arg_readonly(arg, depth + 1, violations);
             }
             for clause in &arg_list.clauses {
                 match clause {
                     FunctionArgumentClause::OrderBy(order_by) => {
                         for ob in order_by {
-                            check_expr_readonly(&ob.expr, violations);
+                            check_expr_readonly(&ob.expr, depth + 1, violations);
                         }
                     }
-                    FunctionArgumentClause::Limit(e) => check_expr_readonly(e, violations),
+                    FunctionArgumentClause::Limit(e) => {
+                        check_expr_readonly(e, depth + 1, violations);
+                    }
                     FunctionArgumentClause::OnOverflow(ListAggOnOverflow::Truncate {
                         filler: Some(e),
                         ..
-                    }) => check_expr_readonly(e, violations),
-                    FunctionArgumentClause::Having(hb) => check_expr_readonly(&hb.1, violations),
+                    }) => check_expr_readonly(e, depth + 1, violations),
+                    FunctionArgumentClause::Having(hb) => {
+                        check_expr_readonly(&hb.1, depth + 1, violations);
+                    }
                     FunctionArgumentClause::IgnoreOrRespectNulls(_)
                     | FunctionArgumentClause::OnOverflow(_)
                     | FunctionArgumentClause::Separator(_)
@@ -896,38 +1145,52 @@ fn check_function_name_readonly(
     }
 }
 
-fn check_function_arg_readonly(arg: &FunctionArg, violations: &mut Vec<PolicyViolation>) {
+fn check_function_arg_readonly(
+    arg: &FunctionArg,
+    depth: usize,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match arg {
         FunctionArg::ExprNamed { name, arg, .. } => {
-            check_expr_readonly(name, violations);
+            check_expr_readonly(name, depth + 1, violations);
             if let FunctionArgExpr::Expr(e) = arg {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         FunctionArg::Named { arg, .. } | FunctionArg::Unnamed(arg) => {
             if let FunctionArgExpr::Expr(e) = arg {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
     }
 }
 
-fn check_subscript_readonly(sub: &Subscript, violations: &mut Vec<PolicyViolation>) {
+fn check_subscript_readonly(
+    sub: &Subscript,
+    depth: usize,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match sub {
-        Subscript::Index { index } => check_expr_readonly(index, violations),
+        Subscript::Index { index } => check_expr_readonly(index, depth + 1, violations),
         Subscript::Slice {
             lower_bound,
             upper_bound,
             stride,
         } => {
             if let Some(e) = lower_bound {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
             if let Some(e) = upper_bound {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
             if let Some(e) = stride {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
     }
@@ -937,7 +1200,10 @@ fn check_subscript_readonly(sub: &Subscript, violations: &mut Vec<PolicyViolatio
 /// so no wrapper expression (`Collate`, `AtTimeZone`, `Cast`, `Array`, `Function.over`,
 /// `FunctionArguments::Subquery`, `Subscript`, `JsonAccess`, etc.) can hide a subquery,
 /// locking clause, or forbidden function.
-fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
+fn check_expr_readonly(expr: &Expr, depth: usize, violations: &mut Vec<PolicyViolation>) {
+    if check_depth_exceeded(depth, violations) {
+        return;
+    }
     match expr {
         Expr::Identifier(_)
         | Expr::CompoundIdentifier(_)
@@ -949,41 +1215,41 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
 
         Expr::Function(func) => {
             check_function_name_readonly(&func.name.0, violations);
-            check_function_arguments_readonly(&func.parameters, violations);
-            check_function_arguments_readonly(&func.args, violations);
+            check_function_arguments_readonly(&func.parameters, depth + 1, violations);
+            check_function_arguments_readonly(&func.args, depth + 1, violations);
             if let Some(filter) = &func.filter {
-                check_expr_readonly(filter, violations);
+                check_expr_readonly(filter, depth + 1, violations);
             }
             if let Some(WindowType::WindowSpec(spec)) = &func.over {
-                check_window_spec_readonly(spec, violations);
+                check_window_spec_readonly(spec, depth + 1, violations);
             }
             for ob in &func.within_group {
-                check_expr_readonly(&ob.expr, violations);
+                check_expr_readonly(&ob.expr, depth + 1, violations);
             }
         }
-        Expr::Subquery(q) => check_query_readonly(q, violations),
-        Expr::Exists { subquery, .. } => check_query_readonly(subquery, violations),
+        Expr::Subquery(q) => check_query_readonly(q, depth + 1, violations),
+        Expr::Exists { subquery, .. } => check_query_readonly(subquery, depth + 1, violations),
         Expr::InSubquery { expr, subquery, .. } => {
-            check_expr_readonly(expr, violations);
-            check_query_readonly(subquery, violations);
+            check_expr_readonly(expr, depth + 1, violations);
+            check_query_readonly(subquery, depth + 1, violations);
         }
         Expr::InList { expr, list, .. } => {
-            check_expr_readonly(expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
             for item in list {
-                check_expr_readonly(item, violations);
+                check_expr_readonly(item, depth + 1, violations);
             }
         }
         Expr::InUnnest {
             expr, array_expr, ..
         } => {
-            check_expr_readonly(expr, violations);
-            check_expr_readonly(array_expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
+            check_expr_readonly(array_expr, depth + 1, violations);
         }
         Expr::BinaryOp { left, right, .. }
         | Expr::AnyOp { left, right, .. }
         | Expr::AllOp { left, right, .. } => {
-            check_expr_readonly(left, violations);
-            check_expr_readonly(right, violations);
+            check_expr_readonly(left, depth + 1, violations);
+            check_expr_readonly(right, depth + 1, violations);
         }
         Expr::UnaryOp { expr, .. }
         | Expr::Nested(expr)
@@ -1004,45 +1270,45 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
         | Expr::Prior(expr)
         | Expr::OuterJoin(expr)
         | Expr::CompositeAccess { expr, .. } => {
-            check_expr_readonly(expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
         }
         Expr::AtTimeZone {
             timestamp,
             time_zone,
         } => {
-            check_expr_readonly(timestamp, violations);
-            check_expr_readonly(time_zone, violations);
+            check_expr_readonly(timestamp, depth + 1, violations);
+            check_expr_readonly(time_zone, depth + 1, violations);
         }
         Expr::Position { expr, r#in } => {
-            check_expr_readonly(expr, violations);
-            check_expr_readonly(r#in, violations);
+            check_expr_readonly(expr, depth + 1, violations);
+            check_expr_readonly(r#in, depth + 1, violations);
         }
         Expr::Convert { expr, styles, .. } => {
-            check_expr_readonly(expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
             for s in styles {
-                check_expr_readonly(s, violations);
+                check_expr_readonly(s, depth + 1, violations);
             }
         }
         Expr::Interval(interval) => {
-            check_expr_readonly(&interval.value, violations);
+            check_expr_readonly(&interval.value, depth + 1, violations);
         }
         Expr::IsDistinctFrom(a, b) | Expr::IsNotDistinctFrom(a, b) => {
-            check_expr_readonly(a, violations);
-            check_expr_readonly(b, violations);
+            check_expr_readonly(a, depth + 1, violations);
+            check_expr_readonly(b, depth + 1, violations);
         }
         Expr::Between {
             expr, low, high, ..
         } => {
-            check_expr_readonly(expr, violations);
-            check_expr_readonly(low, violations);
-            check_expr_readonly(high, violations);
+            check_expr_readonly(expr, depth + 1, violations);
+            check_expr_readonly(low, depth + 1, violations);
+            check_expr_readonly(high, depth + 1, violations);
         }
         Expr::Like { expr, pattern, .. }
         | Expr::ILike { expr, pattern, .. }
         | Expr::SimilarTo { expr, pattern, .. }
         | Expr::RLike { expr, pattern, .. } => {
-            check_expr_readonly(expr, violations);
-            check_expr_readonly(pattern, violations);
+            check_expr_readonly(expr, depth + 1, violations);
+            check_expr_readonly(pattern, depth + 1, violations);
         }
         Expr::Case {
             operand,
@@ -1051,27 +1317,27 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
             else_result,
         } => {
             if let Some(op) = operand {
-                check_expr_readonly(op, violations);
+                check_expr_readonly(op, depth + 1, violations);
             }
             for c in conditions {
-                check_expr_readonly(c, violations);
+                check_expr_readonly(c, depth + 1, violations);
             }
             for r in results {
-                check_expr_readonly(r, violations);
+                check_expr_readonly(r, depth + 1, violations);
             }
             if let Some(e) = else_result {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         Expr::Tuple(exprs) | Expr::Array(Array { elem: exprs, .. }) => {
             for e in exprs {
-                check_expr_readonly(e, violations);
+                check_expr_readonly(e, depth + 1, violations);
             }
         }
         Expr::GroupingSets(sets) | Expr::Cube(sets) | Expr::Rollup(sets) => {
             for group in sets {
                 for e in group {
-                    check_expr_readonly(e, violations);
+                    check_expr_readonly(e, depth + 1, violations);
                 }
             }
         }
@@ -1081,12 +1347,12 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
             substring_for,
             ..
         } => {
-            check_expr_readonly(expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
             if let Some(f) = substring_from {
-                check_expr_readonly(f, violations);
+                check_expr_readonly(f, depth + 1, violations);
             }
             if let Some(f) = substring_for {
-                check_expr_readonly(f, violations);
+                check_expr_readonly(f, depth + 1, violations);
             }
         }
         Expr::Trim {
@@ -1095,13 +1361,13 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
             trim_characters,
             ..
         } => {
-            check_expr_readonly(expr, violations);
+            check_expr_readonly(expr, depth + 1, violations);
             if let Some(w) = trim_what {
-                check_expr_readonly(w, violations);
+                check_expr_readonly(w, depth + 1, violations);
             }
             if let Some(chars) = trim_characters {
                 for c in chars {
-                    check_expr_readonly(c, violations);
+                    check_expr_readonly(c, depth + 1, violations);
                 }
             }
         }
@@ -1111,65 +1377,65 @@ fn check_expr_readonly(expr: &Expr, violations: &mut Vec<PolicyViolation>) {
             overlay_from,
             overlay_for,
         } => {
-            check_expr_readonly(expr, violations);
-            check_expr_readonly(overlay_what, violations);
-            check_expr_readonly(overlay_from, violations);
+            check_expr_readonly(expr, depth + 1, violations);
+            check_expr_readonly(overlay_what, depth + 1, violations);
+            check_expr_readonly(overlay_from, depth + 1, violations);
             if let Some(f) = overlay_for {
-                check_expr_readonly(f, violations);
+                check_expr_readonly(f, depth + 1, violations);
             }
         }
         Expr::JsonAccess { value, path } => {
-            check_expr_readonly(value, violations);
+            check_expr_readonly(value, depth + 1, violations);
             for elem in &path.path {
                 if let JsonPathElem::Bracket { key } = elem {
-                    check_expr_readonly(key, violations);
+                    check_expr_readonly(key, depth + 1, violations);
                 }
             }
         }
         Expr::Subscript { expr, subscript } => {
-            check_expr_readonly(expr, violations);
-            check_subscript_readonly(subscript, violations);
+            check_expr_readonly(expr, depth + 1, violations);
+            check_subscript_readonly(subscript, depth + 1, violations);
         }
         Expr::Struct { values, .. } => {
             for v in values {
-                check_expr_readonly(v, violations);
+                check_expr_readonly(v, depth + 1, violations);
             }
         }
         Expr::Dictionary(fields) => {
             for f in fields {
-                check_expr_readonly(&f.value, violations);
+                check_expr_readonly(&f.value, depth + 1, violations);
             }
         }
         Expr::Map(map) => {
             for entry in &map.entries {
-                check_expr_readonly(&entry.key, violations);
-                check_expr_readonly(&entry.value, violations);
+                check_expr_readonly(&entry.key, depth + 1, violations);
+                check_expr_readonly(&entry.value, depth + 1, violations);
             }
         }
         Expr::MapAccess { column, keys } => {
-            check_expr_readonly(column, violations);
+            check_expr_readonly(column, depth + 1, violations);
             for k in keys {
-                check_expr_readonly(&k.key, violations);
+                check_expr_readonly(&k.key, depth + 1, violations);
             }
         }
         Expr::MatchAgainst { .. } => {}
         Expr::Lambda(lambda) => {
-            check_expr_readonly(&lambda.body, violations);
+            check_expr_readonly(&lambda.body, depth + 1, violations);
         }
         Expr::Method(method) => {
-            check_expr_readonly(&method.expr, violations);
+            check_expr_readonly(&method.expr, depth + 1, violations);
             for func in &method.method_chain {
                 check_function_name_readonly(&func.name.0, violations);
-                check_function_arguments_readonly(&func.parameters, violations);
-                check_function_arguments_readonly(&func.args, violations);
+                check_function_arguments_readonly(&func.parameters, depth + 1, violations);
+                check_function_arguments_readonly(&func.args, depth + 1, violations);
                 if let Some(filter) = &func.filter {
-                    check_expr_readonly(filter, violations);
+                    check_expr_readonly(filter, depth + 1, violations);
                 }
                 if let Some(WindowType::WindowSpec(spec)) = &func.over {
-                    check_window_spec_readonly(spec, violations);
+                    check_window_spec_readonly(spec, depth + 1, violations);
                 }
                 for ob in &func.within_group {
-                    check_expr_readonly(&ob.expr, violations);
+                    check_expr_readonly(&ob.expr, depth + 1, violations);
                 }
             }
         }
@@ -1444,6 +1710,100 @@ mod tests {
                 "expected valid readonly CTE SELECT to be allowed ({dialect}): {stmt}, got {res:?}"
             );
             assert!(res.violations.is_empty());
+        }
+    }
+
+    #[test]
+    fn sql_rejects_excessive_ast_depth_and_allows_moderate_nesting() {
+        let policy = GuardPolicy::default().sql;
+
+        let moderate = format!("SELECT {}1{}", "(".repeat(10), ")".repeat(10));
+        let ok = validate_sql(&moderate, "postgres", true, &policy);
+        assert!(
+            ok.allowed,
+            "expected moderate nesting (depth 10) to pass: {:?}",
+            ok.violations
+        );
+
+        let deep_expr = format!("SELECT {}1{}", "(".repeat(80), ")".repeat(80));
+        let res_expr = validate_sql(&deep_expr, "postgres", true, &policy);
+        assert!(
+            !res_expr.allowed,
+            "expected deeply nested expression (depth 80) to be rejected: {res_expr:?}"
+        );
+        assert!(
+            res_expr
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "SQL_AST_DEPTH_EXCEEDED"),
+            "expected SQL_AST_DEPTH_EXCEEDED for deep expr, got {:?}",
+            res_expr.violations
+        );
+
+        let mut deep_subquery = "SELECT 1".to_string();
+        for _ in 0..70 {
+            deep_subquery = format!("SELECT * FROM ({deep_subquery}) t");
+        }
+        let res_sub = validate_sql(&deep_subquery, "postgres", true, &policy);
+        assert!(
+            !res_sub.allowed,
+            "expected deeply nested subquery (70 levels) to be rejected: {res_sub:?}"
+        );
+        assert!(
+            res_sub
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "SQL_AST_DEPTH_EXCEEDED"),
+            "expected SQL_AST_DEPTH_EXCEEDED for deep subquery, got {:?}",
+            res_sub.violations
+        );
+
+        let deep_not = format!("SELECT {}true", "NOT ".repeat(60));
+        let res_not = validate_sql(&deep_not, "postgres", true, &policy);
+        assert!(
+            !res_not.allowed,
+            "expected deeply nested NOT chain (60 levels) to be rejected: {res_not:?}"
+        );
+        assert!(
+            res_not
+                .violations
+                .iter()
+                .any(|v| v.rule_id == "SQL_AST_DEPTH_EXCEEDED"),
+            "expected SQL_AST_DEPTH_EXCEEDED for deep NOT chain, got {:?}",
+            res_not.violations
+        );
+
+        let quoted_parens = format!("SELECT '{}'", "(".repeat(50));
+        let ok_quoted = validate_sql(&quoted_parens, "postgres", true, &policy);
+        assert!(
+            ok_quoted.allowed,
+            "expected parens inside string literal to remain allowed: {:?}",
+            ok_quoted.violations
+        );
+    }
+
+    #[test]
+    fn sql_blocks_mysql_into_outfile_dumpfile_and_load_data() {
+        let policy = GuardPolicy::default().sql;
+
+        for (stmt, dialect) in [
+            ("SELECT * FROM users INTO OUTFILE '/tmp/pwn.txt'", "mysql"),
+            ("SELECT * FROM users INTO OUTFILE '/tmp/pwn.txt'", "generic"),
+            ("SELECT * FROM users INTO DUMPFILE '/tmp/pwn.bin'", "mysql"),
+            ("SELECT * FROM users INTO DUMPFILE '/tmp/pwn.bin'", "generic"),
+            ("LOAD DATA INFILE '/etc/passwd' INTO TABLE t", "mysql"),
+            ("LOAD DATA INFILE '/etc/passwd' INTO TABLE t", "generic"),
+            ("LOAD DATA LOCAL INFILE '/etc/passwd' INTO TABLE t", "mysql"),
+        ] {
+            let res = validate_sql(stmt, dialect, true, &policy);
+            assert!(
+                !res.allowed,
+                "expected MySQL file exfil/load statement to be denied ({dialect}): {stmt}, got {res:?}"
+            );
+            assert!(
+                !res.violations.is_empty(),
+                "expected violation details for ({dialect}): {stmt}"
+            );
         }
     }
 }

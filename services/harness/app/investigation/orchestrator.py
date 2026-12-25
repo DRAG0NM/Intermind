@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timezone
@@ -63,6 +64,30 @@ from app.memory.public import (
     MemTXVerdict,
 )
 from app.shared.types import CausalEdge, EvidenceRef, MemTXZone, TaintLevel
+
+_MAX_LLM_ERROR_CHARS = 240
+_LLM_ERROR_WS_RE = re.compile(r"\s+")
+_LLM_ERROR_SECRET_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\bBearer\s+\S+"),
+    re.compile(r"\b(?:sk-[A-Za-z0-9_-]{12,}|gh[pousr]_[A-Za-z0-9]{12,}|glpat-[A-Za-z0-9_-]{12,})"),
+    re.compile(r"(?i)\b(?:api[_-]?key|token|password|secret)\s*[:=]\s*['\"]?[^\s'\",;]+"),
+)
+
+
+def _format_llm_error(exc: Exception) -> str:
+    """Format provider exceptions safely without leaking secrets or stack traces."""
+    if not isinstance(exc, (LLMClientError, httpx.HTTPError)):
+        return f"unexpected_llm_provider_error:{type(exc).__name__}"
+    message = str(exc)
+    for pattern in _LLM_ERROR_SECRET_RES:
+        message = pattern.sub("[REDACTED]", message)
+    collapsed = _LLM_ERROR_WS_RE.sub(" ", message).strip()
+    if not collapsed:
+        return type(exc).__name__
+    if len(collapsed) > _MAX_LLM_ERROR_CHARS:
+        return collapsed[: _MAX_LLM_ERROR_CHARS - 3] + "..."
+    return collapsed
+
 
 DEFAULT_CODEMODE_STUBS: tuple[CodeModeStubSpec, ...] = (
     CodeModeStubSpec(
@@ -337,9 +362,15 @@ class InvestigationOrchestrator:
                     temperature=0.0,
                     response_format_json=True,
                 )
-            except (LLMClientError, httpx.HTTPError) as exc:
+            except (
+                LLMClientError,
+                httpx.HTTPError,
+                ValueError,
+                RuntimeError,
+                TimeoutError,
+            ) as exc:
                 # M2-04: Graceful zero-LLM fallback on provider failure instead of unhandled 500.
-                llm_error = str(exc)
+                llm_error = _format_llm_error(exc)
                 degraded_decision = cb_decision.model_copy(
                     update={
                         "mode": "zero_llm",
@@ -364,7 +395,7 @@ class InvestigationOrchestrator:
                     evidence=evidence_list,
                     tokens_used=0,
                     provider_mode="degraded_fallback",
-                    llm_model=self._llm_provider.model,
+                    llm_model=getattr(self._llm_provider, "model", None),
                     llm_error=llm_error,
                     recalled_facts_count=recalled_facts_count,
                     latency_ms=round(elapsed_ms, 3),

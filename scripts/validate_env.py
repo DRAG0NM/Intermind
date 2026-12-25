@@ -3,8 +3,8 @@
 
 Validates all 15 required `INTERMIND_*` secret keys from an env file or the
 current process environment, rejecting missing keys, short values (< 32 chars),
-low-entropy values (< 8 distinct characters), and placeholder/dev-default
-substrings.
+low-entropy values (< 8 distinct characters), placeholder/dev-default
+substrings, embedded whitespace/control characters, and secret reuse across roles.
 
 Usage:
     python3 scripts/validate_env.py deploy/compose/.env
@@ -77,6 +77,7 @@ def parse_env_file(path: Path) -> dict[str, str]:
 def validate_secrets(env_map: Mapping[str, str]) -> list[str]:
     """Return a list of validation errors (never echoing raw secret values)."""
     errors: list[str] = []
+    seen_secrets: dict[str, str] = {}
     for key in REQUIRED_SECRET_KEYS:
         raw_val = env_map.get(key)
         if raw_val is None or not raw_val.strip():
@@ -94,12 +95,22 @@ def validate_secrets(env_map: Mapping[str, str]) -> list[str]:
             key_issues.append(
                 f"low entropy ({distinct_count} distinct chars < minimum {MIN_DISTINCT_CHARS})"
             )
+        if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+            key_issues.append("contains forbidden whitespace or control characters")
         lowered = val.lower()
         matched_forbidden = [s for s in FORBIDDEN_SUBSTRINGS if s in lowered]
         if matched_forbidden:
             key_issues.append(
                 f"contains forbidden placeholder substring(s): {', '.join(matched_forbidden)}"
             )
+        prev_key = seen_secrets.get(val)
+        if prev_key is not None:
+            key_issues.append(
+                f"reuses secret value from {prev_key} "
+                f"(all {len(REQUIRED_SECRET_KEYS)} secrets must be distinct)"
+            )
+        else:
+            seen_secrets[val] = key
         if key_issues:
             errors.append(f"{key}: {'; '.join(key_issues)}")
     return errors

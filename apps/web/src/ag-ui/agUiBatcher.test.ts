@@ -223,6 +223,98 @@ describe('AG-UI RFC 6902 STATE_DELTA & rAF batcher', () => {
     batcher.dispose();
   });
 
+  it('isolates poisoned patches via onError and recovers on subsequent valid deltas', () => {
+    const manual = createManualScheduler();
+    const onCommit = vi.fn();
+    const onError = vi.fn();
+
+    const batcher = new StateDeltaBatcher<InvestigationState>({
+      initialState: baseState,
+      onCommit,
+      onError,
+      scheduler: manual.scheduler,
+    });
+
+    const badOps: JsonPatchOp[] = [{ op: 'replace', path: '/missing/field', value: 123 }];
+    batcher.enqueue(badOps);
+
+    const stateAfterBad = batcher.flush();
+    expect(stateAfterBad).toBe(baseState);
+    expect(onCommit).not.toHaveBeenCalled();
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(onError.mock.calls[0][0]).toBeInstanceOf(Error);
+    expect(onError.mock.calls[0][1]).toEqual(badOps);
+
+    // Subsequent valid delta must still commit cleanly.
+    batcher.enqueue([{ op: 'replace', path: '/hypotheses/0/status', value: 'supported' }]);
+    manual.flushFrame();
+    expect(onCommit).toHaveBeenCalledTimes(1);
+    expect(batcher.getState().hypotheses[0].status).toBe('supported');
+    batcher.dispose();
+  });
+
+  it('rethrows patch errors when onError is not provided', () => {
+    const manual = createManualScheduler();
+    const onCommit = vi.fn();
+    const batcher = new StateDeltaBatcher<InvestigationState>({
+      initialState: baseState,
+      onCommit,
+      scheduler: manual.scheduler,
+    });
+
+    batcher.enqueue([{ op: 'replace', path: '/does-not-exist', value: 1 }]);
+    expect(() => batcher.flush()).toThrow(/does not exist/);
+    expect(batcher.getState()).toBe(baseState);
+    expect(onCommit).not.toHaveBeenCalled();
+    batcher.dispose();
+  });
+
+  it('clamps non-positive maxPending to 1 and falls back for non-finite values', () => {
+    for (const rawMax of [0, -5, 0.7]) {
+      const manual = createManualScheduler();
+      const onCommit = vi.fn();
+      const batcher = new StateDeltaBatcher<InvestigationState>({
+        initialState: baseState,
+        onCommit,
+        scheduler: manual.scheduler,
+        maxPending: rawMax,
+      });
+
+      batcher.enqueue([
+        { op: 'replace', path: '/hypotheses/0/confidence', value: 0.2 },
+        { op: 'replace', path: '/hypotheses/0/confidence', value: 0.8 },
+      ]);
+      // Clamped maxPending=1 keeps only the latest op in the bounded queue.
+      expect(batcher.getPendingCount()).toBe(1);
+      manual.flushFrame();
+      expect(onCommit).toHaveBeenCalledTimes(1);
+      expect(batcher.getState().hypotheses[0].confidence).toBe(0.8);
+      batcher.dispose();
+    }
+
+    for (const nonFinite of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const manual = createManualScheduler();
+      const onCommit = vi.fn();
+      const batcher = new StateDeltaBatcher<InvestigationState>({
+        initialState: baseState,
+        onCommit,
+        scheduler: manual.scheduler,
+        maxPending: nonFinite,
+      });
+
+      const ops: JsonPatchOp[] = Array.from({ length: 3 }, () => ({
+        op: 'replace',
+        path: '/hypotheses/0/confidence',
+        value: 0.6,
+      }));
+      batcher.enqueue(ops);
+      expect(batcher.getPendingCount()).toBe(3);
+      batcher.flush();
+      expect(onCommit).toHaveBeenCalledTimes(1);
+      batcher.dispose();
+    }
+  });
+
   it('parses SSE frames including id for Last-Event-ID resume', () => {
     const frames = parseSseChunk(
       'id: 4\ndata: {"type":"STATE_DELTA","delta":[]}\n\nid: 5\ndata: {"type":"RUN_FINISHED"}\n\n',

@@ -74,6 +74,9 @@ jobs:
             exit 1
           fi
 
+      - name: Run secret validator unit tests
+        run: python3 -m unittest scripts/test_validate_env.py -v
+
       - name: Verify env validator rejects .env.example placeholders (H3-03)
         run: |
           if python3 scripts/validate_env.py --env-file deploy/compose/.env.example; then

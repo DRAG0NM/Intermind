@@ -16,6 +16,9 @@ import (
 // DefaultMaxInMemoryOutbox caps the InMemoryOutboxStore to prevent unbounded memory growth.
 const DefaultMaxInMemoryOutbox = 4096
 
+// MaxOutboxBatchSize caps the maximum batch size allowed for OutboxRelay.
+const MaxOutboxBatchSize = 500
+
 // ErrOutboxClaimLost is returned when MarkPublished or MarkFailed cannot update
 // the expected row because its claim lease expired or it was already published.
 var ErrOutboxClaimLost = errors.New("outbox claim lease lost or record already published")
@@ -58,6 +61,7 @@ type RelayStats struct {
 	Attempted int
 	Published int
 	Failed    int
+	ClaimLost int
 }
 
 // OutboxRelay drains unpublished outbox records and delivers them idempotently
@@ -76,12 +80,17 @@ type OutboxRelay struct {
 func NewOutboxRelay(store OutboxStore, publisher EventPublisher, batchSize int, baseBackoff, maxBackoff time.Duration) *OutboxRelay {
 	if batchSize <= 0 {
 		batchSize = 100
+	} else if batchSize > MaxOutboxBatchSize {
+		batchSize = MaxOutboxBatchSize
 	}
 	if baseBackoff <= 0 {
 		baseBackoff = 500 * time.Millisecond
 	}
 	if maxBackoff <= 0 {
 		maxBackoff = 30 * time.Second
+	}
+	if maxBackoff < baseBackoff {
+		maxBackoff = baseBackoff
 	}
 	var signingSecret []byte
 	if raw := strings.TrimSpace(os.Getenv(EventSigningSecretEnvVar)); raw != "" {
@@ -192,6 +201,10 @@ func (r *OutboxRelay) DispatchBatch(ctx context.Context) (RelayStats, error) {
 			continue
 		}
 		if err := r.store.MarkPublished(ctx, rec.ID, now); err != nil {
+			if errors.Is(err, ErrOutboxClaimLost) {
+				stats.ClaimLost++
+				continue
+			}
 			return stats, fmt.Errorf("mark outbox record %q published: %w", rec.ID, err)
 		}
 		stats.Published++

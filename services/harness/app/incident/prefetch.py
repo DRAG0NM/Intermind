@@ -12,6 +12,7 @@ All prefetched artifacts are strictly marked ``tainted=True`` (CaMeL invariant).
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -26,6 +27,12 @@ TopologyFetcher = Callable[[UUID, str], Awaitable[list[str]]]
 ConfigChangeFetcher = Callable[[UUID, str, int], Awaitable[list[dict[str, Any]]]]
 ErrorSignalFetcher = Callable[[UUID, str, int], Awaitable[list[dict[str, Any]]]]
 MetricsFetcher = Callable[[UUID, str], Awaitable[dict[str, Any]]]
+
+MAX_PREFETCH_NEIGHBORS = 128
+MAX_PREFETCH_CONFIG_CHANGES = 64
+MAX_PREFETCH_ACTIVE_ALERTS = 100
+MIN_PREFETCH_TIMEOUT_SEC = 0.05
+MAX_PREFETCH_TIMEOUT_SEC = 30.0
 
 
 class PrefetchResult(BaseModel):
@@ -69,7 +76,19 @@ class SpeculativePrefetcher:
         self._config_fetcher = config_change_fetcher or _default_config_fetcher
         self._error_fetcher = error_signal_fetcher or _default_error_fetcher
         self._metrics_fetcher = metrics_fetcher
-        self._timeout = per_call_timeout_sec
+        if (
+            isinstance(per_call_timeout_sec, bool)
+            or not isinstance(per_call_timeout_sec, (int, float))
+            or not math.isfinite(per_call_timeout_sec)
+            or per_call_timeout_sec <= 0.0
+        ):
+            raise ValueError(
+                "per_call_timeout_sec must be a positive finite number"
+            )
+        self._timeout = max(
+            MIN_PREFETCH_TIMEOUT_SEC,
+            min(float(per_call_timeout_sec), MAX_PREFETCH_TIMEOUT_SEC),
+        )
         self._config_window_minutes = config_window_minutes
         self._error_signal_limit = max(1, min(error_signal_limit, 50))
 
@@ -118,6 +137,11 @@ class SpeculativePrefetcher:
             neighbors: list[str] = []
         else:
             neighbors = list(topo_res)
+            if len(neighbors) > MAX_PREFETCH_NEIGHBORS:
+                warnings.append(
+                    f"topology_1hop truncated from {len(neighbors)} to {MAX_PREFETCH_NEIGHBORS}"
+                )
+                neighbors = neighbors[:MAX_PREFETCH_NEIGHBORS]
 
         cfg_res = results[1]
         if isinstance(cfg_res, BaseException):
@@ -125,6 +149,12 @@ class SpeculativePrefetcher:
             config_changes: list[dict[str, Any]] = []
         else:
             config_changes = list(cfg_res)
+            if len(config_changes) > MAX_PREFETCH_CONFIG_CHANGES:
+                warnings.append(
+                    "config_changes_15m truncated from "
+                    f"{len(config_changes)} to {MAX_PREFETCH_CONFIG_CHANGES}"
+                )
+                config_changes = config_changes[:MAX_PREFETCH_CONFIG_CHANGES]
 
         err_res = results[2]
         if isinstance(err_res, BaseException):
@@ -141,6 +171,13 @@ class SpeculativePrefetcher:
             else:
                 metrics_summary = dict(m_res)
 
+        alerts_list = list(active_alerts or [])
+        if len(alerts_list) > MAX_PREFETCH_ACTIVE_ALERTS:
+            warnings.append(
+                f"active_alerts truncated from {len(alerts_list)} to {MAX_PREFETCH_ACTIVE_ALERTS}"
+            )
+            alerts_list = alerts_list[:MAX_PREFETCH_ACTIVE_ALERTS]
+
         if warnings:
             metrics_summary["prefetch_warnings"] = list(warnings)
 
@@ -149,7 +186,7 @@ class SpeculativePrefetcher:
             workspace_id=workspace_id,
             primary_urn=primary_urn,
             captured_at=captured_at or datetime.now(timezone.utc),
-            active_alerts=list(active_alerts or []),
+            active_alerts=alerts_list,
             metrics_summary=metrics_summary,
             recent_deploys=config_changes,
             topology_neighbors=neighbors,

@@ -11,12 +11,15 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
+
+MAX_FINGERPRINT_ALERT_CODES = 128
 
 _UUID_RE = re.compile(
     r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b",
@@ -44,7 +47,8 @@ _VOLATILE_L1_RE = re.compile(
 
 def normalize_l1_token(value: str) -> str:
     """Strip volatile timestamps/UUIDs/epochs while preserving exact semantic keys."""
-    cleaned = _VOLATILE_L1_RE.sub("", value.strip().lower())
+    normalized = unicodedata.normalize("NFKC", value)
+    cleaned = _VOLATILE_L1_RE.sub("", normalized.strip().lower())
     return _WHITESPACE_RE.sub(" ", cleaned).strip()
 
 
@@ -56,9 +60,12 @@ def compute_l1_exact_key(
     symptom_key: str = "",
 ) -> str:
     """L1: Deterministic SHA-256[:32] fingerprint over canonical alert attributes."""
-    ws = str(workspace_id).strip().lower()
+    ws = unicodedata.normalize("NFKC", str(workspace_id)).strip().lower()
     urn = normalize_l1_token(primary_urn)
-    codes = ",".join(sorted({normalize_l1_token(c) for c in alert_codes if c.strip()}))
+    deduped_codes = sorted(
+        {norm for c in alert_codes if (norm := normalize_l1_token(c))}
+    )
+    codes = ",".join(deduped_codes[:MAX_FINGERPRINT_ALERT_CODES])
     symptom = normalize_l1_token(symptom_key)
     canonical = f"v1|{ws}|{urn}|{codes}|{symptom}"
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:32]

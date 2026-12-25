@@ -26,6 +26,7 @@ const defaultScheduler: RafScheduler = {
 export interface DeltaBatcherOptions<T> {
   initialState: T;
   onCommit: (nextState: T, appliedOps: JsonPatchOp[]) => void;
+  onError?: (error: unknown, droppedOps: JsonPatchOp[]) => void;
   scheduler?: RafScheduler;
   maxPending?: number;
 }
@@ -41,6 +42,7 @@ export class StateDeltaBatcher<T> {
   private rafId: number | null = null;
   private fallbackTimerId: ReturnType<typeof setTimeout> | null = null;
   private readonly onCommit: (nextState: T, appliedOps: JsonPatchOp[]) => void;
+  private readonly onError?: (error: unknown, droppedOps: JsonPatchOp[]) => void;
   private readonly scheduler: RafScheduler;
   private readonly maxPending: number;
   private readonly onVisibilityChange: (() => void) | null;
@@ -48,8 +50,14 @@ export class StateDeltaBatcher<T> {
   constructor(options: DeltaBatcherOptions<T>) {
     this.state = options.initialState;
     this.onCommit = options.onCommit;
+    this.onError = options.onError;
     this.scheduler = options.scheduler ?? defaultScheduler;
-    this.maxPending = options.maxPending ?? MAX_PENDING_DELTAS;
+    const rawMaxPending = options.maxPending;
+    const normalizedMaxPending =
+      typeof rawMaxPending === 'number' && Number.isFinite(rawMaxPending)
+        ? rawMaxPending
+        : MAX_PENDING_DELTAS;
+    this.maxPending = Math.max(1, Math.floor(normalizedMaxPending));
 
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       this.onVisibilityChange = () => {
@@ -107,8 +115,16 @@ export class StateDeltaBatcher<T> {
     // Apply in chunks matching MAX_PATCH_OPS (500) so large coalesced batches succeed.
     const chunkSize = 500;
     let next = this.state;
-    for (let i = 0; i < batch.length; i += chunkSize) {
-      next = applyJsonPatch(next, batch.slice(i, i + chunkSize));
+    try {
+      for (let i = 0; i < batch.length; i += chunkSize) {
+        next = applyJsonPatch(next, batch.slice(i, i + chunkSize));
+      }
+    } catch (err) {
+      if (this.onError) {
+        this.onError(err, batch);
+        return this.state;
+      }
+      throw err;
     }
     this.state = next;
     this.onCommit(this.state, batch);
