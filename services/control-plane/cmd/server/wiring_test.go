@@ -5,8 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -540,8 +543,19 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
 		t.Fatalf("decode /livez response: %v", err)
 	}
-	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.11.0" {
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.12.0" {
 		t.Fatalf("unexpected /livez payload: %+v", livezResp)
+	}
+
+	// GET /metrics must succeed without auth and return Prometheus exposition format.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected GET /metrics without auth to return 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "text/plain; version=0.0.4; charset=utf-8") {
+		t.Fatalf("unexpected /metrics Content-Type: %q", ct)
 	}
 
 	// GET /api/v1/topology/clusters MUST remain behind WorkspaceActorMiddleware (401 without auth).
@@ -558,5 +572,205 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	router.ServeHTTP(w, req)
 	if w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected GET /healthz without auth to return 401, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRequestIDMiddleware(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.Use(kernel.RequestIDMiddleware())
+	r.GET("/ping", func(c *gin.Context) {
+		id, ok := kernel.RequestIDFromContext(c.Request.Context())
+		if !ok {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "missing request id in context"})
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"request_id": id})
+	})
+
+	isHex32 := func(s string) bool {
+		if len(s) != 32 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			ch := s[i]
+			if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+				return false
+			}
+		}
+		return true
+	}
+
+	// Valid incoming X-Request-ID is echoed verbatim and stored in context.
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	req.Header.Set(kernel.HeaderRequestID, "req_abc-123.ok")
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || w.Header().Get(kernel.HeaderRequestID) != "req_abc-123.ok" {
+		t.Fatalf("expected echoed valid X-Request-ID, got code=%d hdr=%q body=%s", w.Code, w.Header().Get(kernel.HeaderRequestID), w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"req_abc-123.ok"`) {
+		t.Fatalf("expected request_id in context, got body=%s", w.Body.String())
+	}
+
+	// CRLF/whitespace/invalid/overlong IDs MUST be rejected and replaced with a fresh random hex ID.
+	invalidIDs := []string{
+		"",
+		"bad\r\nX-Injected: true",
+		"has space",
+		"bad;injection",
+		strings.Repeat("a", 129),
+	}
+	for _, bad := range invalidIDs {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+		if bad != "" {
+			req.Header.Set(kernel.HeaderRequestID, bad)
+		}
+		r.ServeHTTP(w, req)
+		got := w.Header().Get(kernel.HeaderRequestID)
+		if w.Code != http.StatusOK || !isHex32(got) || got == bad {
+			t.Fatalf("expected fresh 32-hex X-Request-ID for invalid input %q, got code=%d hdr=%q", bad, w.Code, got)
+		}
+	}
+}
+
+func TestMaxBodyBytesMiddlewareRejectsOversizedPayload(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := []byte("bodylimit-test-auth-secret-32-by")
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	router, err := buildRouter(secret, nil, []sliceModule{nginx.New(nil, reg)})
+	if err != nil {
+		t.Fatalf("buildRouter failed: %v", err)
+	}
+
+	oversized := bytes.Repeat([]byte("x"), int(maxRequestBodyBytes)+1)
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/nginx/upstreams", bytes.NewReader(oversized))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected HTTP 413 for >1 MiB payload, got %d: %s", w.Code, w.Body.String())
+	}
+	if w.Header().Get(kernel.HeaderRequestID) == "" {
+		t.Fatal("expected X-Request-ID header on 413 response")
+	}
+	var errResp struct {
+		ErrorCode string `json:"error_code"`
+		Message   string `json:"message"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &errResp); err != nil {
+		t.Fatalf("decode 413 body: %v", err)
+	}
+	if errResp.ErrorCode != "PAYLOAD_TOO_LARGE" || errResp.Message != "request body exceeds maximum allowed size" {
+		t.Fatalf("unexpected 413 payload: %+v", errResp)
+	}
+
+	// Streaming/unknown Content-Length body is also capped via http.MaxBytesReader.
+	r2 := gin.New()
+	r2.Use(kernel.MaxBodyBytesMiddleware(16))
+	r2.POST("/stream", func(c *gin.Context) {
+		_, err := io.ReadAll(c.Request.Body)
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error_code": "PAYLOAD_TOO_LARGE"})
+				return
+			}
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.Status(http.StatusOK)
+	})
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/stream", bytes.NewReader(bytes.Repeat([]byte("z"), 32)))
+	req.ContentLength = -1
+	r2.ServeHTTP(w, req)
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected streaming body > limit to fail with 413, got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestMetricsBoundedUnmatchedCardinality(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	secret := []byte("metrics-test-auth-secret-32-byte")
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	router, err := buildRouter(secret, nil, []sliceModule{health.New(nil, reg)})
+	if err != nil {
+		t.Fatalf("buildRouter failed: %v", err)
+	}
+
+	// Hit /livez once.
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/livez", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /livez, got %d", w.Code)
+	}
+
+	// Hit 20 distinct random 404 paths with a valid bearer token.
+	tok, err := kernel.MintSignedToken(secret, kernel.SignedTokenClaims{
+		WorkspaceID: "ws_metrics_01",
+		ActorID:     "scanner-test",
+		Roles:       []string{"viewer"},
+		Exp:         time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
+		w := httptest.NewRecorder()
+		path := fmt.Sprintf("/scan/nonexistent-random-%d-%d", i, time.Now().UnixNano())
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+		router.ServeHTTP(w, req)
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("expected 404 on %s, got %d", path, w.Code)
+		}
+	}
+
+	// Hit 5 distinct random paths without auth (returns 401 via fail-closed NoRoute chain).
+	for i := 0; i < 5; i++ {
+		w := httptest.NewRecorder()
+		path := fmt.Sprintf("/probe/unauth-random-%d-%d", i, time.Now().UnixNano())
+		router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on unauthenticated %s, got %d", path, w.Code)
+		}
+	}
+
+	w = httptest.NewRecorder()
+	router.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /metrics, got %d", w.Code)
+	}
+	body := w.Body.String()
+	if !strings.Contains(body, `intermind_cp_http_requests_total{method="GET",route="/livez",status="200"} 1`) {
+		t.Fatalf("expected /livez counter in /metrics, got:\n%s", body)
+	}
+	if !strings.Contains(body, `intermind_cp_http_requests_total{method="GET",route="unmatched",status="404"} 20`) {
+		t.Fatalf("expected bounded unmatched 404 counter=20 in /metrics, got:\n%s", body)
+	}
+	if !strings.Contains(body, `intermind_cp_http_requests_total{method="GET",route="unmatched",status="401"} 5`) {
+		t.Fatalf("expected bounded unmatched 401 counter=5 in /metrics, got:\n%s", body)
+	}
+	if strings.Contains(body, "/scan/nonexistent-random-") || strings.Contains(body, "/probe/unauth-random-") {
+		t.Fatalf("unbounded unmatched path leaked into /metrics:\n%s", body)
+	}
+
+	// Direct cardinality cap test on HTTPMetrics(2).
+	m := kernel.NewHTTPMetrics(2)
+	mr := gin.New()
+	mr.Use(m.Middleware())
+	for i := 0; i < 5; i++ {
+		route := fmt.Sprintf("/r%d", i)
+		mr.GET(route, func(c *gin.Context) { c.Status(http.StatusOK) })
+		mr.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, route, nil))
+	}
+	rendered := m.Render()
+	if count := strings.Count(rendered, `intermind_cp_http_requests_total{`); count != 2 {
+		t.Fatalf("expected strictly 2 series at cap=2, got %d:\n%s", count, rendered)
+	}
+	if !strings.Contains(rendered, "intermind_cp_http_metrics_dropped_total 3") {
+		t.Fatalf("expected dropped_total=3 at cap=2, got:\n%s", rendered)
 	}
 }

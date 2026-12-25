@@ -20,6 +20,9 @@ ALLOWED_HTTP_METHODS: frozenset[str] = frozenset(
     {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}
 )
 
+MAX_HTTP_REQUEST_SERIES = 2048
+HTTP_OVERFLOW_SERIES_KEY: tuple[str, str, str] = ("OTHER", "__overflow__", "__overflow__")
+
 
 def normalize_http_method(method: str | None) -> str:
     """Normalize HTTP method label to a bounded allowlist (M2-03)."""
@@ -93,8 +96,9 @@ class _HistogramState:
 class IntermindMetricsRegistry:
     """Thread-safe Prometheus 0.0.4 metrics collector for Intermind harness."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_http_series: int = MAX_HTTP_REQUEST_SERIES) -> None:
         self._lock = threading.Lock()
+        self._max_http_series = max(1, int(max_http_series))
         self._http_requests: dict[tuple[str, str, str], int] = defaultdict(int)
         self._http_duration = _HistogramState(DEFAULT_HTTP_DURATION_BUCKETS)
         self._monty_executions: dict[str, int] = defaultdict(int)
@@ -122,8 +126,15 @@ class IntermindMetricsRegistry:
         status: int | str,
         duration_seconds: float,
     ) -> None:
-        key = (normalize_http_method(method), path, str(status))
+        norm_method = normalize_http_method(method)
+        norm_path = path if isinstance(path, str) and path else "unmatched"
+        norm_status = str(status)
+        key = (norm_method, norm_path, norm_status)
         with self._lock:
+            if key not in self._http_requests:
+                reserved = 0 if HTTP_OVERFLOW_SERIES_KEY in self._http_requests else 1
+                if len(self._http_requests) >= self._max_http_series - reserved:
+                    key = HTTP_OVERFLOW_SERIES_KEY
             self._http_requests[key] += 1
             self._http_duration.observe(duration_seconds)
 

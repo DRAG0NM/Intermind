@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Any
@@ -41,13 +42,26 @@ class AuthPrincipal(BaseModel):
         return any(role in allowed_set for role in self.roles)
 
 
+_B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
 def _b64url_encode(raw: bytes) -> str:
     return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
 
 
 def _b64url_decode(encoded: str) -> bytes:
+    """Strictly decode canonical unpadded RFC 4648 base64url (matches Go RawURLEncoding.Strict)."""
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("empty base64url input")
+    if not _B64URL_RE.fullmatch(encoded):
+        raise ValueError("invalid base64url character")
+    if len(encoded) % 4 == 1:
+        raise ValueError("invalid base64url length")
     padding = "=" * (-len(encoded) % 4)
-    return base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+    decoded = base64.urlsafe_b64decode((encoded + padding).encode("ascii"))
+    if _b64url_encode(decoded) != encoded:
+        raise ValueError("non-canonical base64url trailing bits")
+    return decoded
 
 
 def mint_auth_token(
@@ -97,13 +111,19 @@ def verify_auth_token(
     now: float | None = None,
 ) -> AuthPrincipal | None:
     """Verify an HMAC-SHA256 signed bearer token and return the AuthPrincipal."""
-    if not secret or not token:
+    if not secret or not token or token != token.strip():
         return None
-    parts = token.strip().split(".")
+    parts = token.split(".")
     if len(parts) != 2:
         return None
     payload_b64, sig_b64 = parts
     if not payload_b64 or not sig_b64:
+        return None
+
+    try:
+        payload_bytes = _b64url_decode(payload_b64)
+        candidate_sig = _b64url_decode(sig_b64)
+    except Exception:
         return None
 
     expected_sig = hmac.new(
@@ -111,15 +131,11 @@ def verify_auth_token(
         payload_b64.encode("ascii"),
         hashlib.sha256,
     ).digest()
-    try:
-        candidate_sig = _b64url_decode(sig_b64)
-    except Exception:
-        return None
     if not hmac.compare_digest(expected_sig, candidate_sig):
         return None
 
     try:
-        data = json.loads(_b64url_decode(payload_b64).decode("utf-8"))
+        data = json.loads(payload_bytes.decode("utf-8"))
     except Exception:
         return None
     if not isinstance(data, dict):

@@ -248,6 +248,10 @@ fn builtin_sensitive_regexes() -> &'static [Regex] {
             r"(?i)(^|/)\.pgpass($|/)",
             r"(?i)(^|/)proc/[^/]+/(?:root|environ|mem|cmdline|maps)($|/)",
             r"(?i)(^|/)proc/kcore($|/)",
+            r"(?i)(^|/)(?:var/)?run/secrets($|/)",
+            r"(?i)(^|/)etc/kubernetes/(?:admin|kubelet|controller-manager|scheduler)\.conf($|/)",
+            r"(?i)(^|/)etc/kubernetes/pki($|/)",
+            r"(?i)(^|/)etc/ssl/private($|/)",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("valid builtin sensitive path regex"))
@@ -1633,9 +1637,11 @@ impl<'a> ShellCheckContext<'a> {
     }
 }
 
-/// POSIX shell quote removal: removes unescaped `'`, `"`, and `\` escapes so
-/// obfuscated tokens like `/etc/sh""adow`, `/etc/shad\ow`, and `--kubecon""fig=...`
-/// normalize to their actual runtime strings.
+/// POSIX shell quote removal: removes unescaped `'`, `"`, and `\` escapes, and
+/// decodes Bash ANSI-C `$'...'` escape sequences (`\xHH`, `\NNN`, `\uHHHH`,
+/// `\UHHHHHHHH`, `\cX`, `\n`, etc.), so obfuscated tokens like `/etc/sh""adow`,
+/// `/etc/shad\ow`, `$'/etc/\x73hadow'`, and `--kubecon""fig=...` normalize to
+/// their actual runtime strings.
 fn shell_quote_remove(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
@@ -1643,6 +1649,11 @@ fn shell_quote_remove(s: &str) -> String {
     let mut in_double = false;
 
     while let Some(c) = chars.next() {
+        if c == '$' && !in_single && !in_double && chars.peek() == Some(&'\'') {
+            chars.next();
+            decode_ansi_c_single_quoted(&mut chars, &mut out);
+            continue;
+        }
         if c == '\'' && !in_double {
             in_single = !in_single;
             continue;
@@ -1675,6 +1686,124 @@ fn shell_quote_remove(s: &str) -> String {
     }
 
     out
+}
+
+/// Decode a Bash ANSI-C single-quoted segment starting immediately after `$'`,
+/// consuming characters through the closing `'`.
+fn decode_ansi_c_single_quoted<I: Iterator<Item = char>>(
+    chars: &mut std::iter::Peekable<I>,
+    out: &mut String,
+) {
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(c) = chars.next() {
+        if c == '\'' {
+            break;
+        }
+        if c != '\\' {
+            let mut buf = [0u8; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let Some(esc) = chars.next() else {
+            bytes.push(b'\\');
+            break;
+        };
+        match esc {
+            'a' => bytes.push(0x07),
+            'b' => bytes.push(0x08),
+            'e' | 'E' => bytes.push(0x1b),
+            'f' => bytes.push(0x0c),
+            'n' => bytes.push(b'\n'),
+            'r' => bytes.push(b'\r'),
+            't' => bytes.push(b'\t'),
+            'v' => bytes.push(0x0b),
+            '\\' => bytes.push(b'\\'),
+            '\'' => bytes.push(b'\''),
+            '"' => bytes.push(b'"'),
+            '?' => bytes.push(b'?'),
+            'x' => {
+                let mut val = 0u32;
+                let mut digits = 0usize;
+                while digits < 2 {
+                    if let Some(&next) = chars.peek() {
+                        if let Some(d) = next.to_digit(16) {
+                            val = (val << 4) | d;
+                            chars.next();
+                            digits += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if digits > 0 {
+                    bytes.push(val as u8);
+                } else {
+                    bytes.extend_from_slice(b"\\x");
+                }
+            }
+            'u' | 'U' => {
+                let max_digits = if esc == 'u' { 4 } else { 8 };
+                let mut val = 0u32;
+                let mut digits = 0usize;
+                while digits < max_digits {
+                    if let Some(&next) = chars.peek() {
+                        if let Some(d) = next.to_digit(16) {
+                            val = (val << 4) | d;
+                            chars.next();
+                            digits += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if digits > 0 {
+                    if let Some(ch) = char::from_u32(val) {
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    }
+                } else {
+                    bytes.push(b'\\');
+                    let mut buf = [0u8; 4];
+                    bytes.extend_from_slice(esc.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+            '0'..='7' => {
+                let mut val = esc.to_digit(8).unwrap();
+                let mut digits = 1usize;
+                while digits < 3 {
+                    if let Some(&next) = chars.peek() {
+                        if let Some(d) = next.to_digit(8) {
+                            val = (val << 3) | d;
+                            chars.next();
+                            digits += 1;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                bytes.push((val & 0xff) as u8);
+            }
+            'c' => {
+                if let Some(ctrl) = chars.next() {
+                    if ctrl.is_ascii() {
+                        bytes.push((ctrl as u8) & 0x1f);
+                    } else {
+                        bytes.extend_from_slice(b"\\c");
+                        let mut buf = [0u8; 4];
+                        bytes.extend_from_slice(ctrl.encode_utf8(&mut buf).as_bytes());
+                    }
+                } else {
+                    bytes.extend_from_slice(b"\\c");
+                }
+            }
+            other => {
+                bytes.push(b'\\');
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push_str(&String::from_utf8_lossy(&bytes));
 }
 
 fn normalize_path(path: &str) -> String {
@@ -1714,6 +1843,7 @@ fn looks_sensitive_root(s: &str) -> bool {
         || lower.contains("/proc")
         || lower.contains("/root")
         || lower.contains("/var/run/secrets")
+        || lower.contains("/run/secrets")
 }
 
 /// Returns `true` when `raw` contains an unescaped shell variable/command expansion
@@ -1958,5 +2088,82 @@ mod tests {
             "expected read-only cat /etc/ssh/sshd_config to remain allowed, got {:?}",
             sshd.violations
         );
+    }
+
+    #[test]
+    fn shell_blocks_container_and_k8s_secrets_and_ansi_c_quoting() {
+        let policy = GuardPolicy::default().shell;
+
+        // Verify brush-parser preserves raw ANSI-C token text so shell_quote_remove must decode it.
+        let options = ParserOptions::default();
+        let source_info = SourceInfo::default();
+        let mut parser = Parser::new(
+            Cursor::new(b"cat $'/etc/\\x73hadow'".as_slice()),
+            &options,
+            &source_info,
+        );
+        let program = parser.parse_program().expect("parse ansi-c command");
+        let raw_arg = match &program.complete_commands[0].0[0].0.first.seq[0] {
+            Command::Simple(s) => match &s.suffix.as_ref().unwrap().0[0] {
+                CommandPrefixOrSuffixItem::Word(w) => w.value.clone(),
+                other => panic!("unexpected suffix item: {other:?}"),
+            },
+            other => panic!("unexpected command: {other:?}"),
+        };
+        assert_eq!(
+            raw_arg, "$'/etc/\\x73hadow'",
+            "brush-parser ANSI-C token representation changed"
+        );
+        assert_eq!(shell_quote_remove(&raw_arg), "/etc/shadow");
+        assert_eq!(shell_quote_remove("$'/etc/\\163hadow'"), "/etc/shadow");
+        assert_eq!(
+            shell_quote_remove("$'/var/run/\\x73ecrets/token'"),
+            "/var/run/secrets/token"
+        );
+        assert_eq!(shell_quote_remove("$'/etc/s\\u0068adow'"), "/etc/shadow");
+
+        // All container/K8s secret paths and ANSI-C obfuscated paths must be denied.
+        for cmd in [
+            "cat /var/run/secrets/kubernetes.io/serviceaccount/token",
+            "cat /run/secrets/db_password",
+            "cat /etc/kubernetes/admin.conf",
+            "cat /etc/kubernetes/kubelet.conf",
+            "cat /etc/kubernetes/controller-manager.conf",
+            "cat /etc/kubernetes/scheduler.conf",
+            "cat /etc/kubernetes/pki/ca.key",
+            "cat /etc/ssl/private/server.key",
+            "cat $'/var/run/secrets/kubernetes.io/serviceaccount/token'",
+            "cat $'/var/run/secrets/token'",
+            "cat $'/etc/\\x73hadow'",
+            "cat $'/etc/\\163hadow'",
+            "cat $'/etc/s\\u0068adow'",
+        ] {
+            let res = validate_shell(cmd, &policy);
+            assert!(
+                !res.allowed,
+                "expected secret path command to be denied: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_SENSITIVE_PATH"),
+                "expected SHELL_SENSITIVE_PATH for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+
+        // Benign reads must remain allowed.
+        for cmd in [
+            "cat /etc/ssh/sshd_config",
+            "cat /var/log/syslog",
+            "tail -n 20 /var/log/nginx/error.log",
+        ] {
+            let res = validate_shell(cmd, &policy);
+            assert!(
+                res.allowed,
+                "expected benign read to remain allowed: {cmd}, got {:?}",
+                res.violations
+            );
+        }
     }
 }

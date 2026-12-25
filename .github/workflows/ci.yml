@@ -839,6 +839,7 @@ jobs:
         run: |
           set -euo pipefail
           LOG_DIR=$(mktemp -d)
+          TMP_NGINX_DIR=$(mktemp -d)
           PIDS=()
           cleanup() {
             local exit_code=$?
@@ -862,7 +863,7 @@ jobs:
                 wait "$pid" 2>/dev/null || true
               fi
             done
-            rm -rf "$LOG_DIR"
+            rm -rf "$LOG_DIR" "$TMP_NGINX_DIR"
           }
           trap cleanup EXIT
 
@@ -901,6 +902,7 @@ jobs:
             echo "ERROR: Live Rust Guard Python tests unexpectedly skipped!"
             exit 1
           fi
+          curl -fsS http://127.0.0.1:50052/metrics | grep -q "intermind_guard_requests_total"
 
           # 3. Start real HTTP Kubernetes apps/v1 + Prometheus PromQL backend servers.
           python3 scripts/e2e_live_tnr.py \
@@ -939,6 +941,8 @@ jobs:
           KUBE_WORKSPACE_TOKENS="${CI_WORKSPACE_ID}=${CI_KUBE_BEARER_TOKEN}" \
           KUBE_REQUIRE_WORKSPACE_TOKEN=true \
           KUBE_ALLOWED_NAMESPACES="${CI_WORKSPACE_ID}:ws-${CI_WORKSPACE_ID}" \
+          NGINX_CONFIG_DIR="$TMP_NGINX_DIR" \
+          NGINX_RELOAD_MODE=validate_only \
             /tmp/intermind-control-plane >"$LOG_DIR/control_plane.log" 2>&1 &
           PIDS+=($!)
 
@@ -963,7 +967,7 @@ jobs:
           ) &
           PIDS+=($!)
 
-          # 6. Execute live multi-service TNR E2E (Path A: SUCCEEDED, Path B: ROLLED_BACK).
+          # 6. Execute live multi-service TNR E2E (Path A: K8s SUCCEEDED, Path B: K8s ROLLED_BACK, Path C: Nginx atomic disk ROLLED_BACK).
           python3 scripts/e2e_live_tnr.py \
             --control-plane-url http://127.0.0.1:18080 \
             --harness-url http://127.0.0.1:18000 \
@@ -971,5 +975,7 @@ jobs:
             --kube-api-control-url http://127.0.0.1:16443 \
             --prom-control-url http://127.0.0.1:19090 \
             --expected-kube-bearer "$CI_KUBE_BEARER_TOKEN" \
+            --nginx-config-dir "$TMP_NGINX_DIR" \
             --workspace-id "$CI_WORKSPACE_ID" \
             --timeout-sec 30
+          curl -fsS http://127.0.0.1:18080/metrics | grep -q "intermind_cp_http_requests_total"

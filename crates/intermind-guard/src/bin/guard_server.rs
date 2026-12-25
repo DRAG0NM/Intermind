@@ -1,5 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +32,68 @@ const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default maximum concurrent HTTP bridge requests.
 const DEFAULT_HTTP_MAX_CONCURRENCY: usize = 64;
 
+#[derive(Default)]
+struct GuardMetrics {
+    shell_total: AtomicU64,
+    shell_denied: AtomicU64,
+    sql_total: AtomicU64,
+    sql_denied: AtomicU64,
+    redact_total: AtomicU64,
+    biscuit_total: AtomicU64,
+    biscuit_denied: AtomicU64,
+    auth_rejected_total: AtomicU64,
+    inflight_requests: AtomicU64,
+}
+
+impl GuardMetrics {
+    fn render_prometheus(&self) -> String {
+        let shell_total = self.shell_total.load(Ordering::Relaxed);
+        let shell_denied = self.shell_denied.load(Ordering::Relaxed);
+        let sql_total = self.sql_total.load(Ordering::Relaxed);
+        let sql_denied = self.sql_denied.load(Ordering::Relaxed);
+        let redact_total = self.redact_total.load(Ordering::Relaxed);
+        let biscuit_total = self.biscuit_total.load(Ordering::Relaxed);
+        let biscuit_denied = self.biscuit_denied.load(Ordering::Relaxed);
+        let auth_rejected = self.auth_rejected_total.load(Ordering::Relaxed);
+        let inflight = self.inflight_requests.load(Ordering::Relaxed);
+
+        format!(
+            "# HELP intermind_guard_requests_total Total guard validation requests by endpoint.\n\
+# TYPE intermind_guard_requests_total counter\n\
+intermind_guard_requests_total{{endpoint=\"shell\"}} {shell_total}\n\
+intermind_guard_requests_total{{endpoint=\"sql\"}} {sql_total}\n\
+intermind_guard_requests_total{{endpoint=\"redact\"}} {redact_total}\n\
+intermind_guard_requests_total{{endpoint=\"biscuit\"}} {biscuit_total}\n\
+# HELP intermind_guard_denied_total Total guard requests denied by policy or verification.\n\
+# TYPE intermind_guard_denied_total counter\n\
+intermind_guard_denied_total{{endpoint=\"shell\"}} {shell_denied}\n\
+intermind_guard_denied_total{{endpoint=\"sql\"}} {sql_denied}\n\
+intermind_guard_denied_total{{endpoint=\"biscuit\"}} {biscuit_denied}\n\
+# HELP intermind_guard_auth_rejected_total Total HTTP requests rejected due to missing or invalid bearer auth.\n\
+# TYPE intermind_guard_auth_rejected_total counter\n\
+intermind_guard_auth_rejected_total {auth_rejected}\n\
+# HELP intermind_guard_inflight_requests Current number of in-flight guard requests.\n\
+# TYPE intermind_guard_inflight_requests gauge\n\
+intermind_guard_inflight_requests {inflight}\n"
+        )
+    }
+}
+
+struct InflightGuard(Arc<GuardMetrics>);
+
+impl InflightGuard {
+    fn enter(metrics: Arc<GuardMetrics>) -> Self {
+        metrics.inflight_requests.fetch_add(1, Ordering::Relaxed);
+        Self(metrics)
+    }
+}
+
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        self.0.inflight_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 struct GuardState {
     policy: Arc<GuardPolicy>,
@@ -40,11 +103,17 @@ struct GuardState {
     allow_non_readonly_sql: bool,
     api_token: Option<Arc<Vec<u8>>>,
     http_semaphore: Arc<Semaphore>,
+    metrics: Arc<GuardMetrics>,
 }
 
 impl GuardState {
     fn check_shell(&self, command: &str) -> intermind_guard::ShellValidationResult {
-        validate_shell(command, &self.policy.shell)
+        self.metrics.shell_total.fetch_add(1, Ordering::Relaxed);
+        let res = validate_shell(command, &self.policy.shell);
+        if !res.allowed {
+            self.metrics.shell_denied.fetch_add(1, Ordering::Relaxed);
+        }
+        res
     }
 
     fn check_sql(
@@ -53,11 +122,17 @@ impl GuardState {
         dialect: &str,
         requested_readonly: bool,
     ) -> intermind_guard::SqlValidationResult {
+        self.metrics.sql_total.fetch_add(1, Ordering::Relaxed);
         let readonly_only = effective_readonly_only(requested_readonly, self.allow_non_readonly_sql);
-        validate_sql(sql, dialect, readonly_only, &self.policy.sql)
+        let res = validate_sql(sql, dialect, readonly_only, &self.policy.sql);
+        if !res.allowed {
+            self.metrics.sql_denied.fetch_add(1, Ordering::Relaxed);
+        }
+        res
     }
 
     fn redact(&self, text: &str, workspace_id: &str) -> intermind_guard::RedactionResult {
+        self.metrics.redact_total.fetch_add(1, Ordering::Relaxed);
         let mut session_key = self.hmac_key.as_ref().clone();
         if !workspace_id.is_empty() {
             session_key.push(b':');
@@ -100,10 +175,12 @@ impl GuardState {
         operation: &str,
         request_pubkey_hex: Option<&str>,
     ) -> HttpGuardBiscuitVerifyResponse {
+        self.metrics.biscuit_total.fetch_add(1, Ordering::Relaxed);
         let start = std::time::Instant::now();
         let pub_key = match self.resolve_biscuit_pubkey(request_pubkey_hex) {
             Ok(pk) => pk,
             Err(reason) => {
+                self.metrics.biscuit_denied.fetch_add(1, Ordering::Relaxed);
                 return HttpGuardBiscuitVerifyResponse {
                     valid: false,
                     reason,
@@ -113,6 +190,9 @@ impl GuardState {
         };
         // Always use server wall-clock for Biscuit expiration verification; never trust client clock.
         let res = verify_biscuit_now(token_b64, &pub_key, workspace_id, resource_urn, operation);
+        if !res.valid {
+            self.metrics.biscuit_denied.fetch_add(1, Ordering::Relaxed);
+        }
         HttpGuardBiscuitVerifyResponse {
             valid: res.valid,
             reason: res.reason,
@@ -131,6 +211,7 @@ impl GuardService for GuardServiceImpl {
         &self,
         request: Request<ValidateShellRequest>,
     ) -> Result<Response<ValidateShellResponse>, Status> {
+        let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
         let req = request.into_inner();
         let res = self.state.check_shell(&req.command);
         Ok(Response::new(ValidateShellResponse {
@@ -152,6 +233,7 @@ impl GuardService for GuardServiceImpl {
         &self,
         request: Request<ValidateSqlRequest>,
     ) -> Result<Response<ValidateSqlResponse>, Status> {
+        let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
         let req = request.into_inner();
         let res = self
             .state
@@ -176,6 +258,7 @@ impl GuardService for GuardServiceImpl {
         &self,
         request: Request<RedactTextRequest>,
     ) -> Result<Response<RedactTextResponse>, Status> {
+        let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
         let req = request.into_inner();
         let res = self.state.redact(&req.text, &req.workspace_id);
         Ok(Response::new(RedactTextResponse {
@@ -196,8 +279,17 @@ impl GuardService for GuardServiceImpl {
         &self,
         request: Request<VerifyBiscuitRequest>,
     ) -> Result<Response<VerifyBiscuitResponse>, Status> {
+        let _inflight = InflightGuard::enter(Arc::clone(&self.state.metrics));
+        self.state
+            .metrics
+            .biscuit_total
+            .fetch_add(1, Ordering::Relaxed);
         let req = request.into_inner();
         let Some(ref pub_key) = self.state.biscuit_public_key else {
+            self.state
+                .metrics
+                .biscuit_denied
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(Response::new(VerifyBiscuitResponse {
                 valid: false,
                 reason: "INTERMIND_GUARD_BISCUIT_PUBKEY is not configured".to_string(),
@@ -214,6 +306,12 @@ impl GuardService for GuardServiceImpl {
             &req.resource_urn,
             &req.operation,
         );
+        if !res.valid {
+            self.state
+                .metrics
+                .biscuit_denied
+                .fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Response::new(VerifyBiscuitResponse {
             valid: res.valid,
             reason: res.reason,
@@ -370,6 +468,7 @@ fn format_denial_reason(violations: &[PolicyViolation], fallback: &str) -> Strin
 struct HttpResponse {
     status_code: u16,
     reason_phrase: &'static str,
+    content_type: &'static str,
     body: Vec<u8>,
 }
 
@@ -380,7 +479,22 @@ impl HttpResponse {
         Self {
             status_code,
             reason_phrase,
+            content_type: "application/json",
             body,
+        }
+    }
+
+    fn text(
+        status_code: u16,
+        reason_phrase: &'static str,
+        content_type: &'static str,
+        body: String,
+    ) -> Self {
+        Self {
+            status_code,
+            reason_phrase,
+            content_type,
+            body: body.into_bytes(),
         }
     }
 
@@ -396,9 +510,10 @@ impl HttpResponse {
 
     async fn write_to<W: AsyncWrite + Unpin>(&self, writer: &mut W) -> std::io::Result<()> {
         let header = format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             self.status_code,
             self.reason_phrase,
+            self.content_type,
             self.body.len()
         );
         writer.write_all(header.as_bytes()).await?;
@@ -622,8 +737,28 @@ fn dispatch_http_request(state: &GuardState, req: &ParsedHttpRequest) -> HttpRes
         };
     }
 
+    if path == "/metrics" {
+        return match method {
+            "GET" => HttpResponse::text(
+                200,
+                "OK",
+                "text/plain; version=0.0.4; charset=utf-8",
+                state.metrics.render_prometheus(),
+            ),
+            _ => HttpResponse::error(
+                405,
+                "Method Not Allowed",
+                format!("method {method} not allowed for {path}"),
+            ),
+        };
+    }
+
     if let Some(ref expected_token) = state.api_token {
         if !verify_bearer_auth(expected_token.as_slice(), req.authorization.as_deref()) {
+            state
+                .metrics
+                .auth_rejected_total
+                .fetch_add(1, Ordering::Relaxed);
             return HttpResponse::error(
                 401,
                 "Unauthorized",
@@ -758,6 +893,7 @@ async fn handle_http_stream<S>(mut stream: S, state: GuardState)
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let _inflight = InflightGuard::enter(Arc::clone(&state.metrics));
     let resp = match tokio::time::timeout(HTTP_IO_TIMEOUT, read_http_request(&mut stream)).await {
         Ok(Ok(req)) => dispatch_http_request(&state, &req),
         Ok(Err(err_resp)) => err_resp,
@@ -1047,6 +1183,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_non_readonly_sql,
         api_token,
         http_semaphore: Arc::new(Semaphore::new(max_concurrency)),
+        metrics: Arc::new(GuardMetrics::default()),
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -1176,16 +1313,17 @@ mod tests {
             allow_non_readonly_sql: false,
             api_token: None,
             http_semaphore: Arc::new(Semaphore::new(DEFAULT_HTTP_MAX_CONCURRENCY)),
+            metrics: Arc::new(GuardMetrics::default()),
         }
     }
 
-    async fn send_http_request_with_auth(
+    async fn send_http_request_raw(
         addr: SocketAddr,
         method: &str,
         path: &str,
         body: Option<&str>,
         auth_header: Option<&str>,
-    ) -> (u16, String) {
+    ) -> (u16, String, String) {
         let mut stream = TcpStream::connect(addr).await.expect("connect HTTP bridge");
         let payload = body.unwrap_or("");
         let auth_line = match auth_header {
@@ -1210,7 +1348,19 @@ mod tests {
             .expect("status code token")
             .parse()
             .expect("numeric status code");
-        (code, resp_body.to_string())
+        (code, head.to_string(), resp_body.to_string())
+    }
+
+    async fn send_http_request_with_auth(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+        auth_header: Option<&str>,
+    ) -> (u16, String) {
+        let (code, _head, resp_body) =
+            send_http_request_raw(addr, method, path, body, auth_header).await;
+        (code, resp_body)
     }
 
     async fn send_http_request(
@@ -1782,5 +1932,122 @@ mod tests {
 
         let _ = shutdown_tx.send(true);
         let _ = server_task.await;
+    }
+
+    #[tokio::test]
+    async fn http_metrics_endpoint_exposes_prometheus_counters_without_auth() {
+        let mut state = test_state();
+        state.api_token = Some(Arc::new(b"metrics-test-token".to_vec()));
+        let metrics = Arc::clone(&state.metrics);
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral HTTP port");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http_tcp(listener, state, shutdown_rx));
+
+        let auth = Some("Bearer metrics-test-token");
+
+        // 1. Shell: 1 allowed, 1 denied.
+        let (status, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/shell",
+            Some(r#"{"command":"ps aux"}"#),
+            auth,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/shell",
+            Some(r#"{"command":"cat /var/run/secrets/kubernetes.io/serviceaccount/token"}"#),
+            auth,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 2. SQL: 1 allowed, 1 denied.
+        let (status, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/sql",
+            Some(r#"{"sql":"SELECT id FROM orders","dialect":"postgres","readonly_only":true}"#),
+            auth,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/sql",
+            Some(r#"{"sql":"DROP TABLE users","dialect":"postgres","readonly_only":true}"#),
+            auth,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 3. Redact: 1 request.
+        let (status, _) = send_http_request_with_auth(
+            addr,
+            "POST",
+            "/v1/guard/redact",
+            Some(r#"{"text":"{\"secret\":\"hunter2\"}"}"#),
+            auth,
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // 4. Unauthorized request -> 401.
+        let (status, _) =
+            send_http_request(addr, "POST", "/v1/guard/shell", Some(r#"{"command":"ps"}"#)).await;
+        assert_eq!(status, 401);
+
+        // Wait for prior request tasks to drop their RAII inflight guards before scraping /metrics.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while metrics.inflight_requests.load(Ordering::Relaxed) != 0
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(metrics.inflight_requests.load(Ordering::Relaxed), 0);
+
+        // 5. Scrape /metrics without Authorization header.
+        let (status, head, body) = send_http_request_raw(addr, "GET", "/metrics", None, None).await;
+        assert_eq!(status, 200);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: text/plain; version=0.0.4; charset=utf-8"),
+            "unexpected /metrics headers: {head}"
+        );
+        for expected in [
+            "intermind_guard_requests_total{endpoint=\"shell\"} 2",
+            "intermind_guard_requests_total{endpoint=\"sql\"} 2",
+            "intermind_guard_requests_total{endpoint=\"redact\"} 1",
+            "intermind_guard_requests_total{endpoint=\"biscuit\"} 0",
+            "intermind_guard_denied_total{endpoint=\"shell\"} 1",
+            "intermind_guard_denied_total{endpoint=\"sql\"} 1",
+            "intermind_guard_denied_total{endpoint=\"biscuit\"} 0",
+            "intermind_guard_auth_rejected_total 1",
+            "intermind_guard_inflight_requests 1",
+        ] {
+            assert!(
+                body.contains(expected),
+                "missing metric line '{expected}' in:\n{body}"
+            );
+        }
+
+        // Non-GET on /metrics is rejected with 405.
+        let (status, _) = send_http_request(addr, "POST", "/metrics", None).await;
+        assert_eq!(status, 405);
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
+
+        // RAII drop guard must decrement inflight counter back to 0 once idle.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(metrics.inflight_requests.load(Ordering::Relaxed), 0);
     }
 }

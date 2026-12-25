@@ -65,9 +65,8 @@ class PrometheusMetricsMiddleware:
             if isinstance(route_path, str) and route_path:
                 label_path = route_path
             else:
-                raw_path = str(scope.get("path") or "/")
-                # Avoid unbounded label cardinality on arbitrary unmatched paths.
-                label_path = raw_path if status_code < 400 else "/__unmatched__"
+                # Always collapse unmatched paths to avoid unbounded Prometheus label cardinality.
+                label_path = "unmatched"
             self._registry.record_http_request(
                 method=method,
                 path=label_path,

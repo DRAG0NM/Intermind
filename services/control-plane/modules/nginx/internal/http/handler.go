@@ -72,6 +72,7 @@ func (h *Handler) UpsertUpstream(c *gin.Context) {
 		Backends       []domain.BackendServer `json:"backends"`
 		VHosts         []domain.VHost         `json:"vhosts"`
 		ConfigHash     string                 `json:"config_hash"`
+		ConfigSnippet  string                 `json:"config_snippet"`
 		LastTestPassed *bool                  `json:"last_test_passed"`
 		Status         string                 `json:"status"`
 	}
@@ -91,8 +92,9 @@ func (h *Handler) UpsertUpstream(c *gin.Context) {
 		HostURN:     req.HostURN,
 		Backends:    req.Backends,
 		VHosts:      req.VHosts,
-		ConfigHash:  req.ConfigHash,
-		Status:      domain.UpstreamStatus(req.Status),
+		ConfigHash:    req.ConfigHash,
+		ConfigSnippet: req.ConfigSnippet,
+		Status:        domain.UpstreamStatus(req.Status),
 	})
 	if err != nil {
 		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "NGINX_UPSERT_FAILED", "message": err.Error()})

@@ -750,12 +750,12 @@ def test_production_secret_strength_guard_and_version_1_9_0(
     for k, v in strong.items():
         monkeypatch.setenv(k, v)
     prod_app = create_app()
-    assert prod_app.version == "1.11.0"
+    assert prod_app.version == "1.12.0"
 
     monkeypatch.setenv("INTERMIND_GUARD_API_TOKEN", "changeme_placeholder_token_0123456789")
     with pytest.raises(ProductionSecretValidationError, match="INTERMIND_GUARD_API_TOKEN"):
         create_app()
 
-    # Check pyproject.toml version == 1.11.0
+    # Check pyproject.toml version == 1.12.0
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.11.0"
+    assert pyproject["project"]["version"] == "1.12.0"

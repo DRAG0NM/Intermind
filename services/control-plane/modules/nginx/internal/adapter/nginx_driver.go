@@ -654,6 +654,26 @@ func (r *AtomicFileNginxReloader) ConfigPathForUpstream(upstreamURN string) (str
 	return r.configFilePath(upstreamURN)
 }
 
+// ReadActiveConfig reads the currently active on-disk nginx configuration snippet for upstreamURN.
+// It returns ("", false, nil) when no active config file exists yet.
+func (r *AtomicFileNginxReloader) ReadActiveConfig(upstreamURN string) (string, bool, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	target, err := r.configFilePath(upstreamURN)
+	if err != nil {
+		return "", false, err
+	}
+	raw, exists, _, err := readExistingConfig(target)
+	if err != nil {
+		return "", false, err
+	}
+	if !exists {
+		return "", false, nil
+	}
+	return string(raw), true, nil
+}
+
 // ApplyAndReload validates snippet, atomically writes it into the managed config directory,
 // optionally executes `nginx -s reload`, and restores the exact previous bytes on failure.
 func (r *AtomicFileNginxReloader) ApplyAndReload(ctx context.Context, upstreamURN, snippet string) (string, error) {

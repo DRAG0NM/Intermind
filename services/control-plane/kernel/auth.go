@@ -9,12 +9,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
-	"github.com/gin-gonic/gin"
 )
 
 const (
@@ -218,14 +216,4 @@ func roleAllowsRisk(roles []string, risk contracts.RiskLevel) bool {
 		}
 	}
 	return false
-}
-
-// MaxBodyBytesMiddleware caps incoming HTTP request body size globally.
-func MaxBodyBytesMiddleware(maxBytes int64) gin.HandlerFunc {
-	return func(c *gin.Context) {
-		if c.Request.Body != nil && maxBytes > 0 {
-			c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBytes)
-		}
-		c.Next()
-	}
 }

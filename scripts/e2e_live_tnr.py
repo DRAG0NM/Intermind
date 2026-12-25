@@ -2,15 +2,20 @@
 """Real multi-service live TNR auto-rollback E2E verifier and HTTP backend helper (H3-06).
 
 Stdlib-only Python 3.12 script that supports three modes:
-1. Default E2E mode: executes two real end-to-end live HTTP TNR transactions over TCP
+1. Default E2E mode: executes real end-to-end live HTTP TNR transactions over TCP
    against a running Go Control Plane, Python Harness, optional live Kubernetes
-   ``apps/v1`` API backend, and optional live Prometheus PromQL backend:
+   ``apps/v1`` API backend, optional live Prometheus PromQL backend, and optional
+   live Nginx ``AtomicFileNginxReloader`` config directory (``--nginx-config-dir``):
    - Path A: Healthy PromQL SLO vector -> ``state == "succeeded"``, ``simulated == False``,
      dual-party approval (``operator-alice`` proposes, ``operator-bob`` approves),
      real K8s ``PATCH .../scale`` verified with Bearer Authorization header.
    - Path B: Degraded PromQL SLO vector -> ``state == "rolled_back"``, ``simulated == False``,
      real K8s forward ``PATCH .../scale`` AND automatic compensating rollback ``PATCH .../scale``
      restoring the exact pre-snapshot replica count.
+   - Path C (when ``--nginx-config-dir`` is set): Live Nginx atomic config reload +
+     degraded PromQL -> ``state == "rolled_back"``, ``simulated == False``,
+     ``rollbackTriggered == True``, and the actual ``.conf`` file on disk is
+     automatically restored byte-for-byte to the baseline v1 snippet.
 2. ``--serve-backends`` mode: launches real threaded HTTP servers implementing:
    - Kubernetes ``apps/v1`` Deployment GET / PATCH / ``/scale`` PATCH API + ``/_control/*``
    - Prometheus ``/api/v1/query`` instant vector API + ``/_control/*``
@@ -33,22 +38,35 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
 DEFAULT_WORKSPACE_ID = "01944000-0000-7000-8000-000000000001"
 DEFAULT_DEPLOYMENT_NAME = "checkout-api"
+DEFAULT_NGINX_UPSTREAM_URN = "urn:nginx:prod:edge/upstream/checkout-edge"
+DEFAULT_NGINX_UPSTREAM_NAME = "checkout-edge"
+DEFAULT_NGINX_BASELINE_SNIPPET = (
+    "# intermind-v1-baseline\n"
+    "upstream checkout_edge { server 10.0.0.10:8080; }\n"
+)
+DEFAULT_NGINX_BAD_SNIPPET = (
+    "# intermind-v2-bad\n"
+    "upstream checkout_edge { server 10.0.0.99:8080; }\n"
+)
 DEFAULT_IMAGE = "registry.intermind.local/checkout-api:v42"
 DEFAULT_INCIDENT_PREFIX = "inc_live_tnr_e2e"
 HEALTHY_PROM_METRICS: dict[str, str] = {
     "p99_latency_ms": "42.0",
     "error_rate_5xx": "0.001",
+    "http_5xx_rate": "0.001",
     "ready_ratio": "1.0",
     "worker_healthy": "1.0",
 }
 DEGRADED_PROM_METRICS: dict[str, str] = {
     "p99_latency_ms": "980.0",
     "error_rate_5xx": "0.35",
+    "http_5xx_rate": "0.40",
     "ready_ratio": "0.25",
     "worker_healthy": "0.0",
 }
@@ -408,6 +426,8 @@ class PromBackendState:
             lower = expr.lower()
             if "http_request_duration_seconds_bucket" in lower or "p99_latency_ms" in lower:
                 return self.metrics.get("p99_latency_ms", "42.0")
+            if "nginx_http_requests_total" in lower or "http_5xx_rate" in lower:
+                return self.metrics.get("http_5xx_rate", self.metrics.get("error_rate_5xx", "0.001"))
             if "http_requests_total" in lower or "error_rate" in lower or "5xx" in lower:
                 return self.metrics.get("error_rate_5xx", "0.001")
             if "kube_deployment_status_replicas_available" in lower or "ready_ratio" in lower:
@@ -772,15 +792,61 @@ def run_self_test() -> int:
         _assert(len(kstate["patch_history"]) == 1, f"expected 1 patch, got {kstate['patch_history']}")
         _assert(kstate["patch_history"][0]["authorization"] == f"Bearer {tok}", "missing captured bearer token")
 
-        # Prometheus healthy -> degraded flip.
-        q = urllib.parse.quote('histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{service="checkout-api"}[2m])) by (le)) * 1000')
-        st, p_ok = http_request("GET", f"{prom_url}/api/v1/query?query={q}")
-        _assert(st == 200 and p_ok["status"] == "success" and p_ok["data"]["result"][0]["value"][1] == "42.0", f"bad healthy prom: {p_ok}")
+        # Prometheus healthy -> degraded flip (K8s and Nginx metrics).
+        prom_queries = [
+            (
+                'histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket{service="checkout-api"}[2m])) by (le)) * 1000',
+                "42.0",
+                "980.0",
+            ),
+            (
+                'sum(rate(http_requests_total{service="checkout-api",status=~"5.."}[2m])) / clamp_min(sum(rate(http_requests_total{service="checkout-api"}[2m])), 1)',
+                "0.001",
+                "0.35",
+            ),
+            (
+                'kube_deployment_status_replicas_available{deployment="checkout-api"} / clamp_min(kube_deployment_spec_replicas{deployment="checkout-api"}, 1)',
+                "1.0",
+                "0.25",
+            ),
+            (
+                'sum(rate(nginx_http_requests_total{upstream="checkout-edge",status=~"5.."}[2m])) / clamp_min(sum(rate(nginx_http_requests_total{upstream="checkout-edge"}[2m])), 1)',
+                "0.001",
+                "0.40",
+            ),
+            (
+                'http_5xx_rate{service="checkout-edge"}',
+                "0.001",
+                "0.40",
+            ),
+            (
+                'nginx_up{upstream="checkout-edge"}',
+                "1.0",
+                "0.0",
+            ),
+            (
+                'worker_healthy{service="checkout-edge"}',
+                "1.0",
+                "0.0",
+            ),
+        ]
+        for raw_q, expected_ok, _expected_bad in prom_queries:
+            q = urllib.parse.quote(raw_q)
+            st, p_ok = http_request("GET", f"{prom_url}/api/v1/query?query={q}")
+            _assert(
+                st == 200 and p_ok["status"] == "success" and p_ok["data"]["result"][0]["value"][1] == expected_ok,
+                f"bad healthy prom for {raw_q!r}: expected {expected_ok}, got {p_ok}",
+            )
 
         st, _ = http_request("POST", f"{prom_url}/_control/mode", json_body={"mode": "degraded"})
         _assert(st == 200, f"failed flipping prom mode: {st}")
-        st, p_bad = http_request("GET", f"{prom_url}/api/v1/query?query={q}")
-        _assert(st == 200 and p_bad["data"]["result"][0]["value"][1] == "980.0", f"bad degraded prom: {p_bad}")
+        for raw_q, _expected_ok, expected_bad in prom_queries:
+            q = urllib.parse.quote(raw_q)
+            st, p_bad = http_request("GET", f"{prom_url}/api/v1/query?query={q}")
+            _assert(
+                st == 200 and p_bad["status"] == "success" and p_bad["data"]["result"][0]["value"][1] == expected_bad,
+                f"bad degraded prom for {raw_q!r}: expected {expected_bad}, got {p_bad}",
+            )
 
         print(json.dumps({"status": "self_test_ok", "kube_url": kube_url, "prom_url": prom_url}))
         return 0
@@ -1131,7 +1197,7 @@ def run_e2e(args: argparse.Namespace) -> int:
         f"Go CP replicas after Path B expected {pre_b_replicas}, got {cp_dep_post_b}",
     )
 
-    summary = {
+    summary: dict[str, Any] = {
         "status": "passed",
         "workspace_id": workspace_id,
         "namespace": namespace,
@@ -1154,6 +1220,169 @@ def run_e2e(args: argparse.Namespace) -> int:
         "kube_backend_verified": bool(kube_ctrl_url),
         "prom_backend_verified": bool(prom_ctrl_url),
     }
+
+    # 4. Path C — Live Nginx AtomicFileNginxReloader + Degraded PromQL -> Byte-for-Byte Auto-Rollback.
+    nginx_config_dir_raw = (args.nginx_config_dir or "").strip()
+    if nginx_config_dir_raw:
+        nginx_dir = Path(nginx_config_dir_raw)
+        _assert(nginx_dir.is_dir(), f"--nginx-config-dir does not exist or is not a directory: {nginx_dir}")
+        upstream_urn = DEFAULT_NGINX_UPSTREAM_URN
+        upstream_name = DEFAULT_NGINX_UPSTREAM_NAME
+        baseline_snippet = DEFAULT_NGINX_BASELINE_SNIPPET
+        bad_snippet = DEFAULT_NGINX_BAD_SNIPPET
+        inc_c = f"{args.incident_prefix}_nginx_rb"
+
+        # 4a. Register Nginx upstream on live Go Control Plane.
+        st, created_up = http_request(
+            "POST",
+            f"{cp_url}/api/v1/nginx/upstreams",
+            headers=alice_headers,
+            json_body={
+                "urn": upstream_urn,
+                "name": upstream_name,
+                "cluster": "edge",
+                "host_urn": "urn:host:prod:edge/node/edge-01",
+                "backends": [{"address": "10.0.0.10:8080", "weight": 1, "status": "up"}],
+                "status": "degraded",
+            },
+            timeout=timeout,
+        )
+        _assert(st == 200, f"Go CP nginx upstream upsert failed: HTTP {st} {created_up}")
+        initial_up_version = str(created_up.get("version_tag") or f"v{created_up.get('version', 1)}")
+
+        # 4b. Snapshot and apply baseline v1 config snippet via Go Control Plane.
+        st, base_snap = http_request(
+            "POST",
+            f"{cp_url}/api/v1/nginx/config/snapshot",
+            headers=alice_headers,
+            json_body={"urn": upstream_urn},
+            timeout=timeout,
+        )
+        _assert(st == 200, f"Go CP nginx baseline snapshot failed: HTTP {st} {base_snap}")
+        base_snap_id = str(base_snap.get("snapshot_id") or "").strip()
+        _assert(bool(base_snap_id), f"Go CP nginx baseline snapshot missing snapshot_id: {base_snap}")
+
+        st, base_reload = http_request(
+            "POST",
+            f"{cp_url}/api/v1/nginx/config/reload",
+            headers=alice_headers,
+            json_body={
+                "urn": upstream_urn,
+                "config_snippet": baseline_snippet,
+                "idempotency_key": f"idem_{inc_c}_baseline",
+                "target_version": initial_up_version,
+                "pre_snapshot_id": base_snap_id,
+                "dry_run": False,
+            },
+            timeout=timeout,
+        )
+        _assert(st == 200, f"Go CP nginx baseline reload failed: HTTP {st} {base_reload}")
+        _assert(base_reload.get("simulated") is False, f"Nginx baseline reload expected simulated=False, got: {base_reload}")
+        _assert(base_reload.get("applied") is True, f"Nginx baseline reload expected applied=True, got: {base_reload}")
+        baseline_version_tag = str(
+            (base_reload.get("upstream") or {}).get("version_tag") or ""
+        ).strip()
+        _assert(bool(baseline_version_tag), f"Nginx baseline reload missing upstream version_tag: {base_reload}")
+
+        conf_matches = [
+            p for p in sorted(nginx_dir.glob("*.conf"))
+            if "intermind-v1-baseline" in p.read_text(encoding="utf-8", errors="replace")
+        ]
+        _assert(
+            len(conf_matches) == 1,
+            f"Expected exactly 1 baseline .conf file containing 'intermind-v1-baseline' in {nginx_dir}, found: {[str(p) for p in sorted(nginx_dir.glob('*.conf'))]}",
+        )
+        conf_path = conf_matches[0]
+        baseline_bytes = conf_path.read_bytes()
+        _assert(
+            baseline_bytes == baseline_snippet.encode("utf-8"),
+            f"Baseline .conf bytes mismatch at {conf_path}: {baseline_bytes!r}",
+        )
+
+        # 4c. Register fresh incident via live Harness SSE stream.
+        _register_incident_via_sse(
+            harness_url=harness_url,
+            incident_id=inc_c,
+            operator_headers=alice_headers,
+            prompt=f"Investigate nginx 5xx regression on {upstream_name} (live atomic config auto-rollback test)",
+            timeout=timeout,
+        )
+
+        # 4d. Flip PromQL backend to degraded mode (including Nginx metrics).
+        if prom_ctrl_url:
+            st, mode_res = http_request(
+                "POST",
+                f"{prom_ctrl_url}/_control/mode",
+                json_body={
+                    "mode": "degraded",
+                    "metrics": {
+                        **DEGRADED_PROM_METRICS,
+                        "http_5xx_rate": "0.40",
+                        "worker_healthy": "0.0",
+                    },
+                },
+                timeout=timeout,
+            )
+            _assert(st == 200, f"Failed setting Prometheus degraded mode for Path C: HTTP {st} {mode_res}")
+
+        # 4e. Propose (alice) -> approve (bob) -> execute live nginx.reload_config TNR.
+        res_c = _propose_approve_execute_tnr(
+            harness_url=harness_url,
+            incident_id=inc_c,
+            txn_id=f"tnr_{inc_c}_01",
+            idempotency_key=f"idem_{inc_c}_01",
+            capability="nginx.reload_config",
+            target_urn=upstream_urn,
+            target_version=baseline_version_tag,
+            tnr_args={"urn": upstream_urn, "config_snippet": bad_snippet},
+            alice_headers=alice_headers,
+            bob_headers=bob_headers,
+            timeout=timeout,
+        )
+        _assert(res_c.get("state") == "rolled_back", f"Path C expected state='rolled_back', got: {res_c}")
+        _assert(res_c.get("simulated") is False, f"Path C expected simulated=False, got: {res_c}")
+        _assert(res_c.get("rollbackTriggered") is True, f"Path C expected rollbackTriggered=True: {res_c}")
+        _assert(res_c.get("incidentMitigated") is False, f"Path C expected incidentMitigated=False: {res_c}")
+
+        # 4f. Verify the actual .conf file on disk was automatically restored byte-for-byte.
+        restored_bytes = conf_path.read_bytes()
+        _assert(
+            b"intermind-v1-baseline" in restored_bytes,
+            f"Path C .conf at {conf_path} missing 'intermind-v1-baseline' after rollback: {restored_bytes!r}",
+        )
+        _assert(
+            b"intermind-v2-bad" not in restored_bytes,
+            f"Path C .conf at {conf_path} still contains 'intermind-v2-bad' after rollback: {restored_bytes!r}",
+        )
+        _assert(
+            restored_bytes == baseline_bytes,
+            f"Path C .conf at {conf_path} was NOT restored byte-for-byte (expected {baseline_bytes!r}, got {restored_bytes!r})",
+        )
+
+        st, cp_up_post_c = http_request(
+            "GET",
+            f"{cp_url}/api/v1/nginx/upstreams/lookup?urn={urllib.parse.quote(upstream_urn, safe='')}",
+            headers=alice_headers,
+            timeout=timeout,
+        )
+        _assert(st == 200, f"Go CP nginx lookup after Path C failed: HTTP {st} {cp_up_post_c}")
+        expected_hash = hashlib.sha256(baseline_bytes).hexdigest()
+        _assert(
+            cp_up_post_c.get("config_hash") == expected_hash,
+            f"Go CP nginx config_hash after Path C mismatch: expected {expected_hash}, got {cp_up_post_c}",
+        )
+
+        summary["path_c_nginx"] = {
+            "incident_id": inc_c,
+            "upstream_urn": upstream_urn,
+            "config_file": str(conf_path),
+            "config_sha256": expected_hash,
+            "state": res_c["state"],
+            "simulated": res_c["simulated"],
+            "rollback_triggered": res_c["rollbackTriggered"],
+            "byte_for_byte_restored": True,
+        }
+
     print(json.dumps(summary, indent=2))
     return 0
 
@@ -1171,6 +1400,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kube-api-control-url", default="", help="Control base URL of live mock Kubernetes apps/v1 HTTP server.")
     parser.add_argument("--prom-control-url", default="", help="Control base URL of live mock Prometheus HTTP server.")
     parser.add_argument("--expected-kube-bearer", default="", help="Optional exact Bearer token expected on K8s apps/v1 requests.")
+    parser.add_argument("--nginx-config-dir", default="", help="Optional managed NGINX_CONFIG_DIR to execute Path C live Nginx atomic config auto-rollback.")
 
     parser.add_argument("--workspace-id", default=DEFAULT_WORKSPACE_ID, help="Workspace UUID for E2E execution.")
     parser.add_argument("--namespace", default="", help="Kubernetes namespace (default: ws-<workspace_id>).")

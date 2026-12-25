@@ -50,6 +50,7 @@ type UpsertUpstreamInput struct {
 	Backends       []domain.BackendServer
 	VHosts         []domain.VHost
 	ConfigHash     string
+	ConfigSnippet  string
 	LastTestPassed bool
 	Status         domain.UpstreamStatus
 }
@@ -98,6 +99,11 @@ type ConfigTester interface {
 // ConfigReloader applies a validated nginx configuration snippet and executes a live reload.
 type ConfigReloader interface {
 	ApplyAndReload(ctx context.Context, upstreamURN, snippet string) (message string, err error)
+}
+
+// ConfigReader optionally reads the active on-disk nginx configuration snippet for an upstream.
+type ConfigReader interface {
+	ReadActiveConfig(upstreamURN string) (snippet string, exists bool, err error)
 }
 
 // TLSInspector probes live TLS endpoints for peer leaf certificate metadata.
@@ -182,6 +188,11 @@ func (s *Service) UpsertUpstream(ctx context.Context, in UpsertUpstreamInput) (d
 		id = existing.ID
 		version = existing.Version + 1
 	}
+	configHash := in.ConfigHash
+	if strings.TrimSpace(configHash) == "" && strings.TrimSpace(in.ConfigSnippet) != "" {
+		sum := sha256.Sum256([]byte(in.ConfigSnippet))
+		configHash = hex.EncodeToString(sum[:])
+	}
 	u, err := domain.NewNginxUpstream(
 		id,
 		in.WorkspaceID,
@@ -191,7 +202,7 @@ func (s *Service) UpsertUpstream(ctx context.Context, in UpsertUpstreamInput) (d
 		in.HostURN,
 		in.Backends,
 		in.VHosts,
-		in.ConfigHash,
+		configHash,
 		false, // server-controlled via TestConfig only
 		in.Status,
 		version,
@@ -202,6 +213,11 @@ func (s *Service) UpsertUpstream(ctx context.Context, in UpsertUpstreamInput) (d
 	}
 	if err := s.repo.Upsert(ctx, u); err != nil {
 		return domain.NginxUpstream{}, err
+	}
+	if strings.TrimSpace(in.ConfigSnippet) != "" {
+		s.mu.Lock()
+		s.activeSnippets[upstreamKey(in.WorkspaceID, u.URN)] = in.ConfigSnippet
+		s.mu.Unlock()
 	}
 	return u, nil
 }
@@ -320,7 +336,18 @@ func (s *Service) CreateSnapshot(ctx context.Context, ws contracts.WorkspaceID, 
 	snap := u.Snapshot("nginx-snap-"+id, time.Now().UTC())
 	key := snapKey(ws, snap.SnapshotID)
 	s.mu.Lock()
-	if prevSnippet, ok := s.activeSnippets[upstreamKey(ws, u.URN)]; ok {
+	prevSnippet, ok := s.activeSnippets[upstreamKey(ws, u.URN)]
+	s.mu.Unlock()
+	if !ok && s.configReloader != nil {
+		if reader, canRead := s.configReloader.(ConfigReader); canRead {
+			if diskSnippet, exists, err := reader.ReadActiveConfig(u.URN); err == nil && exists {
+				prevSnippet = diskSnippet
+				ok = true
+			}
+		}
+	}
+	s.mu.Lock()
+	if ok {
 		snap.ConfigSnippet = prevSnippet
 	}
 	limit := s.maxSnapshots

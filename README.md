@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.11.0" src="https://img.shields.io/badge/release-v1.11.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.12.0" src="https://img.shields.io/badge/release-v1.12.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-388%20tests%20%2F%2032%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-396%20tests%20%2F%2032%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -222,9 +222,9 @@ On the write path, every memory candidate passes through the four-state `MemTX` 
 
 ## Benchmarks & Verification
 
-Measured on Docker Linux/amd64 across the `v1.11.0` codebase and enforced in `.github/workflows/ci.yml`:
+Measured on Docker Linux/amd64 across the `v1.12.0` codebase and enforced in `.github/workflows/ci.yml`:
 
-| Metric | Measured `v1.11.0` | Target / Gate | Verification Entry |
+| Metric | Measured `v1.12.0` | Target / Gate | Verification Entry |
 | :--- | :---: | :---: | :--- |
 | **`wasmi` L1 Wasm cold start & 3-op WIT ABI** | **`61.1 µs`** median (`p95 144 µs`, `wasmi 0.41.3`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
 | **`AsyncMonty` warm sandbox pool** | **`0.56 ms`** median (`p95 0.96 ms`, lifespan warmed) | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
@@ -236,22 +236,22 @@ Measured on Docker Linux/amd64 across the `v1.11.0` codebase and enforced in `.g
 | **Go Federated Topology 1-hop (100k star)** | **`4.18 ms`** (capped `≤ 8` hops / `≤ 500` nodes) | `< 50 ms` | `go test -race ./modules/topology/...` |
 | **Frontend entry bundle & supply chain** | **`139 kB`** (`40.2 kB` gzip; `0` `pnpm audit` CVEs) | `< 500 kB` | `cd apps/web && pnpm audit && pnpm build` |
 | **Regression, Blind & Chaos Eval Suites** | **`12/12` VCR · `5/5` blind · `5/5` chaos · `3/3` red-team** | `≥ 0.85` / `3/3` | `evals.run_suite`, `evals.blind_runner`, `evals.chaos_benchmark` |
-| **Full-stack Docker Compose Demo & Live TNR E2E** | **`12 / 12` demo + live TCP TNR auto-rollback + SBOM** | non-root + `cap_drop` | `scripts/e2e_smoke.py`, `scripts/e2e_live_tnr.py` |
+| **Full-stack Docker Compose & Live K8s+Nginx TNR E2E** | **`18 / 18` 9-service full + live K8s & Nginx auto-rollback** | non-root + `cap_drop` | `scripts/e2e_smoke.py`, `scripts/e2e_live_tnr.py` |
 
 <details>
 <summary>Automated CI pipeline (9 GitHub Actions jobs in <code>.github/workflows/ci.yml</code>)</summary>
 
-| Job | Tools | Result (`v1.11.0`) |
+| Job | Tools | Result (`v1.12.0`) |
 | :--- | :--- | :--- |
 | **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 0 naming violations; Protobuf & RFC 8785 CloudEvents golden vectors valid |
 | **2. Compose, Secrets & SBOM** | `docker compose config` + `validate_env.py` + `generate_sbom.py --check` | Base-only & overlay `full` fail closed on 15 secrets; `.env.example` rejected; CycloneDX 1.5 SBOM verified |
-| **3. Rust Workspace** | `cargo test --workspace --locked` (`RUSTFLAGS="-D warnings"`) | **106 passed** (`guard` 46, `plugin-host` 19, `agent` 41 incl. WAL torn-tail, eBPF ELF64 & TLS 1.2+); `pyo3 0.24.2` |
-| **4. Go Control Plane** | `go test -race ./...` + `go-arch-lint` + native fuzz | **32 packages passed** (`-race`, strict base64url auth, `gin.ReleaseMode` & 57k+ fuzz execs); `OK` |
-| **5. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **191 total live** (175 offline incl. concurrency/fuzz stress + 14 live PG 17 + 2 live Rust Guard) |
+| **3. Rust Workspace** | `cargo test --workspace --locked` (`RUSTFLAGS="-D warnings"`) | **108 passed** (`guard` 48 incl. ANSI-C `$'...'`, container/K8s secrets & `/metrics`, `plugin-host` 19, `agent` 41) |
+| **4. Go Control Plane** | `go test -race ./...` + `go-arch-lint` + native fuzz | **32 packages passed** (`-race`, `X-Request-ID`, 1 MiB body limit, bounded `/metrics` & Nginx baseline snapshot); `OK` |
+| **5. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **197 total live** (181 offline incl. strict base64url auth & bounded `/metrics` + 14 PG 17 + 2 Rust Guard) |
 | **6. Chaos Lab** | `pytest deploy/chaos-lab` | **19 passed** (5 scenarios × recover + regression auto-rollback) |
 | **7. Web Console & 6 Locales** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **72 passed**; `0` CVEs; 94 modules 0 violations; `139 kB` entry (`40.2 kB` gz) |
 | **8. Live PG 17 & NATS Integration (CI)** | `pgvector/pgvector:pg17` + `nats:2.10-alpine` | `cp_migrator` 12 Go + 6 Alembic migrations, 9 Go live tests, bidirectional Go↔Python wire interop, live NATS JetStream, 14 Python PG 17 tests |
-| **9. Live Full-Stack Guard & TNR Auto-Rollback (CI)** | Real Rust `guard-server` + Go `control-plane` + Python `uvicorn` Harness + K8s/PromQL | 2/2 live Rust Guard tests (0 skipped) + live TCP TNR Path A (`succeeded`, `simulated=false`) & Path B (`rolled_back`, `simulated=false`) with workspace-scoped K8s tokens |
+| **9. Live Full-Stack Guard & K8s/Nginx TNR (CI)** | Real Rust `guard-server` + Go `control-plane` + Python `uvicorn` Harness + K8s/Nginx/PromQL | 2/2 live Rust Guard tests + `/metrics` + live TCP Path A (K8s recover), Path B (K8s auto-rollback) & Path C (Nginx disk auto-rollback) with `simulated=false` |
 
 </details>
 
@@ -298,7 +298,8 @@ intermind/
 - **`v1.8.0`:** Real-wire Go↔Python CloudEvents 1.0 top-level `im_event_sig` & nanosecond-preserving raw-JSON signature verification, `cp_migrator` schema-owner separation (runtime `cp_role` strictly DML-only & proven unable to disable RLS) with idempotent `v1.6 → v1.8` live upgrade migrations, `FORCE RLS`-safe `cp.outbox_pending_workspaces` trigger & `NULLIF` GUC policies (`00011`) verified live under `cp_role`, at-most-once PG 17 TNR `execution_started_at` / `reconciliation_required` mutation guard (`0006`) + fail-closed dry-run SLO precheck, full 128-bit K8s workspace namespace isolation + simulator enforcement + placeholder-secret boot rejection, Rust `ts_stat`/`ts_rewrite`/replication SQL guards + compound/multi-word credential redaction + `/etc/ssh/sshd_config` read allowance, pullable `edoburu/pgbouncer:v1.23.1-p3`, and authenticated end-to-end `scripts/e2e_smoke.py`.
 - **`v1.9.0`:** RFC 8785 (JCS) canonical JSON signing across Go and Python closing `U+2028`/`U+2029` and IEEE-754 float (`1e20`/`1e-7`/`-0.0`/`1.0`) wire boundaries + typed-model nanosecond preservation (verified live bidirectionally in CI), true `v1.6` legacy `cp_role`-owner → `cp_migrator` ownership handover (`01_upgrade_v16_ownership.sql`) with `SECURITY DEFINER` Outbox backfill verified live on isolated PG 17 DB, keyset-paginated Outbox discovery (`00012`) verified under 150 stale pointers, admin-only `POST /api/v1/remediation/tnr/{idempotency_key}/reconcile` API & configurable `INTERMIND_TNR_TIMEOUT_MS` (default 15 s), strict dual-endpoint & namespace-grounded `CitationVerifier`, ≥32-byte entropy-checked production secrets across Go/Python/Rust + base-only fail-closed `--profile full` + `scripts/validate_env.py`, Rust `pg_logdir_ls`/`load_extension`/shell-profile guards, deterministic CycloneDX 1.5 SBOM (`docs/compliance/sbom.cdx.json`), deterministic `go-arch-lint`, and live NATS JetStream + full 9-test Go PG 17 CI coverage.
 - **`v1.10.0`:** Real production `AtomicFileNginxReloader` (`nginx -t` pre-validation, symlink/traversal rejection, atomic temp-file swap, automatic byte-for-byte restore on reload failure & snapshot rollback), Kubernetes per-workspace scoped credential provider (`KUBE_WORKSPACE_TOKENS`, dynamically rotated `KUBE_WORKSPACE_TOKEN_DIR`, fail-closed `KUBE_REQUIRE_WORKSPACE_TOKEN`), independent live OpenAI-compatible blind evaluation runner (`evals.live_llm_eval` with strict ground-truth prompt isolation, real token/latency tracking & signed `HarnessCard` `evaluation_provenance`), `GET /api/v1/remediation/tnr/status`, real multi-service TCP live TNR auto-rollback verifier (`scripts/e2e_live_tnr.py`), and 9th parallel CI job (`live-fullstack-tnr`) exercising real Rust `guard-server`, live Go `control-plane`, and live Python `uvicorn` Harness across both recovery and automatic rollback paths with `simulated=false`.
-- **`v1.11.0` (Current):** Rust supply-chain & edge agent hardening (`pyo3 0.24.2` resolving `RUSTSEC-2025-0020`, `time 0.3.45`, WAL post-fsync sequence commit & torn-half-frame/CRC recovery, strict 64-bit BPF ELF section-header & signature-before-parse ordering, explicit TLS 1.2/1.3 + SNI enforcement), Go production `gin.ReleaseMode` auto-configuration, strict `base64.RawURLEncoding.Strict()` token decoding preventing signature malleability (uncovered via 57k+ native Go fuzz executions across `FuzzCanonicalizeJSONValue`, `FuzzVerifySignedToken`, and `FuzzVerifyCloudEventSignature`), Python deterministic concurrency & adversarial fuzz stress suite (91 JCS payloads, 20-way bi-temporal & 10-way TNR singleflight/reconciliation races), and 6-locale Web Console UI for `reconciliation_required` admin reconciliation & `HarnessCard` `evaluation_provenance` transparency (**72/72** Vitest, `0` CVEs).
+- **`v1.11.0`:** Rust supply-chain & edge agent hardening (`pyo3 0.24.2` resolving `RUSTSEC-2025-0020`, `time 0.3.45`, WAL post-fsync sequence commit & torn-half-frame/CRC recovery, strict 64-bit BPF ELF section-header & signature-before-parse ordering, explicit TLS 1.2/1.3 + SNI enforcement), Go production `gin.ReleaseMode` auto-configuration, strict `base64.RawURLEncoding.Strict()` token decoding preventing signature malleability (uncovered via 57k+ native Go fuzz executions across `FuzzCanonicalizeJSONValue`, `FuzzVerifySignedToken`, and `FuzzVerifyCloudEventSignature`), Python deterministic concurrency & adversarial fuzz stress suite (91 JCS payloads, 20-way bi-temporal & 10-way TNR singleflight/reconciliation races), and 6-locale Web Console UI for `reconciliation_required` admin reconciliation & `HarnessCard` `evaluation_provenance` transparency (**72/72** Vitest, `0` CVEs).
+- **`v1.12.0` (Current):** Rust `intermind-guard` ANSI-C `$'...'` escape decoding (`\xHH`/`\uHHHH`/`\NNN`/`\cX`) closing shell path-regex bypasses, container & Kubernetes secret exfiltration blocking (`/var/run/secrets`, `/run/secrets`, `/etc/kubernetes/*.conf`, `/etc/kubernetes/pki`, `/etc/ssl/private`), and lock-free Prometheus `GET /metrics` (`intermind_guard_requests_total` / `intermind_guard_denied_total`); Python strict canonical raw-base64url token verification matching Go bit-for-bit; unified CRLF-safe `X-Request-ID` propagation, global 1 MiB body limits, and 2048-series bounded `/metrics` cardinality across both Go Control Plane and Python Harness; and Path C live Nginx `AtomicFileNginxReloader` disk auto-rollback (`simulated=false`, byte-for-byte `.conf` restoration) verified end-to-end in `scripts/e2e_live_tnr.py` and CI `live-fullstack-tnr`.
 
 ---
 
@@ -372,10 +373,10 @@ Intermind builds on work from the systems, security, and agent research communit
 ## Citation & License
 
 ```bibtex
-@software{intermind_v1_11_2026,
+@software{intermind_v1_12_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.11.0},
+  version = {1.12.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
@@ -384,4 +385,4 @@ Intermind builds on work from the systems, security, and agent research communit
 
 This repository is source-available under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal, academic, research, educational, and other noncommercial uses are permitted; **commercial use is strictly prohibited** without a separate written commercial license from the author. Third-party dependency licenses, notices, and the CycloneDX 1.5 SBOM are documented in [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md) and [`docs/compliance/sbom.cdx.json`](./docs/compliance/sbom.cdx.json).
 
-<p align="center"><sub>Intermind · v1.11.0</sub></p>
+<p align="center"><sub>Intermind · v1.12.0</sub></p>

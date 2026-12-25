@@ -416,3 +416,212 @@ exit 1
 		t.Fatalf("expected HTTP reload response to report simulated=false and applied=true, got: %s", wReload.Body.String())
 	}
 }
+
+func TestNginxUpsertBaselineSnippetAndOnDiskSnapshotRollback(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell mock script test runs on POSIX/Linux")
+	}
+
+	dir := t.TempDir()
+	confDir := filepath.Join(dir, "conf.d")
+	if err := os.Mkdir(confDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	mockBin := filepath.Join(dir, "mock-nginx")
+	script := `#!/bin/sh
+if [ "$1" = "-t" ] && [ "$2" = "-c" ]; then
+  echo "nginx: test ok" >&2
+  exit 0
+fi
+if [ "$1" = "-s" ] && [ "$2" = "reload" ]; then
+  echo "nginx: reloaded" >&2
+  exit 0
+fi
+exit 1
+`
+	if err := os.WriteFile(mockBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	env := map[string]string{
+		adapter.EnvNginxBin:       mockBin,
+		adapter.EnvNginxConfigDir: confDir,
+	}
+	getenv := func(k string) string { return env[k] }
+	reloader, err := adapter.NewAtomicFileNginxReloaderFromEnv(getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case A (HTTP end-to-end): UpsertUpstream(config_snippet=v1) -> CreateSnapshot -> ReloadConfig(v2) -> Rollback(v1).
+	reg := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	mod := nginx.New(nil, reg)
+	if configured, err := mod.ConfigureFromEnv(getenv); err != nil || !configured {
+		t.Fatalf("ConfigureFromEnv failed: configured=%v err=%v", configured, err)
+	}
+
+	gin.SetMode(gin.TestMode)
+	secret := []byte("nginx-baseline-snippet-secret-32")
+	router := gin.New()
+	router.Use(kernel.WorkspaceActorMiddleware(secret, true), kernel.HTTPRBACMiddleware())
+	mod.RegisterRoutes(router)
+
+	tok, err := kernel.MintSignedToken(secret, kernel.SignedTokenClaims{
+		WorkspaceID: "ws_nginx_base",
+		ActorID:     "ops-admin",
+		Roles:       []string{"operator"},
+		Exp:         time.Now().UTC().Add(5 * time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(path string, payload map[string]any) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+		req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		router.ServeHTTP(w, req)
+		return w
+	}
+
+	urn := "urn:nginx:prod/upstream/baseline-edge"
+	v1 := "upstream baseline_edge { server 10.10.1.1:8080; }\n"
+	v2 := "upstream baseline_edge { server 10.10.2.2:8080; }\n"
+	activePath, err := reloader.ConfigPathForUpstream(urn)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if w := post("/api/v1/nginx/upstreams", map[string]any{
+		"urn":            urn,
+		"name":           "baseline-edge",
+		"config_snippet": v1,
+	}); w.Code != http.StatusOK {
+		t.Fatalf("upsert baseline failed: %d %s", w.Code, w.Body.String())
+	}
+
+	wSnap1 := post("/api/v1/nginx/config/snapshot", map[string]any{"urn": urn})
+	if wSnap1.Code != http.StatusOK {
+		t.Fatalf("snapshot v1 failed: %d %s", wSnap1.Code, wSnap1.Body.String())
+	}
+	var snap1 struct {
+		SnapshotID    string `json:"snapshot_id"`
+		ConfigSnippet string `json:"config_snippet"`
+	}
+	if err := json.Unmarshal(wSnap1.Body.Bytes(), &snap1); err != nil {
+		t.Fatal(err)
+	}
+	if snap1.ConfigSnippet != v1 {
+		t.Fatalf("expected snapshot v1 to capture baseline snippet %q, got %q", v1, snap1.ConfigSnippet)
+	}
+
+	wReload2 := post("/api/v1/nginx/config/reload", map[string]any{
+		"urn":             urn,
+		"config_snippet":  v2,
+		"idempotency_key": "base-reload-v2",
+		"target_version":  "v1",
+		"pre_snapshot_id": snap1.SnapshotID,
+	})
+	if wReload2.Code != http.StatusOK {
+		t.Fatalf("reload v2 failed: %d %s", wReload2.Code, wReload2.Body.String())
+	}
+	if !bytes.Contains(wReload2.Body.Bytes(), []byte(`"simulated":false`)) || !bytes.Contains(wReload2.Body.Bytes(), []byte(`"applied":true`)) {
+		t.Fatalf("expected live reload v2 simulated=false applied=true, got: %s", wReload2.Body.String())
+	}
+	if got, _ := os.ReadFile(activePath); string(got) != v2 {
+		t.Fatalf("expected v2 on disk, got %q", string(got))
+	}
+
+	wSnap2 := post("/api/v1/nginx/config/snapshot", map[string]any{"urn": urn})
+	if wSnap2.Code != http.StatusOK {
+		t.Fatalf("snapshot v2 failed: %d %s", wSnap2.Code, wSnap2.Body.String())
+	}
+	var snap2 struct {
+		SnapshotID string `json:"snapshot_id"`
+	}
+	if err := json.Unmarshal(wSnap2.Body.Bytes(), &snap2); err != nil {
+		t.Fatal(err)
+	}
+
+	wRollback := post("/api/v1/nginx/config/reload", map[string]any{
+		"urn":             urn,
+		"config_snippet":  snap1.ConfigSnippet,
+		"idempotency_key": "base-rollback-v1",
+		"target_version":  "v2",
+		"pre_snapshot_id": snap2.SnapshotID,
+	})
+	if wRollback.Code != http.StatusOK {
+		t.Fatalf("rollback v1 failed: %d %s", wRollback.Code, wRollback.Body.String())
+	}
+	if got, _ := os.ReadFile(activePath); string(got) != v1 {
+		t.Fatalf("expected exact v1 restored on disk, got %q", string(got))
+	}
+
+	// Case B (on-disk fallback): file already exists on disk before UpsertUpstream(without config_snippet).
+	diskURN := "urn:nginx:prod/upstream/preexisting-disk"
+	diskV1 := "upstream preexisting_disk { server 10.20.1.1:8080; }\n"
+	diskV2 := "upstream preexisting_disk { server 10.20.2.2:8080; }\n"
+	diskPath, err := reloader.ConfigPathForUpstream(diskURN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(diskPath, []byte(diskV1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_nginx_disk")
+	tester, err := adapter.NewNginxConfigTesterFromEnv(getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := app.NewService(nil).WithConfigTester(tester).WithConfigReloader(reloader)
+	u, err := svc.UpsertUpstream(ctx, app.UpsertUpstreamInput{
+		WorkspaceID: ws,
+		URN:         diskURN,
+		Name:        "preexisting-disk",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	diskSnap1, err := svc.CreateSnapshot(ctx, ws, diskURN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if diskSnap1.ConfigSnippet != diskV1 {
+		t.Fatalf("expected CreateSnapshot to read pre-existing on-disk v1 %q, got %q", diskV1, diskSnap1.ConfigSnippet)
+	}
+	resV2, err := svc.ReloadConfig(ctx, app.ReloadInput{
+		WorkspaceID:    ws,
+		URN:            diskURN,
+		ConfigSnippet:  diskV2,
+		IdempotencyKey: "disk-v2",
+		TargetVersion:  u.VersionTag(),
+		PreSnapshotID:  diskSnap1.SnapshotID,
+	})
+	if err != nil || resV2.Simulated || !resV2.Applied {
+		t.Fatalf("expected live disk v2 reload, got res=%+v err=%v", resV2, err)
+	}
+	diskSnap2, err := svc.CreateSnapshot(ctx, ws, diskURN)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbRes, err := svc.ReloadConfig(ctx, app.ReloadInput{
+		WorkspaceID:    ws,
+		URN:            diskURN,
+		ConfigSnippet:  diskSnap1.ConfigSnippet,
+		IdempotencyKey: "disk-rollback-v1",
+		TargetVersion:  resV2.Upstream.VersionTag(),
+		PreSnapshotID:  diskSnap2.SnapshotID,
+	})
+	if err != nil || rbRes.Simulated || !rbRes.Applied {
+		t.Fatalf("expected live disk rollback to v1, got res=%+v err=%v", rbRes, err)
+	}
+	if got, _ := os.ReadFile(diskPath); string(got) != diskV1 {
+		t.Fatalf("expected exact pre-existing diskV1 restored on disk, got %q", string(got))
+	}
+}

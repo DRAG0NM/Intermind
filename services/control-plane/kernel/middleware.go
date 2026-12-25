@@ -2,6 +2,8 @@ package kernel
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -13,13 +15,108 @@ import (
 
 const (
 	HeaderAuthorization = "Authorization"
+	HeaderRequestID     = "X-Request-ID"
 	HeaderTraceID       = "X-Trace-ID"
 
-	ginActorContextKey = "intermind.actor_context"
+	maxRequestIDLen = 128
+
+	ginActorContextKey     = "intermind.actor_context"
+	ginRequestIDContextKey = "intermind.request_id"
 )
 
 type actorContextKey struct{}
 type workspaceIDContextKey struct{}
+type requestIDContextKey struct{}
+
+// WithRequestID attaches a validated request ID to a standard context.Context.
+func WithRequestID(ctx context.Context, requestID string) context.Context {
+	return context.WithValue(ctx, requestIDContextKey{}, requestID)
+}
+
+// RequestIDFromContext extracts the request ID stored by RequestIDMiddleware.
+func RequestIDFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	id, ok := ctx.Value(requestIDContextKey{}).(string)
+	if !ok || id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+// RequestIDFromGin extracts the request ID stored by RequestIDMiddleware from a Gin context.
+func RequestIDFromGin(c *gin.Context) (string, bool) {
+	val, ok := c.Get(ginRequestIDContextKey)
+	if !ok {
+		return "", false
+	}
+	id, ok := val.(string)
+	if !ok || id == "" {
+		return "", false
+	}
+	return id, true
+}
+
+func isValidRequestID(s string) bool {
+	if len(s) < 1 || len(s) > maxRequestIDLen {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		isAlpha := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')
+		isDigit := ch >= '0' && ch <= '9'
+		if !isAlpha && !isDigit && ch != '.' && ch != '_' && ch != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func generateRequestID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
+
+// RequestIDMiddleware propagates a safe incoming X-Request-ID header (1..=128 ASCII chars
+// matching [A-Za-z0-9._-]) or mints a fresh random hex ID when absent or invalid (e.g. CRLF,
+// whitespace, or log-injection characters). The ID is echoed on the response header and
+// stored in both the Gin context and the request context.
+func RequestIDMiddleware() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		reqID := c.GetHeader(HeaderRequestID)
+		if !isValidRequestID(reqID) {
+			reqID = generateRequestID()
+		}
+		c.Header(HeaderRequestID, reqID)
+		c.Set(ginRequestIDContextKey, reqID)
+		c.Request = c.Request.WithContext(WithRequestID(c.Request.Context(), reqID))
+		c.Next()
+	}
+}
+
+// MaxBodyBytesMiddleware caps incoming HTTP request body size globally.
+// Requests whose Content-Length exceeds limit are immediately rejected with
+// HTTP 413 Request Entity Too Large JSON; streaming/chunked bodies are wrapped
+// with http.MaxBytesReader.
+func MaxBodyBytesMiddleware(limit int64) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if limit > 0 {
+			if c.Request.ContentLength > limit {
+				c.AbortWithStatusJSON(http.StatusRequestEntityTooLarge, gin.H{
+					"error_code": "PAYLOAD_TOO_LARGE",
+					"message":    "request body exceeds maximum allowed size",
+				})
+				return
+			}
+			if c.Request.Body != nil {
+				c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, limit)
+			}
+		}
+		c.Next()
+	}
+}
 
 // WithActor attaches an ActorContext to a standard context.Context.
 func WithActor(ctx context.Context, actor contracts.ActorContext) context.Context {

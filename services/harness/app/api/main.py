@@ -19,13 +19,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import secrets
 from collections import Counter, OrderedDict
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from ag_ui.core import (
     BaseEvent,
@@ -346,6 +347,61 @@ def _parse_last_event_id(raw_value: str | None) -> int:
         return parsed if parsed >= 0 else 0
     except ValueError:
         return 0
+
+
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
+
+
+def sanitize_request_id(raw_value: str | None) -> str:
+    """Accept incoming X-Request-ID only if 1..=128 chars in [A-Za-z0-9._-]; else generate uuid4 hex."""
+    if raw_value is not None and _REQUEST_ID_RE.fullmatch(raw_value):
+        return raw_value
+    return uuid4().hex
+
+
+class RequestIDMiddleware:
+    """Pure ASGI middleware validating/generating X-Request-ID for correlation."""
+
+    def __init__(self, app: Any) -> None:
+        self._app = app
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Any,
+        send: Any,
+    ) -> None:
+        if scope.get("type") != "http":
+            await self._app(scope, receive, send)
+            return
+
+        raw_values = [
+            value
+            for name, value in (scope.get("headers") or ())
+            if name.lower() == b"x-request-id"
+        ]
+        candidate: str | None = None
+        if len(raw_values) == 1:
+            try:
+                candidate = raw_values[0].decode("ascii")
+            except UnicodeDecodeError:
+                candidate = None
+        request_id = sanitize_request_id(candidate)
+        scope.setdefault("state", {})["request_id"] = request_id
+        encoded_id = request_id.encode("ascii")
+
+        async def _send_wrapper(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                headers = [
+                    (name, value)
+                    for name, value in (message.get("headers") or [])
+                    if name.lower() != b"x-request-id"
+                ]
+                headers.append((b"x-request-id", encoded_id))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        await self._app(scope, receive, _send_wrapper)
 
 
 def _compute_etag(payload_bytes: bytes) -> str:
@@ -1178,12 +1234,13 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.11.0",
+        version="1.12.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
     active_metrics: IntermindMetricsRegistry = metrics or metrics_registry
     fastapi_app.add_middleware(PrometheusMetricsMiddleware, registry=active_metrics)
+    fastapi_app.add_middleware(RequestIDMiddleware)
     fastapi_app.state.metrics_registry = active_metrics
 
     fastapi_app.state.memory_store = store
@@ -1239,7 +1296,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.11.0",
+            "version": "1.12.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1894,7 +1951,7 @@ def create_app(
             allow_demo_readonly=True,
         )
         return {
-            "version": "1.11.0",
+            "version": "1.12.0",
             "tnr_executor_mode": fastapi_app.state.tnr_executor_mode,
             "tnrExecutorMode": fastapi_app.state.tnr_executor_mode,
             "control_plane_configured": fastapi_app.state.tnr_executor is not None

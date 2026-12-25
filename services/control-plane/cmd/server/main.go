@@ -46,7 +46,7 @@ const (
 	envGinMode              = "GIN_MODE"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.11.0"
+	serviceVersion = "1.12.0"
 
 	minProductionSecretBytes       = 32
 	minProductionSecretUniqueBytes = 8
@@ -72,12 +72,15 @@ func configureGinMode(intermindEnv, ginMode string) string {
 }
 
 func buildRouter(authSecret []byte, pgOutboxStore *kernel.PgOutboxStore, modules []sliceModule) (*gin.Engine, error) {
+	metrics := kernel.NewHTTPMetrics(kernel.DefaultMaxMetricSeries)
 	router := gin.New()
 	router.Use(
 		gin.Recovery(),
+		kernel.RequestIDMiddleware(),
+		metrics.Middleware(),
 		kernel.MaxBodyBytesMiddleware(maxRequestBodyBytes),
 	)
-	// Unauthenticated liveness probe registered BEFORE WorkspaceActorMiddleware.
+	// Unauthenticated liveness and metrics probes registered BEFORE WorkspaceActorMiddleware.
 	// /healthz and all /api/v1/* routes remain behind auth + RBAC middleware below.
 	router.GET("/livez", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
@@ -86,6 +89,7 @@ func buildRouter(authSecret []byte, pgOutboxStore *kernel.PgOutboxStore, modules
 			"version": serviceVersion,
 		})
 	})
+	router.GET("/metrics", metrics.Handler())
 
 	router.Use(
 		kernel.WorkspaceActorMiddleware(authSecret, true),
