@@ -691,17 +691,29 @@ jobs:
           async def main() -> None:
               # Negative auth check: unauthenticated connection MUST fail
               try:
-                  bad_nc = await nats.connect("nats://127.0.0.1:4222", connect_timeout=2, max_reconnect_attempts=0)
+                  bad_nc = await asyncio.wait_for(
+                      nats.connect(
+                          "nats://127.0.0.1:4222",
+                          connect_timeout=2,
+                          allow_reconnect=False,
+                          max_reconnect_attempts=0,
+                      ),
+                      timeout=5,
+                  )
                   await bad_nc.close()
                   raise AssertionError("Unauthenticated NATS connection unexpectedly succeeded!")
               except Exception as exc:
                   assert "AssertionError" not in type(exc).__name__, str(exc)
 
               # Authenticated JetStream consume -> HarnessEventsWorker verification
-              nc = await nats.connect(
-                  "nats://127.0.0.1:4222",
-                  **build_nats_connect_kwargs(token=token),
-                  connect_timeout=5,
+              nc = await asyncio.wait_for(
+                  nats.connect(
+                      "nats://127.0.0.1:4222",
+                      **build_nats_connect_kwargs(token=token),
+                      connect_timeout=5,
+                      allow_reconnect=False,
+                  ),
+                  timeout=10,
               )
               try:
                   js = nc.jetstream()
