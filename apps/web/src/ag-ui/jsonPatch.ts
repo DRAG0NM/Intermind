@@ -1,6 +1,7 @@
 import type { JsonPatchOp } from './types';
 
 export const MAX_PATCH_OPS = 500;
+export const MAX_PATCH_DEPTH = 32;
 
 const ALLOWED_OPS = new Set<JsonPatchOp['op']>(['add', 'remove', 'replace', 'move', 'copy', 'test']);
 const FORBIDDEN_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -31,6 +32,11 @@ function splitPointer(path: string): string[] {
   }
   if (path === '') return [];
   const rawTokens = path.slice(1).split('/');
+  if (rawTokens.length > MAX_PATCH_DEPTH) {
+    throw new Error(
+      `JSON Pointer "${path}" exceeds maximum depth of ${MAX_PATCH_DEPTH} segments (got ${rawTokens.length})`,
+    );
+  }
   return rawTokens.map((token) => {
     const decoded = decodePointerToken(token, path);
     assertSafeSegment(decoded, path);
@@ -57,11 +63,16 @@ function parseArrayIndex(token: string, length: number, allowDash: boolean, full
   return idx;
 }
 
-function assertNoForbiddenKeys(value: unknown, contextPath: string): void {
+function assertNoForbiddenKeys(value: unknown, contextPath: string, depth = 0): void {
+  if (depth > MAX_PATCH_DEPTH) {
+    throw new Error(
+      `JSON Patch value exceeds maximum nesting depth of ${MAX_PATCH_DEPTH} at "${contextPath}"`,
+    );
+  }
   if (!value || typeof value !== 'object') return;
   if (Array.isArray(value)) {
     for (let i = 0; i < value.length; i += 1) {
-      assertNoForbiddenKeys(value[i], `${contextPath}/${i}`);
+      assertNoForbiddenKeys(value[i], `${contextPath}/${i}`, depth + 1);
     }
     return;
   }
@@ -69,7 +80,11 @@ function assertNoForbiddenKeys(value: unknown, contextPath: string): void {
     if (FORBIDDEN_SEGMENTS.has(key)) {
       throw new Error(`Forbidden object key "${key}" in patch value at "${contextPath}"`);
     }
-    assertNoForbiddenKeys((value as Record<string, unknown>)[key], `${contextPath}/${key}`);
+    assertNoForbiddenKeys(
+      (value as Record<string, unknown>)[key],
+      `${contextPath}/${key}`,
+      depth + 1,
+    );
   }
 }
 
@@ -118,21 +133,24 @@ function getByPointer(root: unknown, pointer: string): { exists: boolean; value:
   return { exists: true, value: current };
 }
 
-function deepEqual(a: unknown, b: unknown): boolean {
+function deepEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (depth > MAX_PATCH_DEPTH) {
+    throw new Error(`JSON Patch test value exceeds maximum nesting depth of ${MAX_PATCH_DEPTH}`);
+  }
   if (Object.is(a, b)) return true;
   if (typeof a !== typeof b || a === null || b === null) return false;
   if (typeof a !== 'object' || typeof b !== 'object') return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
   if (Array.isArray(a) && Array.isArray(b)) {
     if (a.length !== b.length) return false;
-    return a.every((item, idx) => deepEqual(item, b[idx]));
+    return a.every((item, idx) => deepEqual(item, b[idx], depth + 1));
   }
   const aObj = a as Record<string, unknown>;
   const bObj = b as Record<string, unknown>;
   const aKeys = Object.keys(aObj);
   const bKeys = Object.keys(bObj);
   if (aKeys.length !== bKeys.length) return false;
-  return aKeys.every((key) => hasOwn(bObj, key) && deepEqual(aObj[key], bObj[key]));
+  return aKeys.every((key) => hasOwn(bObj, key) && deepEqual(aObj[key], bObj[key], depth + 1));
 }
 
 /**

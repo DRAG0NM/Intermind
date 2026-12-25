@@ -13,6 +13,8 @@ use crate::policy::ShellPolicy;
 use crate::{PolicyViolation, ShellValidationResult};
 
 const MAX_SUBSTITUTION_DEPTH: usize = 8;
+pub const MAX_SHELL_COMMAND_BYTES: usize = 16 * 1024;
+const MAX_POLICY_CACHE_ENTRIES: usize = 64;
 
 const ALLOWED_EXECUTABLE_PREFIXES: &[&str] = &["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"];
 
@@ -252,6 +254,11 @@ fn builtin_sensitive_regexes() -> &'static [Regex] {
             r"(?i)(^|/)etc/kubernetes/(?:admin|kubelet|controller-manager|scheduler)\.conf($|/)",
             r"(?i)(^|/)etc/kubernetes/pki($|/)",
             r"(?i)(^|/)etc/ssl/private($|/)",
+            r"(?i)(^|/)etc/docker/key\.json($|/)",
+            r"(?i)(^|/)var/lib/kubelet/pki($|/)",
+            r"(?i)(^|/)etc/etcd/pki($|/)",
+            r"(?i)(^|/)etc/vault(?:\.d)?($|/)",
+            r"(?i)(^|/)id_(?:ecdsa|ed25519)_sk(?:\.[^/]*)?($|/)",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("valid builtin sensitive path regex"))
@@ -295,6 +302,9 @@ fn get_or_compile_policy(policy: &ShellPolicy) -> Arc<CachedShellPolicy> {
     });
 
     if let Ok(mut guard) = compiled_policy_cache().write() {
+        if guard.len() >= MAX_POLICY_CACHE_ENTRIES {
+            guard.clear();
+        }
         guard.insert(key, Arc::clone(&compiled));
     }
     compiled
@@ -311,6 +321,22 @@ pub fn validate_shell(command: &str, policy: &ShellPolicy) -> ShellValidationRes
             violations: vec![PolicyViolation {
                 rule_id: "SHELL_EMPTY_COMMAND".to_string(),
                 message: "shell command must not be empty".to_string(),
+                token: String::new(),
+            }],
+            detected_binaries: Vec::new(),
+        };
+    }
+
+    if trimmed.len() > MAX_SHELL_COMMAND_BYTES {
+        return ShellValidationResult {
+            allowed: false,
+            violations: vec![PolicyViolation {
+                rule_id: "SHELL_COMMAND_TOO_LARGE".to_string(),
+                message: format!(
+                    "shell command length {} bytes exceeds maximum {} bytes",
+                    trimmed.len(),
+                    MAX_SHELL_COMMAND_BYTES
+                ),
                 token: String::new(),
             }],
             detected_binaries: Vec::new(),
@@ -2165,5 +2191,65 @@ mod tests {
                 res.violations
             );
         }
+    }
+
+    #[test]
+    fn shell_rejects_oversized_command_before_parsing() {
+        let policy = GuardPolicy::default().shell;
+        let cmd = format!("cat /var/log/{}", "a".repeat(MAX_SHELL_COMMAND_BYTES));
+        assert!(cmd.len() > MAX_SHELL_COMMAND_BYTES);
+        let res = validate_shell(&cmd, &policy);
+        assert!(!res.allowed, "oversized command must be rejected");
+        assert!(
+            res.violations
+                .iter()
+                .any(|v| v.rule_id == "SHELL_COMMAND_TOO_LARGE"),
+            "expected SHELL_COMMAND_TOO_LARGE, got {:?}",
+            res.violations
+        );
+    }
+
+    #[test]
+    fn shell_blocks_expanded_infra_secret_paths() {
+        let policy = GuardPolicy::default().shell;
+        for cmd in [
+            "cat /etc/docker/key.json",
+            "cat /var/lib/kubelet/pki/kubelet.key",
+            "cat /etc/etcd/pki/ca.key",
+            "cat /etc/vault.d/vault.hcl",
+            "cat ~/.ssh/id_ed25519_sk",
+        ] {
+            let res = validate_shell(cmd, &policy);
+            assert!(
+                !res.allowed,
+                "expected infra secret path to be denied: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_SENSITIVE_PATH"),
+                "expected SHELL_SENSITIVE_PATH for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn compiled_policy_cache_is_bounded() {
+        for i in 0..80usize {
+            let mut policy = GuardPolicy::default().shell;
+            policy
+                .sensitive_path_patterns
+                .push(format!(r"(?i)/tmp/custom_secret_{i}"));
+            let _ = get_or_compile_policy(&policy);
+        }
+        let len = compiled_policy_cache()
+            .read()
+            .expect("cache read lock")
+            .len();
+        assert!(
+            len <= MAX_POLICY_CACHE_ENTRIES,
+            "compiled_policy_cache exceeded bound: {len} > {MAX_POLICY_CACHE_ENTRIES}"
+        );
     }
 }

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections import OrderedDict
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 from uuid import UUID
@@ -15,6 +16,10 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.shared.types import MemTXZone
+
+MAX_SKILL_BODY_BYTES = 256 * 1024
+DEFAULT_MAX_SKILLS = 1024
+DEFAULT_MAX_LESSONS_PER_WORKSPACE = 512
 
 _ANCHOR_RE = re.compile(
     r"^sop:(?P<slug>[a-z0-9][a-z0-9._-]*)@v(?P<version>\d+)(?:#(?P<section>[a-z0-9._-]+))?$",
@@ -118,15 +123,27 @@ def _compute_provenance(slug: str, version: int, content_body: str) -> str:
 class InMemorySiteMindStore:
     """In-memory SiteMind repository implementing SOPRepositoryPort + anchor & lesson lookup."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_skills: int = DEFAULT_MAX_SKILLS,
+        max_lessons_per_workspace: int = DEFAULT_MAX_LESSONS_PER_WORKSPACE,
+    ) -> None:
         # Imported locally? No, avoid circular imports by placing CodeSkillDTO definitions cleanly
         # in app.knowledge.public and constructing generic entries via models.
         from app.knowledge.public import CodeSkillDTO, SkillKind, SkillStatus
 
+        if max_skills < 1:
+            raise ValueError("max_skills must be at least 1")
+        if max_lessons_per_workspace < 1:
+            raise ValueError("max_lessons_per_workspace must be at least 1")
+
         self._skill_cls = CodeSkillDTO
         self._skill_kind = SkillKind
         self._skill_status = SkillStatus
-        self._skills: dict[tuple[str, str, int], CodeSkillDTO] = {}
+        self._max_skills = max_skills
+        self._max_lessons_per_workspace = max_lessons_per_workspace
+        self._skills: OrderedDict[tuple[str, str, int], CodeSkillDTO] = OrderedDict()
         self._sections: dict[tuple[str, str, int], dict[str, SOPSectionDTO]] = {}
         self._negative_lessons: dict[str, list[NegativeLessonDTO]] = {}
 
@@ -134,15 +151,29 @@ class InMemorySiteMindStore:
         """Register a versioned SOP or executable read-only Monty Code Skill."""
         dto = skill
         assert isinstance(dto, self._skill_cls)
+        body_size = len(dto.content_body.encode("utf-8"))
+        if body_size > MAX_SKILL_BODY_BYTES:
+            raise ValueError(
+                f"Skill content_body size ({body_size} bytes) exceeds maximum of "
+                f"{MAX_SKILL_BODY_BYTES} bytes"
+            )
         key = (str(dto.workspace_id).lower(), dto.skill_slug.lower(), dto.version)
+        if key in self._skills:
+            self._skills.move_to_end(key)
         self._skills[key] = dto
         parsed = extract_markdown_sections(dto.content_body)
         self._sections[key] = {sec.section_id: sec for sec in parsed}
+        while len(self._skills) > self._max_skills:
+            evicted_key, _ = self._skills.popitem(last=False)
+            self._sections.pop(evicted_key, None)
 
     def add_negative_lesson(self, lesson: NegativeLessonDTO) -> None:
         """Record an anti-pattern / negative lesson for a workspace."""
         ws = str(lesson.workspace_id).lower()
-        self._negative_lessons.setdefault(ws, []).append(lesson)
+        bucket = self._negative_lessons.setdefault(ws, [])
+        bucket.append(lesson)
+        if len(bucket) > self._max_lessons_per_workspace:
+            del bucket[: len(bucket) - self._max_lessons_per_workspace]
 
     async def list_active_skills(
         self,

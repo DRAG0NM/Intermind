@@ -9,6 +9,23 @@ import {
 
 const EVENT_COUNT_THROTTLE_MS = 80;
 export const MAX_SSE_BUFFER_BYTES = 4 * 1024 * 1024; // 4 MiB
+export const MAX_LAST_EVENT_ID_LENGTH = 256;
+
+// Reject CR/LF/NUL and other C0/DEL control characters to prevent header injection.
+// eslint-disable-next-line no-control-regex
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
+
+export function sanitizeLastEventId(raw: string | undefined): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_LAST_EVENT_ID_LENGTH) {
+    return undefined;
+  }
+  if (CONTROL_CHARS_RE.test(trimmed)) {
+    return undefined;
+  }
+  return trimmed;
+}
 
 const NAMED_AG_UI_EVENTS: readonly string[] = [
   EventType.RUN_STARTED,
@@ -118,7 +135,14 @@ export class IntermindAgUiClient {
   }
 
   processEnvelope(envelope: AgUiEnvelope, rawId?: string): void {
-    this.lastEventId = rawId && rawId.length > 0 ? rawId : String(envelope.seq);
+    if (rawId && rawId.length > 0) {
+      const safeId = sanitizeLastEventId(rawId);
+      if (safeId !== undefined) {
+        this.lastEventId = safeId;
+      }
+    } else {
+      this.lastEventId = sanitizeLastEventId(String(envelope.seq));
+    }
     this.eventCount += 1;
     this.scheduleEventCountEmit();
 
@@ -191,7 +215,7 @@ export class IntermindAgUiClient {
       options.signal.addEventListener('abort', onExternalAbort, { once: true });
     }
 
-    const resumeId = options.lastEventId ?? this.lastEventId;
+    const resumeId = sanitizeLastEventId(options.lastEventId ?? this.lastEventId);
     const requestedTransport = options.transport ?? 'auto';
     const hasFetch = typeof globalThis.fetch === 'function';
     const hasEventSource =
@@ -234,8 +258,9 @@ export class IntermindAgUiClient {
       Accept: 'text/event-stream',
       ...(options.headers ?? {}),
     };
-    if (resumeId) {
-      headers['Last-Event-ID'] = resumeId;
+    const safeResumeId = sanitizeLastEventId(resumeId);
+    if (safeResumeId) {
+      headers['Last-Event-ID'] = safeResumeId;
     }
     if (options.locale) {
       headers['Accept-Language'] = options.locale;
@@ -323,7 +348,8 @@ export class IntermindAgUiClient {
     signal: AbortSignal,
     resumeId: string | undefined,
   ): Promise<boolean> {
-    const targetUrl = resumeId ? appendLastEventIdParam(options.url, resumeId) : options.url;
+    const safeResumeId = sanitizeLastEventId(resumeId);
+    const targetUrl = safeResumeId ? appendLastEventIdParam(options.url, safeResumeId) : options.url;
 
     return new Promise<boolean>((resolve) => {
       let settled = false;

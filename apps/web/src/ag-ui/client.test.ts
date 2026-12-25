@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { IntermindAgUiClient, MAX_SSE_BUFFER_BYTES } from './client';
+import { IntermindAgUiClient, MAX_LAST_EVENT_ID_LENGTH, MAX_SSE_BUFFER_BYTES } from './client';
 import {
   EventType,
   type InvestigationState,
@@ -323,6 +323,97 @@ describe('IntermindAgUiClient hardening', () => {
 
     vi.advanceTimersByTime(500);
     expect(onEventCount).not.toHaveBeenCalled();
+
+    client.dispose();
+  });
+
+  it('does not store or forward CRLF, control-char, or oversized SSE id values in Last-Event-ID', async () => {
+    const encoder = new TextEncoder();
+    const oversizedId = 'a'.repeat(MAX_LAST_EVENT_ID_LENGTH + 44);
+    const crlfId = '12\r\nX-Injected: evil';
+    const nulId = '13\x00evil';
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeChunkedSseResponse([
+          encoder.encode(
+            `id: 7\ndata: ${JSON.stringify({ type: EventType.RUN_STARTED, threadId: 't', runId: 'r1' })}\n\n` +
+              `id: ${nulId}\ndata: ${JSON.stringify({ type: EventType.TOOL_CALL_START, toolCallId: 'tc-1', toolCallName: 'ping' })}\n\n` +
+              `id: ${oversizedId}\ndata: ${JSON.stringify({ type: EventType.RUN_FINISHED, threadId: 't', runId: 'r1' })}\n\n`,
+          ),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        makeChunkedSseResponse([
+          encoder.encode(
+            `id: 8\ndata: ${JSON.stringify({ type: EventType.RUN_FINISHED, threadId: 't', runId: 'r2' })}\n\n`,
+          ),
+        ]),
+      )
+      .mockResolvedValueOnce(
+        makeChunkedSseResponse([
+          encoder.encode(
+            `id: 9\ndata: ${JSON.stringify({ type: EventType.RUN_FINISHED, threadId: 't', runId: 'r3' })}\n\n`,
+          ),
+        ]),
+      );
+    vi.stubGlobal('fetch', fetchMock as unknown as typeof fetch);
+
+    const client = new IntermindAgUiClient(makeBaseState(), {
+      onState: vi.fn(),
+    });
+
+    // Adversarial SSE ids must not overwrite the last valid id ("7").
+    await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-HDR/stream',
+      body: { threadId: 't', runId: 'r1' },
+    });
+    expect(client.getLastEventId()).toBe('7');
+
+    // Direct processEnvelope with CRLF id must also be rejected.
+    client.processEnvelope(
+      { seq: 99, event: { type: EventType.RUN_STARTED, threadId: 't', runId: 'r2' } },
+      crlfId,
+    );
+    expect(client.getLastEventId()).toBe('7');
+
+    // Reconnect forwards only the clean last valid id ("7").
+    await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-HDR/stream',
+      body: { threadId: 't', runId: 'r2' },
+    });
+    const secondHeaders = fetchMock.mock.calls[1][1]?.headers as Record<string, string>;
+    expect(secondHeaders['Last-Event-ID']).toBe('7');
+
+    // Explicit adversarial lastEventId option must be omitted from request headers.
+    await client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-HDR/stream',
+      body: { threadId: 't', runId: 'r3' },
+      lastEventId: crlfId,
+    });
+    const thirdHeaders = fetchMock.mock.calls[2][1]?.headers as Record<string, string>;
+    expect(thirdHeaders['Last-Event-ID']).toBeUndefined();
+
+    // EventSource transport must also omit adversarial lastEventId from URL query string.
+    const capturedUrls: string[] = [];
+    class MockEventSource {
+      constructor(url: string) {
+        capturedUrls.push(url);
+      }
+      addEventListener() {}
+      close() {}
+    }
+    vi.stubGlobal('EventSource', MockEventSource as unknown as typeof EventSource);
+    const pendingEs = client.connectSse({
+      url: 'http://harness.test/api/v1/investigations/INC-HDR/stream',
+      body: { threadId: 't', runId: 'r4' },
+      lastEventId: oversizedId,
+      transport: 'eventsource',
+    });
+    expect(capturedUrls[0]).toBe('http://harness.test/api/v1/investigations/INC-HDR/stream');
+    client.abortActiveStream();
+    await pendingEs;
 
     client.dispose();
   });

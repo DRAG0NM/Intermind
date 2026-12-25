@@ -1716,11 +1716,15 @@ async def _run_scenario(
     )
 
     # 4. Strict CitationVerifier authoritative SHA-256 hash verification.
+    # Chaos Lab YAML scenarios 02, 03, 05, and 06 encode in-entity root causes
+    # as self-loop edges (from_urn == to_urn), so opt in explicitly here while
+    # keeping CitationVerifier.verify(..., allow_self_loops=False) strict by default.
     citation_check = verifier.verify(
         outcome.causal_chain,
         outcome.evidence,
         authoritative_evidence=evidence_by_id,
         require_provenance_hash=True,
+        allow_self_loops=True,
     )
     citation_hash_verified = (
         citation_check.valid
@@ -1747,6 +1751,7 @@ async def _run_scenario(
         expected_refuted_ids=expected_refuted_ids,
         latency_ms=outcome.latency_ms,
         pass_threshold=_SCENARIO_PASS_PAVE_THRESHOLD,
+        allow_self_loops=True,
     )
     assert pave_case.pave is not None
 

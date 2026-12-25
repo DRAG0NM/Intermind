@@ -294,6 +294,9 @@ def _evidence_grounds_edge(
     return from_grounded and to_grounded
 
 
+MAX_CAUSAL_CHAIN_EDGES = 128
+
+
 class CitationVerifier:
     """Checks causal edge citations against evidence records and optional authoritative store."""
 
@@ -304,8 +307,20 @@ class CitationVerifier:
         *,
         authoritative_evidence: Sequence[EvidenceRef] | Mapping[str, EvidenceRef] | None = None,
         require_provenance_hash: bool = False,
+        allow_self_loops: bool = False,
     ) -> CitationVerificationResult:
         """Verify all edges in ``causal_chain`` against ``evidence`` (and authoritative store if given)."""
+        if len(causal_chain) > MAX_CAUSAL_CHAIN_EDGES:
+            return CitationVerificationResult(
+                valid=False,
+                verified_edges=[],
+                missing_evidence_ids=[],
+                tampered_evidence_ids=[],
+                errors=[
+                    f"causal_chain exceeds maximum of {MAX_CAUSAL_CHAIN_EDGES} edges"
+                ],
+            )
+
         caller_by_id = {item.evidence_id: item for item in evidence}
         auth_by_id: dict[str, EvidenceRef] | None = None
         if authoritative_evidence is not None:
@@ -346,6 +361,20 @@ class CitationVerifier:
             verified_pool = list(evidence)
 
         for idx, edge in enumerate(causal_chain):
+            if (
+                not allow_self_loops
+                and edge.from_urn.strip().lower() == edge.to_urn.strip().lower()
+            ):
+                tampered_ids.append(edge.evidence_id)
+                errors.append(
+                    f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
+                    f"rejected: self-loop causal edge is not allowed"
+                )
+                verified_edges.append(
+                    edge.model_copy(update={"verified": False, "tainted": True})
+                )
+                continue
+
             caller_ref = caller_by_id.get(edge.evidence_id)
             if caller_ref is None:
                 missing_ids.append(edge.evidence_id)

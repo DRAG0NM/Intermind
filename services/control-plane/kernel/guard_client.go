@@ -13,6 +13,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // GuardAddrEnvVar selects the intermind-guard transport endpoint across platforms:
@@ -21,6 +22,9 @@ const GuardAddrEnvVar = "INTERMIND_GUARD_ADDR"
 
 // GuardAPITokenEnvVar configures the optional Bearer token sent to intermind-guard (M3-07).
 const GuardAPITokenEnvVar = "INTERMIND_GUARD_API_TOKEN"
+
+// MaxGuardResponseBytes caps the response body read from intermind-guard (1 MiB).
+const MaxGuardResponseBytes = 1 << 20
 
 // GuardAddress holds the parsed network and address suitable for net.Dial / gRPC.
 type GuardAddress struct {
@@ -34,6 +38,11 @@ func ParseGuardAddr(raw string) (GuardAddress, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return GuardAddress{}, errors.New("INTERMIND_GUARD_ADDR is empty")
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return GuardAddress{}, fmt.Errorf("invalid %s: contains control character or embedded whitespace", GuardAddrEnvVar)
+		}
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
@@ -51,6 +60,9 @@ func ParseGuardAddr(raw string) (GuardAddress, error) {
 		}
 		return GuardAddress{Raw: trimmed, Network: "unix", Address: path}, nil
 	case "tcp":
+		if u.User != nil {
+			return GuardAddress{}, errors.New("tcp guard address must not contain embedded credentials")
+		}
 		if u.Host == "" {
 			return GuardAddress{}, errors.New("tcp guard address must include host:port")
 		}
@@ -144,6 +156,9 @@ func NewRemoteGuardClient(addr GuardAddress, opts ...GuardClientOption) *RemoteG
 		httpClient: &http.Client{
 			Timeout:   defaultGuardTimeout,
 			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 	}
 	if addr.Network == "tcp" && addr.Address != "" {
@@ -209,9 +224,12 @@ func (c *RemoteGuardClient) postJSON(ctx context.Context, path string, payload a
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, MaxGuardResponseBytes+1))
 	if err != nil {
 		return fmt.Errorf("read guard response %s: %w", path, err)
+	}
+	if len(body) > MaxGuardResponseBytes {
+		return errors.New("intermind-guard response exceeded 1 MiB limit")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("intermind-guard %s returned status %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))

@@ -174,6 +174,13 @@ impl PluginTrustPolicy {
     /// and HMAC-SHA256 authentication tag. Returns the verified lowercase SHA-256 hex digest.
     pub fn verify_envelope(&self, envelope: &SignedPluginEnvelope) -> Result<String, PluginError> {
         let plugin_name = &envelope.manifest.name;
+        if envelope.wasm_bytes.len() > crate::sandbox::MAX_MODULE_BYTES {
+            return Err(PluginError::ModuleTooLarge {
+                name: plugin_name.clone(),
+                size_bytes: envelope.wasm_bytes.len(),
+                max_bytes: crate::sandbox::MAX_MODULE_BYTES,
+            });
+        }
         let actual_digest = sha256_hex(&envelope.wasm_bytes);
 
         let expected_env_digest = validate_hex_64(&envelope.sha256_hex)?;
@@ -207,6 +214,12 @@ impl PluginTrustPolicy {
                     key_id: envelope.key_id.clone(),
                 }
             })?;
+
+            if secret.is_empty() {
+                return Err(PluginError::UntrustedSigner {
+                    key_id: envelope.key_id.clone(),
+                });
+            }
 
             let provided_hmac = validate_hex_64(&envelope.hmac_sha256_hex).map_err(|_| {
                 PluginError::SignatureInvalid {

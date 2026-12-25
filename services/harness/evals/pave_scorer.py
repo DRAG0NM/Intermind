@@ -78,9 +78,14 @@ class PAVEScorer:
         latency_ms: float = 0.0,
         token_savings_pct: float = 0.0,
         pass_threshold: float = 0.80,
+        allow_self_loops: bool = False,
     ) -> EvalCaseResult:
         """Score a predicted causal chain and hypothesis falsification set."""
-        verification = self._verifier.verify(predicted_edges, evidence)
+        verification = self._verifier.verify(
+            predicted_edges,
+            evidence,
+            allow_self_loops=allow_self_loops,
+        )
         expected_set = {
             (f.strip().lower(), t.strip().lower(), r.strip().lower())
             for f, t, r in expected_edges

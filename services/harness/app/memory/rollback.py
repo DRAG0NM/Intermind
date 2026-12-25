@@ -11,8 +11,22 @@ from datetime import datetime, timezone
 from typing import Protocol, Sequence
 
 from app.memory.models import BiTemporalFactDTO
-from app.shared.db import SQLStatement, build_rls_transaction_statements
+from app.shared.db import SQLStatement, _validate_workspace_id, build_rls_transaction_statements
 from app.shared.types import MemTXZone, TaintLevel
+
+MAX_ROLLBACK_HASHES = 500
+
+
+def _normalize_provenance_hashes(provenance_hashes: Sequence[str]) -> tuple[str, ...]:
+    """Strip, deduplicate, and bound rollback provenance hashes."""
+    hashes = tuple(dict.fromkeys(h.strip() for h in provenance_hashes if h.strip()))
+    if not hashes:
+        raise ValueError("provenance_hashes must contain at least one hash")
+    if len(hashes) > MAX_ROLLBACK_HASHES:
+        raise ValueError(
+            f"provenance_hashes exceeds maximum of {MAX_ROLLBACK_HASHES} hashes"
+        )
+    return hashes
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,14 +55,13 @@ class TemporalRollbackService:
         provenance_hashes: Sequence[str],
     ) -> RollbackPlan:
         """Build the RLS-scoped ``recorded_at >= T0 AND provenance_hash = ANY(...)`` SQL."""
-        hashes = tuple(dict.fromkeys(h.strip() for h in provenance_hashes if h.strip()))
-        if not hashes:
-            raise ValueError("provenance_hashes must contain at least one hash")
+        hashes = _normalize_provenance_hashes(provenance_hashes)
+        canonical_ws = _validate_workspace_id(workspace_id)
 
         if recorded_after.tzinfo is None:
             recorded_after = recorded_after.replace(tzinfo=timezone.utc)
 
-        stmts = build_rls_transaction_statements(workspace_id, enable_vector_scan=False)
+        stmts = build_rls_transaction_statements(canonical_ws, enable_vector_scan=False)
         stmts.append(
             SQLStatement(
                 sql=(
@@ -65,7 +78,7 @@ class TemporalRollbackService:
         )
         stmts.append(SQLStatement(sql="COMMIT"))
         return RollbackPlan(
-            workspace_id=workspace_id,
+            workspace_id=canonical_ws,
             recorded_after=recorded_after,
             provenance_hashes=hashes,
             statements=tuple(stmts),
@@ -92,12 +105,13 @@ class TemporalRollbackService:
         invalidated_at: datetime | None = None,
     ) -> tuple[list[BiTemporalFactDTO], int]:
         """Pure functional equivalent for deterministic unit tests and dry-runs."""
+        canonical_ws = _validate_workspace_id(workspace_id).lower()
+        target_hashes = set(_normalize_provenance_hashes(provenance_hashes))
         cutoff = (
             recorded_after
             if recorded_after.tzinfo is not None
             else recorded_after.replace(tzinfo=timezone.utc)
         )
-        target_hashes = set(provenance_hashes)
         now = invalidated_at or datetime.now(tz=timezone.utc)
 
         updated: list[BiTemporalFactDTO] = []
@@ -108,11 +122,11 @@ class TemporalRollbackService:
                 fact_recorded = fact_recorded.replace(tzinfo=timezone.utc)
 
             should_invalidate = (
-                str(fact.workspace_id) == str(workspace_id)
+                str(fact.workspace_id).strip().lower() == canonical_ws
                 and fact.invalidated_at is None
                 and fact_recorded is not None
                 and fact_recorded >= cutoff
-                and fact.provenance_hash in target_hashes
+                and fact.provenance_hash.strip() in target_hashes
             )
             if should_invalidate:
                 updated.append(

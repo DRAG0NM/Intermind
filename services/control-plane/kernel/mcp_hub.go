@@ -5,10 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
+
+// MaxCapabilityArgumentsBytes caps the serialized arguments_json payload accepted by Invoke.
+const MaxCapabilityArgumentsBytes = 256 * 1024
 
 // ErrCapabilityNotFound is returned when invoking an unregistered capability.
 var ErrCapabilityNotFound = errors.New("capability not found")
@@ -119,6 +123,21 @@ func (r *CapabilityRegistry) Get(capability string) (contracts.CapabilityManifes
 // Invoke enforces TNR runtime preconditions and runs the Biscuit authorizer
 // hook before dispatching to the capability handler.
 func (r *CapabilityRegistry) Invoke(ctx context.Context, actor contracts.ActorContext, req InvokeRequest) (InvokeResponse, error) {
+	if err := req.WorkspaceID.Validate(); err != nil {
+		return InvokeResponse{
+			Status:       "denied",
+			ErrorCode:    "INVALID_WORKSPACE_ID",
+			ErrorMessage: err.Error(),
+		}, err
+	}
+	if len(req.ArgumentsJSON) > MaxCapabilityArgumentsBytes {
+		return InvokeResponse{
+			Status:       "denied",
+			ErrorCode:    "ARGUMENTS_TOO_LARGE",
+			ErrorMessage: fmt.Sprintf("arguments_json exceeds maximum size of %d bytes", MaxCapabilityArgumentsBytes),
+		}, errors.New("arguments_json exceeds maximum size")
+	}
+
 	r.mu.RLock()
 	entry, ok := r.entries[req.Capability]
 	auth := r.auth
@@ -133,14 +152,14 @@ func (r *CapabilityRegistry) Invoke(ctx context.Context, actor contracts.ActorCo
 	}
 
 	if entry.manifest.RiskLevel >= contracts.RiskWrite && entry.manifest.TNR != nil {
-		if entry.manifest.TNR.RequiresIdempotencyKey && req.IdempotencyKey == "" {
+		if entry.manifest.TNR.RequiresIdempotencyKey && strings.TrimSpace(req.IdempotencyKey) == "" {
 			return InvokeResponse{
 				Status:       "denied",
 				ErrorCode:    "TNR_IDEMPOTENCY_KEY_REQUIRED",
 				ErrorMessage: "idempotency_key is required for write/destructive capabilities",
 			}, errors.New("idempotency_key is required by TNR contract")
 		}
-		if entry.manifest.TNR.RequiresTargetVersion && req.TargetVersion == "" {
+		if entry.manifest.TNR.RequiresTargetVersion && strings.TrimSpace(req.TargetVersion) == "" {
 			return InvokeResponse{
 				Status:       "denied",
 				ErrorCode:    "TNR_TARGET_VERSION_REQUIRED",

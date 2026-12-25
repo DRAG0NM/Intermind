@@ -21,9 +21,17 @@ const (
 	EventSourceTopology     = "urn:intermind:control-plane:topology"
 	EventTypeEntityUpserted = "topology.entity.upserted.v1"
 	EventTypeRelationChange = "topology.relation.changed.v1"
+
+	// MaxBatchURNs caps the number of URNs allowed in a single BatchGetNodesByURNs request.
+	MaxBatchURNs = 256
+	// DefaultMaxBufferedOutbox caps the in-memory topology outbox buffer to prevent OOM.
+	DefaultMaxBufferedOutbox = 4096
 )
 
-var ErrNodeNotFound = domain.ErrNodeNotFound
+var (
+	ErrNodeNotFound  = domain.ErrNodeNotFound
+	ErrBatchTooLarge = errors.New("topology batch URN count exceeds maximum limit")
+)
 
 // TopologyRepository persists topology nodes/edges together with outbox records atomically.
 type TopologyRepository interface {
@@ -337,6 +345,9 @@ func (s *Service) BatchGetNodesByURNs(ctx context.Context, ws contracts.Workspac
 	if err := ws.Validate(); err != nil {
 		return nil, err
 	}
+	if len(urns) > MaxBatchURNs {
+		return nil, ErrBatchTooLarge
+	}
 	if len(urns) == 0 {
 		return []domain.TopologyNode{}, nil
 	}
@@ -380,15 +391,34 @@ func replaceEdgeInSlice(edges []domain.TopologyEdge, updated domain.TopologyEdge
 }
 
 type memoryRepo struct {
-	mu     sync.RWMutex
-	graphs map[contracts.WorkspaceID]*wsGraphIndex
-	outbox []kernel.OutboxRecord
+	mu        sync.RWMutex
+	maxOutbox int
+	graphs    map[contracts.WorkspaceID]*wsGraphIndex
+	outbox    []kernel.OutboxRecord
 }
 
 func newMemoryRepo() *memoryRepo {
 	return &memoryRepo{
-		graphs: make(map[contracts.WorkspaceID]*wsGraphIndex),
+		maxOutbox: DefaultMaxBufferedOutbox,
+		graphs:    make(map[contracts.WorkspaceID]*wsGraphIndex),
 	}
+}
+
+func (m *memoryRepo) appendOutboxLocked(rec kernel.OutboxRecord) {
+	limit := m.maxOutbox
+	if limit <= 0 {
+		limit = DefaultMaxBufferedOutbox
+	}
+	if len(m.outbox) >= limit {
+		drop := len(m.outbox) - limit + 1
+		copy(m.outbox, m.outbox[drop:])
+		var zeroRec kernel.OutboxRecord
+		for i := len(m.outbox) - drop; i < len(m.outbox); i++ {
+			m.outbox[i] = zeroRec
+		}
+		m.outbox = m.outbox[:len(m.outbox)-drop]
+	}
+	m.outbox = append(m.outbox, rec)
 }
 
 func (m *memoryRepo) ensureGraphLocked(ws contracts.WorkspaceID) *wsGraphIndex {
@@ -405,7 +435,7 @@ func (m *memoryRepo) UpsertNodeWithOutbox(_ context.Context, node domain.Topolog
 	defer m.mu.Unlock()
 	g := m.ensureGraphLocked(node.WorkspaceID)
 	g.nodeByURN[node.URN] = node
-	m.outbox = append(m.outbox, rec)
+	m.appendOutboxLocked(rec)
 	return nil
 }
 
@@ -426,7 +456,7 @@ func (m *memoryRepo) UpsertEdgeWithOutbox(_ context.Context, edge domain.Topolog
 		}
 	}
 	g.edgesByKey[key] = edge
-	m.outbox = append(m.outbox, rec)
+	m.appendOutboxLocked(rec)
 	return nil
 }
 
@@ -448,8 +478,13 @@ func (m *memoryRepo) BatchGetNodesByURNs(_ context.Context, ws contracts.Workspa
 	if !ok {
 		return []domain.TopologyNode{}, nil
 	}
+	seen := make(map[string]struct{}, len(urns))
 	out := make([]domain.TopologyNode, 0, len(urns))
 	for _, u := range urns {
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
 		if n, found := g.nodeByURN[u]; found {
 			out = append(out, n)
 		}

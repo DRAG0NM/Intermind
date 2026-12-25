@@ -113,6 +113,36 @@ func TestParseGuardAddr(t *testing.T) {
 			raw:     "unix://",
 			wantErr: true,
 		},
+		{
+			name:    "tcp embedded credentials user:pass",
+			raw:     "tcp://user:pass@127.0.0.1:50051",
+			wantErr: true,
+		},
+		{
+			name:    "tcp embedded credentials user only",
+			raw:     "tcp://user@127.0.0.1:50051",
+			wantErr: true,
+		},
+		{
+			name:    "control character newline",
+			raw:     "tcp://127.0.0.1:50051\nfoo",
+			wantErr: true,
+		},
+		{
+			name:    "control character nul",
+			raw:     "tcp://127.0.0.1:50051\x00",
+			wantErr: true,
+		},
+		{
+			name:    "control character del",
+			raw:     "unix:///tmp/guard\x7f.sock",
+			wantErr: true,
+		},
+		{
+			name:    "embedded whitespace",
+			raw:     "unix:///tmp/my guard.sock",
+			wantErr: true,
+		},
 	}
 
 	for _, tc := range tests {
@@ -131,5 +161,58 @@ func TestParseGuardAddr(t *testing.T) {
 				t.Fatalf("got %s://%s, want %s://%s", got.Network, got.Address, tc.wantNetwork, tc.wantAddr)
 			}
 		})
+	}
+}
+
+func TestRemoteGuardClientRejectsRedirect(t *testing.T) {
+	var targetHit bool
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHit = true
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"allowed":true,"reason":"ok"}`))
+	}))
+	defer targetSrv.Close()
+
+	redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL+"/v1/guard/shell", http.StatusFound)
+	}))
+	defer redirectSrv.Close()
+
+	addr, err := kernel.ParseGuardAddr("tcp://" + strings.TrimPrefix(redirectSrv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("ParseGuardAddr failed: %v", err)
+	}
+	client := kernel.NewRemoteGuardClient(addr, kernel.WithAPIToken("secret-bearer-token"))
+	dec, err := client.CheckShell(context.Background(), "ps aux")
+	if err == nil || dec.Allowed {
+		t.Fatalf("expected redirect to fail closed, got dec=%+v err=%v", dec, err)
+	}
+	if targetHit {
+		t.Fatal("redirect target server must not be contacted")
+	}
+	if !strings.Contains(err.Error(), "302") {
+		t.Fatalf("expected 302 status in error, got %v", err)
+	}
+}
+
+func TestRemoteGuardClientRejectsOversizedResponse(t *testing.T) {
+	oversized := `{"allowed":true,"reason":"` + strings.Repeat("a", kernel.MaxGuardResponseBytes) + `"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(oversized))
+	}))
+	defer srv.Close()
+
+	addr, err := kernel.ParseGuardAddr("tcp://" + strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("ParseGuardAddr failed: %v", err)
+	}
+	client := kernel.NewRemoteGuardClient(addr)
+	dec, err := client.CheckShell(context.Background(), "ps aux")
+	if err == nil || dec.Allowed {
+		t.Fatalf("expected oversized response to fail closed, got dec=%+v err=%v", dec, err)
+	}
+	if !strings.Contains(err.Error(), "exceeded 1 MiB limit") {
+		t.Fatalf("expected 1 MiB limit error, got %v", err)
 	}
 }

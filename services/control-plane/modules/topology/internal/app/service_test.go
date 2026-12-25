@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
@@ -345,5 +346,47 @@ func TestTopologyStarGraphAndHugeHopsCapped(t *testing.T) {
 	}
 	if len(res.Nodes) > 500 || !res.Truncated {
 		t.Fatalf("expected <= 500 returned nodes and truncated=true, got len=%d truncated=%v", len(res.Nodes), res.Truncated)
+	}
+}
+
+func TestTopologyBatchGetNodesByURNsCapAndDedup(t *testing.T) {
+	svc := app.NewService(nil, nil)
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_batch_01")
+
+	urn1 := "urn:k8s:prod/svc/alpha"
+	urn2 := "urn:k8s:prod/svc/beta"
+	for _, u := range []string{urn1, urn2} {
+		if _, err := svc.UpsertNode(ctx, app.UpsertNodeInput{
+			WorkspaceID: ws, URN: u, EntityKind: "service", Name: u,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Duplicate URNs are deduplicated.
+	got, err := svc.BatchGetNodesByURNs(ctx, ws, []string{urn1, urn2, urn1, urn1, urn2})
+	if err != nil {
+		t.Fatalf("BatchGetNodesByURNs failed: %v", err)
+	}
+	if len(got) != 2 || got[0].URN != urn1 || got[1].URN != urn2 {
+		t.Fatalf("expected 2 deduplicated nodes [%s, %s], got %+v", urn1, urn2, got)
+	}
+
+	// Exactly MaxBatchURNs succeeds.
+	exact := make([]string, app.MaxBatchURNs)
+	for i := range exact {
+		exact[i] = fmt.Sprintf("urn:k8s:prod/svc/n%d", i)
+	}
+	if _, err := svc.BatchGetNodesByURNs(ctx, ws, exact); err != nil {
+		t.Fatalf("expected exactly MaxBatchURNs (%d) to succeed, got %v", app.MaxBatchURNs, err)
+	}
+
+	// MaxBatchURNs + 1 fails with ErrBatchTooLarge.
+	tooMany := make([]string, app.MaxBatchURNs+1)
+	copy(tooMany, exact)
+	tooMany[app.MaxBatchURNs] = "urn:k8s:prod/svc/overflow"
+	if _, err := svc.BatchGetNodesByURNs(ctx, ws, tooMany); !errors.Is(err, app.ErrBatchTooLarge) {
+		t.Fatalf("expected ErrBatchTooLarge for %d URNs, got %v", len(tooMany), err)
 	}
 }

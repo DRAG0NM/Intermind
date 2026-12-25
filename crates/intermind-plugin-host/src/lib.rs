@@ -1200,4 +1200,94 @@ mod tests {
             "expected OutputTooLarge(32, 33), got {err:?}"
         );
     }
+
+    #[test]
+    fn verify_envelope_rejects_oversized_module_and_empty_hmac_secret() {
+        let manifest = PluginManifest {
+            name: "oversized-envelope-plugin".to_string(),
+            version: "1.17.0".to_string(),
+            wit_package: "intermind:plugin@1.1.0".to_string(),
+            world: "l1-alert-plugin".to_string(),
+            operations: vec!["normalize_alert".to_string()],
+            imports: Vec::new(),
+            sha256: None,
+        };
+
+        let oversized_bytes = vec![0u8; MAX_MODULE_BYTES + 1];
+        let oversized_envelope = SignedPluginEnvelope {
+            manifest: manifest.clone(),
+            wasm_bytes: oversized_bytes,
+            sha256_hex: "0".repeat(64),
+            key_id: "key-1".to_string(),
+            hmac_sha256_hex: "0".repeat(64),
+        };
+        let policy = PluginTrustPolicy::new().with_hmac_key("key-1", b"non-empty-secret".to_vec());
+        let err = policy
+            .verify_envelope(&oversized_envelope)
+            .expect_err("oversized envelope must be rejected");
+        assert!(
+            matches!(
+                err,
+                PluginError::ModuleTooLarge {
+                    size_bytes,
+                    max_bytes,
+                    ..
+                } if size_bytes == MAX_MODULE_BYTES + 1 && max_bytes == MAX_MODULE_BYTES
+            ),
+            "expected ModuleTooLarge, got {err:?}"
+        );
+
+        let small_bytes = JSON_ALERT_NORMALIZER_WAT.as_bytes().to_vec();
+        let empty_key_envelope = SignedPluginEnvelope::sign(manifest, small_bytes, "empty-key", b"");
+        let empty_key_policy = PluginTrustPolicy::new().with_hmac_key("empty-key", Vec::new());
+        let err = empty_key_policy
+            .verify_envelope(&empty_key_envelope)
+            .expect_err("empty registered HMAC key must be rejected");
+        assert!(
+            matches!(
+                err,
+                PluginError::UntrustedSigner { ref key_id } if key_id == "empty-key"
+            ),
+            "expected UntrustedSigner, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn concurrent_plugin_host_execution_maintains_per_call_isolation() {
+        let host = PluginHost::default_sandbox().expect("host init");
+        let plugin = host
+            .compile_wat("alert_severity_scorer", ALERT_SEVERITY_SCORER_WAT)
+            .expect("compile scorer");
+
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8usize)
+                .map(|tid| {
+                    let host = &host;
+                    let plugin = &plugin;
+                    s.spawn(move || {
+                        for iter in 0..20usize {
+                            // Per-call Store isolation must reset the internal counter to 0 each call.
+                            let counter = host
+                                .call_typed::<(), i32>(plugin, "bump_counter", ())
+                                .expect("bump_counter under contention");
+                            assert_eq!(
+                                counter.output, 1,
+                                "thread {tid} iter {iter} observed leaked global counter state"
+                            );
+
+                            let scored = host
+                                .call_i32_4(plugin, "score_alert", 800, 1500, 95, 1)
+                                .expect("score_alert under contention");
+                            assert_eq!(scored.output, 100);
+                            assert!(scored.fuel_consumed > 0);
+                        }
+                    })
+                })
+                .collect();
+
+            for handle in handles {
+                handle.join().expect("worker thread panicked");
+            }
+        });
+    }
 }

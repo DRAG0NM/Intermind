@@ -3,6 +3,7 @@ package kernel_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
@@ -103,6 +104,46 @@ func TestCapabilityRegistryLifecycle(t *testing.T) {
 		t.Fatalf("expected TNR_TARGET_VERSION_REQUIRED, got resp=%+v err=%v", resp, err)
 	}
 
+	// Whitespace-only idempotency key is denied.
+	resp, err = reg.Invoke(context.Background(), contracts.ActorContext{WorkspaceID: "ws_prod_01"}, kernel.InvokeRequest{
+		WorkspaceID:    "ws_prod_01",
+		Capability:     "k8s.rollout_rollback",
+		IdempotencyKey: "   \t\n",
+		TargetVersion:  "rev41",
+	})
+	if err == nil || resp.Status != "denied" || resp.ErrorCode != "TNR_IDEMPOTENCY_KEY_REQUIRED" {
+		t.Fatalf("expected TNR_IDEMPOTENCY_KEY_REQUIRED for whitespace idempotency_key, got resp=%+v err=%v", resp, err)
+	}
+
+	// Whitespace-only target version is denied.
+	resp, err = reg.Invoke(context.Background(), contracts.ActorContext{WorkspaceID: "ws_prod_01"}, kernel.InvokeRequest{
+		WorkspaceID:    "ws_prod_01",
+		Capability:     "k8s.rollout_rollback",
+		IdempotencyKey: "idem_01",
+		TargetVersion:  "  \t ",
+	})
+	if err == nil || resp.Status != "denied" || resp.ErrorCode != "TNR_TARGET_VERSION_REQUIRED" {
+		t.Fatalf("expected TNR_TARGET_VERSION_REQUIRED for whitespace target_version, got resp=%+v err=%v", resp, err)
+	}
+
+	// Invalid/empty WorkspaceID is denied.
+	resp, err = reg.Invoke(context.Background(), contracts.ActorContext{WorkspaceID: "ws_prod_01"}, kernel.InvokeRequest{
+		Capability: "system.ping",
+	})
+	if err == nil || resp.Status != "denied" || resp.ErrorCode != "INVALID_WORKSPACE_ID" {
+		t.Fatalf("expected INVALID_WORKSPACE_ID, got resp=%+v err=%v", resp, err)
+	}
+
+	// Oversized ArgumentsJSON is denied.
+	resp, err = reg.Invoke(context.Background(), contracts.ActorContext{WorkspaceID: "ws_prod_01"}, kernel.InvokeRequest{
+		WorkspaceID:   "ws_prod_01",
+		Capability:    "system.ping",
+		ArgumentsJSON: strings.Repeat("x", kernel.MaxCapabilityArgumentsBytes+1),
+	})
+	if err == nil || resp.Status != "denied" || resp.ErrorCode != "ARGUMENTS_TOO_LARGE" {
+		t.Fatalf("expected ARGUMENTS_TOO_LARGE, got resp=%+v err=%v", resp, err)
+	}
+
 	// Invoke write with both succeeds.
 	resp, err = reg.Invoke(context.Background(), contracts.ActorContext{WorkspaceID: "ws_prod_01"}, kernel.InvokeRequest{
 		WorkspaceID:    "ws_prod_01",
@@ -126,7 +167,10 @@ func TestCapabilityRegistryBiscuitHook(t *testing.T) {
 		t.Fatalf("register failed: %v", err)
 	}
 
-	resp, err := reg.Invoke(context.Background(), contracts.ActorContext{}, kernel.InvokeRequest{Capability: "system.ping"})
+	resp, err := reg.Invoke(context.Background(), contracts.ActorContext{WorkspaceID: "ws_prod_01"}, kernel.InvokeRequest{
+		WorkspaceID: "ws_prod_01",
+		Capability:  "system.ping",
+	})
 	if !errors.Is(err, kernel.ErrUnauthorized) || resp.Status != "denied" {
 		t.Fatalf("expected ErrUnauthorized/denied, got resp=%+v err=%v", resp, err)
 	}
