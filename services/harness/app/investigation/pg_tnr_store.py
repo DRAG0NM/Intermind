@@ -28,10 +28,12 @@ from uuid import UUID
 from app.investigation.tnr_saga import (
     IdempotencyConflictError,
     TNRSagaResult,
+    TNRSagaStep,
     TNRState,
 )
 from app.shared.cloudevents import ensure_utc
 from app.shared.db import _validate_workspace_id
+from app.shared.types import ErrorCode
 
 _IN_PROGRESS_STATE = "in_progress"
 _DEFAULT_LEASE_SEC = 60.0
@@ -44,6 +46,10 @@ class TNRLedgerLeaseLostError(RuntimeError):
     """Raised when a stale worker tries to complete a TNR ledger entry after losing its lease (H3-07)."""
 
 
+class TNRLedgerReconciliationRequiredError(RuntimeError):
+    """Raised when a prior worker's lease expired after external mutation started (H3-07 at-most-once)."""
+
+
 @dataclass(frozen=True)
 class TNRLedgerClaim:
     """Outcome of attempting to claim an idempotency key in ``harness.tnr_ledger``."""
@@ -54,6 +60,7 @@ class TNRLedgerClaim:
     existing_result: TNRSagaResult | None = None
     reconcile_retry: bool = False
     lease_epoch: int = 1
+    reconciliation_required: bool = False
 
 
 @dataclass(frozen=True)
@@ -197,12 +204,22 @@ class PgTNRLedgerStore:
         txn_id: str,
         simulated: bool = True,
         allow_reconcile_retry: bool = False,
+        capability: str = "",
+        target_version: str = "",
     ) -> TNRLedgerClaim:
         """Atomically claim ``(workspace_id, idempotency_key)`` or wait for/return existing result.
 
         Uses ``INSERT ... ON CONFLICT (workspace_id, idempotency_key) DO NOTHING RETURNING txn_id``
         inside an RLS-scoped transaction so two separate ``TNRSagaRunner`` instances never
         double-execute the same mutation.
+
+        At-most-once fencing (H3-07):
+        - If an ``in_progress`` lease expires BEFORE ``execution_started_at`` is recorded
+          (crash during preflight/snapshot), a second worker may safely reclaim and execute.
+        - If an ``in_progress`` lease expires AFTER ``execution_started_at`` is recorded
+          (an external mutation was already dispatched with unknown outcome), the ledger
+          transitions to ``reconciliation_required`` with ``lease_epoch + 1`` and refuses
+          to fire a blind second external mutation.
         """
         clean_key = idempotency_key.strip()
         if not clean_key:
@@ -248,12 +265,14 @@ class PgTNRLedgerStore:
                                 existing_result=None,
                                 reconcile_retry=False,
                                 lease_epoch=int(inserted[1]),
+                                reconciliation_required=False,
                             )
 
                         await cur.execute(
                             "SELECT request_fingerprint, txn_id, state, simulated, "
                             "       result_json, owner_instance, lease_epoch, "
-                            "       (lease_expires_at <= NOW()) AS lease_expired "
+                            "       (lease_expires_at <= NOW()) AS lease_expired, "
+                            "       execution_started_at "
                             "FROM harness.tnr_ledger "
                             "WHERE workspace_id = %s AND idempotency_key = %s "
                             "FOR UPDATE",
@@ -267,9 +286,11 @@ class PgTNRLedgerStore:
                         existing_fp = str(row[0])
                         existing_txn_id = str(row[1])
                         existing_state = str(row[2])
+                        existing_simulated = bool(row[3])
                         existing_result = _parse_result_json(row[4])
                         existing_epoch = int(row[6])
                         lease_expired = bool(row[7])
+                        execution_started_at = row[8] if len(row) > 8 else None
 
                         if existing_fp != request_fingerprint:
                             raise IdempotencyConflictError(
@@ -277,6 +298,16 @@ class PgTNRLedgerStore:
                             )
 
                         if existing_state != _IN_PROGRESS_STATE:
+                            if existing_state == TNRState.RECONCILIATION_REQUIRED.value:
+                                return TNRLedgerClaim(
+                                    acquired=False,
+                                    txn_id=existing_txn_id,
+                                    existing_fingerprint=existing_fp,
+                                    existing_result=existing_result,
+                                    reconcile_retry=False,
+                                    lease_epoch=existing_epoch,
+                                    reconciliation_required=True,
+                                )
                             if (
                                 existing_state == TNRState.COMPENSATION_FAILED.value
                                 and allow_reconcile_retry
@@ -311,6 +342,7 @@ class PgTNRLedgerStore:
                                     existing_result=existing_result,
                                     reconcile_retry=True,
                                     lease_epoch=next_epoch,
+                                    reconciliation_required=False,
                                 )
                             return TNRLedgerClaim(
                                 acquired=False,
@@ -319,9 +351,78 @@ class PgTNRLedgerStore:
                                 existing_result=existing_result,
                                 reconcile_retry=False,
                                 lease_epoch=existing_epoch,
+                                reconciliation_required=False,
                             )
 
                         if lease_expired:
+                            if execution_started_at is not None:
+                                started_label = (
+                                    ensure_utc(execution_started_at).isoformat()
+                                    if isinstance(execution_started_at, datetime)
+                                    else str(execution_started_at)
+                                )
+                                reason = (
+                                    f"Prior worker lease expired after external mutation started at "
+                                    f"{started_label}; refusing duplicate execution (operator reconciliation required)."
+                                )
+                                reconcile_result = TNRSagaResult(
+                                    txn_id=existing_txn_id,
+                                    workspace_id=canonical_ws,
+                                    capability=capability.strip() or "unknown",
+                                    idempotency_key=clean_key,
+                                    target_version=target_version.strip() or "unknown",
+                                    state=TNRState.RECONCILIATION_REQUIRED,
+                                    escalated_to_human=True,
+                                    rollback_triggered=False,
+                                    error_code=ErrorCode.TNR_COMPENSATION_FAILED,
+                                    reason=reason,
+                                    steps=[
+                                        TNRSagaStep(
+                                            phase="at_most_once_guard",
+                                            status="failed",
+                                            detail=reason,
+                                        )
+                                    ],
+                                    simulated=existing_simulated,
+                                )
+                                await cur.execute(
+                                    "UPDATE harness.tnr_ledger "
+                                    "SET state = %s, "
+                                    "    owner_instance = %s, "
+                                    "    lease_epoch = lease_epoch + 1, "
+                                    "    result_json = %s::jsonb, "
+                                    "    updated_at = NOW() "
+                                    "WHERE workspace_id = %s "
+                                    "  AND idempotency_key = %s "
+                                    "  AND state = %s "
+                                    "  AND lease_expires_at <= NOW() "
+                                    "  AND execution_started_at IS NOT NULL "
+                                    "RETURNING lease_epoch",
+                                    (
+                                        TNRState.RECONCILIATION_REQUIRED.value,
+                                        self._owner_instance,
+                                        json.dumps(reconcile_result.model_dump(mode="json")),
+                                        canonical_ws,
+                                        clean_key,
+                                        _IN_PROGRESS_STATE,
+                                    ),
+                                )
+                                transitioned = await cur.fetchone()
+                                next_epoch = (
+                                    int(transitioned[0])
+                                    if transitioned is not None
+                                    else existing_epoch + 1
+                                )
+                                return TNRLedgerClaim(
+                                    acquired=False,
+                                    txn_id=existing_txn_id,
+                                    existing_fingerprint=existing_fp,
+                                    existing_result=reconcile_result,
+                                    reconcile_retry=False,
+                                    lease_epoch=next_epoch,
+                                    reconciliation_required=True,
+                                )
+
                             await cur.execute(
                                 "UPDATE harness.tnr_ledger "
                                 "SET owner_instance = %s, "
@@ -332,6 +433,7 @@ class PgTNRLedgerStore:
                                 "  AND idempotency_key = %s "
                                 "  AND state = %s "
                                 "  AND lease_expires_at <= NOW() "
+                                "  AND execution_started_at IS NULL "
                                 "RETURNING lease_epoch",
                                 (
                                     self._owner_instance,
@@ -350,6 +452,7 @@ class PgTNRLedgerStore:
                                     existing_result=None,
                                     reconcile_retry=False,
                                     lease_epoch=int(reclaimed[0]),
+                                    reconciliation_required=False,
                                 )
 
             remaining = deadline - time.monotonic()
@@ -364,6 +467,54 @@ class PgTNRLedgerStore:
             jitter = random.uniform(0.0, base_delay * 0.2)
             backoff_attempt += 1
             await asyncio.sleep(min(base_delay + jitter, remaining))
+
+    async def mark_execution_started(
+        self,
+        workspace_id: str | UUID,
+        idempotency_key: str,
+        owner_instance: str | None = None,
+        lease_epoch: int = 1,
+    ) -> datetime:
+        """Durably stamp ``execution_started_at = NOW()`` with owner + epoch + active-lease fencing (H3-07).
+
+        MUST be invoked immediately before firing any external mutation. Fails closed
+        with ``TNRLedgerLeaseLostError`` if the caller's lease already expired or was
+        reclaimed, preventing duplicate external mutations.
+        """
+        clean_key = idempotency_key.strip()
+        effective_owner = (owner_instance or "").strip() or self._owner_instance
+        pool = self._require_pool()
+        async with pool.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    canonical_ws = await self._set_local_workspace(cur, workspace_id)
+                    await cur.execute(
+                        "UPDATE harness.tnr_ledger "
+                        "SET execution_started_at = NOW(), "
+                        "    updated_at = NOW() "
+                        "WHERE workspace_id = %s "
+                        "  AND idempotency_key = %s "
+                        "  AND state = %s "
+                        "  AND owner_instance = %s "
+                        "  AND lease_epoch = %s "
+                        "  AND lease_expires_at > NOW() "
+                        "  AND execution_started_at IS NULL "
+                        "RETURNING execution_started_at",
+                        (
+                            canonical_ws,
+                            clean_key,
+                            _IN_PROGRESS_STATE,
+                            effective_owner,
+                            int(lease_epoch),
+                        ),
+                    )
+                    row = await cur.fetchone()
+                    if row is None or row[0] is None:
+                        raise TNRLedgerLeaseLostError(
+                            f"Cannot start external TNR execution for key '{clean_key}': "
+                            f"lease lost or expired (owner='{effective_owner}', lease_epoch={lease_epoch})"
+                        )
+                    return ensure_utc(row[0])
 
     async def complete_entry(
         self,
@@ -428,7 +579,8 @@ class PgTNRLedgerStore:
                             "  AND idempotency_key = %s "
                             "  AND state = %s "
                             "  AND owner_instance = %s "
-                            "  AND lease_epoch = %s",
+                            "  AND lease_epoch = %s "
+                            "  AND execution_started_at IS NULL",
                             (
                                 canonical_ws,
                                 clean_key,
@@ -443,7 +595,8 @@ class PgTNRLedgerStore:
                             "WHERE workspace_id = %s "
                             "  AND idempotency_key = %s "
                             "  AND state = %s "
-                            "  AND owner_instance = %s",
+                            "  AND owner_instance = %s "
+                            "  AND execution_started_at IS NULL",
                             (
                                 canonical_ws,
                                 clean_key,

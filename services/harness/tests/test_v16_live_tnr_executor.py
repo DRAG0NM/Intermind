@@ -883,7 +883,7 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
         ) as client:
             hz = await client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["version"] == "1.7.0"
+            assert hz.json()["version"] == "1.8.0"
             assert hz.json()["tnr_executor_mode"] == "simulated_local"
             assert hz.json()["tnrExecutorMode"] == "simulated_local"
 
@@ -909,7 +909,7 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
         ) as client:
             hz = await client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["version"] == "1.7.0"
+            assert hz.json()["version"] == "1.8.0"
             assert hz.json()["tnr_executor_mode"] == "live_control_plane"
             assert hz.json()["tnrExecutorMode"] == "live_control_plane"
 
@@ -924,11 +924,13 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
 
 @pytest.mark.asyncio
 async def test_empty_telemetry_alerts_without_prometheus_triggers_fail_closed_rollback() -> None:
-    """C3-02: Empty /telemetry/alerts without Prometheus MUST raise SLOObservationError -> ROLLED_BACK and NEVER mitigate."""
+    """C3-02: Missing Prometheus numeric data alongside empty /telemetry/alerts MUST raise SLOObservationError -> ROLLED_BACK and NEVER mitigate."""
     rollback_called = False
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal rollback_called
+        if request.url.host == "prometheus.local" and request.url.path == "/api/v1/query":
+            return httpx.Response(503, json={"status": "error", "error": "prometheus unavailable"})
         if request.url.path == "/api/v1/k8s/deployments/lookup":
             return httpx.Response(200, json=_k8s_deployment_dto(version=5, revision=42))
         if request.url.path == "/api/v1/k8s/deployments/snapshot":
@@ -953,7 +955,7 @@ async def test_empty_telemetry_alerts_without_prometheus_triggers_fail_closed_ro
     executor = ControlPlaneTNRExecutor(
         control_plane_url=CP_BASE_URL,
         control_plane_token="static-cp-token-123",
-        prometheus_url="",  # No Prometheus configured -> MUST fail closed!
+        prometheus_url=PROM_BASE_URL,
         client=mock_client,
     )
     inc_svc = IncidentService()

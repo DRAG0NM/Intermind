@@ -123,18 +123,19 @@ type ClusterDriver interface {
 
 // Service coordinates Kubernetes inventory and TNR-guarded remediation operations.
 type Service struct {
-	repo              DeploymentRepository
-	snapRepo          SnapshotRepository
-	driver            ClusterDriver
-	opMu              sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
-	mu                sync.RWMutex
-	maxSnapshots      int
-	maxIdempotent     int
-	snapshotOrder     []string
-	snapshots         map[string]domain.PreSnapshot
-	idemOrder         []string
-	idempotent        map[string]idempotencyEntry
-	allowedNamespaces map[contracts.WorkspaceID]map[string]struct{}
+	repo                         DeploymentRepository
+	snapRepo                     SnapshotRepository
+	driver                       ClusterDriver
+	opMu                         sync.Mutex // serializes Get -> Validate -> Mutate -> Upsert CAS sections
+	mu                           sync.RWMutex
+	maxSnapshots                 int
+	maxIdempotent                int
+	snapshotOrder                []string
+	snapshots                    map[string]domain.PreSnapshot
+	idemOrder                    []string
+	idempotent                   map[string]idempotencyEntry
+	allowedNamespaces            map[contracts.WorkspaceID]map[string]struct{}
+	allowAnyNamespaceInSimulator bool
 }
 
 func NewService(repo DeploymentRepository) *Service {
@@ -213,17 +214,49 @@ func (s *Service) WithSnapshotRepository(repo SnapshotRepository) *Service {
 	return s
 }
 
-// DefaultWorkspaceNamespace returns the default strict Kubernetes namespace for ws
-// ("ws-<first-8-chars-of-ws>") used when a live cluster driver is enabled (H3-02).
+// WithAllowAnyNamespaceInSimulator optionally disables workspace namespace allowlist
+// enforcement ONLY when no live ClusterDriver is attached (legacy simulator tests).
+// By default this is false (fail-closed in both simulator and live modes) (H3-02).
+func (s *Service) WithAllowAnyNamespaceInSimulator(allow bool) *Service {
+	s.mu.Lock()
+	s.allowAnyNamespaceInSimulator = allow
+	s.mu.Unlock()
+	return s
+}
+
+// DefaultWorkspaceNamespace returns the default strict Kubernetes DNS-1123 namespace for ws
+// ("ws-<sanitized-full-workspace-id>", max 63 chars, preserving full 128-bit UUID entropy
+// to eliminate 32-bit birthday collisions) (H3-02).
 func DefaultWorkspaceNamespace(ws contracts.WorkspaceID) string {
 	raw := strings.ToLower(strings.TrimSpace(ws.String()))
 	if raw == "" {
 		return ""
 	}
-	if len(raw) > 8 {
-		raw = raw[:8]
+	var b strings.Builder
+	b.Grow(len(raw))
+	lastDash := false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') {
+			b.WriteByte(ch)
+			lastDash = false
+		} else if !lastDash && b.Len() > 0 {
+			b.WriteByte('-')
+			lastDash = true
+		}
 	}
-	return "ws-" + raw
+	sanitized := strings.Trim(b.String(), "-")
+	if sanitized == "" {
+		return ""
+	}
+	const maxSuffixLen = 60 // "ws-" (3) + 60 = 63 max RFC 1123 DNS label length
+	if len(sanitized) > maxSuffixLen {
+		sanitized = strings.TrimRight(sanitized[:maxSuffixLen], "-")
+	}
+	if sanitized == "" {
+		return ""
+	}
+	return "ws-" + sanitized
 }
 
 // AllowWorkspaceNamespace explicitly authorizes namespace for workspaceID (H3-02).
@@ -302,7 +335,10 @@ func (s *Service) ConfigureAllowedNamespacesFromEnv(getenv func(string) string) 
 }
 
 func (s *Service) authorizeWorkspaceNamespace(ws contracts.WorkspaceID, namespace string) error {
-	if s.driver == nil {
+	s.mu.RLock()
+	bypassInSimulator := s.driver == nil && s.allowAnyNamespaceInSimulator
+	s.mu.RUnlock()
+	if bypassInSimulator {
 		return nil
 	}
 	ns := strings.TrimSpace(namespace)

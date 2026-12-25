@@ -541,6 +541,7 @@ async def _stream_live_investigation_events(
     workspace_id: str,
     app_state: Any,
     monty_code: str | None = None,
+    can_persist_incident: bool = True,
 ) -> AsyncIterator[tuple[int, BaseEvent]]:
     """Progressively execute the InvestigationOrchestrator pipeline and yield AG-UI SSE events.
 
@@ -602,14 +603,15 @@ async def _stream_live_investigation_events(
             alert_codes=("HTTP_5XX_SPIKE",),
             prefetch=prefetch,
         )
-        # H3-08: Immediately register synthesized live SSE incident so GET /api/v1/incidents
-        # and POST /api/v1/incidents/{id}/tnr/proposals see it right away (never 404).
-        app_state.incident_service.register_incident(incident)
-        pg_inc_repo = getattr(app_state, "incident_pg_repo", None) or getattr(
-            app_state.incident_service, "pg_repo", None
-        )
-        if pg_inc_repo is not None:
-            await pg_inc_repo.upsert_incident(incident)
+        # H3-08: Only persist newly synthesized live SSE incidents when caller holds
+        # operator/admin privileges; read-only viewers stream without mutating incidents.
+        if can_persist_incident:
+            app_state.incident_service.register_incident(incident)
+            pg_inc_repo = getattr(app_state, "incident_pg_repo", None) or getattr(
+                app_state.incident_service, "pg_repo", None
+            )
+            if pg_inc_repo is not None:
+                await pg_inc_repo.upsert_incident(incident)
 
     raw_prefetch_ev = EvidenceRef(
         evidenceId=f"ev_prefetch_{incident_id}",
@@ -846,7 +848,7 @@ def create_app(
     tnr_executor: TNRExecutor | None = None,
     sse_heartbeat_interval_sec: float | None = None,
 ) -> FastAPI:
-    """Create and configure the hardened Intermind v1.7 Harness FastAPI application."""
+    """Create and configure the hardened Intermind v1.8 Harness FastAPI application."""
     settings = load_settings()
     store: BiTemporalStorePort = memory_store or InMemoryBiTemporalStore()
     incidents: IncidentService = incident_service or IncidentService()
@@ -1063,7 +1065,7 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.7.0",
+        version="1.8.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -1123,7 +1125,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.7.0",
+            "version": "1.8.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1993,6 +1995,7 @@ def create_app(
         actor_id: str,
         *,
         monty_code: str | None = None,
+        can_persist_incident: bool = False,
     ) -> StreamingResponse:
         encoder = EventEncoder(accept=request.headers.get("accept"))
         last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
@@ -2029,6 +2032,7 @@ def create_app(
                 workspace_id=workspace_id,
                 app_state=fastapi_app.state,
                 monty_code=monty_code,
+                can_persist_incident=can_persist_incident,
             )
             next_task: asyncio.Task[tuple[int, BaseEvent]] | None = None
             try:
@@ -2115,6 +2119,7 @@ def create_app(
             principal.workspace_id,
             principal.actor_id,
             monty_code=monty_code,
+            can_persist_incident=(not principal.is_demo) and principal.has_any_role(OPERATOR_ROLES),
         )
 
     @fastapi_app.post("/api/v1/investigations/{incident_id}/stream")
@@ -2134,6 +2139,7 @@ def create_app(
             request,
             principal.workspace_id,
             principal.actor_id,
+            can_persist_incident=(not principal.is_demo) and principal.has_any_role(OPERATOR_ROLES),
         )
 
     return fastapi_app

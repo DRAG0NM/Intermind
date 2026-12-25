@@ -99,6 +99,20 @@ FOR UPDATE`
 	sqlSetWorkspaceConfig = `SELECT set_config('app.current_workspace_id', $1, true)`
 
 	sqlListPendingOutboxWorkspaces = `SELECT workspace_id::text FROM cp.list_pending_outbox_workspaces($1)`
+
+	sqlUpsertPendingOutboxWorkspace = `
+INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at)
+VALUES ($1::uuid, NOW())
+ON CONFLICT (workspace_id) DO UPDATE SET updated_at = NOW()`
+
+	sqlCleanupPendingOutboxWorkspace = `
+DELETE FROM cp.outbox_pending_workspaces
+WHERE workspace_id = $1::uuid
+  AND NOT EXISTS (
+      SELECT 1 FROM cp.outbox_events
+      WHERE workspace_id = $1::uuid
+        AND published_at IS NULL
+  )`
 )
 
 // Compile-time check that PgOutboxStore implements OutboxStore.
@@ -389,6 +403,9 @@ func (s *PgOutboxStore) Append(ctx context.Context, record OutboxRecord) error {
 	); err != nil {
 		return fmt.Errorf("insert outbox record %q: %w", record.ID, err)
 	}
+	if _, err := tx.Exec(ctx, sqlUpsertPendingOutboxWorkspace, record.WorkspaceID.String()); err != nil {
+		return fmt.Errorf("register pending outbox workspace %q: %w", record.WorkspaceID, err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit outbox append tx: %w", err)
 	}
@@ -469,6 +486,11 @@ func (s *PgOutboxStore) ClaimBatch(
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate claimed outbox rows: %w", err)
 	}
+	if len(records) == 0 {
+		if _, err := tx.Exec(ctx, sqlCleanupPendingOutboxWorkspace, ws.String()); err != nil {
+			return nil, fmt.Errorf("cleanup drained pending outbox workspace %q: %w", ws, err)
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit outbox claim tx: %w", err)
 	}
@@ -478,9 +500,10 @@ func (s *PgOutboxStore) ClaimBatch(
 	return records, nil
 }
 
-// DiscoverPendingWorkspaces queries cp.list_pending_outbox_workspaces (SECURITY DEFINER)
-// so a fresh or restarted PgOutboxStore automatically discovers all workspaces with
-// unpublished outbox events without waiting for RegisterWorkspace() calls (H3-04).
+// DiscoverPendingWorkspaces queries cp.list_pending_outbox_workspaces (backed by
+// cp.outbox_pending_workspaces under role-scoped FORCE RLS) so a fresh or restarted
+// PgOutboxStore automatically discovers all workspaces with unpublished outbox events
+// under cp_role (NOBYPASSRLS) without waiting for RegisterWorkspace() calls (H3-04).
 func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int) ([]contracts.WorkspaceID, error) {
 	if s == nil || s.db == nil {
 		return nil, errors.New("pg outbox store pool is nil")
@@ -517,14 +540,11 @@ func (s *PgOutboxStore) DiscoverPendingWorkspaces(ctx context.Context, limit int
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("commit outbox workspace discovery tx: %w", err)
 	}
-	if len(discovered) > 0 {
-		s.WithWorkspaces(discovered...)
-	}
 	return discovered, nil
 }
 
-// ListUnpublished discovers pending workspaces from PostgreSQL and claims up to limit
-// eligible unpublished rows across all discovered and registered workspaces using
+// ListUnpublished discovers pending workspaces from PostgreSQL, merges them with
+// registered workspaces, and claims up to limit eligible unpublished rows using
 // per-workspace RLS transactions and two-phase claim leases.
 func (s *PgOutboxStore) ListUnpublished(ctx context.Context, _ time.Time, limit int) ([]OutboxRecord, error) {
 	if s == nil || s.db == nil {
@@ -533,13 +553,25 @@ func (s *PgOutboxStore) ListUnpublished(ctx context.Context, _ time.Time, limit 
 	if limit <= 0 {
 		limit = defaultOutboxBatchSize
 	}
-	if _, err := s.DiscoverPendingWorkspaces(ctx, limit); err != nil {
+	discovered, err := s.DiscoverPendingWorkspaces(ctx, limit)
+	if err != nil {
 		return nil, err
 	}
-	targets := s.listTargetWorkspaces(ctx)
-	if len(targets) == 0 {
+	seen := make(map[contracts.WorkspaceID]struct{}, len(discovered))
+	for _, ws := range discovered {
+		seen[ws] = struct{}{}
+	}
+	for _, ws := range s.listTargetWorkspaces(ctx) {
+		seen[ws] = struct{}{}
+	}
+	if len(seen) == 0 {
 		return []OutboxRecord{}, nil
 	}
+	targets := make([]contracts.WorkspaceID, 0, len(seen))
+	for ws := range seen {
+		targets = append(targets, ws)
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i] < targets[j] })
 
 	owner := s.effectiveOwner()
 	leaseSecs := s.effectiveLeaseSeconds()
@@ -592,6 +624,9 @@ func (s *PgOutboxStore) MarkPublished(ctx context.Context, id string, publishedA
 	}
 	if affected != 1 {
 		return fmt.Errorf("%w: record %q affected %d rows", ErrOutboxClaimLost, id, affected)
+	}
+	if _, err := tx.Exec(ctx, sqlCleanupPendingOutboxWorkspace, ws.String()); err != nil {
+		return fmt.Errorf("cleanup pending outbox workspace %q after publish: %w", ws, err)
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return fmt.Errorf("commit outbox publish tx: %w", err)

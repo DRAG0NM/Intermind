@@ -45,7 +45,7 @@ const (
 	envGatewayYamuxAddr     = "GATEWAY_YAMUX_LISTEN_ADDR"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.7.0"
+	serviceVersion = "1.8.0"
 
 	minProductionSecretBytes = 16
 )
@@ -141,8 +141,16 @@ func validateProductionSecret(envName, value string) error {
 		return fmt.Errorf("production boot refused: %s must be at least %d bytes", envName, minProductionSecretBytes)
 	}
 	lower := strings.ToLower(value)
-	if strings.Contains(lower, "dev_only_local") || strings.Contains(lower, "override_me") {
-		return fmt.Errorf("production boot refused: %s contains a forbidden dev/placeholder secret value", envName)
+	for _, forbidden := range []string{
+		"dev_only_local",
+		"override_me",
+		"replace_with",
+		"changeme",
+		"example",
+	} {
+		if strings.Contains(lower, forbidden) {
+			return fmt.Errorf("production boot refused: %s contains a forbidden dev/placeholder secret value", envName)
+		}
 	}
 	return nil
 }

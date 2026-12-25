@@ -274,6 +274,10 @@ class PrometheusSLOObserver:
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(timeout=self._timeout_sec)
 
+    @property
+    def prometheus_url(self) -> str:
+        return self._prometheus_url
+
     async def aclose(self) -> None:
         if self._owns_client:
             await self._client.aclose()
@@ -680,6 +684,14 @@ class ControlPlaneTNRExecutor:
                     )
                 if isinstance(test_res.get("simulated"), bool):
                     simulated_flag = test_res["simulated"]
+
+        if (
+            isinstance(self._slo_observer, PrometheusSLOObserver)
+            and not self._slo_observer.prometheus_url
+        ):
+            raise SLOObservationError(
+                "prometheus_url required for live non-simulated TNR"
+            )
 
         summary = f"Control Plane preflight verified {urn}"
         if ver_tag:

@@ -23,8 +23,17 @@ ALTER TABLE cp.schema_migrations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.schema_migrations FORCE ROW LEVEL SECURITY;
 DROP POLICY IF EXISTS schema_migrations_cp_role_only ON cp.schema_migrations;
 CREATE POLICY schema_migrations_cp_role_only ON cp.schema_migrations
-	USING (current_user IN ('cp_role', 'postgres'))
-	WITH CHECK (current_user IN ('cp_role', 'postgres'));`
+	USING (current_user IN ('cp_role', 'cp_migrator', 'postgres'))
+	WITH CHECK (current_user IN ('cp_role', 'cp_migrator', 'postgres'));
+DO $$
+BEGIN
+	IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cp_role') THEN
+		GRANT SELECT, INSERT, UPDATE, DELETE ON cp.schema_migrations TO cp_role;
+	END IF;
+	IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cp_migrator') THEN
+		GRANT SELECT, INSERT, UPDATE, DELETE ON cp.schema_migrations TO cp_migrator;
+	END IF;
+END $$;`
 
 	sqlCheckMigrationApplied = `SELECT EXISTS (SELECT 1 FROM cp.schema_migrations WHERE version = $1)`
 

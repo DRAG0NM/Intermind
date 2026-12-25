@@ -805,3 +805,199 @@ async def test_pg17_cross_worker_hipporag_db_revision_invalidates_cache() -> Non
     finally:
         await repo_writer.close()
         await repo_reader.close()
+
+
+async def test_pg17_tnr_expired_lease_never_fires_second_external_mutation() -> None:
+    """H3-07 (v1.8.0): Once execution_started_at is stamped, lease expiry MUST NOT fire a second external mutation (['A'], NEVER ['A', 'B'])."""
+    ws_a = str(uuid4())
+    idem_key = f"idem_at_most_once_{uuid4().hex[:10]}"
+    idem_key_pre = f"idem_pre_exec_reclaim_{uuid4().hex[:10]}"
+
+    store_a = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-A",
+        lease_seconds=30.0,
+        min_size=1,
+        max_size=4,
+    )
+    store_b = PgTNRLedgerStore(
+        database_url=_PG_URL,
+        owner_instance="worker-B",
+        lease_seconds=30.0,
+        min_size=1,
+        max_size=4,
+    )
+    await store_a.open()
+    await store_b.open()
+    try:
+        runner_a = TNRSagaRunner(pg_ledger_store=store_a)
+        runner_b = TNRSagaRunner(pg_ledger_store=store_b)
+
+        contract = TNRContract(
+            capability="k8s.rollout_rollback",
+            risk_level="write",
+            requires_hitl=False,
+            pre_snapshot_tool="k8s.snapshot_deployment",
+            rollback_tool="k8s.restore_snapshot",
+            observation_window_sec=10,
+            rollback_timeout_sec=5.0,
+            invariant_checks=[InvariantCheck(metric="p99_latency_ms", op="<", threshold=500.0)],
+        )
+        args_hash = compute_args_hash({"namespace": "checkout"})
+
+        executed_by: list[str] = []
+        a_entered_execute = asyncio.Event()
+        release_a = asyncio.Event()
+
+        async def _dry_run(v: str) -> dict[str, object]:
+            return {"ok": True, "summary": f"validated {v}"}
+
+        async def _snapshot(v: str) -> str:
+            return f"snap_{v}"
+
+        async def _execute_a(k: str, v: str) -> dict[str, object]:
+            executed_by.append("A")
+            a_entered_execute.set()
+            await release_a.wait()
+            return {"ok": True, "key": k, "target": v}
+
+        async def _execute_b(k: str, v: str) -> dict[str, object]:
+            executed_by.append("B")
+            return {"ok": True, "key": k, "target": v}
+
+        async def _observe() -> dict[str, float]:
+            return {"p99_latency_ms": 115.0}
+
+        async def _rollback(snap: str) -> dict[str, object]:
+            return {"ok": True, "restored": snap}
+
+        task_a = asyncio.create_task(
+            runner_a.run(
+                txn_id="tnr_amo_a",
+                workspace_id=ws_a,
+                contract=contract,
+                idempotency_key=idem_key,
+                target_version="checkout-api:rev41",
+                args_hash=args_hash,
+                dry_run_fn=_dry_run,
+                snapshot_fn=_snapshot,
+                execute_fn=_execute_a,
+                observe_fn=_observe,
+                rollback_fn=_rollback,
+                simulated=False,
+            )
+        )
+
+        # Wait until worker A has stamped execution_started_at and entered execute_fn.
+        await asyncio.wait_for(a_entered_execute.wait(), timeout=5.0)
+
+        # Expire worker A's lease in PG while worker A is mid-execution.
+        pool_a = store_a._require_pool()
+        async with pool_a.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "UPDATE harness.tnr_ledger "
+                        "SET lease_expires_at = NOW() - INTERVAL '5 seconds' "
+                        "WHERE workspace_id = %s AND idempotency_key = %s",
+                        (ws_a, idem_key),
+                    )
+
+        # Worker B attempts to run the same key after lease expiry -> MUST refuse duplicate mutation!
+        res_b = await runner_b.run(
+            txn_id="tnr_amo_b",
+            workspace_id=ws_a,
+            contract=contract,
+            idempotency_key=idem_key,
+            target_version="checkout-api:rev41",
+            args_hash=args_hash,
+            dry_run_fn=_dry_run,
+            snapshot_fn=_snapshot,
+            execute_fn=_execute_b,
+            observe_fn=_observe,
+            rollback_fn=_rollback,
+            simulated=False,
+        )
+        assert res_b.state == TNRState.RECONCILIATION_REQUIRED
+        assert res_b.escalated_to_human is True
+        assert executed_by == ["A"]
+
+        # Release stale worker A: completing with stale lease_epoch MUST fail closed.
+        release_a.set()
+        with pytest.raises(TNRLedgerLeaseLostError):
+            await task_a
+
+        # Strictly at-most-once: ONLY worker A ever invoked external execution.
+        assert executed_by == ["A"]
+
+        # Verify PG ledger row remains in reconciliation_required with execution_started_at set.
+        async with pool_a.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "SELECT state, execution_started_at IS NOT NULL "
+                        "FROM harness.tnr_ledger "
+                        "WHERE workspace_id = %s AND idempotency_key = %s",
+                        (ws_a, idem_key),
+                    )
+                    row = await cur.fetchone()
+                    assert row is not None
+                    assert row[0] == TNRState.RECONCILIATION_REQUIRED.value
+                    assert row[1] is True
+
+        # Conversely, if worker A crashed BEFORE execution_started_at (during preflight/snapshot),
+        # worker B MUST still be allowed to reclaim and execute cleanly.
+        from app.investigation.tnr_saga import compute_request_fingerprint
+
+        fp_pre = compute_request_fingerprint(
+            workspace_id=ws_a,
+            capability=contract.capability,
+            target_version="checkout-api:rev41",
+            args_hash=args_hash,
+        )
+        claim_pre = await store_a.claim_or_load(
+            workspace_id=ws_a,
+            idempotency_key=idem_key_pre,
+            request_fingerprint=fp_pre,
+            txn_id="tnr_pre_a",
+            simulated=False,
+        )
+        assert claim_pre.acquired is True
+        async with pool_a.connection() as conn:
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(f"SET LOCAL app.current_workspace_id = '{ws_a}'")
+                    await cur.execute(
+                        "UPDATE harness.tnr_ledger "
+                        "SET lease_expires_at = NOW() - INTERVAL '5 seconds' "
+                        "WHERE workspace_id = %s AND idempotency_key = %s",
+                        (ws_a, idem_key_pre),
+                    )
+
+        executed_pre: list[str] = []
+
+        async def _execute_pre_b(k: str, v: str) -> dict[str, object]:
+            executed_pre.append("B")
+            return {"ok": True, "key": k, "target": v}
+
+        res_pre_b = await runner_b.run(
+            txn_id="tnr_pre_b",
+            workspace_id=ws_a,
+            contract=contract,
+            idempotency_key=idem_key_pre,
+            target_version="checkout-api:rev41",
+            args_hash=args_hash,
+            dry_run_fn=_dry_run,
+            snapshot_fn=_snapshot,
+            execute_fn=_execute_pre_b,
+            observe_fn=_observe,
+            rollback_fn=_rollback,
+            simulated=False,
+        )
+        assert res_pre_b.state == TNRState.SUCCEEDED
+        assert executed_pre == ["B"]
+    finally:
+        await store_a.close()
+        await store_b.close()

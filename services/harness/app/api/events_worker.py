@@ -18,29 +18,32 @@ Hardening invariants:
 
 from __future__ import annotations
 
-import hashlib
-import hmac
 import json
 import logging
 import os
-import re
 import ssl
-from datetime import datetime, timezone
 from typing import Any, Mapping
 from uuid import UUID
 
-from pydantic import BaseModel, ValidationError
+from pydantic import ValidationError
 
 from app.incident.public import TelemetryAlertConsumer
 from app.memory.public import TopologyEntityProjector
 from app.shared.cloudevents import (
+    TELEMETRY_ALERT_OBSERVED_TYPE,
     TELEMETRY_SUBJECT_PATTERN,
+    TOPOLOGY_ENTITY_UPSERTED_TYPE,
     TOPOLOGY_SUBJECT_PATTERN,
     CloudEventEnvelope,
     TelemetryAlertObservedEvent,
     TopologyEntityUpsertedEvent,
-    ensure_utc,
+    compute_cloudevent_signature,
+    extract_cloudevent_signing_fields as _extract_event_fields,
+    normalize_time_utc_us as _normalize_time_utc_us,
     parse_cloudevent,
+    parse_iso_datetime_truncated as _parse_iso_datetime_truncated,
+    verify_cloudevent_raw_json,
+    verify_cloudevent_signature,
 )
 from app.shared.types import TaintLevel
 
@@ -54,244 +57,24 @@ DEFAULT_DURABLE_TELEMETRY = "harness-telemetry-consumer"
 CONTROL_PLANE_SOURCE_PREFIX = "urn:intermind:control-plane:"
 
 _TRUTHY = frozenset({"1", "true", "yes"})
-_FRAC_TRUNC_RE = re.compile(r"(\.\d{6})\d+")
 
 
-def _parse_iso_datetime_truncated(raw: str) -> datetime:
-    """Parse an RFC3339/ISO-8601 timestamp string, truncating sub-microsecond digits."""
-    cleaned = _FRAC_TRUNC_RE.sub(r"\1", raw.strip())
-    if cleaned.endswith(("Z", "z")):
-        cleaned = cleaned[:-1] + "+00:00"
-    return ensure_utc(datetime.fromisoformat(cleaned))
-
-
-def _normalize_time_utc_us(value: Any) -> str:
-    """Normalize datetime or RFC3339 string to UTC microsecond format ``YYYY-MM-DDTHH:MM:SS.ffffffZ``."""
-    if isinstance(value, datetime):
-        return ensure_utc(value).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-    if isinstance(value, str):
-        raw = value.strip()
-        if raw:
-            try:
-                parsed = _parse_iso_datetime_truncated(raw)
-                return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
-            except ValueError:
-                return raw
-    return str(value)
-
-
-def _normalize_iso_timestamp(value: Any) -> str:
-    """Normalize datetime or ISO-8601 UTC string to canonical ``...Z`` format."""
-    if isinstance(value, datetime):
-        return ensure_utc(value).isoformat().replace("+00:00", "Z")
-    if isinstance(value, str):
-        raw = value.strip()
-        if raw:
-            try:
-                parsed = _parse_iso_datetime_truncated(raw)
-                return parsed.isoformat().replace("+00:00", "Z")
-            except ValueError:
-                return raw
-    return str(value)
-
-
-def _canonicalize_value(value: Any) -> Any:
-    """Recursively normalize datetimes/UTC ISO strings for deterministic JSON hashing."""
-    if isinstance(value, BaseModel):
-        return _canonicalize_value(value.model_dump(mode="json"))
-    if isinstance(value, datetime):
-        return _normalize_iso_timestamp(value)
-    if isinstance(value, Mapping):
-        return {str(k): _canonicalize_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_canonicalize_value(item) for item in value]
-    if isinstance(value, str) and ("T" in value) and (value.endswith("Z") or "+00:00" in value):
-        try:
-            parsed = _parse_iso_datetime_truncated(value)
-            return parsed.isoformat().replace("+00:00", "Z")
-        except ValueError:
-            return value
-    return value
-
-
-def _extract_event_fields(
-    event: CloudEventEnvelope | Mapping[str, Any],
-) -> tuple[str, str, str, str, str, str, str, str, str, str]:
-    """Return canonical v2 signing tuple plus provided signature.
-
-    Returns ``(id, workspace_id, source, type, subject, specversion,
-    datacontenttype, time_utc_us, data_sha256, sig)``.
-    """
-    if isinstance(event, CloudEventEnvelope):
-        event_id = event.id.strip()
-        workspace_id = event.workspaceid.strip()
-        source = event.source.strip()
-        event_type = event.type.strip()
-        subject = (event.subject or "").strip()
-        specversion = (event.specversion or "").strip()
-        datacontenttype = (event.datacontenttype or "").strip()
-        time_utc_us = _normalize_time_utc_us(event.time)
-        raw_data = event.data
-        raw_sig = event.im_event_sig
-        if raw_sig is None and event.model_extra:
-            raw_sig = event.model_extra.get("im_event_sig")
-    elif isinstance(event, Mapping):
-        event_id = str(event.get("id") or "").strip()
-        workspace_id = str(
-            event.get("workspaceid") or event.get("workspace_id") or ""
-        ).strip()
-        source = str(event.get("source") or "").strip()
-        event_type = str(event.get("type") or "").strip()
-        subject = str(event.get("subject") or "").strip()
-        specversion = str(event.get("specversion") or "").strip()
-        datacontenttype = str(event.get("datacontenttype") or "").strip()
-        time_utc_us = _normalize_time_utc_us(event.get("time") or "")
-        raw_data = event.get("data")
-        raw_sig = event.get("im_event_sig")
-    else:
-        raise TypeError("event must be a CloudEventEnvelope or mapping")
-
-    canonical_data = _canonicalize_value(raw_data if raw_data is not None else {})
-    data_bytes = json.dumps(
-        canonical_data,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        default=str,
-    ).encode("utf-8")
-    data_sha256 = hashlib.sha256(data_bytes).hexdigest()
-    sig_str = str(raw_sig).strip() if isinstance(raw_sig, str) else ""
-    return (
-        event_id,
-        workspace_id,
-        source,
-        event_type,
-        subject,
-        specversion,
-        datacontenttype,
-        time_utc_us,
-        data_sha256,
-        sig_str,
-    )
-
-
-def compute_cloudevent_signature(
-    event: CloudEventEnvelope | Mapping[str, Any],
-    secret: str,
-) -> str:
-    """Compute canonical v2 HMAC-SHA256 ``im_event_sig`` matching Go control-plane (C3-01 / M3-01).
-
-    Signs compact UTF-8 JSON array:
-    ``["v2", id, workspace_id, source, type, subject, specversion, datacontenttype, time_utc_us, data_sha256]``.
-    """
-    clean_secret = (secret or "").strip()
-    if not clean_secret:
-        raise ValueError("secret must not be empty")
-    (
-        event_id,
-        workspace_id,
-        source,
-        event_type,
-        subject,
-        specversion,
-        datacontenttype,
-        time_utc_us,
-        data_sha256,
-        _,
-    ) = _extract_event_fields(event)
-    canonical_tuple = json.dumps(
-        [
-            "v2",
-            event_id,
-            workspace_id,
-            source,
-            event_type,
-            subject,
-            specversion,
-            datacontenttype,
-            time_utc_us,
-            data_sha256,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    return hmac.new(
-        clean_secret.encode("utf-8"),
-        canonical_tuple,
-        hashlib.sha256,
-    ).hexdigest()
-
-
-def verify_cloudevent_signature(
-    event: CloudEventEnvelope | Mapping[str, Any],
-    secret: str | None,
-) -> bool:
-    """Verify canonical v2 HMAC-SHA256 ``im_event_sig`` (C3-01 / M3-01).
-
-    Covers ``subject``, ``specversion``, and ``datacontenttype`` in addition to
-    ``id``, ``workspace_id``, ``source``, ``type``, microsecond UTC ``time``, and
-    ``data_sha256``. Fails closed if ``secret`` or ``im_event_sig`` is missing/empty.
-    """
-    clean_secret = (secret or "").strip()
-    if not clean_secret:
-        return False
+def _decode_raw_json_object(payload: str | bytes | bytearray | Mapping[str, Any]) -> dict[str, Any]:
+    """Decode raw CloudEvent JSON bytes/str into a dict without mutating nested timestamp strings."""
+    if isinstance(payload, Mapping):
+        return dict(payload)
     try:
-        (
-            event_id,
-            workspace_id,
-            source,
-            event_type,
-            subject,
-            specversion,
-            datacontenttype,
-            time_utc_us,
-            data_sha256,
-            provided_sig,
-        ) = _extract_event_fields(event)
-    except Exception:
-        return False
-    if (
-        not provided_sig
-        or not event_id
-        or not workspace_id
-        or not source
-        or not event_type
-        or not specversion
-        or not datacontenttype
-        or not time_utc_us
-    ):
-        return False
-
-    candidate = provided_sig
-    for prefix in ("sha256=", "v2=", "v1="):
-        if candidate.lower().startswith(prefix):
-            candidate = candidate[len(prefix) :].strip()
-            break
-    if not candidate:
-        return False
-
-    canonical_tuple = json.dumps(
-        [
-            "v2",
-            event_id,
-            workspace_id,
-            source,
-            event_type,
-            subject,
-            specversion,
-            datacontenttype,
-            time_utc_us,
-            data_sha256,
-        ],
-        separators=(",", ":"),
-        ensure_ascii=False,
-    ).encode("utf-8")
-    expected = hmac.new(
-        clean_secret.encode("utf-8"),
-        canonical_tuple,
-        hashlib.sha256,
-    ).hexdigest()
-    return hmac.compare_digest(candidate.lower(), expected.lower())
+        if isinstance(payload, (bytes, bytearray)):
+            decoded = json.loads(bytes(payload).decode("utf-8"))
+        elif isinstance(payload, str):
+            decoded = json.loads(payload)
+        else:
+            raise ValueError(f"Unsupported CloudEvent payload type: {type(payload).__name__}")
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid CloudEvent JSON payload: {exc}") from exc
+    if not isinstance(decoded, dict):
+        raise ValueError("CloudEvent JSON payload must be a JSON object")
+    return decoded
 
 
 def build_nats_connect_kwargs(
@@ -325,6 +108,22 @@ def _assert_subject_workspace_match(subject_workspace: str, event_workspace_id: 
         raise ValueError(
             f"Subject workspace '{subj_ws}' does not match event.workspaceid '{env_ws}'"
         )
+
+
+def _derive_subject_from_raw_event(raw_event: Mapping[str, Any]) -> str:
+    """Resolve NATS subject from raw CloudEvent JSON envelope."""
+    explicit_subject = str(raw_event.get("subject") or "").strip()
+    if explicit_subject:
+        return explicit_subject
+    ws = str(raw_event.get("workspaceid") or raw_event.get("workspace_id") or "").strip()
+    event_type = str(raw_event.get("type") or "").strip()
+    if ws and event_type == TOPOLOGY_ENTITY_UPSERTED_TYPE:
+        return f"intermind.v1.{ws}.topology.entity_upserted"
+    if ws and event_type == TELEMETRY_ALERT_OBSERVED_TYPE:
+        return f"intermind.v1.{ws}.telemetry.alert_observed"
+    raise ValueError(
+        f"Cannot derive NATS subject from CloudEvent type='{event_type}' workspaceid='{ws}'"
+    )
 
 
 class HarnessEventsWorker:
@@ -377,8 +176,14 @@ class HarnessEventsWorker:
         self._nc: Any | None = None
         self._subs: list[Any] = []
 
-    def _evaluate_source_trust(self, event: CloudEventEnvelope) -> bool | None:
+    def _evaluate_source_trust(
+        self,
+        event: CloudEventEnvelope | Mapping[str, Any],
+    ) -> bool | None:
         """Verify HMAC-SHA256 ``im_event_sig`` for control-plane sources when verification is active.
+
+        ALWAYS prefer passing the raw JSON-decoded dict BEFORE Pydantic validation
+        so nested timestamp strings inside ``data`` are hashed verbatim (C3-01).
 
         Returns:
             ``True`` if signature verified validly,
@@ -386,7 +191,16 @@ class HarnessEventsWorker:
             when signing secret or strict mode is enabled,
             ``None`` if signing verification is not enabled and event is not downgraded.
         """
-        claims_control_plane = event.source.strip().startswith(CONTROL_PLANE_SOURCE_PREFIX)
+        if isinstance(event, CloudEventEnvelope):
+            source = event.source.strip()
+            event_id = event.id
+        elif isinstance(event, Mapping):
+            source = str(event.get("source") or "").strip()
+            event_id = str(event.get("id") or "")
+        else:
+            raise TypeError("event must be a CloudEventEnvelope or mapping")
+
+        claims_control_plane = source.startswith(CONTROL_PLANE_SOURCE_PREFIX)
         verification_active = bool(self._event_signing_secret) or self._strict_source_verification
         if not verification_active:
             return None
@@ -396,17 +210,32 @@ class HarnessEventsWorker:
             return True
         logger.warning(
             "Downgrading unsigned or invalidly signed control-plane CloudEvent id=%s source=%s to QUARANTINED/TAINTED",
-            event.id,
-            event.source,
+            event_id,
+            source,
         )
         return False
+
+    async def handle_raw_message(
+        self,
+        raw_bytes: str | bytes | bytearray | Mapping[str, Any],
+        *,
+        subject: str | None = None,
+    ) -> dict[str, Any]:
+        """Verify raw CloudEvent JSON BEFORE Pydantic validation and dispatch by subject (C3-01)."""
+        raw_dict = _decode_raw_json_object(raw_bytes)
+        resolved_subject = subject.strip() if subject and subject.strip() else _derive_subject_from_raw_event(raw_dict)
+        return await self.dispatch_message(resolved_subject, raw_dict)
 
     async def dispatch_message(
         self,
         subject: str,
-        payload: str | bytes,
+        payload: str | bytes | bytearray | Mapping[str, Any],
     ) -> dict[str, Any]:
-        """Route a single NATS message payload by subject with strict workspace binding."""
+        """Route a single NATS message payload by subject with strict workspace binding.
+
+        Runs cryptographic signature verification on the raw JSON dict BEFORE
+        Pydantic validates/parses nested timestamp fields (C3-01).
+        """
         parts = subject.split(".")
         if (
             len(parts) == 5
@@ -415,9 +244,10 @@ class HarnessEventsWorker:
             and parts[3] == "topology"
             and parts[4] == "entity_upserted"
         ):
-            event = parse_cloudevent(payload, TopologyEntityUpsertedEvent)
+            raw_dict = _decode_raw_json_object(payload)
+            source_verified = self._evaluate_source_trust(raw_dict)
+            event = parse_cloudevent(raw_dict, TopologyEntityUpsertedEvent)
             _assert_subject_workspace_match(parts[2], event.workspaceid)
-            source_verified = self._evaluate_source_trust(event)
             facts = await self._projector.handle_event(
                 event,
                 source_verified=source_verified,
@@ -438,9 +268,10 @@ class HarnessEventsWorker:
             and parts[3] == "telemetry"
             and parts[4] == "alert_observed"
         ):
-            event = parse_cloudevent(payload, TelemetryAlertObservedEvent)
+            raw_dict = _decode_raw_json_object(payload)
+            source_verified = self._evaluate_source_trust(raw_dict)
+            event = parse_cloudevent(raw_dict, TelemetryAlertObservedEvent)
             _assert_subject_workspace_match(parts[2], event.workspaceid)
-            source_verified = self._evaluate_source_trust(event)
             incident = await self._alert_consumer.handle_event(event)
             return {
                 "handler": "telemetry.alert_observed",
@@ -506,3 +337,21 @@ class HarnessEventsWorker:
         if self._nc is not None:
             await self._nc.drain()
             self._nc = None
+
+
+__all__ = [
+    "CONTROL_PLANE_SOURCE_PREFIX",
+    "DEFAULT_DURABLE_TELEMETRY",
+    "DEFAULT_DURABLE_TOPOLOGY",
+    "DEFAULT_STREAM_NAME",
+    "HarnessEventsWorker",
+    "TELEMETRY_SUBJECT",
+    "TOPOLOGY_SUBJECT",
+    "_extract_event_fields",
+    "_normalize_time_utc_us",
+    "_parse_iso_datetime_truncated",
+    "build_nats_connect_kwargs",
+    "compute_cloudevent_signature",
+    "verify_cloudevent_raw_json",
+    "verify_cloudevent_signature",
+]

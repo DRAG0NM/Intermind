@@ -13,9 +13,32 @@
 # =============================================================================
 
 services:
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: "${INTERMIND_DB_PASSWORD:?set INTERMIND_DB_PASSWORD in .env}"
+      CP_ROLE_PASSWORD: "${INTERMIND_CP_DB_PASSWORD:?set INTERMIND_CP_DB_PASSWORD in .env}"
+      CP_MIGRATOR_PASSWORD: "${INTERMIND_CP_MIGRATOR_DB_PASSWORD:?set INTERMIND_CP_MIGRATOR_DB_PASSWORD in .env}"
+      HARNESS_ROLE_PASSWORD: "${INTERMIND_HARNESS_DB_PASSWORD:?set INTERMIND_HARNESS_DB_PASSWORD in .env}"
+      SLEEP_ROLE_PASSWORD: "${INTERMIND_SLEEP_DB_PASSWORD:?set INTERMIND_SLEEP_DB_PASSWORD in .env}"
+      PGBOUNCER_DB_PASSWORD: "${INTERMIND_PGBOUNCER_DB_PASSWORD:?set INTERMIND_PGBOUNCER_DB_PASSWORD in .env}"
+
+  pgbouncer:
+    environment:
+      DB_PASSWORD: "${INTERMIND_PGBOUNCER_DB_PASSWORD:?set INTERMIND_PGBOUNCER_DB_PASSWORD in .env}"
+
+  nats:
+    command:
+      - "-js"
+      - "-sd"
+      - "/data"
+      - "-m"
+      - "8222"
+      - "--auth"
+      - "${INTERMIND_NATS_TOKEN:?set INTERMIND_NATS_TOKEN in .env}"
+
   migrate-cp:
     environment:
-      DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:?set INTERMIND_CP_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
+      DATABASE_URL: "postgresql://cp_migrator:${INTERMIND_CP_MIGRATOR_DB_PASSWORD:?set INTERMIND_CP_MIGRATOR_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
 
   migrate-harness:
     environment:
@@ -28,6 +51,8 @@ services:
 
   control-plane:
     environment:
+      # Always activate Go's fail-closed strong-secret boot guard in strict full mode (H3-03).
+      INTERMIND_ENV: "production"
       DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:?set INTERMIND_CP_DB_PASSWORD in .env}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
       NATS_URL: "nats://${INTERMIND_NATS_TOKEN:?set INTERMIND_NATS_TOKEN in .env}@nats:4222"
       INTERMIND_GUARD_API_TOKEN: "${INTERMIND_GUARD_API_TOKEN:?set INTERMIND_GUARD_API_TOKEN in .env}"

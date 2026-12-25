@@ -263,11 +263,14 @@ func TestPgOutboxStoreAppendMarkPublishedRowsAffectedAndRecordFailureUnderRLS(t 
 	if err != nil {
 		t.Fatalf("Append failed: %v", err)
 	}
-	if !appendTx.committed || len(appendTx.execCalls) != 2 {
-		t.Fatalf("expected committed tx with 2 exec calls (set_config + insert), committed=%v calls=%d", appendTx.committed, len(appendTx.execCalls))
+	if !appendTx.committed || len(appendTx.execCalls) != 3 {
+		t.Fatalf("expected committed tx with 3 exec calls (set_config + insert outbox + upsert pending workspace), committed=%v calls=%d", appendTx.committed, len(appendTx.execCalls))
 	}
 	if !strings.Contains(appendTx.execCalls[0].sql, "app.current_workspace_id") {
 		t.Fatalf("expected workspace RLS set_config first, got %s", appendTx.execCalls[0].sql)
+	}
+	if !strings.Contains(appendTx.execCalls[2].sql, "cp.outbox_pending_workspaces") {
+		t.Fatalf("expected upsert into cp.outbox_pending_workspaces third, got %s", appendTx.execCalls[2].sql)
 	}
 
 	// 2. MarkPublished fails with ErrOutboxClaimLost if RowsAffected() == 0 (lease stolen/expired).
@@ -283,9 +286,10 @@ func TestPgOutboxStoreAppendMarkPublishedRowsAffectedAndRecordFailureUnderRLS(t 
 	if err := store.MarkPublished(context.Background(), recID, now); err != nil {
 		t.Fatalf("MarkPublished failed: %v", err)
 	}
-	if !pubTx.committed || len(pubTx.execCalls) != 2 ||
+	if !pubTx.committed || len(pubTx.execCalls) != 3 ||
 		!strings.Contains(pubTx.execCalls[0].sql, "app.current_workspace_id") ||
-		!strings.Contains(strings.ToUpper(pubTx.execCalls[1].sql), "CLAIM_OWNER = $3") {
+		!strings.Contains(strings.ToUpper(pubTx.execCalls[1].sql), "CLAIM_OWNER = $3") ||
+		!strings.Contains(pubTx.execCalls[2].sql, "cp.outbox_pending_workspaces") {
 		t.Fatalf("unexpected MarkPublished exec calls: %+v", pubTx.execCalls)
 	}
 

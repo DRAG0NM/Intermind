@@ -23,7 +23,8 @@ const (
 
 // SignCloudEvent computes the canonical v2 HMAC-SHA256 signature over
 // ["v2", id, workspace_id, source, type, subject, specversion, datacontenttype, time_utc_us, data_sha256]
-// and writes it to ev.Extensions["im_event_sig"].
+// and writes it to the canonical top-level CloudEvents extension attribute ev.IMEventSig ("im_event_sig").
+// If ev.Extensions is already non-nil, it also keeps ev.Extensions["im_event_sig"] synchronized.
 func SignCloudEvent(ev *CloudEvent, secret []byte) {
 	if ev == nil || len(secret) == 0 {
 		return
@@ -32,19 +33,23 @@ func SignCloudEvent(ev *CloudEvent, secret []byte) {
 	if !ok {
 		return
 	}
-	if ev.Extensions == nil {
-		ev.Extensions = make(map[string]string, 1)
+	ev.IMEventSig = sig
+	if ev.Extensions != nil {
+		ev.Extensions[CloudEventSignatureExtension] = sig
 	}
-	ev.Extensions[CloudEventSignatureExtension] = sig
 }
 
-// VerifyCloudEventSignature validates ev.Extensions["im_event_sig"] in constant time
-// against the canonical v2 HMAC-SHA256 payload.
+// VerifyCloudEventSignature validates the CloudEvent HMAC-SHA256 signature in constant time
+// against the canonical v2 payload. It checks top-level ev.IMEventSig first and falls back
+// to legacy ev.Extensions["im_event_sig"] for backward compatibility.
 func VerifyCloudEventSignature(ev CloudEvent, secret []byte) bool {
-	if len(secret) == 0 || len(ev.Extensions) == 0 {
+	if len(secret) == 0 {
 		return false
 	}
-	provided := strings.TrimSpace(ev.Extensions[CloudEventSignatureExtension])
+	provided := strings.TrimSpace(ev.IMEventSig)
+	if provided == "" && len(ev.Extensions) > 0 {
+		provided = strings.TrimSpace(ev.Extensions[CloudEventSignatureExtension])
+	}
 	if provided == "" {
 		return false
 	}
@@ -58,7 +63,7 @@ func VerifyCloudEventSignature(ev CloudEvent, secret []byte) bool {
 // CanonicalCloudEventPayload returns the canonical v2 JSON array bytes, the compact
 // sorted-key UTF-8 data SHA-256 hex digest, and the UTC microsecond timestamp string.
 func CanonicalCloudEventPayload(ev CloudEvent) (payload []byte, dataSHA256 string, timeUTCUs string, err error) {
-	dataBytes, err := canonicalJSONBytes(ev.Data)
+	dataBytes, err := canonicalizeData(ev.Data)
 	if err != nil {
 		return nil, "", "", fmt.Errorf("canonicalize cloudevent data: %w", err)
 	}
@@ -100,9 +105,12 @@ func computeCloudEventSignature(ev CloudEvent, secret []byte) (string, bool) {
 	return hex.EncodeToString(mac.Sum(nil)), true
 }
 
-// canonicalJSONBytes serializes v as deterministic compact JSON with sorted object keys
-// and HTML escaping disabled so Go and Python produce identical SHA-256 digests.
-func canonicalJSONBytes(v any) ([]byte, error) {
+// canonicalizeData serializes v (map[string]any, struct, or json.RawMessage) through
+// json.Marshal -> json.Unmarshal into any (preserving exact wire strings such as nested
+// RFC3339Nano timestamps like observed_at and exact JSON numbers) -> sorted-key json.Encoder
+// with HTML escaping disabled so Go and Python produce identical SHA-256 digests over the
+// exact wire JSON representation (C3-01).
+func canonicalizeData(v any) ([]byte, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
 		return nil, err

@@ -63,6 +63,13 @@ func (m *Module) AllowWorkspaceNamespace(workspaceID contracts.WorkspaceID, name
 	return m
 }
 
+// WithAllowAnyNamespaceInSimulator optionally opts out of strict namespace authorization
+// when running without a live ClusterDriver (legacy simulator tests only; default false).
+func (m *Module) WithAllowAnyNamespaceInSimulator(allow bool) *Module {
+	m.svc.WithAllowAnyNamespaceInSimulator(allow)
+	return m
+}
+
 // WithPGPool attaches a PostgreSQL pgxpool-backed Kubernetes snapshot repository enforcing FORCE RLS.
 func (m *Module) WithPGPool(pool *pgxpool.Pool) *Module {
 	if pool != nil {

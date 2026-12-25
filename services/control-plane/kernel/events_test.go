@@ -31,12 +31,19 @@ func TestCloudEventHMACSignAndVerify(t *testing.T) {
 	}
 
 	kernel.SignCloudEvent(&evt, secret)
-	sig := evt.Extensions[kernel.CloudEventSignatureExtension]
-	if sig == "" {
-		t.Fatalf("expected %q extension to be set", kernel.CloudEventSignatureExtension)
+	if evt.IMEventSig == "" {
+		t.Fatalf("expected top-level %q signature to be set", kernel.CloudEventSignatureExtension)
 	}
 	if !kernel.VerifyCloudEventSignature(evt, secret) {
 		t.Fatal("expected signed CloudEvent to verify")
+	}
+
+	// Legacy fallback: event carrying signature only in Extensions["im_event_sig"] still verifies.
+	legacyEvt := evt
+	legacyEvt.IMEventSig = ""
+	legacyEvt.Extensions = map[string]string{kernel.CloudEventSignatureExtension: evt.IMEventSig}
+	if !kernel.VerifyCloudEventSignature(legacyEvt, secret) {
+		t.Fatal("expected legacy extensions im_event_sig fallback to verify")
 	}
 
 	// Wrong secret rejected.

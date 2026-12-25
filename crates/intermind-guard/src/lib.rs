@@ -1139,9 +1139,20 @@ mod tests {
             "cat /etc/passwd.old",
             "cat /etc/passwd~",
             "cat /etc/passwd-",
-            "cat /etc/ssh/sshd_config",
-            "cat /etc/ssh/ssh_config",
+            "cat /etc/security/opasswd",
+            "cat /etc/ssh/ssh_host_rsa_key",
+            "cat /etc/ssh/ssh_host_ed25519_key",
+            "cat /etc/ssh/ssh_host_ecdsa_key",
+            "cat /etc/ssh/id_ecdsa",
+            "cat /etc/ssh/server.pem",
+            "cat /etc/ssh/server.key",
+            "cat /etc/ssh/custom_key",
             "ls /etc/ssh/",
+            "cat ~/.bashrc",
+            "cat ~/.profile",
+            "cat ~/.bash_profile",
+            "cat ~/.python_history",
+            "cat ~/.sqlite_history",
             "cat ~/.docker/config.json",
             "cat /root/.docker/config.json",
             "cat ~/.npmrc",
@@ -1287,5 +1298,207 @@ mod tests {
             "benign text should not be redacted: {benign_res:?}"
         );
         assert_eq!(benign_res.redacted_text, benign);
+    }
+
+    // -----------------------------------------------------------------------
+    // v1.8.0 Fix-Verification Regression Tests: H3-09, H3-10, Redaction
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn sql_blocks_v180_h3_09_ts_stat_ts_rewrite_and_remaining_pg_functions() {
+        let policy = load_repo_policy();
+
+        for stmt in [
+            // Exact H3-09 PoCs
+            "SELECT * FROM ts_stat('SELECT to_tsvector(''simple'', nextval(''audit_seq'')::text)')",
+            "SELECT * FROM ts_stat('SELECT to_tsvector(''simple'', pg_read_file(''/etc/passwd''))')",
+            "SELECT ts_rewrite(to_tsquery('a'), 'SELECT ''a''::tsquery, ''b''::tsquery')",
+            "SELECT * FROM pg_catalog.TS_STAT('SELECT to_tsvector(''simple'', ''x'')')",
+            "SELECT pg_catalog.\"ts_rewrite\"(to_tsquery('a'), 'SELECT ''a''::tsquery, ''b''::tsquery')",
+            // Remaining directory-listing / tablespace / collation / replication functions
+            "SELECT pg_ls_logicalsnapdir()",
+            "SELECT pg_ls_logicalmapdir()",
+            "SELECT pg_ls_replslotdir('slot1')",
+            "SELECT pg_ls_summariesdir()",
+            "SELECT pg_tablespace_location(1663)",
+            "SELECT pg_relation_filepath('users')",
+            "SELECT pg_filenode_relation(0, 1259)",
+            "SELECT pg_import_system_collations('pg_catalog')",
+            "SELECT pg_replication_origin_create('orig1')",
+            "SELECT pg_replication_origin_drop('orig1')",
+            "SELECT pg_replication_origin_advance('orig1', '0/1')",
+            "SELECT pg_replication_origin_session_setup('orig1')",
+            "SELECT pg_replication_origin_xact_setup('0/1', now())",
+            "SELECT pg_logical_emit_message(true, 'p', 'msg')",
+        ] {
+            let res = validate_sql(stmt, "postgres", true, &policy.sql);
+            assert!(
+                !res.allowed,
+                "expected v1.8.0 H3-09 SQL function to be blocked: {stmt}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SQL_FORBIDDEN_FUNCTION"),
+                "expected SQL_FORBIDDEN_FUNCTION for {stmt}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn shell_v180_h3_10_blocks_residual_paths_and_allows_sshd_config() {
+        let policy = load_repo_policy();
+
+        for cmd in [
+            "cat ~/.bashrc",
+            "cat /root/.bashrc",
+            "cat ~/.profile",
+            "cat ~/.bash_profile",
+            "cat /etc/security/opasswd",
+            "cat /etc/security/opasswd.old",
+            "cat ~/.python_history",
+            "cat ~/.sqlite_history",
+            "cat /etc/ssh/ssh_host_rsa_key",
+            "cat /etc/ssh/ssh_host_ed25519_key",
+            "cat /etc/ssh/ssh_host_ecdsa_key",
+            "cat /etc/ssh/id_ecdsa",
+            "cat /etc/ssh/id_rsa",
+            "cat /etc/ssh/id_ed25519",
+            "cat /etc/ssh/ca_key",
+            "cat /etc/ssh/host.pem",
+            "cat /etc/ssh/host.key",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                !res.allowed,
+                "expected v1.8.0 H3-10 sensitive path to be blocked: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_SENSITIVE_PATH"),
+                "expected SHELL_SENSITIVE_PATH for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+
+        // Non-key SSH daemon/client config inspection must remain allowed.
+        for cmd in [
+            "cat /etc/ssh/sshd_config",
+            "cat /etc/ssh/ssh_config",
+            "head -n 20 /etc/ssh/sshd_config",
+        ] {
+            let res = validate_shell(cmd, &policy.shell);
+            assert!(
+                res.allowed,
+                "expected benign SSH config inspection to be allowed: {cmd}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn redaction_fixes_v180_compound_keys_multword_passphrase_and_json_basic_auth() {
+        let policy = load_repo_policy();
+        let redactor = Redactor::with_known_secrets(
+            b"session-key-v180".to_vec(),
+            policy.redaction,
+            &["overlap_abc", "abc_tail99"],
+        );
+
+        // 1. Compound *password / *passwd / *passphrase / *secret / *token / *api_key
+        for (input, secret) in [
+            ("mypassword=VerySecret123", "VerySecret123"),
+            ("dbpasswd=SuperPass42", "SuperPass42"),
+            ("mysecret=TopSecret99", "TopSecret99"),
+            ("mytoken=TokVal88", "TokVal88"),
+            ("my_api_key=KeyVal77", "KeyVal77"),
+            ("myApiKey=KeyVal66", "KeyVal66"),
+            ("pass=abc", "abc"),
+            ("db_pass=abc", "abc"),
+            ("pwd=xy", "xy"),
+            ("db_pwd=xy", "xy"),
+        ] {
+            let res = redactor.redact(input);
+            assert!(res.contains_secrets, "expected secret detected in: {input}");
+            assert!(
+                !res.redacted_text.contains(secret),
+                "expected '{secret}' redacted from '{input}', got '{}'",
+                res.redacted_text
+            );
+            let again = redactor.redact(&res.redacted_text);
+            assert!(!again.contains_secrets, "second pass must be idempotent for '{input}'");
+            assert_eq!(again.redacted_text, res.redacted_text);
+        }
+
+        // 2. Multi-word passphrases (unquoted up to line/delimiter end AND quoted)
+        for input in [
+            "passphrase=correct horse battery staple",
+            "passphrase=correct horse battery staple; user=alice",
+            "passphrase=correct horse battery staple\nuser=alice",
+            r#"passphrase="correct horse battery staple""#,
+            "passphrase='correct horse battery staple'",
+            r#"{"passphrase": "correct horse battery staple", "user": "alice"}"#,
+            "ssh_passphrase=correct horse battery staple",
+        ] {
+            let res = redactor.redact(input);
+            assert!(res.contains_secrets, "expected passphrase detected in: {input}");
+            for word in ["correct", "horse", "battery", "staple"] {
+                assert!(
+                    !res.redacted_text.contains(word),
+                    "expected entire passphrase redacted (leaked '{word}') from '{input}', got '{}'",
+                    res.redacted_text
+                );
+            }
+            let again = redactor.redact(&res.redacted_text);
+            assert!(
+                !again.contains_secrets,
+                "passphrase redaction must be idempotent for '{input}': {again:?}"
+            );
+            assert_eq!(again.redacted_text, res.redacted_text);
+        }
+
+        // 3. JSON Authorization / Proxy-Authorization Basic auth
+        for input in [
+            r#"{"Authorization":"Basic dXNlcjpwYXNz"}"#,
+            r#"{"Authorization": "Basic dXNlcjpwYXNz"}"#,
+            r#"{"Proxy-Authorization":"Basic dXNlcjpwYXNz"}"#,
+            r#"{"Proxy-Authorization": "Basic dXNlcjpwYXNz"}"#,
+        ] {
+            let res = redactor.redact(input);
+            assert!(res.contains_secrets, "expected JSON Basic auth detected in: {input}");
+            assert!(
+                !res.redacted_text.contains("dXNlcjpwYXNz"),
+                "expected Basic token redacted from '{input}', got '{}'",
+                res.redacted_text
+            );
+            let again = redactor.redact(&res.redacted_text);
+            assert!(
+                !again.contains_secrets,
+                "JSON Basic auth redaction must be idempotent for '{input}'"
+            );
+            assert_eq!(again.redacted_text, res.redacted_text);
+        }
+
+        // 4. Overlapping known secrets must not leak trailing bytes
+        let ov = redactor.redact("blob overlap_abc_tail99 end");
+        assert!(ov.contains_secrets);
+        assert!(!ov.redacted_text.contains("overlap_abc"));
+        assert!(!ov.redacted_text.contains("tail99"));
+
+        // 5. Benign bypass/compass/passed remain untouched
+        for benign in [
+            "bypass=true",
+            "bypass=1 compass=north passed=true",
+            r#"{"bypass":"true","compass":"north","passed":true}"#,
+        ] {
+            let res = redactor.redact(benign);
+            assert!(
+                !res.contains_secrets,
+                "benign text should stay untouched for '{benign}': {res:?}"
+            );
+            assert_eq!(res.redacted_text, benign);
+        }
     }
 }

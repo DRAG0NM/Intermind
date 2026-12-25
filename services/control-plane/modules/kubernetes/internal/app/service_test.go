@@ -15,6 +15,7 @@ import (
 
 func seedDeployment(t *testing.T, svc *app.Service, ws contracts.WorkspaceID, urn string, replicas int32) domain.Deployment {
 	t.Helper()
+	svc.AllowWorkspaceNamespace(ws, "checkout")
 	dep, err := svc.UpsertDeployment(context.Background(), app.UpsertDeploymentInput{
 		WorkspaceID:       ws,
 		URN:               urn,
@@ -368,7 +369,23 @@ func TestKubernetesWorkspaceNamespaceAuthorizationBinding(t *testing.T) {
 
 	svc := app.NewService(nil)
 
-	// Pre-seed a deployment in victim-prod BEFORE attaching a live driver (e.g., legacy DB row).
+	// In default simulator mode (driver nil), unauthorized namespaces (including kube-system) MUST fail closed (H3-02).
+	if _, err := svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
+		WorkspaceID:       ws,
+		URN:               "urn:k8s:prod/kube-system/deployment/coredns",
+		Cluster:           "prod-shared",
+		Namespace:         "kube-system",
+		Name:              "coredns",
+		Image:             "registry.local/coredns:v1",
+		Replicas:          2,
+		AvailableReplicas: 2,
+		Status:            domain.StatusHealthy,
+	}); !errors.Is(err, app.ErrNamespaceNotAuthorized) {
+		t.Fatalf("expected ErrNamespaceNotAuthorized for kube-system in default simulator mode, got %v", err)
+	}
+
+	// Pre-seed a deployment in victim-prod using explicit legacy simulator opt-out to simulate a pre-existing DB row.
+	svc.WithAllowAnyNamespaceInSimulator(true)
 	victimDep, err := svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
 		WorkspaceID:       ws,
 		URN:               "urn:k8s:prod/victim-prod/deployment/payments",
@@ -381,7 +398,7 @@ func TestKubernetesWorkspaceNamespaceAuthorizationBinding(t *testing.T) {
 		Status:            domain.StatusHealthy,
 	})
 	if err != nil {
-		t.Fatalf("pre-seed victim-prod deployment in simulator mode failed: %v", err)
+		t.Fatalf("pre-seed victim-prod deployment with explicit simulator opt-out failed: %v", err)
 	}
 	victimSnap, err := svc.CreateSnapshot(ctx, ws, victimDep.URN)
 	if err != nil {
@@ -442,14 +459,19 @@ func TestKubernetesWorkspaceNamespaceAuthorizationBinding(t *testing.T) {
 		t.Fatalf("expected 0 live driver calls for unauthorized namespace, got scale=%d rollback=%d", drv.scaleCalls, drv.rollbackCalls)
 	}
 
-	// Default derived workspace namespace ws-<first-8-chars-of-ws> ("ws-a1b2c3d4") succeeds!
+	// Default derived workspace namespace uses full sanitized UUID (128-bit, no 32-bit prefix collision) (H3-02).
 	defaultNS := app.DefaultWorkspaceNamespace(ws)
-	if defaultNS != "ws-a1b2c3d4" {
-		t.Fatalf("expected default namespace ws-a1b2c3d4, got %q", defaultNS)
+	wantDefaultNS := "ws-a1b2c3d4-1111-2222-3333-444444444444"
+	if defaultNS != wantDefaultNS {
+		t.Fatalf("expected default namespace %q, got %q", wantDefaultNS, defaultNS)
+	}
+	wsSamePrefix := contracts.WorkspaceID("a1b2c3d4-9999-2222-3333-444444444444")
+	if app.DefaultWorkspaceNamespace(wsSamePrefix) == defaultNS {
+		t.Fatalf("expected distinct default namespaces for UUIDs sharing 8-char prefix, both got %q", defaultNS)
 	}
 	defDep, err := svc.UpsertDeployment(ctx, app.UpsertDeploymentInput{
 		WorkspaceID:       ws,
-		URN:               "urn:k8s:prod/ws-a1b2c3d4/deployment/api",
+		URN:               "urn:k8s:prod/" + defaultNS + "/deployment/api",
 		Cluster:           "prod-shared",
 		Namespace:         defaultNS,
 		Name:              "api",

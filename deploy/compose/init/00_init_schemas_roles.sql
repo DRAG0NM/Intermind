@@ -10,6 +10,7 @@ CREATE SCHEMA IF NOT EXISTS harness;
 -- 3. Parameterize role passwords via psql \getenv (DEV ONLY warning if unset).
 --    Run with INTERMIND_*_DB_PASSWORD env vars or psql -v overrides outside local dev.
 \getenv cp_pw CP_ROLE_PASSWORD
+\getenv cp_migrator_pw CP_MIGRATOR_PASSWORD
 \getenv harness_pw HARNESS_ROLE_PASSWORD
 \getenv sleep_pw SLEEP_ROLE_PASSWORD
 \getenv pgbouncer_pw PGBOUNCER_DB_PASSWORD
@@ -17,6 +18,10 @@ CREATE SCHEMA IF NOT EXISTS harness;
 \if :{?cp_pw}
 \else
   \set cp_pw 'dev_only_local_cp_override_me'
+\endif
+\if :{?cp_migrator_pw}
+\else
+  \set cp_migrator_pw 'dev_only_local_cp_migrator_override_me'
 \endif
 \if :{?harness_pw}
 \else
@@ -32,6 +37,16 @@ CREATE SCHEMA IF NOT EXISTS harness;
 \endif
 
 -- 4. Least-privilege service roles (NO SUPERUSER, NO BYPASSRLS, NO CREATEDB/CREATEROLE)
+--    H3-01 Role Ownership Boundary:
+--    - `cp_migrator` owns schema `cp` and all `cp.*` tables (used ONLY by one-shot `migrate-cp`).
+--    - `cp_role` receives DML-only privileges (`USAGE` on schema `cp`, no `CREATE`, no ownership)
+--      so the runtime control-plane CANNOT execute `ALTER TABLE ... DISABLE ROW LEVEL SECURITY`
+--      or `DROP TABLE`.
+SELECT format(
+  'CREATE ROLE cp_migrator LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD %L',
+  :'cp_migrator_pw'
+) WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cp_migrator') \gexec
+
 SELECT format(
   'CREATE ROLE cp_role LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD %L',
   :'cp_pw'
@@ -54,8 +69,20 @@ SELECT format(
 ) WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pgbouncer_role') \gexec
 
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
-GRANT USAGE ON SCHEMA public TO cp_role, harness_role, sleep_worker_role, pgbouncer_role;
-GRANT USAGE, CREATE ON SCHEMA cp TO cp_role;
+GRANT USAGE ON SCHEMA public TO cp_migrator, cp_role, harness_role, sleep_worker_role, pgbouncer_role;
+
+ALTER SCHEMA cp OWNER TO cp_migrator;
+REVOKE ALL ON SCHEMA cp FROM PUBLIC;
+REVOKE CREATE ON SCHEMA cp FROM cp_role;
+GRANT USAGE ON SCHEMA cp TO cp_role;
+
+ALTER DEFAULT PRIVILEGES FOR ROLE cp_migrator IN SCHEMA cp
+  GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO cp_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE cp_migrator IN SCHEMA cp
+  GRANT USAGE, SELECT ON SEQUENCES TO cp_role;
+ALTER DEFAULT PRIVILEGES FOR ROLE cp_migrator IN SCHEMA cp
+  GRANT EXECUTE ON FUNCTIONS TO cp_role;
+
 GRANT USAGE, CREATE ON SCHEMA harness TO harness_role;
 GRANT USAGE ON SCHEMA harness TO sleep_worker_role;
 

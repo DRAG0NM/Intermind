@@ -49,6 +49,7 @@ class TNRState(StrEnum):
     SUCCEEDED = "succeeded"
     ROLLED_BACK = "rolled_back"
     COMPENSATION_FAILED = "compensation_failed"
+    RECONCILIATION_REQUIRED = "reconciliation_required"
     FAILED_CONTRACT = "failed_contract"
 
 
@@ -789,8 +790,47 @@ class TNRSagaRunner:
                         txn_id=txn_id,
                         simulated=simulated,
                         allow_reconcile_retry=allow_reconcile_retry,
+                        capability=contract.capability,
+                        target_version=clean_target,
                     )
                     if not claim.acquired:
+                        if getattr(claim, "reconciliation_required", False):
+                            if claim.existing_result is not None:
+                                self._store_ledger(
+                                    ledger_key,
+                                    claim.existing_fingerprint,
+                                    claim.existing_result,
+                                )
+                                return claim.existing_result
+                            reconcile_result = TNRSagaResult(
+                                txn_id=claim.txn_id or txn_id,
+                                workspace_id=clean_ws,
+                                capability=contract.capability,
+                                idempotency_key=clean_key,
+                                target_version=clean_target,
+                                state=TNRState.RECONCILIATION_REQUIRED,
+                                escalated_to_human=True,
+                                rollback_triggered=False,
+                                error_code=ErrorCode.TNR_COMPENSATION_FAILED,
+                                reason=(
+                                    f"TNR ledger entry '{clean_key}' requires operator reconciliation "
+                                    "(prior worker lease expired after execution started; refusing duplicate mutation)."
+                                ),
+                                steps=[
+                                    TNRSagaStep(
+                                        phase="at_most_once_guard",
+                                        status="failed",
+                                        detail="refused duplicate external mutation after post-execution lease expiry",
+                                    )
+                                ],
+                                simulated=simulated,
+                            )
+                            self._store_ledger(
+                                ledger_key,
+                                claim.existing_fingerprint,
+                                reconcile_result,
+                            )
+                            return reconcile_result
                         if claim.existing_result is None:
                             raise RuntimeError(
                                 f"TNR ledger entry '{clean_key}' exists without a completed result"
@@ -989,6 +1029,16 @@ class TNRSagaRunner:
                         steps=steps,
                         simulated=simulated,
                     )
+
+                if pg_claimed and self._pg_ledger_store is not None:
+                    mark_fn = getattr(self._pg_ledger_store, "mark_execution_started", None)
+                    if callable(mark_fn):
+                        await mark_fn(
+                            workspace_id=clean_ws,
+                            idempotency_key=clean_key,
+                            owner_instance=getattr(self._pg_ledger_store, "owner_instance", ""),
+                            lease_epoch=1 if pg_lease_epoch is None else pg_lease_epoch,
+                        )
 
                 execution_started = True
             finally:

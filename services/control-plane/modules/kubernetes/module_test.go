@@ -71,8 +71,25 @@ func TestOperatorGets403ForUnauthorizedNamespaceAnd200ForAuthorizedNamespace(t *
 		return w
 	}
 
-	// Pre-seed victim-prod/payments BEFORE live driver is enabled to verify scale is also blocked when live driver turns on.
+	// 0. Even in default simulator mode (no live driver), kube-system and victim-prod MUST be rejected with HTTP 403 (H3-02).
 	w := call(http.MethodPost, "/api/v1/k8s/deployments", `{
+		"urn":"urn:k8s:prod/kube-system/deployment/coredns",
+		"cluster":"shared-prod",
+		"namespace":"kube-system",
+		"name":"coredns",
+		"image":"registry.local/coredns:v1",
+		"replicas":2,
+		"available_replicas":2,
+		"status":"healthy"
+	}`)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for kube-system in default simulator mode, got %d: %s", w.Code, w.Body.String())
+	}
+
+	// Pre-seed victim-prod/payments with explicit legacy simulator opt-out BEFORE live driver is enabled
+	// to verify scale is still blocked when live driver turns on.
+	mod.WithAllowAnyNamespaceInSimulator(true)
+	w = call(http.MethodPost, "/api/v1/k8s/deployments", `{
 		"urn":"urn:k8s:prod/victim-prod/deployment/payments",
 		"cluster":"shared-prod",
 		"namespace":"victim-prod",
@@ -83,7 +100,7 @@ func TestOperatorGets403ForUnauthorizedNamespaceAnd200ForAuthorizedNamespace(t *
 		"status":"healthy"
 	}`)
 	if w.Code != http.StatusOK {
-		t.Fatalf("expected simulator pre-seed to succeed, got %d: %s", w.Code, w.Body.String())
+		t.Fatalf("expected simulator pre-seed with explicit opt-out to succeed, got %d: %s", w.Code, w.Body.String())
 	}
 	var seeded struct {
 		VersionTag string `json:"version_tag"`
@@ -102,7 +119,7 @@ func TestOperatorGets403ForUnauthorizedNamespaceAnd200ForAuthorizedNamespace(t *
 		t.Fatal(err)
 	}
 
-	// Enable live driver and bind ONLY "tenant-payments" (in addition to default "ws-9f8e7d6c").
+	// Enable live driver and bind ONLY "tenant-payments" (in addition to full UUID default "ws-9f8e7d6c-1111-2222-3333-444444444444").
 	drv := &spyClusterDriver{}
 	mod.AllowWorkspaceNamespace(ws, "tenant-payments").WithClusterDriver(drv)
 

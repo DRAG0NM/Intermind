@@ -147,6 +147,11 @@ func (r *OutboxRelay) Run(ctx context.Context, interval time.Duration, onError f
 	}
 }
 
+// PollOnce executes one relay polling cycle by delegating to DispatchBatch.
+func (r *OutboxRelay) PollOnce(ctx context.Context) (RelayStats, error) {
+	return r.DispatchBatch(ctx)
+}
+
 // DispatchBatch fetches eligible unpublished records, publishes each CloudEvent,
 // and marks published records idempotently (or schedules exponential backoff on failure).
 func (r *OutboxRelay) DispatchBatch(ctx context.Context) (RelayStats, error) {

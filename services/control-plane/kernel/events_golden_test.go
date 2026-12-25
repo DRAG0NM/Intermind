@@ -87,7 +87,7 @@ func TestCloudEventSigningGoldenVectors(t *testing.T) {
 
 			secret := []byte(vec.Secret)
 			kernel.SignCloudEvent(&ev, secret)
-			gotSig := ev.Extensions[kernel.CloudEventSignatureExtension]
+			gotSig := ev.IMEventSig
 			if gotSig != vec.ExpectedHMACSHA256 {
 				t.Fatalf("hmac_sha256 mismatch:\n got: %q\nwant: %q", gotSig, vec.ExpectedHMACSHA256)
 			}
@@ -143,6 +143,135 @@ func TestCloudEventSigningDisablesHTMLEscaping(t *testing.T) {
 			t.Fatalf("canonical payload must not HTML-escape %s: %s", escaped, string(payload))
 		}
 	}
+}
+
+func TestRealTopologyWireCloudEventSigningRoundTrip(t *testing.T) {
+	secret := []byte("intermind-real-wire-test-secret-32b")
+	ws := contracts.WorkspaceID("01944000-0000-7000-8000-000000000001")
+	observedAt := time.Date(2026, 12, 25, 2, 10, 11, 677989466, time.UTC)
+
+	t.Run("topology_map_data_with_rfc3339nano_observed_at", func(t *testing.T) {
+		ev := kernel.CloudEvent{
+			SpecVersion:     kernel.CloudEventSpecVersion,
+			ID:              "evt_topo_wire_01",
+			Source:          "urn:intermind:control-plane:topology",
+			Type:            "topology.entity.upserted.v1",
+			Subject:         "intermind.v1.01944000-0000-7000-8000-000000000001.topology.entity_upserted",
+			DataContentType: kernel.CloudEventContentJSON,
+			Time:            observedAt,
+			WorkspaceID:     ws,
+			Data: map[string]any{
+				"entity_urn":  "urn:k8s:prod/checkout/deployment/api",
+				"entity_kind": "service",
+				"name":        "api",
+				"cluster_id":  "prod-us-east",
+				"region":      "us-east-1",
+				"version":     int64(3),
+				"observed_at": observedAt.Format(time.RFC3339Nano),
+				"labels":      map[string]string{"tier": "edge", "app": "checkout"},
+			},
+		}
+
+		kernel.SignCloudEvent(&ev, secret)
+		if ev.IMEventSig == "" {
+			t.Fatal("expected top-level IMEventSig to be populated")
+		}
+		if ev.Extensions != nil {
+			t.Fatalf("expected Extensions to remain nil for standard wire CloudEvent, got %+v", ev.Extensions)
+		}
+
+		wireBytes, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatalf("marshal wire CloudEvent: %v", err)
+		}
+
+		var rawMap map[string]any
+		if err := json.Unmarshal(wireBytes, &rawMap); err != nil {
+			t.Fatalf("unmarshal wire JSON map: %v", err)
+		}
+		wireSig, ok := rawMap["im_event_sig"].(string)
+		if !ok || wireSig == "" || wireSig != ev.IMEventSig {
+			t.Fatalf("expected top-level JSON im_event_sig=%q, got %v", ev.IMEventSig, rawMap["im_event_sig"])
+		}
+		if _, hasNestedExt := rawMap["extensions"]; hasNestedExt {
+			t.Fatalf("expected no nested extensions object on standard wire CloudEvent: %s", string(wireBytes))
+		}
+		dataMap, ok := rawMap["data"].(map[string]any)
+		if !ok || dataMap["observed_at"] != "2026-12-25T02:10:11.677989466Z" {
+			t.Fatalf("expected exact nanosecond observed_at on wire, got %v", rawMap["data"])
+		}
+
+		var roundTripped kernel.CloudEvent
+		if err := json.Unmarshal(wireBytes, &roundTripped); err != nil {
+			t.Fatalf("unmarshal round-tripped CloudEvent: %v", err)
+		}
+		if roundTripped.IMEventSig != ev.IMEventSig {
+			t.Fatalf("round-tripped IMEventSig mismatch: got %q want %q", roundTripped.IMEventSig, ev.IMEventSig)
+		}
+		if !kernel.VerifyCloudEventSignature(roundTripped, secret) {
+			t.Fatal("expected VerifyCloudEventSignature to return true after JSON wire round-trip")
+		}
+
+		origPayload, origSHA, _, err := kernel.CanonicalCloudEventPayload(ev)
+		if err != nil {
+			t.Fatalf("CanonicalCloudEventPayload(orig): %v", err)
+		}
+		rtPayload, rtSHA, _, err := kernel.CanonicalCloudEventPayload(roundTripped)
+		if err != nil {
+			t.Fatalf("CanonicalCloudEventPayload(roundTripped): %v", err)
+		}
+		if origSHA != rtSHA || string(origPayload) != string(rtPayload) {
+			t.Fatalf("canonical payload drifted across wire round-trip:\n orig=%s\n   rt=%s", string(origPayload), string(rtPayload))
+		}
+	})
+
+	t.Run("struct_data_with_time_Time_nanoseconds_and_raw_message", func(t *testing.T) {
+		type topologyPayload struct {
+			EntityURN  string    `json:"entity_urn"`
+			ObservedAt time.Time `json:"observed_at"`
+			Replicas   int       `json:"replicas"`
+		}
+		ev := kernel.CloudEvent{
+			SpecVersion:     kernel.CloudEventSpecVersion,
+			ID:              "evt_topo_wire_02",
+			Source:          "urn:intermind:control-plane:topology",
+			Type:            "topology.entity.upserted.v1",
+			Subject:         "intermind.v1.01944000-0000-7000-8000-000000000001.topology.entity_upserted",
+			DataContentType: kernel.CloudEventContentJSON,
+			Time:            observedAt,
+			WorkspaceID:     ws,
+			Data: topologyPayload{
+				EntityURN:  "urn:k8s:prod/checkout/deployment/worker",
+				ObservedAt: observedAt,
+				Replicas:   4,
+			},
+		}
+
+		kernel.SignCloudEvent(&ev, secret)
+		wireBytes, err := json.Marshal(ev)
+		if err != nil {
+			t.Fatalf("marshal struct CloudEvent: %v", err)
+		}
+
+		var roundTripped kernel.CloudEvent
+		if err := json.Unmarshal(wireBytes, &roundTripped); err != nil {
+			t.Fatalf("unmarshal struct CloudEvent: %v", err)
+		}
+		if !kernel.VerifyCloudEventSignature(roundTripped, secret) {
+			t.Fatal("expected struct-data CloudEvent with nanosecond time.Time to verify after JSON round-trip")
+		}
+
+		// Also verify json.RawMessage data produces identical canonical hash.
+		rawDataBytes, err := json.Marshal(ev.Data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawEv := roundTripped
+		rawEv.Data = json.RawMessage(rawDataBytes)
+		if !kernel.VerifyCloudEventSignature(rawEv, secret) {
+			t.Fatal("expected json.RawMessage data to produce identical canonical signature")
+		}
+	})
 }
 
 func containsSubstr(s, sub string) bool {

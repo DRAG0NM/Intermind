@@ -78,8 +78,10 @@ fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
                 1,
             ),
             (
-                Regex::new(r"(?i)\b(?:Proxy-)?Authorization\s*:\s*Basic\s+([A-Za-z0-9+/_=-]{4,})")
-                    .expect("valid Basic Auth regex"),
+                Regex::new(
+                    r#"(?i)\b(?:Proxy-)?Authorization["']?\s*[:=]\s*["']?Basic\s+([A-Za-z0-9+/_=-]{4,})"#,
+                )
+                .expect("valid Basic Auth regex"),
                 1,
             ),
             (
@@ -89,11 +91,40 @@ fn shared_pattern_regexes() -> &'static [(Regex, usize)] {
                 .expect("valid DSN/URL credential regex"),
                 1,
             ),
+            // Double-quoted KV/JSON secrets (supports multi-word values inside quotes).
             (
                 Regex::new(
-                    r#"(?i)(?:^|[^A-Za-z0-9_])["']?(?:(?:[a-z0-9]+[_-])?(?:password(?:[_-]?hint)?|passwd|passphrase|pass(?:[_-]?hint)?|pwd)|secret|secret[_-]?key|client[_-]?secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key|token)["']?\s*[:=]\s*["']?([^\s"',;}]+)["']?"#,
+                    r#"(?i)(?:^|[^A-Za-z0-9])["']?(?:[A-Za-z0-9_-]*(?:password(?:[_-]?hint)?|passwd|passphrase|secret(?:[_-]?key)?|api[_-]?key|private[_-]?key|token)|pass(?:[_-]?hint)?|pwd)["']?\s*[:=]\s*"((?:[^"\\\r\n]|\\.)+)""#,
                 )
-                .expect("valid KV/JSON secret regex"),
+                .expect("valid double-quoted KV/JSON secret regex"),
+                1,
+            ),
+            // Single-quoted KV secrets (supports multi-word values inside quotes).
+            (
+                Regex::new(
+                    r#"(?i)(?:^|[^A-Za-z0-9])["']?(?:[A-Za-z0-9_-]*(?:password(?:[_-]?hint)?|passwd|passphrase|secret(?:[_-]?key)?|api[_-]?key|private[_-]?key|token)|pass(?:[_-]?hint)?|pwd)["']?\s*[:=]\s*'((?:[^'\\\r\n]|\\.)+)'"#,
+                )
+                .expect("valid single-quoted KV secret regex"),
+                1,
+            ),
+            // Unquoted multi-word passphrase KV (captures entire passphrase up to line/delimiter end).
+            (
+                Regex::new(
+                    r#"(?i)(?:^|[^A-Za-z0-9])["']?[A-Za-z0-9_-]*passphrase["']?\s*[:=]\s*["']?([^\s"',;}\]\r\n](?:[^"',;}\]\r\n]*[^\s"',;}\]\r\n])?)"#,
+                )
+                .expect("valid unquoted passphrase regex"),
+                1,
+            ),
+            // Unquoted single-token KV secrets:
+            // - Compound unambiguous stems (*password, *passwd, *secret, *api_key, *private_key, *token)
+            //   match with any alphanumeric/underscore/hyphen prefix (e.g. mypassword=VerySecret123).
+            // - Short ambiguous stems (pass, pwd) require a non-alphanumeric boundary
+            //   so bypass=true / compass=north / passed=10 do not false-positive.
+            (
+                Regex::new(
+                    r#"(?i)(?:^|[^A-Za-z0-9])["']?(?:[A-Za-z0-9_-]*(?:password(?:[_-]?hint)?|passwd|secret(?:[_-]?key)?|api[_-]?key|private[_-]?key|token)|pass(?:[_-]?hint)?|pwd)["']?\s*[:=]\s*["']?([^\s"',;}\]]+)"#,
+                )
+                .expect("valid unquoted KV secret regex"),
                 1,
             ),
         ]
@@ -135,7 +166,7 @@ impl Redactor {
             None
         } else {
             AhoCorasickBuilder::new()
-                .match_kind(MatchKind::LeftmostLongest)
+                .match_kind(MatchKind::Standard)
                 .build(non_empty_secrets)
                 .ok()
         };
@@ -161,9 +192,9 @@ impl Redactor {
         let placeholder_ranges = self.find_valid_placeholder_ranges(text);
         let mut spans: Vec<MatchSpan> = Vec::new();
 
-        // 1. Exact known session secrets via Aho-Corasick.
+        // 1. Exact known session secrets via Aho-Corasick (overlapping matches merged below).
         if let Some(ac) = &self.known_secrets_ac {
-            for m in ac.find_iter(text) {
+            for m in ac.find_overlapping_iter(text) {
                 if overlaps_or_inside_placeholder(m.start(), m.end(), &placeholder_ranges) {
                     continue;
                 }

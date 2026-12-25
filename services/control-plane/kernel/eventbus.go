@@ -34,6 +34,7 @@ type CloudEvent struct {
 	DataContentType string                `json:"datacontenttype"`
 	WorkspaceID     contracts.WorkspaceID `json:"workspaceid"`
 	TraceParent     string                `json:"traceparent,omitempty"`
+	IMEventSig      string                `json:"im_event_sig,omitempty"`
 	Extensions      map[string]string     `json:"extensions,omitempty"`
 	Data            any                   `json:"data"`
 }

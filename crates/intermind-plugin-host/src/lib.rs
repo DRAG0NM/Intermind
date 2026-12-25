@@ -252,9 +252,14 @@ mod tests {
             "wasmi end-to-end cold-start (compile+instantiate+call, n={iterations}): median={median:?}, p95={p95:?}, max={max:?}"
         );
 
+        #[cfg(not(debug_assertions))]
+        let max_median = Duration::from_millis(5);
+        #[cfg(debug_assertions)]
+        let max_median = Duration::from_millis(50);
+
         assert!(
-            median < Duration::from_millis(5),
-            "expected median end-to-end cold-start < 5ms, got {median:?}"
+            median < max_median,
+            "expected median end-to-end cold-start < {max_median:?}, got {median:?}"
         );
     }
 
@@ -384,9 +389,14 @@ mod tests {
         eprintln!(
             "wasmi json_alert_normalizer linear-memory ABI (n={iterations}): median={median:?}, p95={p95:?}"
         );
+        #[cfg(not(debug_assertions))]
+        let max_median = Duration::from_millis(5);
+        #[cfg(debug_assertions)]
+        let max_median = Duration::from_millis(50);
+
         assert!(
-            median < Duration::from_millis(5),
-            "expected median linear-memory JSON invocation < 5ms, got {median:?}"
+            median < max_median,
+            "expected median linear-memory JSON invocation < {max_median:?}, got {median:?}"
         );
     }
 
@@ -705,9 +715,14 @@ mod tests {
             samples.sort();
             let median = samples[iterations / 2];
             eprintln!("wasmi WIT op `{op_name}` median={median:?} (n={iterations})");
+            #[cfg(not(debug_assertions))]
+            let max_median = Duration::from_millis(5);
+            #[cfg(debug_assertions)]
+            let max_median = Duration::from_millis(50);
+
             assert!(
-                median < Duration::from_millis(5),
-                "expected `{op_name}` median < 5ms, got {median:?}"
+                median < max_median,
+                "expected `{op_name}` median < {max_median:?}, got {median:?}"
             );
         }
     }

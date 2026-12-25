@@ -1,6 +1,6 @@
 # Third-Party Legal Notices & License Inventory
 
-**Product**: Intermind v1.5.0  
+**Product**: Intermind v1.8.0  
 **Document Scope**: First-party licensing statement and third-party dependency license notices across the Rust workspace, Go control plane, Python AI harness, and Web console.
 
 ---
@@ -103,14 +103,25 @@ Intermind first-party source code is licensed under the **PolyForm Noncommercial
 | `@xyflow/react` | `^12.8.5` | `MIT` | Permissive | Interactive causal graph and blast-radius topology canvas |
 | `@tanstack/react-virtual` | `^3.13.12` | `MIT` | Permissive | Virtualized high-volume log and audit stream rendering |
 | `@tanstack/react-table` | `^8.21.3` | `MIT` | Permissive | Headless data grid for incidents, assets, and eval matrices |
-| `i18next` / `react-i18next` | `^25.5.2` / `^15.7.3` | `MIT` | Permissive | Internationalization and pseudo-localization framework |
-| `@ag-ui/core` | `^0.0.42` | `MIT` | Permissive | AG-UI client event types and JSON Patch state stream definitions |
+| `i18next` / `react-i18next` | `^26.3.4` / `^15.7.3` | `MIT` | Permissive | Internationalization and lazy-loaded multi-locale framework |
+| `@ag-ui/core` | `^1.0.7` | `MIT` | Permissive | AG-UI client event types and JSON Patch state stream definitions |
 | `lucide-react` | `^0.544.0` | `ISC` | Permissive | UI iconography |
 | `tailwindcss` | `^4.1.13` | `MIT` | Permissive | Utility-first CSS styling compiler |
+| `vitest` | `^4.1.12` | `MIT` | Permissive | Frontend unit and component test runner (`devDependencies`) |
 
 ---
 
-## 7. Regenerating Full Transitive License Inventories
+## 7. Container & Infrastructure Images (`deploy/compose`)
+
+| Image | Pinned Reference | Upstream License | Category | Role in Intermind |
+| --- | --- | --- | --- | --- |
+| `pgvector/pgvector` | `pgvector/pgvector:pg17` | `PostgreSQL` | Permissive | PostgreSQL 17 + `pgvector` extension for Control Plane & Harness persistence |
+| `edoburu/pgbouncer` | `edoburu/pgbouncer:v1.23.1-p3` | `ISC` (PgBouncer) / `MIT` (packaging) | Permissive | Transaction-mode PostgreSQL connection pooler |
+| `nats` | `nats:2.10-alpine` | `Apache-2.0` | Permissive | Authenticated NATS JetStream event broker |
+
+---
+
+## 8. Regenerating Full Transitive License Inventories
 
 Before publishing release binaries or container images, maintainers can regenerate full transitive dependency and license reports across all four stacks:
 

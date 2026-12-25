@@ -13,9 +13,10 @@ CREATE TABLE IF NOT EXISTS cp.iam_roles (
 CREATE INDEX IF NOT EXISTS idx_cp_iam_roles_ws_actor ON cp.iam_roles (workspace_id, actor_id);
 ALTER TABLE cp.iam_roles ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.iam_roles FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS iam_roles_ws_isolation ON cp.iam_roles;
 CREATE POLICY iam_roles_ws_isolation ON cp.iam_roles
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- Asset: ManagedHost aggregate (credential_ref stores encrypted envelope references only).
 CREATE TABLE IF NOT EXISTS cp.managed_hosts (
@@ -36,9 +37,10 @@ CREATE TABLE IF NOT EXISTS cp.managed_hosts (
 CREATE INDEX IF NOT EXISTS idx_cp_managed_hosts_ws_status ON cp.managed_hosts (workspace_id, status);
 ALTER TABLE cp.managed_hosts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.managed_hosts FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS managed_hosts_ws_isolation ON cp.managed_hosts;
 CREATE POLICY managed_hosts_ws_isolation ON cp.managed_hosts
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- Gateway: SiteTunnel aggregate (SPIFFE SVID mTLS required; static tokens forbidden).
 CREATE TABLE IF NOT EXISTS cp.site_tunnels (
@@ -57,9 +59,10 @@ CREATE TABLE IF NOT EXISTS cp.site_tunnels (
 CREATE INDEX IF NOT EXISTS idx_cp_site_tunnels_ws_state ON cp.site_tunnels (workspace_id, state);
 ALTER TABLE cp.site_tunnels ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.site_tunnels FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS site_tunnels_ws_isolation ON cp.site_tunnels;
 CREATE POLICY site_tunnels_ws_isolation ON cp.site_tunnels
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- Topology: current-state objective graph SoT.
 CREATE TABLE IF NOT EXISTS cp.topology_nodes (
@@ -77,9 +80,10 @@ CREATE TABLE IF NOT EXISTS cp.topology_nodes (
 CREATE INDEX IF NOT EXISTS idx_cp_topology_nodes_ws_kind ON cp.topology_nodes (workspace_id, entity_kind);
 ALTER TABLE cp.topology_nodes ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.topology_nodes FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS topology_nodes_ws_isolation ON cp.topology_nodes;
 CREATE POLICY topology_nodes_ws_isolation ON cp.topology_nodes
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 CREATE TABLE IF NOT EXISTS cp.topology_edges (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -94,9 +98,10 @@ CREATE INDEX IF NOT EXISTS idx_cp_topology_edges_ws_src ON cp.topology_edges (wo
 CREATE INDEX IF NOT EXISTS idx_cp_topology_edges_ws_dst ON cp.topology_edges (workspace_id, target_urn);
 ALTER TABLE cp.topology_edges ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.topology_edges FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS topology_edges_ws_isolation ON cp.topology_edges;
 CREATE POLICY topology_edges_ws_isolation ON cp.topology_edges
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- Telemetry: normalized alert observations.
 CREATE TABLE IF NOT EXISTS cp.alert_observations (
@@ -120,9 +125,10 @@ CREATE INDEX IF NOT EXISTS idx_cp_alerts_ws_target ON cp.alert_observations (wor
 CREATE INDEX IF NOT EXISTS idx_cp_alerts_ws_fp ON cp.alert_observations (workspace_id, fingerprint);
 ALTER TABLE cp.alert_observations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.alert_observations FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS alert_observations_ws_isolation ON cp.alert_observations;
 CREATE POLICY alert_observations_ws_isolation ON cp.alert_observations
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- Compliance: immutable audit trail.
 CREATE TABLE IF NOT EXISTS cp.audit_logs (
@@ -138,9 +144,10 @@ CREATE TABLE IF NOT EXISTS cp.audit_logs (
 CREATE INDEX IF NOT EXISTS idx_cp_audit_logs_ws_time ON cp.audit_logs (workspace_id, recorded_at DESC);
 ALTER TABLE cp.audit_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.audit_logs FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS audit_logs_ws_isolation ON cp.audit_logs;
 CREATE POLICY audit_logs_ws_isolation ON cp.audit_logs
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- Compliance: legal holds protecting partitions or entities from retention purge.
 CREATE TABLE IF NOT EXISTS cp.legal_holds (
@@ -156,9 +163,10 @@ CREATE TABLE IF NOT EXISTS cp.legal_holds (
 CREATE INDEX IF NOT EXISTS idx_cp_legal_holds_ws_active ON cp.legal_holds (workspace_id, target_ref) WHERE active = true;
 ALTER TABLE cp.legal_holds ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.legal_holds FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS legal_holds_ws_isolation ON cp.legal_holds;
 CREATE POLICY legal_holds_ws_isolation ON cp.legal_holds
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- +goose Down
 DROP TABLE IF EXISTS cp.legal_holds;

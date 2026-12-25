@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.7.0" src="https://img.shields.io/badge/release-v1.7.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.8.0" src="https://img.shields.io/badge/release-v1.8.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-324%20tests%20%2F%2032%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-336%20tests%20%2F%2032%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -222,9 +222,9 @@ On the write path, every memory candidate passes through the four-state `MemTX` 
 
 ## Benchmarks & Verification
 
-Measured on Docker Linux/amd64 across the `v1.7.0` codebase and enforced in `.github/workflows/ci.yml`:
+Measured on Docker Linux/amd64 across the `v1.8.0` codebase and enforced in `.github/workflows/ci.yml`:
 
-| Metric | Measured `v1.7.0` | Target / Gate | Verification Entry |
+| Metric | Measured `v1.8.0` | Target / Gate | Verification Entry |
 | :--- | :---: | :---: | :--- |
 | **`wasmi` L1 Wasm cold start & 3-op WIT ABI** | **`61.1 µs`** median (`p95 144 µs`, `wasmi 0.41.3`) | `< 5 ms` | `cargo test -p intermind-plugin-host --release` |
 | **`AsyncMonty` warm sandbox pool** | **`0.56 ms`** median (`p95 0.96 ms`, lifespan warmed) | `< 5 ms` | `pytest tests/test_v11_audit_hardening.py` |
@@ -236,21 +236,21 @@ Measured on Docker Linux/amd64 across the `v1.7.0` codebase and enforced in `.gi
 | **Go Federated Topology 1-hop (100k star)** | **`4.18 ms`** (capped `≤ 8` hops / `≤ 500` nodes) | `< 50 ms` | `go test -race ./modules/topology/...` |
 | **Frontend entry bundle & supply chain** | **`130 kB`** (`38.0 kB` gzip; `0` `pnpm audit` CVEs) | `< 500 kB` | `cd apps/web && pnpm audit && pnpm build` |
 | **Regression, Blind & Chaos Eval Suites** | **`12/12` VCR · `5/5` blind · `5/5` chaos · `3/3` red-team** | `≥ 0.85` / `3/3` | `evals.run_suite`, `evals.blind_runner`, `evals.chaos_benchmark` |
-| **Full-stack Docker Compose Demo & Full E2E** | **`11 / 11` demo + `--migrate-only` + `/metrics` proxy** | non-root + `cap_drop` | `python3 scripts/e2e_smoke.py` |
+| **Full-stack Docker Compose Demo & Full E2E** | **`12 / 12` demo + `cp_migrator` + `/metrics` proxy** | non-root + `cap_drop` | `python3 scripts/e2e_smoke.py` |
 
 <details>
 <summary>Automated CI pipeline (8 GitHub Actions jobs in <code>.github/workflows/ci.yml</code>)</summary>
 
-| Job | Tools | Result (`v1.7.0`) |
+| Job | Tools | Result (`v1.8.0`) |
 | :--- | :--- | :--- |
-| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 0 naming violations; Protobuf & CloudEvents golden vectors valid |
-| **2. Compose Validation** | `docker compose config` (`demo` / `dev` / `full`) | All 3 profiles + strict `docker-compose.full.yml` secret enforcement valid |
-| **3. Rust Workspace** | `cargo test --workspace` (`RUSTFLAGS="-D warnings"`) | **94 passed** (`guard` 40 incl. `query_to_xml`/SHOW WHERE/UTF-8 auth, `plugin-host` 19, `agent` 35) |
-| **4. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **32 packages passed** (`-race`, incl. golden CloudEvent v2, `--migrate-only`, K8s NS binding & Console `FOR UPDATE`); `OK` |
-| **5. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **145 passed live** (132 offline + 11 live PG 17 + 2 live Rust Guard) |
+| **1. Naming & Contracts** | `scripts/check_naming.py` + `buf lint` | 0 naming violations; Protobuf & CloudEvents real-wire interop valid |
+| **2. Compose Validation** | `docker compose config` (`demo` / `dev` / `full`) | All 3 profiles + strict 13-secret `docker-compose.full.yml` overlay valid |
+| **3. Rust Workspace** | `cargo test --workspace` (`RUSTFLAGS="-D warnings"`) | **97 passed** (`guard` 43 incl. `ts_stat`/key-value redaction/`sshd_config`, `plugin-host` 19, `agent` 35) |
+| **4. Go Control Plane** | `go test -race ./...` + `go-arch-lint` | **32 packages passed** (`-race`, incl. top-level wire CloudEvent, `cp_migrator` upgrade & Outbox discovery); `OK` |
+| **5. Python Harness & Evals** | `tach` + `pytest` + `evals` + Live PG 17 & Rust Guard | All modules validated; **154 passed live** (139 offline + 13 live PG 17 + 2 live Rust Guard) |
 | **6. Chaos Lab** | `pytest deploy/chaos-lab` | **19 passed** (5 scenarios × recover + regression auto-rollback) |
 | **7. Web Console & 6 Locales** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **66 passed**; `0` CVEs; 94 modules 0 violations; `130 kB` entry (`38.0 kB` gz) |
-| **8. Live PG 17 Integration (CI)** | `pgvector/pgvector:pg17` service container | `pgbouncer.get_auth`, 10 Go + 5 Alembic migrations, 22+ `cp.*` `FORCE RLS`, Go & Python PG 17 tests live |
+| **8. Live PG 17 Integration (CI)** | `pgvector/pgvector:pg17` service container | `pgbouncer.get_auth`, `cp_migrator` 11 Go + 6 Alembic migrations, 23+ `cp.*` `FORCE RLS`, Go & Python PG 17 tests live |
 
 </details>
 
@@ -263,7 +263,7 @@ Measured on Docker Linux/amd64 across the `v1.7.0` codebase and enforced in `.gi
 
 ```text
 intermind/
-├── .github/workflows/ci.yml    # 7-job CI pipeline across Rust, Go, Python, Chaos Lab, Web, and Compose
+├── .github/workflows/ci.yml    # 8-job CI pipeline across Rust, Go, Python, Chaos Lab, Web, Compose & Live PG 17
 ├── contracts/                  # Protobuf (buf), CloudEvents 1.0, MCP/TNR, AG-UI, WIT, guard-policy.yaml
 ├── crates/
 │   ├── intermind-guard/        # Rust: dual AST, HMAC redaction, Biscuit (PyO3 / gRPC / WASM)
@@ -293,7 +293,8 @@ intermind/
 - **`v1.4.0`:** Multi-region active-active lease election & fencing-token failover (`00007`), two-phase RLS-safe PG outbox claim lease (`00008`), full REST RBAC across all Go modules, template-only DB inspector isolation, Ed25519-signed eBPF CO-RE bundle verification, exhaustive Rust Shell/SQL AST hardening + `wasmi 0.41.3` (`CVE-2025-66627` resolved) + WAL exclusive lock, true append-only PG 17 bi-temporal history (`0003`) + dual-party TNR approvals + zero-leakage multi-agent chaos benchmark, and Web Bearer session auth + static Vite env inlining.
 - **`v1.5.0`:** Multi-worker PostgreSQL 17 TNR ledger, proposals & incident persistence (`0004` + `FORCE RLS`), true progressive AG-UI SSE streaming, authenticated NATS + HMAC-signed CloudEvent provenance verification, Go active gateway connection revocation + full private-CIDR SSRF guard + keyed HMAC console transcript chain + fail-closed production boot guard, 7-service non-root `--profile full` Compose stack, live PG 17 service-container CI, React `ErrorBoundary`, and [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md).
 - **`v1.6.0`:** Live HTTP `ControlPlaneTNRExecutor` & `PrometheusSLOObserver`, Go PGX persistence (`00009` + `/livez`), frontend on-demand lazy locale chunks cutting boot JS by **52%** (`126 kB`), zero-dependency Web Vitals, and **`0` `pnpm audit` vulnerabilities**.
-- **`v1.7.0` (Current):** Cross-language Go↔Python canonical v2 CloudEvent HMAC signing verified against shared `contracts/cloudevents/signing_golden_vectors.json`, strict fail-closed `PrometheusSLOObserver` (no synthetic telemetry fallbacks), PG 17 TNR `lease_epoch` fencing (`0005`), one-shot `--migrate-only` / `migrate-cp` + `migrate-harness` Compose init jobs (`00010`) + strict `docker-compose.full.yml` secret overlay + `.env.example`, K8s workspace-to-namespace authorization binding, Outbox restart workspace discovery + JetStream retention caps, transactional failover idempotency + Console `FOR UPDATE` locking, Rust `query_to_xml*` / `SHOW WHERE` / backup-credential / recursive-grep / UTF-8 Bearer auth hardening, Web two-step `proposal → approval → execute` UI + in-memory Bearer tokens + `/metrics` proxy validation, and CI `pnpm audit` gate.
+- **`v1.7.0`:** Cross-language Go↔Python canonical v2 CloudEvent HMAC signing verified against shared `contracts/cloudevents/signing_golden_vectors.json`, strict fail-closed `PrometheusSLOObserver` (no synthetic telemetry fallbacks), PG 17 TNR `lease_epoch` fencing (`0005`), one-shot `--migrate-only` / `migrate-cp` + `migrate-harness` Compose init jobs (`00010`) + strict `docker-compose.full.yml` secret overlay + `.env.example`, K8s workspace-to-namespace authorization binding, Outbox restart workspace discovery + JetStream retention caps, transactional failover idempotency + Console `FOR UPDATE` locking, Rust `query_to_xml*` / `SHOW WHERE` / backup-credential / recursive-grep / UTF-8 Bearer auth hardening, Web two-step `proposal → approval → execute` UI + in-memory Bearer tokens + `/metrics` proxy validation, and CI `pnpm audit` gate.
+- **`v1.8.0` (Current):** Real-wire Go↔Python CloudEvents 1.0 top-level `im_event_sig` & nanosecond-preserving raw-JSON signature verification, `cp_migrator` schema-owner separation (runtime `cp_role` strictly DML-only & proven unable to disable RLS) with idempotent `v1.6 → v1.8` live upgrade migrations, `FORCE RLS`-safe `cp.outbox_pending_workspaces` trigger & `NULLIF` GUC policies (`00011`) verified live under `cp_role`, at-most-once PG 17 TNR `execution_started_at` / `reconciliation_required` mutation guard (`0006`) + fail-closed dry-run SLO precheck, full 128-bit K8s workspace namespace isolation + simulator enforcement + placeholder-secret boot rejection, Rust `ts_stat`/`ts_rewrite`/replication SQL guards + compound/multi-word credential redaction + `/etc/ssh/sshd_config` read allowance, pullable `edoburu/pgbouncer:v1.23.1-p3`, and authenticated end-to-end `scripts/e2e_smoke.py`.
 
 ---
 
@@ -367,10 +368,10 @@ Intermind builds on work from the systems, security, and agent research communit
 ## Citation & License
 
 ```bibtex
-@software{intermind_v1_7_2026,
+@software{intermind_v1_8_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.7.0},
+  version = {1.8.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
@@ -379,4 +380,4 @@ Intermind builds on work from the systems, security, and agent research communit
 
 This repository is source-available under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). Personal, academic, research, educational, and other noncommercial uses are permitted; **commercial use is strictly prohibited** without a separate written commercial license from the author. Third-party dependency licenses and notices are documented in [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md).
 
-<p align="center"><sub>Intermind · v1.7.0</sub></p>
+<p align="center"><sub>Intermind · v1.8.0</sub></p>

@@ -11,7 +11,9 @@ v1.1 hardening (H-10, M-06):
 
 from __future__ import annotations
 
+import json
 from collections import OrderedDict
+from collections.abc import Mapping
 from typing import Any
 from uuid import UUID
 
@@ -22,6 +24,7 @@ from app.shared.cloudevents import (
     TopologyEntityUpsertedEvent,
     compute_provenance_hash,
     parse_cloudevent,
+    verify_cloudevent_raw_json,
 )
 from app.shared.db import _validate_workspace_id
 from app.shared.types import MemTXZone, TaintLevel
@@ -30,6 +33,7 @@ DEFAULT_TRUSTED_TOPOLOGY_SOURCES: frozenset[str] = frozenset(
     {"urn:intermind:control-plane:topology"}
 )
 DEFAULT_DEDUP_CACHE_SIZE = 10_000
+_CONTROL_PLANE_SOURCE_PREFIX = "urn:intermind:control-plane:"
 
 
 class TopologyEntityProjector:
@@ -42,6 +46,8 @@ class TopologyEntityProjector:
         memtx_gate: MemTXGate | None = None,
         trusted_sources: frozenset[str] | None = None,
         max_dedup_cache: int = DEFAULT_DEDUP_CACHE_SIZE,
+        event_signing_secret: str | None = None,
+        strict_source_verification: bool = False,
     ) -> None:
         self._store = store
         self._memtx_gate = memtx_gate or MemTXGate()
@@ -49,6 +55,8 @@ class TopologyEntityProjector:
             trusted_sources if trusted_sources is not None else DEFAULT_TRUSTED_TOPOLOGY_SOURCES
         )
         self._max_dedup_cache = max_dedup_cache
+        self._event_signing_secret = (event_signing_secret or "").strip()
+        self._strict_source_verification = bool(strict_source_verification)
         self._processed_events: OrderedDict[tuple[str, str], list[BiTemporalFactDTO]] = OrderedDict()
 
     async def handle_raw_event(
@@ -56,10 +64,44 @@ class TopologyEntityProjector:
         raw_payload: str | bytes | dict[str, Any],
         *,
         source_verified: bool | None = None,
+        event_signing_secret: str | None = None,
+        strict_source_verification: bool | None = None,
     ) -> list[BiTemporalFactDTO]:
-        """Validate a raw CloudEvent 1.0 JSON payload and project it into L3."""
+        """Verify raw CloudEvent JSON signature BEFORE Pydantic parsing, then project into L3 (C3-01)."""
+        effective_verified = source_verified
+        effective_secret = (
+            event_signing_secret.strip()
+            if event_signing_secret is not None
+            else self._event_signing_secret
+        )
+        effective_strict = (
+            bool(strict_source_verification)
+            if strict_source_verification is not None
+            else self._strict_source_verification
+        )
+        if effective_verified is None and (effective_secret or effective_strict):
+            raw_dict: Mapping[str, Any] | None = None
+            if isinstance(raw_payload, Mapping):
+                raw_dict = raw_payload
+            else:
+                try:
+                    decoded = json.loads(
+                        raw_payload.decode("utf-8")
+                        if isinstance(raw_payload, (bytes, bytearray))
+                        else raw_payload
+                    )
+                    if isinstance(decoded, Mapping):
+                        raw_dict = decoded
+                except Exception:
+                    raw_dict = None
+            raw_source = str(raw_dict.get("source") or "").strip() if raw_dict is not None else ""
+            if raw_source.startswith(_CONTROL_PLANE_SOURCE_PREFIX):
+                effective_verified = verify_cloudevent_raw_json(raw_payload, effective_secret)
+            else:
+                effective_verified = False
+
         event = parse_cloudevent(raw_payload, TopologyEntityUpsertedEvent)
-        return await self.handle_event(event, source_verified=source_verified)
+        return await self.handle_event(event, source_verified=effective_verified)
 
     async def handle_event(
         self,

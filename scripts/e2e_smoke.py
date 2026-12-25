@@ -7,23 +7,26 @@ when `--control-plane-url` / `--guard-url` are supplied for `--profile full`):
   1. Web `/` returns HTTP 200 HTML with required security headers.
   2. Web `/manifest.webmanifest` returns HTTP 200 with `application/manifest+json`.
   3. Web `/healthz` proxies same-origin Nginx -> Harness health check.
-  4. Harness `/healthz` returns HTTP 200 JSON with `status: "ok"`.
-  5. Harness `/metrics` returns HTTP 200 Prometheus text containing `intermind_http_requests_total`.
-  6. Harness `/api/v1/evals/harness-card` returns HTTP 200 JSON with `ETag`, and
-     conditional `If-None-Match` returns HTTP 304.
-  7. Harness `/api/v1/evals/chaos-benchmark` returns HTTP 200 JSON with `ETag` + HTTP 304.
-  8. Harness `/api/v1/guard/status` returns HTTP 200 JSON with guard mode.
-  9. Harness `/api/v1/memory/timeline?entity=urn:k8s:prod:checkout/deployment/checkout-api`
+  4. Web `/metrics` proxies same-origin Nginx -> Harness Prometheus metrics (`intermind_http_requests_total`).
+  5. Harness `/healthz` returns HTTP 200 JSON with `status: "ok"`.
+  6. Harness `/metrics` returns HTTP 200 Prometheus text containing `intermind_http_requests_total`.
+  7. Harness `/api/v1/evals/harness-card` returns HTTP 200 JSON with `ETag`, and
+     conditional `If-None-Match` returns HTTP 304 (with Bearer token when `--auth-token` is set).
+  8. Harness `/api/v1/evals/chaos-benchmark` returns HTTP 200 JSON with `ETag` + HTTP 304.
+  9. Harness `/api/v1/guard/status` returns HTTP 200 JSON with guard mode.
+ 10. Harness `/api/v1/memory/timeline?entity=urn:k8s:prod:checkout/deployment/checkout-api`
      returns HTTP 200 JSON.
- 10. Harness `POST /api/v1/investigations/INC-2041/stream` streams valid
+ 11. Harness `POST /api/v1/investigations/INC-2041/stream` streams valid
      `text/event-stream` AG-UI frames including `RUN_STARTED` and `RUN_FINISHED`.
- 11. Unauthenticated TNR write fails closed with HTTP 401.
- 12. (Optional `--auth-token`) Authenticated `POST /api/v1/incidents/INC-2041/tnr/proposals`
-     returns HTTP 200/201 with `proposalId` AND self-approval via `/tnr/approvals`
-     fails closed with HTTP 403 (M3-15).
- 13. (Optional `--guard-url`) Live `guard-server /healthz` returns HTTP 200 `status: "ok"`
+ 12. Unauthenticated TNR write fails closed with HTTP 401.
+ 13. (Optional `--auth-token`) Registers `INC-2041` via authenticated live SSE stream
+     (safe on a 100% fresh PG 17 DB), creates a TNR proposal via
+     `POST /api/v1/incidents/INC-2041/tnr/proposals` (HTTP 200/201 with `proposalId`),
+     AND verifies self-approval via `/tnr/approvals` fails closed with HTTP 403 (M3-15).
+ 14. (Optional `--guard-url`) Live `guard-server /healthz` returns HTTP 200 `status: "ok"`
      and Harness `/api/v1/guard/status` reports `rust_bridge_connected == True`.
- 14. (Optional `--control-plane-url`) Live `control-plane /healthz` responds live,
+ 15. (Optional `--control-plane-url`) Live `control-plane /livez` returns HTTP 200 `status: "ok"`,
+     `/healthz` with Bearer token returns HTTP 200 (`status` in `("ok", "healthy")`),
      and unauthenticated `GET /api/v1/topology/regions/leases` fails closed with HTTP 401.
 """
 
@@ -46,6 +49,13 @@ REQUIRED_SECURITY_HEADERS = {
     "x-content-type-options": "nosniff",
     "x-frame-options": "deny",
 }
+
+
+def _auth_headers(headers: dict[str, str], auth_token: str | None) -> dict[str, str]:
+    merged = dict(headers)
+    if auth_token:
+        merged["Authorization"] = f"Bearer {auth_token}"
+    return merged
 
 
 def _http_request(
@@ -152,11 +162,15 @@ def _check_harness_metrics(harness_url: str, timeout: float) -> str:
     return "HTTP 200 Prometheus exposition contains intermind_http_requests_total"
 
 
-def _check_harness_card_etag(harness_url: str, timeout: float) -> str:
+def _check_harness_card_etag(
+    harness_url: str,
+    timeout: float,
+    auth_token: str | None = None,
+) -> str:
     url = f"{harness_url}/api/v1/evals/harness-card"
     status, headers, body = _http_request(
         url,
-        headers={"Accept": "application/json"},
+        headers=_auth_headers({"Accept": "application/json"}, auth_token),
         timeout=timeout,
     )
     if status != 200:
@@ -170,7 +184,7 @@ def _check_harness_card_etag(harness_url: str, timeout: float) -> str:
 
     status_304, _, _ = _http_request(
         url,
-        headers={"Accept": "application/json", "If-None-Match": etag},
+        headers=_auth_headers({"Accept": "application/json", "If-None-Match": etag}, auth_token),
         timeout=timeout,
     )
     if status_304 != 304:
@@ -180,11 +194,15 @@ def _check_harness_card_etag(harness_url: str, timeout: float) -> str:
     return f"HTTP 200 JSON (ETag={etag}) + conditional If-None-Match HTTP 304"
 
 
-def _check_memory_timeline(harness_url: str, timeout: float) -> str:
+def _check_memory_timeline(
+    harness_url: str,
+    timeout: float,
+    auth_token: str | None = None,
+) -> str:
     url = f"{harness_url}/api/v1/memory/timeline?entity={urllib.request.quote(TARGET_ENTITY_URN, safe='')}"
     status, _, body = _http_request(
         url,
-        headers={"Accept": "application/json"},
+        headers=_auth_headers({"Accept": "application/json"}, auth_token),
         timeout=timeout,
     )
     if status != 200:
@@ -195,7 +213,11 @@ def _check_memory_timeline(harness_url: str, timeout: float) -> str:
     return f"HTTP 200 JSON (keys={sorted(parsed.keys())})"
 
 
-def _check_ag_ui_stream(harness_url: str, timeout: float) -> str:
+def _check_ag_ui_stream(
+    harness_url: str,
+    timeout: float,
+    auth_token: str | None = None,
+) -> str:
     url = f"{harness_url}/api/v1/investigations/INC-2041/stream"
     payload = json.dumps(
         {
@@ -213,10 +235,13 @@ def _check_ag_ui_stream(harness_url: str, timeout: float) -> str:
     status, headers, body = _http_request(
         url,
         method="POST",
-        headers={
-            "Accept": "text/event-stream",
-            "Content-Type": "application/json",
-        },
+        headers=_auth_headers(
+            {
+                "Accept": "text/event-stream",
+                "Content-Type": "application/json",
+            },
+            auth_token,
+        ),
         data=payload,
         timeout=timeout,
     )
@@ -247,9 +272,28 @@ def _check_web_proxy_healthz(web_url: str, timeout: float) -> str:
     return f"HTTP 200 same-origin Nginx -> Harness proxy verified (service={parsed.get('service')!r})"
 
 
-def _check_chaos_benchmark_etag(harness_url: str, timeout: float) -> str:
+def _check_web_proxy_metrics(web_url: str, timeout: float) -> str:
+    url = f"{web_url}/metrics"
+    status, _, body = _http_request(url, headers={"Accept": "text/plain"}, timeout=timeout)
+    if status != 200:
+        raise AssertionError(f"GET {url} expected HTTP 200 via Nginx proxy, got {status}")
+    text = body.decode("utf-8", errors="replace")
+    if "intermind_http_requests_total" not in text:
+        raise AssertionError(f"GET {url} missing metric 'intermind_http_requests_total'")
+    return "HTTP 200 same-origin Nginx -> Harness /metrics verified (contains intermind_http_requests_total)"
+
+
+def _check_chaos_benchmark_etag(
+    harness_url: str,
+    timeout: float,
+    auth_token: str | None = None,
+) -> str:
     url = f"{harness_url}/api/v1/evals/chaos-benchmark"
-    status, headers, body = _http_request(url, headers={"Accept": "application/json"}, timeout=timeout)
+    status, headers, body = _http_request(
+        url,
+        headers=_auth_headers({"Accept": "application/json"}, auth_token),
+        timeout=timeout,
+    )
     if status != 200:
         raise AssertionError(f"GET {url} expected HTTP 200, got {status}")
     parsed = json.loads(body.decode("utf-8"))
@@ -259,16 +303,26 @@ def _check_chaos_benchmark_etag(harness_url: str, timeout: float) -> str:
     if not etag:
         raise AssertionError(f"GET {url} missing ETag response header")
     status_304, _, _ = _http_request(
-        url, headers={"Accept": "application/json", "If-None-Match": etag}, timeout=timeout
+        url,
+        headers=_auth_headers({"Accept": "application/json", "If-None-Match": etag}, auth_token),
+        timeout=timeout,
     )
     if status_304 != 304:
         raise AssertionError(f"Conditional GET {url} expected HTTP 304, got {status_304}")
     return f"HTTP 200 JSON (5 scenarios, ETag={etag}) + conditional HTTP 304"
 
 
-def _check_guard_status(harness_url: str, timeout: float) -> str:
+def _check_guard_status(
+    harness_url: str,
+    timeout: float,
+    auth_token: str | None = None,
+) -> str:
     url = f"{harness_url}/api/v1/guard/status"
-    status, _, body = _http_request(url, headers={"Accept": "application/json"}, timeout=timeout)
+    status, _, body = _http_request(
+        url,
+        headers=_auth_headers({"Accept": "application/json"}, auth_token),
+        timeout=timeout,
+    )
     if status != 200:
         raise AssertionError(f"GET {url} expected HTTP 200, got {status}")
     parsed = json.loads(body.decode("utf-8"))
@@ -306,6 +360,10 @@ def _check_authenticated_tnr_proposal_and_self_approval_403(
     timeout: float,
     auth_token: str,
 ) -> str:
+    # Ensure INC-2041 is registered via authenticated live SSE stream first so
+    # this flow succeeds cleanly even against a 100% fresh PostgreSQL 17 database.
+    _check_ag_ui_stream(harness_url, timeout, auth_token=auth_token)
+
     txn_id = f"smoke_tnr_{secrets.token_hex(6)}"
     proposal_url = f"{harness_url}/api/v1/incidents/INC-2041/tnr/proposals"
     proposal_payload = json.dumps(
@@ -381,11 +439,15 @@ def _check_guard_server_healthz(guard_url: str, timeout: float) -> str:
     return "HTTP 200 live Rust guard-server status=ok"
 
 
-def _check_harness_rust_bridge_connected(harness_url: str, timeout: float) -> str:
+def _check_harness_rust_bridge_connected(
+    harness_url: str,
+    timeout: float,
+    auth_token: str | None = None,
+) -> str:
     url = f"{harness_url}/api/v1/guard/status"
     status, _, body = _http_request(
         url,
-        headers={"Accept": "application/json"},
+        headers=_auth_headers({"Accept": "application/json"}, auth_token),
         timeout=timeout,
     )
     if status != 200:
@@ -405,21 +467,39 @@ def _check_harness_rust_bridge_connected(harness_url: str, timeout: float) -> st
     )
 
 
+def _check_control_plane_livez(control_plane_url: str, timeout: float) -> str:
+    url = f"{control_plane_url}/livez"
+    status, _, body = _http_request(
+        url,
+        headers={"Accept": "application/json"},
+        timeout=timeout,
+    )
+    if status != 200:
+        raise AssertionError(f"GET {url} expected HTTP 200, got {status}")
+    parsed = json.loads(body.decode("utf-8")) if body else {}
+    if not isinstance(parsed, dict) or parsed.get("status") != "ok":
+        raise AssertionError(f"GET {url} expected status='ok', got {parsed!r}")
+    return f"HTTP 200 live Go control-plane /livez status=ok service={parsed.get('service')!r}"
+
+
 def _check_control_plane_healthz(
     control_plane_url: str,
     timeout: float,
     auth_token: str | None = None,
 ) -> str:
     url = f"{control_plane_url}/healthz"
-    headers = {"Accept": "application/json"}
-    if auth_token:
-        headers["Authorization"] = f"Bearer {auth_token}"
+    headers = _auth_headers({"Accept": "application/json"}, auth_token)
     status, _, body = _http_request(url, headers=headers, timeout=timeout)
     parsed = json.loads(body.decode("utf-8")) if body else {}
     if status == 200:
-        if not isinstance(parsed, dict) or parsed.get("status") != "ok":
-            raise AssertionError(f"GET {url} expected status='ok', got {parsed!r}")
-        return f"HTTP 200 live Go control-plane status=ok component={parsed.get('component')!r}"
+        if not isinstance(parsed, dict) or parsed.get("status") not in ("ok", "healthy"):
+            raise AssertionError(
+                f"GET {url} expected status in ('ok', 'healthy'), got {parsed!r}"
+            )
+        return (
+            f"HTTP 200 live Go control-plane status={parsed.get('status')!r} "
+            f"component={parsed.get('component')!r}"
+        )
     if (
         status == 401
         and not auth_token
@@ -427,7 +507,9 @@ def _check_control_plane_healthz(
         and parsed.get("error_code") == "UNAUTHORIZED"
     ):
         return "HTTP 401 live Go control-plane /healthz responded fail-closed (auth middleware active)"
-    raise AssertionError(f"GET {url} expected HTTP 200 (or fail-closed 401 when unauthenticated), got {status}: {parsed!r}")
+    raise AssertionError(
+        f"GET {url} expected HTTP 200 (or fail-closed 401 when unauthenticated), got {status}: {parsed!r}"
+    )
 
 
 def _check_control_plane_auth_negative_401(control_plane_url: str, timeout: float) -> str:
@@ -495,13 +577,29 @@ def main(argv: list[str] | None = None) -> int:
         ("web.root_html_and_security_headers", lambda: _check_web_root(web_url, timeout)),
         ("web.manifest_webmanifest", lambda: _check_web_manifest(web_url, timeout)),
         ("web.same_origin_proxy_healthz", lambda: _check_web_proxy_healthz(web_url, timeout)),
+        ("web.same_origin_proxy_metrics", lambda: _check_web_proxy_metrics(web_url, timeout)),
         ("harness.healthz", lambda: _check_harness_healthz(harness_url, timeout)),
         ("harness.metrics", lambda: _check_harness_metrics(harness_url, timeout)),
-        ("harness.card_etag_304", lambda: _check_harness_card_etag(harness_url, timeout)),
-        ("harness.chaos_benchmark_etag_304", lambda: _check_chaos_benchmark_etag(harness_url, timeout)),
-        ("harness.guard_status", lambda: _check_guard_status(harness_url, timeout)),
-        ("harness.memory_timeline", lambda: _check_memory_timeline(harness_url, timeout)),
-        ("harness.ag_ui_stream", lambda: _check_ag_ui_stream(harness_url, timeout)),
+        (
+            "harness.card_etag_304",
+            lambda: _check_harness_card_etag(harness_url, timeout, auth_token=auth_token),
+        ),
+        (
+            "harness.chaos_benchmark_etag_304",
+            lambda: _check_chaos_benchmark_etag(harness_url, timeout, auth_token=auth_token),
+        ),
+        (
+            "harness.guard_status",
+            lambda: _check_guard_status(harness_url, timeout, auth_token=auth_token),
+        ),
+        (
+            "harness.memory_timeline",
+            lambda: _check_memory_timeline(harness_url, timeout, auth_token=auth_token),
+        ),
+        (
+            "harness.ag_ui_stream",
+            lambda: _check_ag_ui_stream(harness_url, timeout, auth_token=auth_token),
+        ),
         ("harness.write_auth_negative_401", lambda: _check_write_auth_negative_401(harness_url, timeout)),
     ]
 
@@ -520,11 +618,19 @@ def main(argv: list[str] | None = None) -> int:
         checks.append(
             (
                 "harness.rust_bridge_connected",
-                lambda: _check_harness_rust_bridge_connected(harness_url, timeout),
+                lambda: _check_harness_rust_bridge_connected(
+                    harness_url, timeout, auth_token=auth_token
+                ),
             )
         )
 
     if control_plane_url:
+        checks.append(
+            (
+                "control_plane.livez",
+                lambda: _check_control_plane_livez(control_plane_url, timeout),
+            )
+        )
         checks.append(
             (
                 "control_plane.healthz",

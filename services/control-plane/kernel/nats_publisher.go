@@ -173,7 +173,11 @@ func (p *NATSJetStreamPublisher) Publish(ctx context.Context, evt CloudEvent) er
 	msg.Header.Set("ce-source", evt.Source)
 	msg.Header.Set("ce-id", evt.ID)
 	msg.Header.Set("Content-Type", CloudEventContentJSON)
-	if sig := evt.Extensions[CloudEventSignatureExtension]; sig != "" {
+	sig := strings.TrimSpace(evt.IMEventSig)
+	if sig == "" && len(evt.Extensions) > 0 {
+		sig = strings.TrimSpace(evt.Extensions[CloudEventSignatureExtension])
+	}
+	if sig != "" {
 		msg.Header.Set("ce-im-event-sig", sig)
 	}
 

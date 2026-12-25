@@ -12,12 +12,13 @@ CREATE TABLE IF NOT EXISTS cp.workspaces (
 
 ALTER TABLE cp.workspaces ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.workspaces FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS workspaces_ws_isolation ON cp.workspaces;
 CREATE POLICY workspaces_ws_isolation ON cp.workspaces
-    USING (id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 -- Append-only time-partitioned outbox table (implementation_spec.md §2.2).
-CREATE TABLE cp.outbox_events (
+CREATE TABLE IF NOT EXISTS cp.outbox_events (
     id              UUID NOT NULL DEFAULT gen_random_uuid(),
     workspace_id    UUID NOT NULL,
     event_type      TEXT NOT NULL,            -- e.g. 'topology.entity.upserted.v1'
@@ -30,20 +31,22 @@ CREATE TABLE cp.outbox_events (
 
 -- Default catch-all partition; background maintenance pre-creates daily partitions
 -- and drops partitions older than 7 days to eliminate VACUUM bloat.
-CREATE TABLE cp.outbox_events_default PARTITION OF cp.outbox_events DEFAULT;
-CREATE INDEX idx_cp_outbox_created ON cp.outbox_events (created_at, workspace_id);
+CREATE TABLE IF NOT EXISTS cp.outbox_events_default PARTITION OF cp.outbox_events DEFAULT;
+CREATE INDEX IF NOT EXISTS idx_cp_outbox_created ON cp.outbox_events (created_at, workspace_id);
 
 ALTER TABLE cp.outbox_events ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.outbox_events FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS outbox_events_ws_isolation ON cp.outbox_events;
 CREATE POLICY outbox_events_ws_isolation ON cp.outbox_events
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 ALTER TABLE cp.outbox_events_default ENABLE ROW LEVEL SECURITY;
 ALTER TABLE cp.outbox_events_default FORCE ROW LEVEL SECURITY;
+DROP POLICY IF EXISTS outbox_events_default_ws_isolation ON cp.outbox_events_default;
 CREATE POLICY outbox_events_default_ws_isolation ON cp.outbox_events_default
-    USING (workspace_id = current_setting('app.current_workspace_id', true)::uuid)
-    WITH CHECK (workspace_id = current_setting('app.current_workspace_id', true)::uuid);
+    USING (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid)
+    WITH CHECK (workspace_id = NULLIF(current_setting('app.current_workspace_id', true), '')::uuid);
 
 DO $$
 BEGIN

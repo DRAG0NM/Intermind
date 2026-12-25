@@ -195,6 +195,8 @@ async def test_c3_02_fabricated_fallback_constants_removed_and_empty_alerts_roll
 
     def handler(request: httpx.Request) -> httpx.Response:
         nonlocal rollback_called
+        if request.url.host == "prometheus.local" and request.url.path == "/api/v1/query":
+            return httpx.Response(503, json={"status": "error", "error": "prometheus unavailable"})
         if request.url.path == "/api/v1/k8s/deployments/lookup":
             return httpx.Response(
                 200,
@@ -241,7 +243,7 @@ async def test_c3_02_fabricated_fallback_constants_removed_and_empty_alerts_roll
     executor = ControlPlaneTNRExecutor(
         control_plane_url=CP_BASE_URL,
         auth_secret=AUTH_SECRET,
-        prometheus_url="",
+        prometheus_url=PROM_BASE_URL,
         client=mock_client,
     )
     inc_svc = IncidentService()

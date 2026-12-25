@@ -61,8 +61,12 @@ jobs:
 
       - name: Validate full compose profile with explicit non-default secrets
         env:
+          INTERMIND_DB_PASSWORD: ci_dummy_postgres_db_password_32b_ok
           INTERMIND_CP_DB_PASSWORD: ci_dummy_cp_db_password_32bytes_ok
+          INTERMIND_CP_MIGRATOR_DB_PASSWORD: ci_dummy_cp_migrator_pw_32bytes_ok
           INTERMIND_HARNESS_DB_PASSWORD: ci_dummy_harness_db_password_ok
+          INTERMIND_SLEEP_DB_PASSWORD: ci_dummy_sleep_db_password_32bytes
+          INTERMIND_PGBOUNCER_DB_PASSWORD: ci_dummy_pgbouncer_pw_32bytes_ok
           INTERMIND_NATS_TOKEN: ci_dummy_nats_token_32bytes_ok
           INTERMIND_AUTH_SECRET: ci_dummy_auth_secret_32bytes_minimum_ok
           INTERMIND_GUARD_HMAC_KEY: ci_dummy_guard_hmac_key_32bytes_ok
@@ -255,10 +259,11 @@ jobs:
             sudo apt-get install -y --no-install-recommends postgresql-client
           fi
 
-      - name: Initialize PG 17 schemas, least-privilege roles & PgBouncer auth_query (M2-16)
+      - name: Initialize PG 17 schemas, least-privilege roles & PgBouncer auth_query (M2-16, H3-01)
         env:
           PGPASSWORD: ci_postgres_password
           CP_ROLE_PASSWORD: ci_cp_password
+          CP_MIGRATOR_PASSWORD: ci_cp_migrator_password
           HARNESS_ROLE_PASSWORD: ci_harness_password
           SLEEP_ROLE_PASSWORD: ci_sleep_password
           PGBOUNCER_DB_PASSWORD: ci_pgbouncer_password
@@ -266,27 +271,30 @@ jobs:
           psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U postgres -d intermind \
             -f deploy/compose/init/00_init_schemas_roles.sql
 
-          # Verify pgbouncer_role can execute pgbouncer.get_auth() for app roles only
+          # Verify pgbouncer_role can execute pgbouncer.get_auth() for runtime app roles only
           PGPASSWORD=ci_pgbouncer_password psql -v ON_ERROR_STOP=1 -At \
             -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
             -c "SELECT count(*) FROM pgbouncer.get_auth('cp_role')" | grep -qx '1'
           PGPASSWORD=ci_pgbouncer_password psql -v ON_ERROR_STOP=1 -At \
             -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
             -c "SELECT count(*) FROM pgbouncer.get_auth('postgres')" | grep -qx '0'
+          PGPASSWORD=ci_pgbouncer_password psql -v ON_ERROR_STOP=1 -At \
+            -h 127.0.0.1 -p 5432 -U pgbouncer_role -d intermind \
+            -c "SELECT count(*) FROM pgbouncer.get_auth('cp_migrator')" | grep -qx '0'
 
-      - name: Apply all 10 Go cp.* migrations (00001..00010) as cp_role and verify FORCE RLS
+      - name: Apply all 11 Go cp.* migrations (00001..00011) as cp_migrator and verify FORCE RLS & ownership (H3-01)
         env:
-          PGPASSWORD: ci_cp_password
+          PGPASSWORD: ci_cp_migrator_password
         run: |
           set -euo pipefail
           count=0
           for f in services/control-plane/migrations/[0-9][0-9][0-9][0-9][0-9]_*.sql; do
-            echo "Applying Go migration: $f"
+            echo "Applying Go migration as cp_migrator: $f"
             awk '/^-- \+goose Down/{exit} {print}' "$f" | \
-              psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U cp_role -d intermind
+              psql -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 5432 -U cp_migrator -d intermind
             count=$((count + 1))
           done
-          test "$count" -eq 10
+          test "$count" -eq 11
 
           # Verify every table and partition in cp schema has ENABLE + FORCE RLS
           missing_rls=$(PGPASSWORD=ci_postgres_password psql -v ON_ERROR_STOP=1 -At \
@@ -299,33 +307,58 @@ jobs:
             -h 127.0.0.1 -p 5432 -U postgres -d intermind \
             -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'cp' AND c.relkind IN ('r', 'p');")
           echo "Total cp.* tables/partitions with FORCE RLS: ${cp_tables}"
-          test "$cp_tables" -ge 22
+          test "$cp_tables" -ge 23
 
-      - name: Run Go live PG 17 integration tests as cp_role (0 skipped)
+          # Verify cp_migrator owns cp.* tables (0 owned by runtime cp_role)
+          cp_role_owned=$(PGPASSWORD=ci_postgres_password psql -v ON_ERROR_STOP=1 -At \
+            -h 127.0.0.1 -p 5432 -U postgres -d intermind \
+            -c "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN pg_roles r ON r.oid = c.relowner WHERE n.nspname = 'cp' AND c.relkind IN ('r', 'p') AND r.rolname = 'cp_role';")
+          echo "cp.* tables owned by runtime cp_role (must be 0): ${cp_role_owned}"
+          test "$cp_role_owned" -eq 0
+
+          # Negative security proof (H3-01): runtime cp_role MUST NOT be able to disable RLS
+          if PGPASSWORD=ci_cp_password psql -v ON_ERROR_STOP=1 \
+            -h 127.0.0.1 -p 5432 -U cp_role -d intermind \
+            -c "ALTER TABLE cp.workspaces DISABLE ROW LEVEL SECURITY;" 2>/tmp/cp_role_rls_err.log; then
+            echo "ERROR: cp_role was able to DISABLE ROW LEVEL SECURITY on cp.workspaces!"
+            exit 1
+          fi
+          grep -Eqi "must be owner|permission denied" /tmp/cp_role_rls_err.log
+
+      - name: Run Go live PG 17 integration tests as cp_role & cp_migrator (0 skipped)
         working-directory: services/control-plane
         env:
           INTERMIND_TEST_CP_PG_URL: postgresql://cp_role:ci_cp_password@127.0.0.1:5432/intermind?sslmode=disable
+          INTERMIND_TEST_CP_MIGRATE_PG_URL: postgresql://cp_migrator:ci_cp_migrator_password@127.0.0.1:5432/intermind?sslmode=disable
         run: |
           set -euo pipefail
-          go test -v -race -count=1 ./modules/topology/internal/repo ./modules/compliance/internal/repo ./modules/console/internal/repo -run TestPGXLive | tee /tmp/go_pg17.log
+          go test -v -race -count=1 ./kernel -run "TestPgOutboxStoreLiveRestartDiscoveryUnderCPRole|TestMigrationsLiveUpgradeFromV16Database" | tee /tmp/go_pg17_kernel.log
+          go test -v -race -count=1 ./modules/topology/internal/repo ./modules/compliance/internal/repo ./modules/console/internal/repo -run TestPGXLive | tee /tmp/go_pg17_repos.log
+          cat /tmp/go_pg17_kernel.log /tmp/go_pg17_repos.log > /tmp/go_pg17.log
           if grep -q -- "--- SKIP:" /tmp/go_pg17.log; then
             echo "ERROR: Go live PG 17 integration tests unexpectedly skipped!"
             exit 1
           fi
+          grep -q -- "--- PASS: TestPgOutboxStoreLiveRestartDiscoveryUnderCPRole" /tmp/go_pg17.log
+          grep -q -- "--- PASS: TestMigrationsLiveUpgradeFromV16Database" /tmp/go_pg17.log
           grep -q -- "--- PASS: TestPGXLive" /tmp/go_pg17.log
 
       - name: Install Python harness dependencies
         working-directory: services/harness
         run: uv sync --frozen --dev
 
-      - name: Apply all 5 Python Alembic migrations (0001..0005) as harness_role
+      - name: Apply all 6 Python Alembic migrations (0001..0006) as harness_role
         working-directory: services/harness
         env:
           INTERMIND_HARNESS_DATABASE_URL: postgresql+psycopg://harness_role:ci_harness_password@127.0.0.1:5432/intermind
         run: |
           set -euo pipefail
+          alembic_count=$(ls -1 migrations/versions/00[0-9][0-9]_*.py | wc -l)
+          echo "Python Alembic migration files: ${alembic_count}"
+          test "$alembic_count" -eq 6
           uv run alembic upgrade head
-          uv run alembic current | grep -q "0005_tnr_lease_fencing"
+          uv run alembic current | grep -q "0006_"
+          uv run alembic current | grep -q "(head)"
 
       - name: Run Python live PG 17 integration tests as harness_role (0 skipped)
         working-directory: services/harness

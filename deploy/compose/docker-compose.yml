@@ -26,6 +26,7 @@ services:
       # DEV ONLY default — override via env/.env outside local development.
       POSTGRES_PASSWORD: ${INTERMIND_DB_PASSWORD:-dev_only_local_postgres_override_me}
       CP_ROLE_PASSWORD: ${INTERMIND_CP_DB_PASSWORD:-dev_only_local_cp_override_me}
+      CP_MIGRATOR_PASSWORD: ${INTERMIND_CP_MIGRATOR_DB_PASSWORD:-dev_only_local_cp_migrator_override_me}
       HARNESS_ROLE_PASSWORD: ${INTERMIND_HARNESS_DB_PASSWORD:-dev_only_local_harness_override_me}
       SLEEP_ROLE_PASSWORD: ${INTERMIND_SLEEP_DB_PASSWORD:-dev_only_local_sleep_override_me}
       PGBOUNCER_DB_PASSWORD: ${INTERMIND_PGBOUNCER_DB_PASSWORD:-dev_only_local_pgbouncer_override_me}
@@ -42,7 +43,7 @@ services:
 
   pgbouncer:
     profiles: ["dev", "full"]
-    image: edoburu/pgbouncer:1.23.1-p3
+    image: edoburu/pgbouncer:v1.23.1-p3
     container_name: intermind-pgbouncer
     restart: unless-stopped
     security_opt:
@@ -151,8 +152,9 @@ services:
         condition: service_healthy
     command: ["--migrate-only"]
     environment:
+      # Runs as dedicated schema-owner `cp_migrator` (H3-01) so runtime `cp_role` stays DML-only.
       # No hardcoded default password in --profile full; set in .env (use docker-compose.full.yml for strict Compose-time enforcement).
-      DATABASE_URL: "postgresql://cp_role:${INTERMIND_CP_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
+      DATABASE_URL: "postgresql://cp_migrator:${INTERMIND_CP_MIGRATOR_DB_PASSWORD:-}@postgres:5432/${POSTGRES_DB:-intermind}?sslmode=disable"
 
   migrate-harness:
     profiles: ["full"]

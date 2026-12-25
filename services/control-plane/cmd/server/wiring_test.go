@@ -413,11 +413,15 @@ func TestValidateProductionConfigFailClosed(t *testing.T) {
 		}
 	}
 
-	// Placeholder dev secrets (case-insensitive) MUST be rejected across all secret keys (H3-03).
+	// Placeholder dev/.env.example secrets (case-insensitive) MUST be rejected across all secret keys (H3-03).
 	badSecretValues := []string{
 		"dev_only_local_auth_secret_override_me",
 		"DEV_ONLY_LOCAL_SIGNING_KEY_123456",
 		"some_prefix_OVERRIDE_ME_suffix_99",
+		"REPLACE_WITH_RANDOM_32BYTE_SECRET",
+		"replace_with_prod_secret_value_01",
+		"ChangeMe_SuperSecret_Value_123456",
+		"intermind_example_secret_token_99",
 		"too-short-15byt",
 	}
 	for _, key := range []string{
@@ -498,7 +502,7 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
 		t.Fatalf("decode /livez response: %v", err)
 	}
-	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.7.0" {
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.8.0" {
 		t.Fatalf("unexpected /livez payload: %+v", livezResp)
 	}
 
