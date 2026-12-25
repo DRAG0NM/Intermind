@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"github.com/jackc/pgx/v5"
@@ -108,6 +109,11 @@ UPDATE cp.failover_executions
 SET new_epoch   = $2,
     result_json = $3::jsonb
 WHERE idempotency_key = $1`
+
+	sqlUpsertFailoverPendingOutboxWorkspace = `
+INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at)
+VALUES ($1::uuid, NOW())
+ON CONFLICT (workspace_id) DO UPDATE SET updated_at = NOW()`
 
 	sqlListRegionLeases = `
 SELECT
@@ -374,7 +380,20 @@ func (r *PGXFailoverRepository) ExecuteFailover(
 func (r *PGXFailoverRepository) ExecuteFailoverAtomic(
 	ctx context.Context,
 	req domain.TriggerFailoverRequest,
+	newLeaseToken string,
+) (domain.RegionLease, domain.RegionLease, bool, error) {
+	return r.ExecuteFailoverAtomicWithOutbox(ctx, req, newLeaseToken, nil)
+}
+
+// ExecuteFailoverAtomicWithOutbox executes failover and (when !replayed and buildOutbox != nil)
+// inserts the resulting kernel.OutboxRecord into cp.outbox_events and upserts
+// cp.outbox_pending_workspaces within the SAME RLS-scoped PostgreSQL transaction (M4-03).
+// Any outbox build or insert error rolls back the entire failover transition atomically.
+func (r *PGXFailoverRepository) ExecuteFailoverAtomicWithOutbox(
+	ctx context.Context,
+	req domain.TriggerFailoverRequest,
 	_ string,
+	buildOutbox func(sourceLease, targetLease domain.RegionLease) (kernel.OutboxRecord, error),
 ) (domain.RegionLease, domain.RegionLease, bool, error) {
 	norm, err := req.ValidateAndNormalize()
 	if err != nil {
@@ -512,6 +531,47 @@ func (r *PGXFailoverRepository) ExecuteFailoverAtomic(
 			}
 			if err := tx.Exec(ctx, sqlFinalizeFailoverExecution, norm.IdempotencyKey, targetLease.Epoch, finalJSON); err != nil {
 				return fmt.Errorf("finalize failover execution %q: %w", norm.IdempotencyKey, err)
+			}
+		}
+		if !replayed && buildOutbox != nil {
+			rec, bErr := buildOutbox(sourceLease, targetLease)
+			if bErr != nil {
+				return fmt.Errorf("build failover outbox record: %w", bErr)
+			}
+			recWS := rec.WorkspaceID
+			if recWS == "" {
+				recWS = norm.WorkspaceID
+			} else if recWS != norm.WorkspaceID {
+				return fmt.Errorf("failover outbox workspace mismatch: got %q, want %q", recWS, norm.WorkspaceID)
+			}
+			payload := rec.Payload
+			if len(payload) == 0 {
+				payload = json.RawMessage(`{}`)
+			}
+			createdAt := rec.CreatedAt.UTC()
+			if createdAt.IsZero() {
+				createdAt = time.Now().UTC()
+			}
+			nextRetryAt := rec.NextRetryAt.UTC()
+			if nextRetryAt.IsZero() {
+				nextRetryAt = createdAt
+			}
+			if err := tx.Exec(
+				ctx,
+				sqlInsertTopologyOutbox,
+				rec.ID,
+				recWS.String(),
+				rec.EventType,
+				rec.Subject,
+				rec.AggregateURN,
+				[]byte(payload),
+				createdAt,
+				nextRetryAt,
+			); err != nil {
+				return fmt.Errorf("insert failover outbox %q: %w", rec.ID, err)
+			}
+			if err := tx.Exec(ctx, sqlUpsertFailoverPendingOutboxWorkspace, recWS.String()); err != nil {
+				return fmt.Errorf("upsert failover pending outbox workspace %q: %w", recWS.String(), err)
 			}
 		}
 		return nil

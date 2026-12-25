@@ -11,11 +11,13 @@ Implementations satisfying ``MemoryRetrieverPort``:
 from __future__ import annotations
 
 import hashlib
+import heapq
 import inspect
 import math
+import operator
 import re
 from collections import OrderedDict, defaultdict, deque
-from collections.abc import Hashable, Sequence
+from collections.abc import Callable, Hashable, Sequence
 from datetime import datetime
 from typing import Any
 from uuid import UUID
@@ -113,6 +115,26 @@ def _cosine_similarity(a: Sequence[float], b: Sequence[float]) -> float:
         return 0.0
     result = dot / (norm_a * norm_b)
     return result if math.isfinite(result) else 0.0
+
+
+def _normalize_vector(vec: Sequence[float]) -> tuple[float, ...]:
+    """Return a unit-length tuple of finite floats, or ``()`` for empty/invalid/zero vectors."""
+    if not vec:
+        return ()
+    sum_sq = 0.0
+    vals: list[float] = []
+    for x in vec:
+        fx = float(x)
+        if not math.isfinite(fx):
+            return ()
+        vals.append(fx)
+        sum_sq += fx * fx
+    if not math.isfinite(sum_sq) or sum_sq == 0.0:
+        return ()
+    norm = math.sqrt(sum_sq)
+    if not math.isfinite(norm) or norm == 0.0:
+        return ()
+    return tuple(v / norm for v in vals)
 
 
 _TOKEN_EMBED_CACHE: dict[tuple[str, int], tuple[int, float]] = {}
@@ -358,7 +380,7 @@ class HippoRAGRetriever:
         vector_seed_top_k: int = 2,
         max_ppr_nodes: int = 256,
         max_graph_cache_entries: int = 32,
-        max_embedding_cache_entries: int = 4096,
+        max_embedding_cache_entries: int = 16384,
     ) -> None:
         if not (0.0 < damping < 1.0):
             raise ValueError("damping must be between 0 and 1")
@@ -518,13 +540,14 @@ class HippoRAGRetriever:
                     queue.append(nbr)
         return distances
 
-    def _cached_fact_vector(self, fact: BiTemporalFactDTO, target_dim: int) -> tuple[float, ...]:
-        if fact.id is not None:
-            getter = getattr(self._store, "get_fact_embedding", None)
-            if callable(getter):
-                emb = getter(fact.id)
-                if emb is not None and len(emb) == target_dim:
-                    return tuple(float(v) for v in emb)
+    def _cached_fact_vector(
+        self,
+        fact: BiTemporalFactDTO,
+        target_dim: int,
+        *,
+        _emb_getter: Callable[[UUID], Sequence[float] | None] | None | bool = False,
+    ) -> tuple[float, ...]:
+        """Return a cached unit-normalized vector (or ``()`` if zero/non-finite)."""
         dim = target_dim if target_dim > 0 else 32
         cache_key = (
             str(fact.id) if fact.id is not None else f"{fact.entity_urn}:{fact.fact_key}:{fact.provenance_hash}",
@@ -534,9 +557,30 @@ class HippoRAGRetriever:
         if vec is not None:
             self._embedding_cache.move_to_end(cache_key)
             return vec
-        vec = _deterministic_text_embedding(
-            f"{fact.entity_urn} {fact.fact_key} {fact.summary_text}",
-            dims=dim,
+
+        if fact.id is not None:
+            if _emb_getter is False:
+                raw_getter = getattr(self._store, "get_fact_embedding", None)
+                getter: Callable[[UUID], Sequence[float] | None] | None = (
+                    raw_getter if callable(raw_getter) else None
+                )
+            else:
+                getter = _emb_getter  # type: ignore[assignment]
+            if getter is not None:
+                emb = getter(fact.id)
+                if emb is not None and len(emb) == target_dim:
+                    vec = _normalize_vector(emb)
+                    self._embedding_cache[cache_key] = vec
+                    self._embedding_cache.move_to_end(cache_key)
+                    while len(self._embedding_cache) > self._max_embedding_cache_entries:
+                        self._embedding_cache.popitem(last=False)
+                    return vec
+
+        vec = _normalize_vector(
+            _deterministic_text_embedding(
+                f"{fact.entity_urn} {fact.fact_key} {fact.summary_text}",
+                dims=dim,
+            )
         )
         self._embedding_cache[cache_key] = vec
         self._embedding_cache.move_to_end(cache_key)
@@ -607,18 +651,31 @@ class HippoRAGRetriever:
             return []
 
         q_dim = len(query_embedding)
-        vec_scores: list[float] = []
-        for fact in facts:
-            vec = self._cached_fact_vector(fact, q_dim)
-            vec_scores.append(max(0.0, _cosine_similarity(query_embedding, vec)) if q_dim else 0.0)
+        q_unit = _normalize_vector(query_embedding) if q_dim else ()
+        if q_unit:
+            raw_getter = getattr(self._store, "get_fact_embedding", None)
+            emb_getter: Callable[[UUID], Sequence[float] | None] | None = (
+                raw_getter if callable(raw_getter) else None
+            )
+            mul = operator.mul
+            vec_scores: list[float] = []
+            for fact in facts:
+                vec = self._cached_fact_vector(fact, q_dim, _emb_getter=emb_getter)
+                if vec and len(vec) == q_dim:
+                    sim = sum(map(mul, q_unit, vec))
+                    vec_scores.append(sim if sim > 0.0 else 0.0)
+                else:
+                    vec_scores.append(0.0)
+        else:
+            vec_scores = [0.0] * len(facts)
 
         # Build personalization seeds from explicit seeds + top vector-matched entities.
         explicit_seeds = {s.strip() for s in seed_entities if s.strip() and s.strip() in adjacency}
-        top_vec_indices = sorted(
-            range(len(facts)),
-            key=lambda idx: vec_scores[idx],
-            reverse=True,
-        )[: self._vector_seed_top_k]
+        top_vec_indices = (
+            heapq.nlargest(self._vector_seed_top_k, range(len(facts)), key=vec_scores.__getitem__)
+            if self._vector_seed_top_k > 0
+            else []
+        )
 
         seed_nodes = set(explicit_seeds)
         for idx in top_vec_indices:
@@ -645,11 +702,15 @@ class HippoRAGRetriever:
         }
         hop_distances = self._compute_hop_distances(subgraph, hop_seeds)
 
-        scored: list[ScoredMemoryFact] = []
-        for fact, vec_sim in zip(facts, vec_scores, strict=True):
-            raw_ppr = ppr_scores.get(fact.entity_urn, 0.0)
+        ppr_w = self._ppr_weight
+        vec_w = self._vector_weight
+        hop_w = self._hop_weight
+        candidates: list[tuple[float, str, str, int, float, float, float, int | None]] = []
+        for idx, (fact, vec_sim) in enumerate(zip(facts, vec_scores, strict=True)):
+            urn = fact.entity_urn
+            raw_ppr = ppr_scores.get(urn, 0.0)
             norm_ppr = raw_ppr / max_ppr
-            hop = hop_distances.get(fact.entity_urn)
+            hop = hop_distances.get(urn)
             if hop is None:
                 hop_bonus = 0.0
             elif hop == 0:
@@ -657,31 +718,46 @@ class HippoRAGRetriever:
             else:
                 hop_bonus = 1.0 / (1.0 + 0.35 * hop)
 
-            total = (
-                self._ppr_weight * norm_ppr
-                + self._vector_weight * vec_sim
-                + self._hop_weight * hop_bonus
+            total = ppr_w * norm_ppr + vec_w * vec_sim + hop_w * hop_bonus
+            candidates.append(
+                (
+                    round(total, 6),
+                    urn,
+                    fact.fact_key,
+                    idx,
+                    vec_sim,
+                    norm_ppr,
+                    raw_ppr,
+                    hop,
+                )
             )
+
+        top_candidates = heapq.nsmallest(
+            limit,
+            candidates,
+            key=lambda item: (-item[0], item[1], item[2]),
+        )
+        strategy = self.strategy_name
+        results: list[ScoredMemoryFact] = []
+        for score_rounded, _urn, _key, idx, vec_sim, norm_ppr, raw_ppr, hop in top_candidates:
             reason = (
                 f"ppr={raw_ppr:.4f}, hop={hop}"
                 if hop is not None
                 else f"vector-only (ppr={raw_ppr:.4f})"
             )
-            scored.append(
+            results.append(
                 ScoredMemoryFact(
-                    fact=fact,
-                    score=round(total, 6),
+                    fact=facts[idx],
+                    score=score_rounded,
                     vector_score=round(vec_sim, 6),
                     graph_score=round(norm_ppr, 6),
                     tag_score=0.0,
                     hop_distance=hop,
-                    strategy=self.strategy_name,
+                    strategy=strategy,
                     reason=reason,
                 )
             )
-
-        scored.sort(key=lambda item: (-item.score, item.fact.entity_urn, item.fact.fact_key))
-        return scored[:limit]
+        return results
 
 
 DEFAULT_AMEM_MAX_NOTES = 4096

@@ -2,11 +2,13 @@ package repo
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"github.com/jackc/pgx/v5"
@@ -356,5 +358,201 @@ func TestPGXFailoverRepositorySQLContractsAndRLS(t *testing.T) {
 	leases, err := r.ListLeases(ctx, ws)
 	if err != nil || len(leases) != 2 || leases[0].Region != "eu-west-1" || leases[1].HealthState != domain.RegionHealthFenced {
 		t.Fatalf("unexpected ListLeases output: leases=%+v err=%v", leases, err)
+	}
+}
+
+type failingExecTx struct {
+	*stubTx
+	execFn func(sql string, args ...any) error
+}
+
+func (t *failingExecTx) Exec(ctx context.Context, sql string, args ...any) error {
+	if t.execFn != nil {
+		if err := t.execFn(sql, args...); err != nil {
+			t.execCalls = append(t.execCalls, recordedCall{sql: sql, args: args})
+			return err
+		}
+	}
+	return t.stubTx.Exec(ctx, sql, args...)
+}
+
+type failingExecPool struct {
+	tx *failingExecTx
+}
+
+func (p *failingExecPool) Begin(_ context.Context) (pgxTx, error) { return p.tx, nil }
+
+func makeFailoverRowFn(ws contracts.WorkspaceID, now time.Time, idemKey string, callIdx *int) func(sql string, args ...any) pgx.Row {
+	return func(sql string, args ...any) pgx.Row {
+		*callIdx++
+		switch *callIdx {
+		case 1:
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = idemKey
+				return nil
+			}}
+		case 2:
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = ws.String()
+				*(dest[1].(*string)) = "us-east-1"
+				*(dest[2].(*string)) = "cp-us-1"
+				*(dest[3].(*string)) = "ftok_abc"
+				*(dest[4].(*int64)) = 2
+				*(dest[5].(*string)) = "active"
+				*(dest[6].(*int64)) = 0
+				*(dest[7].(*time.Time)) = now.Add(-time.Minute)
+				*(dest[8].(*time.Time)) = now.Add(30 * time.Second)
+				*(dest[9].(*time.Time)) = now
+				*(dest[10].(*time.Time)) = now
+				return nil
+			}}
+		case 3:
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = ws.String()
+				*(dest[1].(*string)) = "us-east-1"
+				*(dest[2].(*string)) = "cp-us-1"
+				*(dest[3].(*string)) = "fenced_tok"
+				*(dest[4].(*int64)) = 2
+				*(dest[5].(*string)) = "fenced"
+				*(dest[6].(*int64)) = 0
+				*(dest[7].(*time.Time)) = now.Add(-time.Minute)
+				*(dest[8].(*time.Time)) = now
+				*(dest[9].(*time.Time)) = now
+				return nil
+			}}
+		default:
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = ws.String()
+				*(dest[1].(*string)) = "eu-west-1"
+				*(dest[2].(*string)) = "cp-eu-1"
+				*(dest[3].(*string)) = "ftok_new"
+				*(dest[4].(*int64)) = 3
+				*(dest[5].(*string)) = "active"
+				*(dest[6].(*int64)) = 1
+				*(dest[7].(*time.Time)) = now
+				*(dest[8].(*time.Time)) = now.Add(30 * time.Second)
+				*(dest[9].(*time.Time)) = now
+				return nil
+			}}
+		}
+	}
+}
+
+func TestPGXFailoverRepositoryExecuteFailoverAtomicWithOutbox(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("11111111-1111-1111-1111-111111111111")
+	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	req := domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     "us-east-1",
+		TargetRegion:     "eu-west-1",
+		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    2,
+		LeaseToken:       "ftok_abc",
+		IdempotencyKey:   "fo-idem-outbox-tx-1",
+	}
+
+	buildRec := func(src, dst domain.RegionLease) (kernel.OutboxRecord, error) {
+		return kernel.OutboxRecord{
+			ID:           "55555555-5555-5555-8555-555555555555",
+			WorkspaceID:  ws,
+			EventType:    "topology.region.failover.v1",
+			Subject:      "intermind.v1." + ws.String() + ".topology.region_failover",
+			AggregateURN: "urn:region:" + src.Region + "->" + dst.Region,
+			Payload:      json.RawMessage(`{"ok":true}`),
+			CreatedAt:    now,
+		}, nil
+	}
+
+	// 1. Fresh execution inserts cp.outbox_events AND upserts cp.outbox_pending_workspaces in the SAME tx.
+	callIdx := 0
+	tx := &stubTx{rowFn: makeFailoverRowFn(ws, now, req.IdempotencyKey, &callIdx)}
+	r := &PGXFailoverRepository{db: &stubPool{tx: tx}}
+
+	src, dst, replayed, err := r.ExecuteFailoverAtomicWithOutbox(ctx, req, "ftok_new", buildRec)
+	if err != nil {
+		t.Fatalf("ExecuteFailoverAtomicWithOutbox failed: %v", err)
+	}
+	if replayed || !tx.committed || src.HealthState != domain.RegionHealthFenced || dst.Epoch != 3 {
+		t.Fatalf("unexpected result: src=%+v dst=%+v replayed=%v committed=%v", src, dst, replayed, tx.committed)
+	}
+	if len(tx.execCalls) != 4 {
+		t.Fatalf("expected 4 exec calls (set_config, finalize, insert outbox, upsert pending), got %d: %+v", len(tx.execCalls), tx.execCalls)
+	}
+	if !strings.Contains(tx.execCalls[2].sql, "INSERT INTO cp.outbox_events") {
+		t.Fatalf("expected cp.outbox_events insert on exec 3, got:\n%s", tx.execCalls[2].sql)
+	}
+	if !strings.Contains(tx.execCalls[3].sql, "INSERT INTO cp.outbox_pending_workspaces") {
+		t.Fatalf("expected cp.outbox_pending_workspaces upsert on exec 4, got:\n%s", tx.execCalls[3].sql)
+	}
+
+	// 2. Outbox insert failure rolls back the entire transaction (no committed failover without outbox).
+	failIdx := 0
+	failTx := &failingExecTx{
+		stubTx: &stubTx{rowFn: makeFailoverRowFn(ws, now, req.IdempotencyKey, &failIdx)},
+		execFn: func(sql string, _ ...any) error {
+			if strings.Contains(sql, "INSERT INTO cp.outbox_events") {
+				return errors.New("outbox disk full")
+			}
+			return nil
+		},
+	}
+	r.db = &failingExecPool{tx: failTx}
+	if _, _, _, err := r.ExecuteFailoverAtomicWithOutbox(ctx, req, "ftok_new", buildRec); err == nil || !strings.Contains(err.Error(), "outbox disk full") {
+		t.Fatalf("expected outbox insert error, got %v", err)
+	}
+	if failTx.committed || !failTx.rolledBack {
+		t.Fatalf("expected rollback (not commit) when outbox insert fails, committed=%v rolledBack=%v", failTx.committed, failTx.rolledBack)
+	}
+
+	// 3. Pending workspace upsert failure also rolls back the entire transaction.
+	pendIdx := 0
+	pendTx := &failingExecTx{
+		stubTx: &stubTx{rowFn: makeFailoverRowFn(ws, now, req.IdempotencyKey, &pendIdx)},
+		execFn: func(sql string, _ ...any) error {
+			if strings.Contains(sql, "INSERT INTO cp.outbox_pending_workspaces") {
+				return errors.New("pending pointer error")
+			}
+			return nil
+		},
+	}
+	r.db = &failingExecPool{tx: pendTx}
+	if _, _, _, err := r.ExecuteFailoverAtomicWithOutbox(ctx, req, "ftok_new", buildRec); err == nil || !strings.Contains(err.Error(), "pending pointer error") {
+		t.Fatalf("expected pending workspace upsert error, got %v", err)
+	}
+	if pendTx.committed || !pendTx.rolledBack {
+		t.Fatalf("expected rollback when pending workspace upsert fails, committed=%v rolledBack=%v", pendTx.committed, pendTx.rolledBack)
+	}
+
+	// 4. On replay, buildOutbox is NOT called and no outbox insert runs.
+	normReplay, _ := req.ValidateAndNormalize()
+	storedPayload := `{"fingerprint":"` + domain.FailoverRequestFingerprint(normReplay) + `","source_lease":{"workspace_id":"` + ws.String() + `","region":"us-east-1","leader_instance_id":"cp-us-1","lease_token":"fenced_tok","epoch":2,"health_state":"fenced"},"target_lease":{"workspace_id":"` + ws.String() + `","region":"eu-west-1","leader_instance_id":"cp-eu-1","lease_token":"ftok_new","epoch":3,"health_state":"active","failover_count":1}}`
+	repIdx := 0
+	repTx := &stubTx{
+		rowFn: func(sql string, _ ...any) pgx.Row {
+			repIdx++
+			if repIdx == 1 {
+				return stubPgRow{scanFn: func(_ ...any) error { return pgx.ErrNoRows }}
+			}
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = "us-east-1"
+				*(dest[1].(*string)) = "eu-west-1"
+				*(dest[2].(*int64)) = 3
+				*(dest[3].(*[]byte)) = []byte(storedPayload)
+				return nil
+			}}
+		},
+	}
+	r.db = &stubPool{tx: repTx}
+	buildCalled := false
+	_, _, wasReplayed, err := r.ExecuteFailoverAtomicWithOutbox(ctx, req, "ftok_new", func(src, dst domain.RegionLease) (kernel.OutboxRecord, error) {
+		buildCalled = true
+		return buildRec(src, dst)
+	})
+	if err != nil || !wasReplayed || buildCalled {
+		t.Fatalf("expected replay without calling buildOutbox, wasReplayed=%v buildCalled=%v err=%v", wasReplayed, buildCalled, err)
+	}
+	if len(repTx.execCalls) != 1 {
+		t.Fatalf("expected only set_config exec on replay, got %d exec calls", len(repTx.execCalls))
 	}
 }

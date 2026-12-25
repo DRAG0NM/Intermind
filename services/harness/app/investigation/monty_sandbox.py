@@ -12,9 +12,12 @@ Security & performance invariants:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import inspect
 import json
 import math
+import sys
+import threading
 import time
 import weakref
 from collections.abc import Callable
@@ -41,6 +44,7 @@ class _WarmMontyPool:
         self._semaphore = asyncio.Semaphore(max_concurrency)
         self._start_lock = asyncio.Lock()
         self._pool: AsyncMonty | None = None
+        self._loop: asyncio.AbstractEventLoop | None = None
         self._closed = False
 
     async def ensure_started(self) -> AsyncMonty:
@@ -49,10 +53,15 @@ class _WarmMontyPool:
         async with self._start_lock:
             if self._pool is not None and not self._closed:
                 return self._pool
+            _ensure_atexit_registered()
+            loop = asyncio.get_running_loop()
             pool = AsyncMonty()
             await pool.__aenter__()
             self._pool = pool
+            self._loop = loop
             self._closed = False
+            with _POOLS_LOCK:
+                _ACTIVE_POOLS.add(self)
             return pool
 
     async def run(
@@ -77,25 +86,89 @@ class _WarmMontyPool:
 
     async def close(self) -> None:
         async with self._start_lock:
-            if self._pool is not None and not self._closed:
-                pool = self._pool
+            pool = self._pool
+            already_closed = self._closed
+            loop = self._loop
+            try:
+                if pool is not None and not already_closed:
+                    if sys.is_finalizing():
+                        return
+                    if loop is not None and loop.is_closed():
+                        return
+                    try:
+                        await pool.__aexit__(None, None, None)
+                    except RuntimeError as exc:
+                        msg = str(exc).lower()
+                        if (
+                            "closed" not in msg
+                            and "closing" not in msg
+                            and "no running event loop" not in msg
+                        ):
+                            raise
+            finally:
                 self._pool = None
                 self._closed = True
-                await pool.__aexit__(None, None, None)
+                self._loop = None
+                with _POOLS_LOCK:
+                    _ACTIVE_POOLS.discard(self)
 
 
+_POOLS_LOCK = threading.Lock()
 _POOLS_BY_LOOP: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, _WarmMontyPool] = (
     weakref.WeakKeyDictionary()
 )
+_ACTIVE_POOLS: weakref.WeakSet[_WarmMontyPool] = weakref.WeakSet()
+_ATEXIT_REGISTERED = False
+
+
+def _atexit_cleanup_pools() -> None:
+    """Idempotent best-effort teardown of open AsyncMonty pools before exit finalization."""
+    if sys.is_finalizing():
+        return
+    with _POOLS_LOCK:
+        pools = list(_ACTIVE_POOLS)
+        _ACTIVE_POOLS.clear()
+        for loop_key, mapped_pool in list(_POOLS_BY_LOOP.items()):
+            if mapped_pool in pools or mapped_pool._closed:
+                _POOLS_BY_LOOP.pop(loop_key, None)
+
+    for warm_pool in pools:
+        pool = warm_pool._pool
+        if pool is None or warm_pool._closed:
+            warm_pool._pool = None
+            warm_pool._closed = True
+            warm_pool._loop = None
+            continue
+        loop = warm_pool._loop
+        try:
+            if loop is not None and not loop.is_closed() and not loop.is_running():
+                loop.run_until_complete(warm_pool.close())
+        except Exception:
+            pass
+        finally:
+            warm_pool._pool = None
+            warm_pool._closed = True
+            warm_pool._loop = None
+
+
+def _ensure_atexit_registered() -> None:
+    global _ATEXIT_REGISTERED
+    if not _ATEXIT_REGISTERED:
+        with _POOLS_LOCK:
+            if not _ATEXIT_REGISTERED:
+                atexit.register(_atexit_cleanup_pools)
+                _ATEXIT_REGISTERED = True
 
 
 def _get_loop_pool() -> _WarmMontyPool:
+    _ensure_atexit_registered()
     loop = asyncio.get_running_loop()
-    pool = _POOLS_BY_LOOP.get(loop)
-    if pool is None:
-        pool = _WarmMontyPool(max_concurrency=DEFAULT_POOL_CONCURRENCY)
-        _POOLS_BY_LOOP[loop] = pool
-    return pool
+    with _POOLS_LOCK:
+        pool = _POOLS_BY_LOOP.get(loop)
+        if pool is None:
+            pool = _WarmMontyPool(max_concurrency=DEFAULT_POOL_CONCURRENCY)
+            _POOLS_BY_LOOP[loop] = pool
+        return pool
 
 
 async def warm_codemode_pool() -> None:
@@ -105,8 +178,12 @@ async def warm_codemode_pool() -> None:
 
 async def shutdown_codemode_pool() -> None:
     """Cleanly close the current event loop's warm AsyncMonty pool, if started."""
-    loop = asyncio.get_running_loop()
-    pool = _POOLS_BY_LOOP.pop(loop, None)
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    with _POOLS_LOCK:
+        pool = _POOLS_BY_LOOP.pop(loop, None)
     if pool is not None:
         await pool.close()
 

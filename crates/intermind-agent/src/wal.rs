@@ -162,6 +162,8 @@ pub struct DiskWal {
     acked_seq: u64,
     dropped_records: u64,
     recovered_corrupt_tail_bytes: u64,
+    #[cfg(test)]
+    fail_next_sync: bool,
 }
 
 impl DiskWal {
@@ -306,7 +308,14 @@ impl DiskWal {
             acked_seq,
             dropped_records: 0,
             recovered_corrupt_tail_bytes,
+            #[cfg(test)]
+            fail_next_sync: false,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_next_sync_failure(&mut self) {
+        self.fail_next_sync = true;
     }
 
     /// Append a frame payload to disk and return its monotonic sequence number.
@@ -339,9 +348,31 @@ impl DiskWal {
         let next_after = self.next_seq.checked_add(1).ok_or(WalError::SequenceOverflow)?;
 
         let encoded = encode_record(seq, payload);
-        self.active_file.write_all(&encoded)?;
+        let prev_len = self.active.size_bytes;
+        if let Err(err) = self.active_file.write_all(&encoded) {
+            let _ = self.active_file.set_len(prev_len);
+            let _ = self.active_file.seek(SeekFrom::Start(prev_len));
+            return Err(err.into());
+        }
         if self.config.sync_on_append {
-            self.active_file.sync_data()?;
+            #[cfg(test)]
+            let sync_result = if self.fail_next_sync {
+                self.fail_next_sync = false;
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "injected WAL sync_data failure",
+                ))
+            } else {
+                self.active_file.sync_data()
+            };
+            #[cfg(not(test))]
+            let sync_result = self.active_file.sync_data();
+
+            if let Err(err) = sync_result {
+                let _ = self.active_file.set_len(prev_len);
+                let _ = self.active_file.seek(SeekFrom::Start(prev_len));
+                return Err(err.into());
+            }
         }
 
         self.next_seq = next_after;
@@ -1018,5 +1049,54 @@ mod tests {
 
         let s2 = wal.append(b"after-reject").unwrap();
         assert_eq!(s2, 2);
+    }
+
+    #[test]
+    fn wal_append_rolls_back_file_and_seq_on_sync_failure() {
+        let dir = tempdir().unwrap();
+        let cfg = WalConfig::new(dir.path());
+        let mut wal = DiskWal::open(cfg.clone()).unwrap();
+
+        let s1 = wal.append(b"durable-before-fault").unwrap();
+        assert_eq!(s1, 1);
+        let prev_len = fs::metadata(wal.wal_file_path()).unwrap().len();
+        let next_before = wal.next_seq();
+        let last_before = wal.last_appended_seq();
+        let bytes_before = wal.bytes_on_disk();
+
+        // Inject a deterministic sync_data failure after write_all succeeds.
+        wal.inject_next_sync_failure();
+        let err = wal
+            .append(b"must-roll-back-on-sync-error")
+            .expect_err("injected sync failure must return Err");
+        assert!(
+            matches!(err, WalError::Io(_)),
+            "expected WalError::Io, got {err:?}"
+        );
+
+        // File must be truncated back to prev_len and metadata must remain unchanged.
+        assert_eq!(fs::metadata(wal.wal_file_path()).unwrap().len(), prev_len);
+        assert_eq!(wal.next_seq(), next_before);
+        assert_eq!(wal.last_appended_seq(), last_before);
+        assert_eq!(wal.bytes_on_disk(), bytes_before);
+
+        // Subsequent append must reuse seq=2 cleanly and replay without corrupt tail.
+        let s2 = wal.append(b"clean-after-rollback").unwrap();
+        assert_eq!(s2, 2);
+        let replayed = wal.replay_unacked().unwrap();
+        assert_eq!(replayed.len(), 2);
+        assert_eq!(replayed[0].seq, 1);
+        assert_eq!(replayed[0].payload, b"durable-before-fault");
+        assert_eq!(replayed[1].seq, 2);
+        assert_eq!(replayed[1].payload, b"clean-after-rollback");
+        drop(wal);
+
+        // Reopen WAL and verify zero corrupt tail bytes were left on disk.
+        let mut reopened = DiskWal::open(cfg).expect("reopen after rollback must succeed");
+        assert_eq!(reopened.recovered_corrupt_tail_bytes(), 0);
+        let persisted = reopened.replay_unacked().unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].payload, b"durable-before-fault");
+        assert_eq!(persisted[1].payload, b"clean-after-rollback");
     }
 }

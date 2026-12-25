@@ -154,6 +154,9 @@ jobs:
           go-version: '1.24'
           cache-dependency-path: services/control-plane/go.sum
 
+      - name: Run go vet
+        run: go vet ./...
+
       - name: Run Go unit tests
         run: go test -race ./...
 
@@ -494,10 +497,10 @@ jobs:
           					"tiny":        1e-7,
           					"neg_zero":    math.Copysign(0, -1),
           					"whole_float": 1.0,
-          				},
-          				"utf16_order": map[string]int{
-          					"\uE000":     1,
-          					"\U0001F600": 2,
+          					"utf16_order": map[string]int{
+          						"\uE000":     1,
+          						"\U0001F600": 2,
+          					},
           				},
           			},
           		}
@@ -600,10 +603,10 @@ jobs:
                       "tiny": 1e-7,
                       "neg_zero": -0.0,
                       "whole_float": 1.0,
-                  },
-                  "utf16_order": {
-                      "\uE000": 1,
-                      "\U0001F600": 2,
+                      "utf16_order": {
+                          "\uE000": 1,
+                          "\U0001F600": 2,
+                      },
                   },
               },
           }

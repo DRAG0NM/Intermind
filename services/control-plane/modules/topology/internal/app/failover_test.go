@@ -2,8 +2,10 @@ package app_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -544,5 +546,180 @@ func TestFailoverConcurrentTwoServicesSharingRepoNeverDoubleExecute(t *testing.T
 	finalTarget, err := sharedRepo.GetLease(ctx, ws, "eu-west-1")
 	if err != nil || finalTarget.FailoverCount != 1 || finalTarget.Epoch != 2 {
 		t.Fatalf("expected failover_count=1 epoch=2, got %+v err=%v", finalTarget, err)
+	}
+}
+
+// Compile-time check that *repo.PGXFailoverRepository satisfies app.TransactionalOutboxFailoverRepository.
+var _ app.TransactionalOutboxFailoverRepository = (*repo.PGXFailoverRepository)(nil)
+
+type flakyOutboxWriter struct {
+	mu       sync.Mutex
+	inner    *kernel.InMemoryOutboxStore
+	failNext int32
+	appends  int
+	lastID   string
+}
+
+func (f *flakyOutboxWriter) Append(ctx context.Context, rec kernel.OutboxRecord) error {
+	f.mu.Lock()
+	f.appends++
+	f.lastID = rec.ID
+	shouldFail := f.failNext > 0
+	if shouldFail {
+		f.failNext--
+	}
+	f.mu.Unlock()
+	if shouldFail {
+		return errors.New("transient outbox append failure")
+	}
+	return f.inner.Append(ctx, rec)
+}
+
+func TestFailoverReplayRecoversFromTransientOutboxAppendFailureWithoutDuplicates(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("11111111-1111-1111-1111-111111111111")
+	uuidV5Pattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	pub := kernel.NewInMemoryEventPublisher()
+	store := kernel.NewInMemoryOutboxStore()
+	flaky := &flakyOutboxWriter{inner: store, failNext: 1}
+	failoverRepo := repo.NewInMemoryFailoverRepo()
+	svc := app.NewFailoverService(failoverRepo, nil, pub).WithOutboxStore(flaky)
+
+	lease, err := svc.AcquireLease(ctx, domain.AcquireLeaseRequest{
+		WorkspaceID:      ws,
+		Region:           "us-east-1",
+		LeaderInstanceID: "cp-us-1",
+		TTL:              45 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     "us-east-1",
+		TargetRegion:     "eu-west-1",
+		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    lease.Epoch,
+		LeaseToken:       lease.LeaseToken,
+		IdempotencyKey:   "fo-retry-recover-1",
+	}
+
+	// Attempt 1: failover commits in repo, then outbox Append fails transiently.
+	if _, err := svc.TriggerRegionFailover(ctx, req); err == nil || !errors.Is(err, errors.Unwrap(err)) && err.Error() != "transient outbox append failure" {
+		t.Fatalf("expected transient outbox failure on attempt 1, got %v", err)
+	}
+	firstEventID := flaky.lastID
+	if !uuidV5Pattern.MatchString(firstEventID) {
+		t.Fatalf("expected canonical RFC 4122 UUIDv5 event ID, got %q", firstEventID)
+	}
+
+	// Attempt 2: replay returns replayed=true AND still idempotently appends the event with the SAME deterministic ID.
+	res2, err := svc.TriggerRegionFailover(ctx, req)
+	if err != nil {
+		t.Fatalf("expected retry replay to recover outbox append, got %v", err)
+	}
+	if !res2.Replayed || res2.NewEpoch != 2 {
+		t.Fatalf("expected replayed=true epoch=2, got %+v", res2)
+	}
+	if flaky.lastID != firstEventID {
+		t.Fatalf("expected deterministic event ID %q on replay, got %q", firstEventID, flaky.lastID)
+	}
+
+	// Attempt 3: replaying after a successful append MUST NOT duplicate outbox events.
+	res3, err := svc.TriggerRegionFailover(ctx, req)
+	if err != nil || !res3.Replayed {
+		t.Fatalf("expected idempotent replay on attempt 3, got res=%+v err=%v", res3, err)
+	}
+
+	relay := kernel.NewOutboxRelay(store, pub, 10, time.Second, 5*time.Second)
+	stats, err := relay.DispatchBatch(ctx)
+	if err != nil || stats.Published != 1 {
+		t.Fatalf("expected exactly 1 relayed failover event, got stats=%+v err=%v", stats, err)
+	}
+	if len(pub.Events()) != 1 || pub.Events()[0].ID != firstEventID || pub.Events()[0].Type != app.EventTypeRegionFailover {
+		t.Fatalf("unexpected relayed event: %+v", pub.Events())
+	}
+}
+
+type fakeTxOutboxFailoverRepo struct {
+	*repo.InMemoryFailoverRepo
+	txCalls        int
+	buildOutboxRec kernel.OutboxRecord
+}
+
+func (f *fakeTxOutboxFailoverRepo) ExecuteFailoverAtomicWithOutbox(
+	ctx context.Context,
+	req domain.TriggerFailoverRequest,
+	newLeaseToken string,
+	buildOutbox func(sourceLease, targetLease domain.RegionLease) (kernel.OutboxRecord, error),
+) (domain.RegionLease, domain.RegionLease, bool, error) {
+	f.txCalls++
+	src, dst, replayed, err := f.InMemoryFailoverRepo.ExecuteFailoverAtomic(ctx, req, newLeaseToken)
+	if err != nil {
+		return src, dst, replayed, err
+	}
+	if !replayed && buildOutbox != nil {
+		rec, bErr := buildOutbox(src, dst)
+		if bErr != nil {
+			return domain.RegionLease{}, domain.RegionLease{}, false, bErr
+		}
+		f.buildOutboxRec = rec
+	}
+	return src, dst, replayed, nil
+}
+
+func TestFailoverServiceUsesTransactionalOutboxRepoWithoutDoubleAppend(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("11111111-1111-1111-1111-111111111111")
+	uuidV5Pattern := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+
+	fakeRepo := &fakeTxOutboxFailoverRepo{InMemoryFailoverRepo: repo.NewInMemoryFailoverRepo()}
+	outbox := kernel.NewInMemoryOutboxStore()
+	spyOutbox := &flakyOutboxWriter{inner: outbox}
+	pub := kernel.NewInMemoryEventPublisher()
+	svc := app.NewFailoverService(fakeRepo, nil, pub).WithOutboxStore(spyOutbox)
+
+	lease, err := svc.AcquireLease(ctx, domain.AcquireLeaseRequest{
+		WorkspaceID:      ws,
+		Region:           "us-east-1",
+		LeaderInstanceID: "cp-us-1",
+		TTL:              45 * time.Second,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.TriggerRegionFailover(ctx, domain.TriggerFailoverRequest{
+		WorkspaceID:      ws,
+		SourceRegion:     "us-east-1",
+		TargetRegion:     "eu-west-1",
+		TargetInstanceID: "cp-eu-1",
+		ExpectedEpoch:    lease.Epoch,
+		LeaseToken:       lease.LeaseToken,
+		IdempotencyKey:   "fo-tx-outbox-1",
+	})
+	if err != nil || res.NewEpoch != 2 {
+		t.Fatalf("failover failed: res=%+v err=%v", res, err)
+	}
+	if fakeRepo.txCalls != 1 {
+		t.Fatalf("expected ExecuteFailoverAtomicWithOutbox to be called once, got %d", fakeRepo.txCalls)
+	}
+	if spyOutbox.appends != 0 {
+		t.Fatalf("expected FailoverService NOT to call outboxStore.Append when tx-outbox repo committed it, got %d", spyOutbox.appends)
+	}
+	if !uuidV5Pattern.MatchString(fakeRepo.buildOutboxRec.ID) {
+		t.Fatalf("expected canonical UUIDv5 outbox record ID, got %q", fakeRepo.buildOutboxRec.ID)
+	}
+	var decoded kernel.CloudEvent
+	if err := json.Unmarshal(fakeRepo.buildOutboxRec.Payload, &decoded); err != nil {
+		t.Fatalf("expected valid CloudEvent JSON payload, got %v", err)
+	}
+	if decoded.ID != fakeRepo.buildOutboxRec.ID || decoded.Type != app.EventTypeRegionFailover {
+		t.Fatalf("unexpected outbox CloudEvent: %+v", decoded)
+	}
+	if len(pub.Events()) != 0 {
+		t.Fatalf("expected 0 direct publishes when outboxStore is configured, got %d", len(pub.Events()))
 	}
 }

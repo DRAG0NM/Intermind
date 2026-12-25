@@ -353,3 +353,100 @@ func TestScopedWorkspaceTokensRotationAndFailClosed(t *testing.T) {
 		t.Fatal("expected invalid KUBE_REQUIRE_WORKSPACE_TOKEN to fail")
 	}
 }
+
+func TestNewKubeRESTClientFromEnvProductionFailClosedDefault(t *testing.T) {
+	var seenAuth string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"metadata": map[string]any{"name": "api", "namespace": "default"},
+			"spec": map[string]any{
+				"replicas": 1,
+				"template": map[string]any{
+					"spec": map[string]any{
+						"containers": []map[string]any{{"name": "api", "image": "registry.local/api:v1"}},
+					},
+				},
+			},
+			"status": map[string]any{"availableReplicas": 1},
+		})
+	}))
+	defer srv.Close()
+
+	wsA := "11111111-1111-1111-1111-111111111111"
+	wsMissing := "99999999-9999-9999-9999-999999999999"
+
+	// 1. INTERMIND_ENV=production, INTERMIND_ENV=prod, APP_ENV=production with unset KUBE_REQUIRE_WORKSPACE_TOKEN
+	// default to fail-closed: reject shared fallback token, accept scoped workspace token.
+	for _, tc := range []struct {
+		name   string
+		envKey string
+		envVal string
+	}{
+		{"intermind_production", "INTERMIND_ENV", "production"},
+		{"intermind_prod", "INTERMIND_ENV", "PROD"},
+		{"app_env_production", "APP_ENV", "production"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			seenAuth = ""
+			env := map[string]string{
+				tc.envKey:              tc.envVal,
+				EnvKubeAPIURL:          srv.URL,
+				EnvKubeBearerToken:     "shared-sa-token",
+				EnvKubeWorkspaceTokens: wsA + "=scoped-tok-a",
+			}
+			c, err := NewKubeRESTClientFromEnv(func(k string) string { return env[k] })
+			if err != nil || c == nil {
+				t.Fatalf("NewKubeRESTClientFromEnv failed: %v", err)
+			}
+			c.httpClient = srv.Client()
+
+			if _, err := c.GetDeployment(WithWorkspaceID(context.Background(), wsMissing), "default", "api"); err == nil || !strings.Contains(err.Error(), "missing required scoped kubernetes token") {
+				t.Fatalf("expected fail-closed error in %s=%s when workspace token missing, got %v", tc.envKey, tc.envVal, err)
+			}
+			if seenAuth != "" {
+				t.Fatalf("expected no request sent with shared fallback token, saw auth=%q", seenAuth)
+			}
+
+			if _, err := c.GetDeployment(WithWorkspaceID(context.Background(), wsA), "default", "api"); err != nil {
+				t.Fatalf("expected scoped workspace token to succeed in prod: %v", err)
+			}
+			if seenAuth != "Bearer scoped-tok-a" {
+				t.Fatalf("expected Bearer scoped-tok-a, got %q", seenAuth)
+			}
+		})
+	}
+
+	// 2. Explicitly disabling KUBE_REQUIRE_WORKSPACE_TOKEN in production is refused at startup.
+	for _, badVal := range []string{"false", "0", "FALSE"} {
+		env := map[string]string{
+			"INTERMIND_ENV":               "production",
+			EnvKubeAPIURL:                 srv.URL,
+			EnvKubeBearerToken:            "shared-sa-token",
+			EnvKubeRequireWorkspaceToken:  badVal,
+		}
+		if _, err := NewKubeRESTClientFromEnv(func(k string) string { return env[k] }); err == nil {
+			t.Fatalf("expected KUBE_REQUIRE_WORKSPACE_TOKEN=%q to be refused in production", badVal)
+		}
+	}
+
+	// 3. Non-prod with unset KUBE_REQUIRE_WORKSPACE_TOKEN preserves backward-compatible fallback behavior.
+	seenAuth = ""
+	devEnv := map[string]string{
+		"INTERMIND_ENV":    "development",
+		EnvKubeAPIURL:      srv.URL,
+		EnvKubeBearerToken: "dev-shared-token",
+	}
+	devClient, err := NewKubeRESTClientFromEnv(func(k string) string { return devEnv[k] })
+	if err != nil || devClient == nil {
+		t.Fatalf("NewKubeRESTClientFromEnv dev failed: %v", err)
+	}
+	devClient.httpClient = srv.Client()
+	if _, err := devClient.GetDeployment(WithWorkspaceID(context.Background(), wsMissing), "default", "api"); err != nil {
+		t.Fatalf("expected non-prod fallback to succeed, got %v", err)
+	}
+	if seenAuth != "Bearer dev-shared-token" {
+		t.Fatalf("expected Bearer dev-shared-token in dev, got %q", seenAuth)
+	}
+}

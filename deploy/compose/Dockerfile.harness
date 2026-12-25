@@ -38,6 +38,7 @@ COPY --from=builder --chown=intermind:intermind /app/app /app/app
 COPY --from=builder --chown=intermind:intermind /app/evals /app/evals
 COPY --from=builder --chown=intermind:intermind /app/alembic.ini /app/alembic.ini
 COPY --from=builder --chown=intermind:intermind /app/migrations /app/migrations
+COPY --chown=intermind:intermind LICENSE THIRD-PARTY-NOTICES.md docs/compliance/sbom.cdx.json /licenses/
 
 USER intermind
 

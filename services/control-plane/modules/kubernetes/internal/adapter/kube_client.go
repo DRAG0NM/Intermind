@@ -332,9 +332,16 @@ func NewKubeRESTClientFromEnv(getenv func(string) string) (*KubeRESTClient, erro
 		return nil, err
 	}
 	wsTokenDir := strings.TrimSpace(getenv(EnvKubeWorkspaceTokenDir))
+	isProd := kernel.IsProductionEnv(getenv(kernel.IntermindEnvVar)) || kernel.IsProductionEnv(getenv("APP_ENV"))
 	requireWSToken := false
 	switch strings.ToLower(strings.TrimSpace(getenv(EnvKubeRequireWorkspaceToken))) {
-	case "", "false", "0":
+	case "":
+		requireWSToken = isProd
+	case "false", "0":
+		if isProd {
+			return nil, fmt.Errorf("%s cannot be false/0 in production environment (refusing insecure shared ServiceAccount fallback)", EnvKubeRequireWorkspaceToken)
+		}
+		requireWSToken = false
 	case "true", "1":
 		requireWSToken = true
 	default:

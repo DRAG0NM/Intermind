@@ -1290,4 +1290,67 @@ mod tests {
             }
         });
     }
+
+    #[test]
+    fn wasm_stack_limits_reject_zero_and_trap_deep_recursion() {
+        let zero_limits = SandboxLimits {
+            max_wasm_stack_bytes: 0,
+            ..SandboxLimits::default()
+        };
+        let err = match PluginHost::new(zero_limits) {
+            Ok(_) => panic!("zero max_wasm_stack_bytes must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(err, PluginError::EngineInit(_)),
+            "expected EngineInit for zero stack limit, got {err:?}"
+        );
+
+        let recurse_wat = r#"
+        (module
+          (func (export "recurse") (param $n i32) (result i32)
+            (if (result i32) (i32.le_s (local.get $n) (i32.const 0))
+              (then (i32.const 0))
+              (else
+                (i32.add
+                  (i32.const 1)
+                  (call 0 (i32.sub (local.get $n) (i32.const 1)))
+                )
+              )
+            )
+          )
+        )
+        "#;
+
+        let tight_limits = SandboxLimits {
+            fuel_budget: 10_000_000,
+            max_wasm_stack_bytes: 4096,
+            ..SandboxLimits::default()
+        };
+        let host = PluginHost::new(tight_limits).expect("host with tight stack limit");
+        let plugin = host
+            .compile_wat("deep_recursion_adversary", recurse_wat)
+            .expect("compile recursive module");
+
+        // Shallow recursion within the 4096-byte stack limit (depth 16 max) must succeed.
+        let ok = host
+            .call_i32(&plugin, "recurse", 5)
+            .expect("shallow recursion must succeed");
+        assert_eq!(ok.output, 5);
+
+        // Deep recursion exceeds the configured stack limit despite huge fuel budget.
+        let err = host
+            .call_i32(&plugin, "recurse", 200)
+            .expect_err("deep recursion must trap on stack overflow");
+        match err {
+            PluginError::Execution(ref msg) => {
+                let lower = msg.to_ascii_lowercase();
+                assert!(
+                    lower.contains("stack"),
+                    "expected stack overflow trap message, got {msg:?}"
+                );
+            }
+            other => panic!("expected PluginError::Execution (stack overflow), got {other:?}"),
+        }
+    }
 }

@@ -16,10 +16,10 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
-use wasmi::core::TrapCode;
+use wasmi::core::{TrapCode, UntypedVal};
 use wasmi::{
-    Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder, WasmParams,
-    WasmResults,
+    Config, Engine, Linker, Module, StackLimits, Store, StoreLimits, StoreLimitsBuilder,
+    WasmParams, WasmResults,
 };
 
 use crate::trust::{
@@ -179,9 +179,27 @@ pub struct PluginHost {
 
 impl PluginHost {
     pub fn new(limits: SandboxLimits) -> Result<Self, PluginError> {
+        if limits.max_wasm_stack_bytes == 0 {
+            return Err(PluginError::EngineInit(
+                "max_wasm_stack_bytes must be greater than 0".to_string(),
+            ));
+        }
+
+        let slot_bytes = std::mem::size_of::<UntypedVal>().max(1);
+        let maximum_value_stack_height = (limits.max_wasm_stack_bytes / slot_bytes).max(16);
+        let initial_value_stack_height = maximum_value_stack_height.min(1024 / slot_bytes);
+        let maximum_recursion_depth = (limits.max_wasm_stack_bytes / 256).clamp(8, 1024);
+        let stack_limits = StackLimits::new(
+            initial_value_stack_height,
+            maximum_value_stack_height,
+            maximum_recursion_depth,
+        )
+        .map_err(|e| PluginError::EngineInit(e.to_string()))?;
+
         let mut config = Config::default();
         config.consume_fuel(true);
         config.wasm_memory64(false);
+        config.set_stack_limits(stack_limits);
 
         let engine = Engine::new(&config);
         // Empty linker: zero host functions, zero WASI, zero filesystem/network/env access.

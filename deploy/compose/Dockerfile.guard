@@ -23,6 +23,7 @@ WORKDIR /app
 
 COPY --from=builder --chown=intermind:intermind /workspace/target/release/guard-server /usr/local/bin/guard-server
 COPY --from=builder --chown=intermind:intermind /workspace/contracts/policies/guard-policy.yaml /app/contracts/policies/guard-policy.yaml
+COPY --chown=intermind:intermind LICENSE THIRD-PARTY-NOTICES.md docs/compliance/sbom.cdx.json /licenses/
 
 ENV INTERMIND_GUARD_ADDR=tcp://0.0.0.0:50051 \
     INTERMIND_GUARD_HTTP_ADDR=0.0.0.0:50052 \

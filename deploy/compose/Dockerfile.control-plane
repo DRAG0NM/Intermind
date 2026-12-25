@@ -24,6 +24,7 @@ RUN apt-get update \
 WORKDIR /app
 
 COPY --from=builder --chown=intermind:intermind /out/intermind-control-plane /usr/local/bin/intermind-control-plane
+COPY --chown=intermind:intermind LICENSE THIRD-PARTY-NOTICES.md docs/compliance/sbom.cdx.json /licenses/
 
 ENV CONTROL_PLANE_HOST=0.0.0.0 \
     CONTROL_PLANE_PORT=8080

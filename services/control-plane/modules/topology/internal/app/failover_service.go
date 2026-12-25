@@ -3,11 +3,13 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +36,47 @@ type FailoverRepository interface {
 // idempotency_key atomically inside a single database transaction (H3-05).
 type TransactionalFailoverRepository interface {
 	ExecuteFailoverAtomic(ctx context.Context, req domain.TriggerFailoverRequest, newLeaseToken string) (sourceLease domain.RegionLease, targetLease domain.RegionLease, replayed bool, err error)
+}
+
+// TransactionalOutboxFailoverRepository extends atomic failover execution by inserting
+// the topology.region.failover.v1 outbox record inside the same database transaction (M4-03).
+type TransactionalOutboxFailoverRepository interface {
+	ExecuteFailoverAtomicWithOutbox(
+		ctx context.Context,
+		req domain.TriggerFailoverRequest,
+		newLeaseToken string,
+		buildOutbox func(sourceLease, targetLease domain.RegionLease) (kernel.OutboxRecord, error),
+	) (sourceLease domain.RegionLease, targetLease domain.RegionLease, replayed bool, err error)
+}
+
+// deterministicFailoverEventID computes a canonical RFC 4122 UUIDv5-style identifier
+// for a failover transition so retries and idempotent replays map to the exact same
+// cp.outbox_events.id::uuid row.
+func deterministicFailoverEventID(
+	ws contracts.WorkspaceID,
+	sourceRegion string,
+	targetRegion string,
+	newEpoch int64,
+	idempotencyKey string,
+) string {
+	h := sha256.New()
+	h.Write([]byte("intermind:topology.region.failover.v1:"))
+	h.Write([]byte(ws.String()))
+	h.Write([]byte{0})
+	h.Write([]byte(sourceRegion))
+	h.Write([]byte{0})
+	h.Write([]byte(targetRegion))
+	h.Write([]byte{0})
+	h.Write([]byte(strconv.FormatInt(newEpoch, 10)))
+	h.Write([]byte{0})
+	h.Write([]byte(idempotencyKey))
+	sum := h.Sum(nil)
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x50 // UUID version 5
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant
+	hx := hex.EncodeToString(b[:])
+	return fmt.Sprintf("%s-%s-%s-%s-%s", hx[0:8], hx[8:12], hx[12:16], hx[16:20], hx[20:32])
 }
 
 // TopologyGraphProvider supplies workspace topology nodes for failover reroute planning.
@@ -210,6 +253,36 @@ func (s *FailoverService) TriggerRegionFailover(ctx context.Context, req domain.
 		replayed    bool
 	)
 
+	if txOutboxRepo, ok := s.repo.(TransactionalOutboxFailoverRepository); ok && s.outboxStore != nil {
+		// Transactional outbox repository writes lease transition, idempotency record,
+		// and outbox row inside one database transaction (M4-03).
+		sourceLease, targetLease, replayed, err = txOutboxRepo.ExecuteFailoverAtomicWithOutbox(
+			ctx,
+			norm,
+			token,
+			func(src, dst domain.RegionLease) (kernel.OutboxRecord, error) {
+				txRes := buildFailoverResult(norm, src, dst, false, impactedClusters, rerouteTargets)
+				_, rec, buildErr := s.buildFailoverEvent(norm, txRes)
+				return rec, buildErr
+			},
+		)
+		if err != nil {
+			return domain.FailoverResult{}, err
+		}
+		res := buildFailoverResult(norm, sourceLease, targetLease, replayed, impactedClusters, rerouteTargets)
+		// Do NOT call s.outboxStore.Append a second time — outbox row committed atomically in the DB tx.
+		if !replayed && s.publisher != nil && !s.outboxRelayActive {
+			evt, _, buildErr := s.buildFailoverEvent(norm, res)
+			if buildErr != nil {
+				return domain.FailoverResult{}, buildErr
+			}
+			if err := s.publisher.Publish(ctx, evt); err != nil {
+				return domain.FailoverResult{}, err
+			}
+		}
+		return res, nil
+	}
+
 	if txRepo, ok := s.repo.(TransactionalFailoverRepository); ok {
 		// Transactional repository enforces idempotency_key, expected_epoch, and lease_token
 		// inside a single SELECT ... FOR UPDATE transaction (H3-05).
@@ -217,83 +290,82 @@ func (s *FailoverService) TriggerRegionFailover(ctx context.Context, req domain.
 		if err != nil {
 			return domain.FailoverResult{}, err
 		}
-	} else {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-
-		var idemCacheKey, fp string
-		if norm.IdempotencyKey != "" {
-			idemCacheKey = norm.WorkspaceID.String() + "|failover|" + norm.IdempotencyKey
-			fp = failoverFingerprint(norm)
-			if entry, exists := s.idempotent[idemCacheKey]; exists {
-				if entry.fingerprint != fp {
-					return domain.FailoverResult{}, fmt.Errorf("%w: key %q", domain.ErrIdempotencyConflict, norm.IdempotencyKey)
-				}
-				replayedRes := entry.result
-				replayedRes.Replayed = true
-				return replayedRes, nil
-			}
-		}
-
-		srcLeaseCur, srcErr := s.repo.GetLease(ctx, norm.WorkspaceID, norm.SourceRegion)
-		if srcErr == nil {
-			if norm.ExpectedEpoch < 1 || norm.ExpectedEpoch != srcLeaseCur.Epoch {
-				return domain.FailoverResult{}, fmt.Errorf("%w: expected %d, current source epoch is %d", domain.ErrEpochMismatch, norm.ExpectedEpoch, srcLeaseCur.Epoch)
-			}
-			if srcLeaseCur.HealthState == domain.RegionHealthFenced {
-				if !norm.ForceFence {
-					return domain.FailoverResult{}, fmt.Errorf("%w: source region %q is already fenced", domain.ErrFailoverAuthRequired, norm.SourceRegion)
-				}
-			} else if !srcLeaseCur.IsExpired(time.Now().UTC()) {
-				if !norm.ForceFence && !srcLeaseCur.MatchesToken(norm.LeaseToken) {
-					return domain.FailoverResult{}, domain.ErrFailoverAuthRequired
-				}
-			}
-		} else if errors.Is(srcErr, domain.ErrLeaseNotFound) {
-			if norm.ExpectedEpoch != 0 {
-				return domain.FailoverResult{}, fmt.Errorf("%w: source region %q has no lease (expected_epoch=%d)", domain.ErrEpochMismatch, norm.SourceRegion, norm.ExpectedEpoch)
-			}
-			if !norm.ForceFence {
-				return domain.FailoverResult{}, domain.ErrFailoverAuthRequired
-			}
-		} else {
-			return domain.FailoverResult{}, srcErr
-		}
-
-		sourceLease, targetLease, err = s.repo.ExecuteFailover(ctx, norm, token)
-		if err != nil {
+		res := buildFailoverResult(norm, sourceLease, targetLease, replayed, impactedClusters, rerouteTargets)
+		// For non-outbox-tx repositories, ALWAYS idempotently append with deterministic UUID
+		// even when replayed=true so a transient Append failure on attempt 1 is recovered on retry (M4-03).
+		if err := s.emitFailoverEvent(ctx, norm, res, !replayed); err != nil {
 			return domain.FailoverResult{}, err
-		}
-
-		res := domain.FailoverResult{
-			WorkspaceID:           norm.WorkspaceID,
-			SourceRegion:          norm.SourceRegion,
-			TargetRegion:          norm.TargetRegion,
-			DryRun:                false,
-			ForceFenced:           norm.ForceFence,
-			DataPlaneSwitched:     false,
-			ControlPlaneLeaseOnly: true,
-			Reason:                norm.Reason,
-			PreviousEpoch:         sourceLease.Epoch,
-			NewEpoch:              targetLease.Epoch,
-			SourceLease:           &sourceLease,
-			TargetLease:           targetLease,
-			ImpactedClusters:      impactedClusters,
-			ImpactedServices:      domain.RerouteServiceURNs(rerouteTargets),
-			RerouteTargets:        rerouteTargets,
-			ImpactedEntityCount:   len(rerouteTargets),
-			ExecutedAt:            targetLease.UpdatedAt,
-		}
-		if err := s.emitFailoverEvent(ctx, norm, res); err != nil {
-			return domain.FailoverResult{}, err
-		}
-		if idemCacheKey != "" {
-			s.idempotent[idemCacheKey] = failoverIdemEntry{fingerprint: fp, result: res}
 		}
 		return res, nil
 	}
 
-	res := domain.FailoverResult{
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var idemCacheKey, fp string
+	if norm.IdempotencyKey != "" {
+		idemCacheKey = norm.WorkspaceID.String() + "|failover|" + norm.IdempotencyKey
+		fp = failoverFingerprint(norm)
+		if entry, exists := s.idempotent[idemCacheKey]; exists {
+			if entry.fingerprint != fp {
+				return domain.FailoverResult{}, fmt.Errorf("%w: key %q", domain.ErrIdempotencyConflict, norm.IdempotencyKey)
+			}
+			replayedRes := entry.result
+			replayedRes.Replayed = true
+			return replayedRes, nil
+		}
+	}
+
+	srcLeaseCur, srcErr := s.repo.GetLease(ctx, norm.WorkspaceID, norm.SourceRegion)
+	if srcErr == nil {
+		if norm.ExpectedEpoch < 1 || norm.ExpectedEpoch != srcLeaseCur.Epoch {
+			return domain.FailoverResult{}, fmt.Errorf("%w: expected %d, current source epoch is %d", domain.ErrEpochMismatch, norm.ExpectedEpoch, srcLeaseCur.Epoch)
+		}
+		if srcLeaseCur.HealthState == domain.RegionHealthFenced {
+			if !norm.ForceFence {
+				return domain.FailoverResult{}, fmt.Errorf("%w: source region %q is already fenced", domain.ErrFailoverAuthRequired, norm.SourceRegion)
+			}
+		} else if !srcLeaseCur.IsExpired(time.Now().UTC()) {
+			if !norm.ForceFence && !srcLeaseCur.MatchesToken(norm.LeaseToken) {
+				return domain.FailoverResult{}, domain.ErrFailoverAuthRequired
+			}
+		}
+	} else if errors.Is(srcErr, domain.ErrLeaseNotFound) {
+		if norm.ExpectedEpoch != 0 {
+			return domain.FailoverResult{}, fmt.Errorf("%w: source region %q has no lease (expected_epoch=%d)", domain.ErrEpochMismatch, norm.SourceRegion, norm.ExpectedEpoch)
+		}
+		if !norm.ForceFence {
+			return domain.FailoverResult{}, domain.ErrFailoverAuthRequired
+		}
+	} else {
+		return domain.FailoverResult{}, srcErr
+	}
+
+	sourceLease, targetLease, err = s.repo.ExecuteFailover(ctx, norm, token)
+	if err != nil {
+		return domain.FailoverResult{}, err
+	}
+
+	res := buildFailoverResult(norm, sourceLease, targetLease, false, impactedClusters, rerouteTargets)
+	if err := s.emitFailoverEvent(ctx, norm, res, true); err != nil {
+		return domain.FailoverResult{}, err
+	}
+	if idemCacheKey != "" {
+		s.idempotent[idemCacheKey] = failoverIdemEntry{fingerprint: fp, result: res}
+	}
+	return res, nil
+}
+
+func buildFailoverResult(
+	norm domain.TriggerFailoverRequest,
+	sourceLease domain.RegionLease,
+	targetLease domain.RegionLease,
+	replayed bool,
+	impactedClusters []string,
+	rerouteTargets []domain.RerouteTarget,
+) domain.FailoverResult {
+	srcCopy := sourceLease
+	return domain.FailoverResult{
 		WorkspaceID:           norm.WorkspaceID,
 		SourceRegion:          norm.SourceRegion,
 		TargetRegion:          norm.TargetRegion,
@@ -305,7 +377,7 @@ func (s *FailoverService) TriggerRegionFailover(ctx context.Context, req domain.
 		Reason:                norm.Reason,
 		PreviousEpoch:         sourceLease.Epoch,
 		NewEpoch:              targetLease.Epoch,
-		SourceLease:           &sourceLease,
+		SourceLease:           &srcCopy,
 		TargetLease:           targetLease,
 		ImpactedClusters:      impactedClusters,
 		ImpactedServices:      domain.RerouteServiceURNs(rerouteTargets),
@@ -313,22 +385,12 @@ func (s *FailoverService) TriggerRegionFailover(ctx context.Context, req domain.
 		ImpactedEntityCount:   len(rerouteTargets),
 		ExecutedAt:            targetLease.UpdatedAt,
 	}
-
-	if !replayed {
-		if err := s.emitFailoverEvent(ctx, norm, res); err != nil {
-			return domain.FailoverResult{}, err
-		}
-	}
-	return res, nil
 }
 
-func (s *FailoverService) emitFailoverEvent(ctx context.Context, norm domain.TriggerFailoverRequest, res domain.FailoverResult) error {
-	if s.outboxStore == nil && (s.publisher == nil || s.outboxRelayActive) {
-		return nil
-	}
+func (s *FailoverService) buildFailoverEvent(norm domain.TriggerFailoverRequest, res domain.FailoverResult) (kernel.CloudEvent, kernel.OutboxRecord, error) {
 	subject, err := kernel.BuildSubject(norm.WorkspaceID, "topology", "region_failover")
 	if err != nil {
-		return err
+		return kernel.CloudEvent{}, kernel.OutboxRecord{}, err
 	}
 	evt, err := kernel.NewCloudEvent(norm.WorkspaceID, EventSourceTopology, EventTypeRegionFailover, subject, map[string]any{
 		"source_region":            res.SourceRegion,
@@ -348,28 +410,45 @@ func (s *FailoverService) emitFailoverEvent(ctx context.Context, norm domain.Tri
 		"executed_at":              res.ExecutedAt.Format(time.RFC3339Nano),
 	})
 	if err != nil {
+		return kernel.CloudEvent{}, kernel.OutboxRecord{}, err
+	}
+	evt.ID = deterministicFailoverEventID(norm.WorkspaceID, res.SourceRegion, res.TargetRegion, res.NewEpoch, norm.IdempotencyKey)
+	if !res.ExecutedAt.IsZero() {
+		evt.Time = res.ExecutedAt.UTC()
+	}
+	payload, err := json.Marshal(evt)
+	if err != nil {
+		return kernel.CloudEvent{}, kernel.OutboxRecord{}, err
+	}
+	rec := kernel.OutboxRecord{
+		ID:           evt.ID,
+		WorkspaceID:  norm.WorkspaceID,
+		EventType:    evt.Type,
+		Subject:      evt.Subject,
+		AggregateURN: fmt.Sprintf("urn:region:%s->%s", res.SourceRegion, res.TargetRegion),
+		Payload:      payload,
+		CreatedAt:    evt.Time,
+	}
+	return evt, rec, nil
+}
+
+func (s *FailoverService) emitFailoverEvent(ctx context.Context, norm domain.TriggerFailoverRequest, res domain.FailoverResult, publishDirect bool) error {
+	needOutbox := s.outboxStore != nil
+	needPublish := publishDirect && s.publisher != nil && !s.outboxRelayActive
+	if !needOutbox && !needPublish {
+		return nil
+	}
+	evt, rec, err := s.buildFailoverEvent(norm, res)
+	if err != nil {
 		return err
 	}
-	if s.outboxStore != nil {
-		payload, err := json.Marshal(evt)
-		if err != nil {
-			return err
-		}
-		rec := kernel.OutboxRecord{
-			ID:           evt.ID,
-			WorkspaceID:  norm.WorkspaceID,
-			EventType:    evt.Type,
-			Subject:      evt.Subject,
-			AggregateURN: fmt.Sprintf("urn:region:%s->%s", res.SourceRegion, res.TargetRegion),
-			Payload:      payload,
-			CreatedAt:    evt.Time,
-		}
+	if needOutbox {
 		if err := s.outboxStore.Append(ctx, rec); err != nil {
 			return err
 		}
 	}
-	// Only publish directly when OutboxRelay is NOT active (prevents double-publish).
-	if s.publisher != nil && !s.outboxRelayActive {
+	// Only publish directly when OutboxRelay is NOT active and this is not a replay (prevents double-publish).
+	if needPublish {
 		if err := s.publisher.Publish(ctx, evt); err != nil {
 			return err
 		}
