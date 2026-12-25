@@ -19,9 +19,12 @@ from app.shared.config import is_production_env
 from evals.pave_scorer import EvalCaseResult
 
 DEFAULT_EVALUATION_MODE = "deterministic_vcr_regression"
-PLATFORM_VERSION = "1.24.0"
+PLATFORM_VERSION = "1.25.0"
 SigningKeyMode = Literal["configured_hmac", "ephemeral_dev"]
-_ENV_SIGNING_SECRET = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
+_ENV_SIGNING_SECRET = (
+    os.getenv("INTERMIND_HARNESS_CARD_HMAC_SECRET", "").strip()
+    or os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
+)
 _EPHEMERAL_SIGNING_SECRET = _ENV_SIGNING_SECRET or secrets.token_hex(32)
 
 
@@ -213,11 +216,17 @@ def build_harness_card(
         or os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
     )
     configured_secret = explicit_secret or env_secret
-    if not configured_secret and is_production_env():
-        raise ValueError(
-            "INTERMIND_HARNESS_CARD_HMAC_SECRET or INTERMIND_EVAL_SIGNING_SECRET "
-            "must be configured when INTERMIND_ENV is production/prod"
-        )
+    if is_production_env():
+        if not configured_secret:
+            raise ValueError(
+                "INTERMIND_HARNESS_CARD_HMAC_SECRET or INTERMIND_EVAL_SIGNING_SECRET "
+                "must be configured when INTERMIND_ENV is production/prod"
+            )
+        if len(configured_secret.encode("utf-8")) < 32:
+            raise ValueError(
+                "INTERMIND_HARNESS_CARD_HMAC_SECRET or INTERMIND_EVAL_SIGNING_SECRET "
+                "must be at least 32 bytes when INTERMIND_ENV is production/prod"
+            )
     signing_key_mode: SigningKeyMode = "configured_hmac" if configured_secret else "ephemeral_dev"
     effective_secret = configured_secret or _EPHEMERAL_SIGNING_SECRET
 

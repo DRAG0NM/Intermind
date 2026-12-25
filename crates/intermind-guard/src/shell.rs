@@ -18,6 +18,13 @@ const MAX_POLICY_CACHE_ENTRIES: usize = 64;
 
 const ALLOWED_EXECUTABLE_PREFIXES: &[&str] = &["/bin/", "/usr/bin/", "/sbin/", "/usr/sbin/"];
 
+/// Indirect execution, environment-dump, and process-debugging wrapper binaries.
+/// These are unconditionally forbidden even if a custom policy adds them to
+/// `shell.allowed_binaries`.
+const FORBIDDEN_WRAPPER_BINARIES: &[&str] = &[
+    "xargs", "env", "timeout", "nice", "nohup", "strace", "ltrace", "gdb",
+];
+
 const ALLOWED_KUBECTL_SUBCOMMANDS: &[&str] = &[
     "get",
     "describe",
@@ -923,6 +930,16 @@ impl<'a> ShellCheckContext<'a> {
             let base_bin = unquoted.rsplit('/').next().unwrap_or(&unquoted);
             self.record_binary(base_bin);
 
+            if FORBIDDEN_WRAPPER_BINARIES.contains(&base_bin) {
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_WRAPPER_BINARY".to_string(),
+                    message: format!(
+                        "binary '{base_bin}' is unconditionally forbidden in readonly guard mode (prevents indirect command execution and secret/memory dumping)"
+                    ),
+                    token: unquoted.clone(),
+                });
+            }
+
             if !self.compiled.allowed_bins.contains(base_bin) {
                 self.violations.push(PolicyViolation {
                     rule_id: "SHELL_BINARY_NOT_ALLOWED".to_string(),
@@ -943,6 +960,12 @@ impl<'a> ShellCheckContext<'a> {
                 "journalctl" => self.check_journalctl(&args, &unquoted_args),
                 "grep" => self.check_grep(&args, &unquoted_args),
                 "ps" => self.check_ps(&args, &unquoted_args),
+                "find" => self.check_find(&args, &unquoted_args),
+                "tar" => self.check_tar(&args, &unquoted_args),
+                "awk" | "gawk" | "mawk" | "nawk" => {
+                    self.check_awk(base_bin, &args, &unquoted_args)
+                }
+                "sed" => self.check_sed(&args, &unquoted_args),
                 _ => {}
             }
         }
@@ -1562,6 +1585,400 @@ impl<'a> ShellCheckContext<'a> {
         }
     }
 
+    fn check_find(&mut self, raw_args: &[String], args: &[String]) {
+        const FORBIDDEN_FIND_ACTIONS: &[&str] = &[
+            "-exec",
+            "-execdir",
+            "-ok",
+            "-okdir",
+            "-delete",
+            "-fls",
+            "-fprint",
+            "-fprint0",
+            "-fprintf",
+        ];
+
+        for (raw, arg) in raw_args.iter().zip(args.iter()) {
+            let flag = arg.split_once('=').map(|(f, _)| f).unwrap_or(arg.as_str());
+            if FORBIDDEN_FIND_ACTIONS.contains(&flag)
+                || flag.starts_with("-exec")
+                || flag.starts_with("-okdir")
+                || flag.starts_with("-fprint")
+                || flag.starts_with("-fls")
+            {
+                self.violations.push(PolicyViolation {
+                    rule_id: "SHELL_FORBIDDEN_FIND_ACTION".to_string(),
+                    message: format!(
+                        "find action '{arg}' is forbidden in readonly guard mode (prevents arbitrary execution, file deletion, or file writes)"
+                    ),
+                    token: raw.clone(),
+                });
+            }
+        }
+    }
+
+    fn check_tar(&mut self, raw_args: &[String], args: &[String]) {
+        const TAR_VALUE_SHORT_FLAGS: &[char] =
+            &['f', 'C', 'T', 'X', 'b', 'H', 'L', 'g', 'K', 'N', 'V'];
+        let mut expect_value = false;
+        let mut after_double_dash = false;
+
+        // Handle BSD old-style tar option cluster at positional index 0 (e.g. `tar cIf a.tar`).
+        if let Some((first_raw, first_arg)) = raw_args.first().zip(args.first()) {
+            if !first_arg.starts_with('-') {
+                for c in first_arg.chars() {
+                    if c == 'I' || c == 'F' {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_TAR_FLAG".to_string(),
+                            message: format!(
+                                "tar option '{c}' in '{first_arg}' is forbidden in readonly guard mode (prevents arbitrary command execution)"
+                            ),
+                            token: first_raw.clone(),
+                        });
+                        break;
+                    }
+                }
+            }
+        }
+
+        for (raw, arg) in raw_args.iter().zip(args.iter()) {
+            if expect_value {
+                expect_value = false;
+                continue;
+            }
+            if after_double_dash {
+                continue;
+            }
+            if arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if arg.starts_with("--") {
+                let flag_name = arg.split_once('=').map(|(f, _)| f).unwrap_or(arg.as_str());
+                if matches!(
+                    flag_name,
+                    "--checkpoint-action"
+                        | "--to-command"
+                        | "--use-compress-program"
+                        | "--rsh-command"
+                        | "--info-script"
+                ) {
+                    self.violations.push(PolicyViolation {
+                        rule_id: "SHELL_FORBIDDEN_TAR_FLAG".to_string(),
+                        message: format!(
+                            "tar flag '{flag_name}' is forbidden in readonly guard mode (prevents arbitrary command execution)"
+                        ),
+                        token: raw.clone(),
+                    });
+                } else if matches!(
+                    flag_name,
+                    "--file"
+                        | "--directory"
+                        | "--files-from"
+                        | "--exclude"
+                        | "--exclude-from"
+                        | "--format"
+                        | "--tape-length"
+                        | "--label"
+                        | "--listed-incremental"
+                ) && !arg.contains('=')
+                {
+                    expect_value = true;
+                }
+            } else if arg.starts_with('-') && arg.len() > 1 {
+                let mut chars = arg[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    if c == 'I' || c == 'F' {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_TAR_FLAG".to_string(),
+                            message: format!(
+                                "tar short flag '-{c}' in '{arg}' is forbidden in readonly guard mode (prevents arbitrary command execution)"
+                            ),
+                            token: raw.clone(),
+                        });
+                        break;
+                    }
+                    if TAR_VALUE_SHORT_FLAGS.contains(&c) {
+                        if chars.peek().is_none() {
+                            expect_value = true;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_awk(&mut self, base_bin: &str, raw_args: &[String], args: &[String]) {
+        static AWK_SYSTEM_RE: OnceLock<Regex> = OnceLock::new();
+        let system_re =
+            AWK_SYSTEM_RE.get_or_init(|| Regex::new(r"(?i)\bsystem\s*\(").expect("valid regex"));
+        static AWK_ENVIRON_RE: OnceLock<Regex> = OnceLock::new();
+        let environ_re =
+            AWK_ENVIRON_RE.get_or_init(|| Regex::new(r"\bENVIRON\b").expect("valid regex"));
+
+        let mut expect_script = false;
+        let mut expect_assign = false;
+        let mut expect_skip = false;
+        let mut after_double_dash = false;
+        let mut has_explicit_script = false;
+        let mut first_positional_seen = false;
+
+        for (raw, arg) in raw_args.iter().zip(args.iter()) {
+            if expect_script {
+                expect_script = false;
+                has_explicit_script = true;
+                self.check_awk_script(base_bin, raw, arg, system_re, environ_re);
+                continue;
+            }
+            if expect_assign {
+                expect_assign = false;
+                self.check_awk_script(base_bin, raw, arg, system_re, environ_re);
+                continue;
+            }
+            if expect_skip {
+                expect_skip = false;
+                continue;
+            }
+            if !after_double_dash && arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if !after_double_dash && arg.starts_with("--") {
+                let (flag_name, val) = arg
+                    .split_once('=')
+                    .map(|(f, v)| (f, Some(v)))
+                    .unwrap_or((arg.as_str(), None));
+                match flag_name {
+                    "--file" | "--include" | "--load" => {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_AWK_FLAG".to_string(),
+                            message: format!(
+                                "{base_bin} flag '{flag_name}' is forbidden in readonly guard mode (prevents external script/library execution)"
+                            ),
+                            token: raw.clone(),
+                        });
+                    }
+                    "--source" => {
+                        if let Some(script) = val {
+                            has_explicit_script = true;
+                            self.check_awk_script(base_bin, raw, script, system_re, environ_re);
+                        } else {
+                            expect_script = true;
+                        }
+                    }
+                    "--assign" => {
+                        if let Some(assign_val) = val {
+                            self.check_awk_script(base_bin, raw, assign_val, system_re, environ_re);
+                        } else {
+                            expect_assign = true;
+                        }
+                    }
+                    "--field-separator" => {
+                        if val.is_none() {
+                            expect_skip = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+                let mut chars = arg[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        'f' | 'i' | 'l' => {
+                            self.violations.push(PolicyViolation {
+                                rule_id: "SHELL_FORBIDDEN_AWK_FLAG".to_string(),
+                                message: format!(
+                                    "{base_bin} flag '-{c}' in '{arg}' is forbidden in readonly guard mode (prevents external script/library execution)"
+                                ),
+                                token: raw.clone(),
+                            });
+                            break;
+                        }
+                        'e' => {
+                            let rest: String = chars.collect();
+                            if rest.is_empty() {
+                                expect_script = true;
+                            } else {
+                                has_explicit_script = true;
+                                self.check_awk_script(base_bin, raw, &rest, system_re, environ_re);
+                            }
+                            break;
+                        }
+                        'v' => {
+                            let rest: String = chars.collect();
+                            if rest.is_empty() {
+                                expect_assign = true;
+                            } else {
+                                self.check_awk_script(base_bin, raw, &rest, system_re, environ_re);
+                            }
+                            break;
+                        }
+                        'F' => {
+                            if chars.peek().is_none() {
+                                expect_skip = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            if !has_explicit_script && !first_positional_seen {
+                first_positional_seen = true;
+                self.check_awk_script(base_bin, raw, arg, system_re, environ_re);
+            }
+        }
+    }
+
+    fn check_awk_script(
+        &mut self,
+        base_bin: &str,
+        raw: &str,
+        script: &str,
+        system_re: &Regex,
+        environ_re: &Regex,
+    ) {
+        if system_re.is_match(script) {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_FORBIDDEN_AWK_EXEC".to_string(),
+                message: format!(
+                    "{base_bin} system() invocation is forbidden in readonly guard mode"
+                ),
+                token: raw.to_string(),
+            });
+        }
+        if environ_re.is_match(script) {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_FORBIDDEN_AWK_EXEC".to_string(),
+                message: format!("{base_bin} ENVIRON access is forbidden in readonly guard mode"),
+                token: raw.to_string(),
+            });
+        }
+        if awk_script_has_pipe_or_redirect(script) {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_FORBIDDEN_AWK_EXEC".to_string(),
+                message: format!(
+                    "{base_bin} pipe-to-command or file redirection ('|', '>', '>>') is forbidden in readonly guard mode"
+                ),
+                token: raw.to_string(),
+            });
+        }
+    }
+
+    fn check_sed(&mut self, raw_args: &[String], args: &[String]) {
+        let mut expect_expr = false;
+        let mut expect_skip = false;
+        let mut after_double_dash = false;
+        let mut has_explicit_expr = false;
+        let mut first_positional_seen = false;
+
+        for (raw, arg) in raw_args.iter().zip(args.iter()) {
+            if expect_expr {
+                expect_expr = false;
+                has_explicit_expr = true;
+                self.check_sed_script(raw, arg);
+                continue;
+            }
+            if expect_skip {
+                expect_skip = false;
+                continue;
+            }
+            if !after_double_dash && arg == "--" {
+                after_double_dash = true;
+                continue;
+            }
+            if !after_double_dash && arg.starts_with("--") {
+                let (flag_name, val) = arg
+                    .split_once('=')
+                    .map(|(f, v)| (f, Some(v)))
+                    .unwrap_or((arg.as_str(), None));
+                match flag_name {
+                    "--in-place" | "--file" => {
+                        self.violations.push(PolicyViolation {
+                            rule_id: "SHELL_FORBIDDEN_SED_FLAG".to_string(),
+                            message: format!(
+                                "sed flag '{flag_name}' is forbidden in readonly guard mode (prevents in-place modification or external script execution)"
+                            ),
+                            token: raw.clone(),
+                        });
+                    }
+                    "--expression" => {
+                        if let Some(script) = val {
+                            has_explicit_expr = true;
+                            self.check_sed_script(raw, script);
+                        } else {
+                            expect_expr = true;
+                        }
+                    }
+                    "--line-length" => {
+                        if val.is_none() {
+                            expect_skip = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            if !after_double_dash && arg.starts_with('-') && arg.len() > 1 {
+                let mut chars = arg[1..].chars().peekable();
+                while let Some(c) = chars.next() {
+                    match c {
+                        'i' | 'f' => {
+                            self.violations.push(PolicyViolation {
+                                rule_id: "SHELL_FORBIDDEN_SED_FLAG".to_string(),
+                                message: format!(
+                                    "sed flag '-{c}' in '{arg}' is forbidden in readonly guard mode (prevents in-place modification or external script execution)"
+                                ),
+                                token: raw.clone(),
+                            });
+                            break;
+                        }
+                        'e' => {
+                            let rest: String = chars.collect();
+                            if rest.is_empty() {
+                                expect_expr = true;
+                            } else {
+                                has_explicit_expr = true;
+                                self.check_sed_script(raw, &rest);
+                            }
+                            break;
+                        }
+                        'l' => {
+                            if chars.peek().is_none() {
+                                expect_skip = true;
+                            }
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            if !has_explicit_expr && !first_positional_seen {
+                first_positional_seen = true;
+                self.check_sed_script(raw, arg);
+            }
+        }
+    }
+
+    fn check_sed_script(&mut self, raw: &str, script: &str) {
+        if let Some(reason) = sed_script_has_forbidden_command(script) {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_FORBIDDEN_SED_EXEC".to_string(),
+                message: format!(
+                    "sed {reason} is forbidden in readonly guard mode"
+                ),
+                token: raw.to_string(),
+            });
+        }
+    }
+
     fn check_redirect(&mut self, redir: &IoRedirect) {
         match redir {
             IoRedirect::File(fd, kind, target) => {
@@ -2056,6 +2473,209 @@ fn is_forbidden_kubectl_secret_arg(arg: &str) -> bool {
     false
 }
 
+fn awk_script_has_pipe_or_redirect(script: &str) -> bool {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+    let mut in_string = false;
+    let mut in_print_stmt = false;
+
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if c == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            in_print_stmt = false;
+            continue;
+        }
+        if c == ';' || c == '\n' || c == '{' || c == '}' {
+            in_print_stmt = false;
+            i += 1;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let word: String = chars[start..i].iter().collect();
+            if word == "print" || word == "printf" {
+                in_print_stmt = true;
+            }
+            continue;
+        }
+        // Single pipe `|` (not logical OR `||`) or coprocess pipe `|&`.
+        if c == '|' {
+            if i + 1 < chars.len() && chars[i + 1] == '|' {
+                i += 2;
+                continue;
+            }
+            return true;
+        }
+        // Append redirection `>>`.
+        if c == '>' && i + 1 < chars.len() && chars[i + 1] == '>' {
+            return true;
+        }
+        // Output redirection `>` (exclude comparison `>=`).
+        if c == '>' && !(i + 1 < chars.len() && chars[i + 1] == '=') {
+            if in_print_stmt {
+                return true;
+            }
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == '"' || chars[j] == '\'') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+
+    false
+}
+
+fn sed_skip_delimited(chars: &[char], start: usize, delim: char) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' {
+            i += 2;
+            continue;
+        }
+        if c == delim {
+            return i + 1;
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+fn sed_script_has_forbidden_command(script: &str) -> Option<&'static str> {
+    let chars: Vec<char> = script.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        // Skip command separators, braces, and whitespace.
+        while i < chars.len()
+            && (chars[i].is_ascii_whitespace()
+                || chars[i] == ';'
+                || chars[i] == '{'
+                || chars[i] == '}')
+        {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        // Comment to end of line.
+        if chars[i] == '#' {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip optional address range (numbers, $, /, \c, ,, ~, +, !).
+        while i < chars.len() {
+            let c = chars[i];
+            if c.is_ascii_whitespace()
+                || c.is_ascii_digit()
+                || matches!(c, '$' | ',' | '~' | '+' | '!')
+            {
+                i += 1;
+            } else if c == '/' {
+                i = sed_skip_delimited(&chars, i + 1, '/');
+            } else if c == '\\' && i + 1 < chars.len() {
+                let delim = chars[i + 1];
+                i = sed_skip_delimited(&chars, i + 2, delim);
+            } else {
+                break;
+            }
+        }
+        if i >= chars.len() {
+            break;
+        }
+        let cmd = chars[i];
+        i += 1;
+        match cmd {
+            ';' | '\n' | '{' | '}' => continue,
+            'e' => return Some("execute command 'e'"),
+            'w' | 'W' => return Some("file write command 'w'/'W'"),
+            's' => {
+                if i >= chars.len() {
+                    break;
+                }
+                let delim = chars[i];
+                i = sed_skip_delimited(&chars, i + 1, delim);
+                i = sed_skip_delimited(&chars, i, delim);
+                // Inspect substitution flags until separator or EOF.
+                while i < chars.len() {
+                    let fc = chars[i];
+                    if fc == ';' || fc == '\n' || fc == '}' {
+                        break;
+                    }
+                    if fc == 'e' {
+                        return Some("substitution execute flag 'e'");
+                    }
+                    if fc == 'w' || fc == 'W' {
+                        return Some("substitution write flag 'w'/'W'");
+                    }
+                    i += 1;
+                }
+            }
+            'y' => {
+                if i >= chars.len() {
+                    break;
+                }
+                let delim = chars[i];
+                i = sed_skip_delimited(&chars, i + 1, delim);
+                i = sed_skip_delimited(&chars, i, delim);
+            }
+            'a' | 'i' | 'c' => {
+                while i < chars.len() {
+                    if chars[i] == '\\' && i + 1 < chars.len() && chars[i + 1] == '\n' {
+                        i += 2;
+                        continue;
+                    }
+                    if chars[i] == '\n' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            ':' | 'b' | 't' | 'T' | 'r' | 'R' => {
+                while i < chars.len() && chars[i] != ';' && chars[i] != '\n' && chars[i] != '}' {
+                    i += 1;
+                }
+            }
+            _ => {
+                while i < chars.len() && chars[i] != ';' && chars[i] != '\n' && chars[i] != '}' {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn extract_backtick_group(chars: &[char], start: usize) -> Option<(String, usize)> {
     let mut i = start;
     while i < chars.len() {
@@ -2251,5 +2871,270 @@ mod tests {
             len <= MAX_POLICY_CACHE_ENTRIES,
             "compiled_policy_cache exceeded bound: {len} > {MAX_POLICY_CACHE_ENTRIES}"
         );
+    }
+
+    fn policy_with_extra_binaries(extras: &[&str]) -> ShellPolicy {
+        let mut policy = GuardPolicy::default().shell;
+        for bin in extras {
+            policy.allowed_binaries.push((*bin).to_string());
+        }
+        policy
+    }
+
+    #[test]
+    fn shell_blocks_find_exec_delete_and_file_write_actions() {
+        let default_policy = GuardPolicy::default().shell;
+        let find_policy = policy_with_extra_binaries(&["find"]);
+
+        for cmd in [
+            r"find /var/log -name '*.log' -exec rm {} \;",
+            r"find /var/log -execdir id \;",
+            r"find /var/log -ok cat {} \;",
+            r"find /var/log -okdir sh -c id \;",
+            "find /var/log -delete",
+            "find /var/log -fls /tmp/listing.txt",
+            "find /var/log -fprint /tmp/files.txt",
+            "find /var/log -fprint0 /tmp/files0.txt",
+            "find /var/log -fprintf /tmp/fmt.txt '%p\\n'",
+            r#"find /var/log -ex""ec id \;"#,
+        ] {
+            // Default policy rejects via binary allowlist.
+            let res_default = validate_shell(cmd, &default_policy);
+            assert!(
+                !res_default.allowed,
+                "expected default policy to block find bypass: {cmd}"
+            );
+            // Even when `find` is explicitly allowed, dangerous actions must be rejected.
+            let res_custom = validate_shell(cmd, &find_policy);
+            assert!(
+                !res_custom.allowed,
+                "expected custom find policy to block dangerous action: {cmd}, got {res_custom:?}"
+            );
+            assert!(
+                res_custom
+                    .violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_FORBIDDEN_FIND_ACTION"),
+                "expected SHELL_FORBIDDEN_FIND_ACTION for {cmd}, got {:?}",
+                res_custom.violations
+            );
+        }
+
+        // Legitimate read-only find must pass when `find` is permitted.
+        let ok = validate_shell("find /var/log -name '*.log' -maxdepth 2", &find_policy);
+        assert!(
+            ok.allowed,
+            "expected legitimate read-only find to pass, got {:?}",
+            ok.violations
+        );
+    }
+
+    #[test]
+    fn shell_blocks_tar_command_execution_flags() {
+        let default_policy = GuardPolicy::default().shell;
+        let tar_policy = policy_with_extra_binaries(&["tar"]);
+
+        for cmd in [
+            "tar --checkpoint=1 --checkpoint-action=exec=sh -cf /dev/null /var/log",
+            "tar --checkpoint-action exec=id -tf /var/log/a.tar",
+            "tar -xf /var/log/a.tar --to-command=sh",
+            "tar -xf /var/log/a.tar --to-command sh",
+            "tar -I sh -cf /dev/null /var/log",
+            "tar -cIf /dev/null /var/log",
+            "tar cIf /dev/null /var/log",
+            "tar --use-compress-program=sh -cf /dev/null /var/log",
+            "tar --use-compress-program sh -cf /dev/null /var/log",
+            "tar --rsh-command=sh -tf host:/tmp/a.tar",
+            "tar -F sh -tf /var/log/a.tar",
+            "tar --info-script=sh -tf /var/log/a.tar",
+        ] {
+            assert!(
+                !validate_shell(cmd, &default_policy).allowed,
+                "expected default policy to block tar bypass: {cmd}"
+            );
+            let res = validate_shell(cmd, &tar_policy);
+            assert!(
+                !res.allowed,
+                "expected custom tar policy to block bypass: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_FORBIDDEN_TAR_FLAG"),
+                "expected SHELL_FORBIDDEN_TAR_FLAG for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+
+        // Benign read-only archive listing must pass when `tar` is permitted.
+        let ok = validate_shell("tar -tvf /var/log/archive-I.tar", &tar_policy);
+        assert!(
+            ok.allowed,
+            "expected read-only tar listing (including -I inside filename) to pass, got {:?}",
+            ok.violations
+        );
+    }
+
+    #[test]
+    fn shell_blocks_awk_and_sed_indirect_exec_and_writes() {
+        let default_policy = GuardPolicy::default().shell;
+        let text_policy = policy_with_extra_binaries(&["awk", "gawk", "mawk", "nawk", "sed"]);
+
+        for cmd in [
+            r#"awk 'BEGIN { system("id") }'"#,
+            r#"gawk 'BEGIN { system ("id") }'"#,
+            r#"mawk 'BEGIN { print "x" | "sh" }'"#,
+            r#"nawk 'BEGIN { "id" | getline x; print x }'"#,
+            r#"awk 'BEGIN { cmd="id"; cmd |& getline x }'"#,
+            r#"awk 'BEGIN { print "x" > "/tmp/pwn" }'"#,
+            r#"awk 'BEGIN { print "x" >> "/tmp/pwn" }'"#,
+            r#"awk 'BEGIN { f="/tmp/pwn"; print "x" > f }'"#,
+            r#"awk 'BEGIN { print ENVIRON["AWS_SECRET_ACCESS_KEY"] }'"#,
+            "awk -f /tmp/evil.awk /var/log/app.log",
+            "gawk --load=/tmp/evil.so '{print}' /var/log/app.log",
+            "gawk --include /tmp/evil.awk '{print}' /var/log/app.log",
+            r#"awk -e 'BEGIN { system("id") }' /var/log/app.log"#,
+        ] {
+            assert!(
+                !validate_shell(cmd, &default_policy).allowed,
+                "expected default policy to block awk bypass: {cmd}"
+            );
+            let res = validate_shell(cmd, &text_policy);
+            assert!(
+                !res.allowed,
+                "expected custom awk policy to block bypass: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_FORBIDDEN_AWK_EXEC"
+                        || v.rule_id == "SHELL_FORBIDDEN_AWK_FLAG"),
+                "expected awk violation for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+
+        for cmd in [
+            "awk '{print $1}' /var/log/app.log",
+            "awk 'NR > 10 {print $0}' /var/log/app.log",
+            r#"awk -F'|' '$1 == "a" || $2 == "b" {print $1}' /var/log/app.log"#,
+        ] {
+            let ok = validate_shell(cmd, &text_policy);
+            assert!(
+                ok.allowed,
+                "expected benign read-only awk to pass: {cmd}, got {:?}",
+                ok.violations
+            );
+        }
+
+        for cmd in [
+            "sed -i 's/a/b/g' /var/log/app.log",
+            "sed -i.bak 's/a/b/g' /var/log/app.log",
+            "sed -ni 's/a/b/g' /var/log/app.log",
+            "sed --in-place 's/a/b/g' /var/log/app.log",
+            "sed --in-place=.bak 's/a/b/g' /var/log/app.log",
+            "sed -f /tmp/evil.sed /var/log/app.log",
+            "sed --file=/tmp/evil.sed /var/log/app.log",
+            "sed 's/foo/id/ge' /var/log/app.log",
+            "sed 's|foo|id|e' /var/log/app.log",
+            "sed 's/foo/bar/w /tmp/out' /var/log/app.log",
+            "sed 'e id' /var/log/app.log",
+            "sed '1e id' /var/log/app.log",
+            "sed '/ERROR/e id' /var/log/app.log",
+            "sed 'p; e id' /var/log/app.log",
+            "sed -e 's/a/b/e' /var/log/app.log",
+        ] {
+            assert!(
+                !validate_shell(cmd, &default_policy).allowed,
+                "expected default policy to block sed bypass: {cmd}"
+            );
+            let res = validate_shell(cmd, &text_policy);
+            assert!(
+                !res.allowed,
+                "expected custom sed policy to block bypass: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_FORBIDDEN_SED_FLAG"
+                        || v.rule_id == "SHELL_FORBIDDEN_SED_EXEC"),
+                "expected sed violation for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+
+        for cmd in [
+            "sed 's/error/ERROR/g' /var/log/app.log",
+            "sed -n '1,20p' /var/log/app.log",
+            "sed -e 's/a/b/g' -e '2d' /var/log/app.log",
+        ] {
+            let ok = validate_shell(cmd, &text_policy);
+            assert!(
+                ok.allowed,
+                "expected benign read-only sed to pass: {cmd}, got {:?}",
+                ok.violations
+            );
+        }
+    }
+
+    #[test]
+    fn shell_unconditionally_blocks_wrapper_and_debugger_binaries() {
+        let default_policy = GuardPolicy::default().shell;
+        let wrappers = [
+            "xargs", "env", "timeout", "nice", "nohup", "strace", "ltrace", "gdb",
+        ];
+        let custom_policy = policy_with_extra_binaries(&wrappers);
+
+        for cmd in [
+            "xargs rm -rf /",
+            "xargs -I{} sh -c 'cat {}'",
+            "env",
+            "env sh -c id",
+            "timeout 5 rm -rf /",
+            "nice -n 10 id",
+            "nohup sh -c id",
+            "strace -p 1",
+            "ltrace -p 1",
+            "gdb -p 1 -batch -ex 'shell id'",
+            "/usr/bin/env",
+            "/usr/bin/xargs cat",
+        ] {
+            assert!(
+                !validate_shell(cmd, &default_policy).allowed,
+                "expected default policy to block wrapper: {cmd}"
+            );
+            let res = validate_shell(cmd, &custom_policy);
+            assert!(
+                !res.allowed,
+                "expected custom policy to still unconditionally block wrapper: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_FORBIDDEN_WRAPPER_BINARY"),
+                "expected SHELL_FORBIDDEN_WRAPPER_BINARY for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn shell_allows_legitimate_readonly_diagnostics_under_default_policy() {
+        let policy = GuardPolicy::default().shell;
+        for cmd in [
+            "kubectl get pods -n prod",
+            "grep -rn ERROR /var/log/app",
+            "cat /var/log/syslog",
+            "ps -ef",
+            "df -h",
+            "ss -tulpn",
+        ] {
+            let res = validate_shell(cmd, &policy);
+            assert!(
+                res.allowed,
+                "expected legitimate readonly diagnostic to pass: {cmd}, got {:?}",
+                res.violations
+            );
+        }
     }
 }

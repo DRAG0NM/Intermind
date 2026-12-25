@@ -22,6 +22,7 @@ from app.shared.types import ErrorCode
 ASGIApp = Callable[[dict[str, Any], Callable[[], Awaitable[dict[str, Any]]], Callable[[dict[str, Any]], Awaitable[None]]], Awaitable[None]]
 
 DEFAULT_MAX_BODY_BYTES = 1_048_576  # 1 MiB
+DEFAULT_MAX_BODY_CHUNKS = 2048
 ADMIN_ROLES: frozenset[str] = frozenset({"admin"})
 OPERATOR_ROLES: frozenset[str] = frozenset({"operator", "admin", "sre"})
 READER_ROLES: frozenset[str] = frozenset({"viewer", "demo_reader", "operator", "admin", "sre"})
@@ -278,9 +279,15 @@ class _BodyTooLargeError(Exception):
 class BodySizeLimitMiddleware:
     """Pure ASGI middleware enforcing a strict request body byte cap (default 1 MiB)."""
 
-    def __init__(self, app: ASGIApp, max_body_bytes: int = DEFAULT_MAX_BODY_BYTES) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
+        max_chunks: int = DEFAULT_MAX_BODY_CHUNKS,
+    ) -> None:
         self._app = app
         self._max_body_bytes = int(max_body_bytes)
+        self._max_chunks = max(1, int(max_chunks))
 
     async def __call__(
         self,
@@ -292,17 +299,44 @@ class BodySizeLimitMiddleware:
             await self._app(scope, receive, send)
             return
 
-        headers = dict(scope.get("headers") or ())
-        content_length_raw = headers.get(b"content-length")
-        if content_length_raw is not None:
+        content_length_values: list[bytes] = []
+        for key, value in scope.get("headers") or ():
+            if key.lower() == b"content-length":
+                content_length_values.append(value)
+
+        if len(content_length_values) > 1:
+            await self._send_error(
+                send,
+                400,
+                "duplicate_content_length",
+                "Duplicate Content-Length header",
+            )
+            return
+
+        if len(content_length_values) == 1:
             try:
-                content_length = int(content_length_raw.decode("ascii").strip())
-            except ValueError:
-                await self._send_error(send, 400, "invalid_content_length", "Invalid Content-Length header")
+                content_length_str = content_length_values[0].decode("ascii")
+            except UnicodeDecodeError:
+                await self._send_error(
+                    send,
+                    400,
+                    "invalid_content_length",
+                    "Invalid Content-Length header",
+                )
                 return
-            if content_length < 0:
-                await self._send_error(send, 400, "invalid_content_length", "Negative Content-Length header")
+            if (
+                not content_length_str
+                or not content_length_str.isascii()
+                or not content_length_str.isdigit()
+            ):
+                await self._send_error(
+                    send,
+                    400,
+                    "invalid_content_length",
+                    "Invalid Content-Length header",
+                )
                 return
+            content_length = int(content_length_str)
             if content_length > self._max_body_bytes:
                 await self._send_error(
                     send,
@@ -313,15 +347,24 @@ class BodySizeLimitMiddleware:
                 return
 
         received_total = 0
+        chunk_count = 0
         chunks: list[dict[str, Any]] = []
         more_body = True
         while more_body:
             message = await receive()
             if message.get("type") == "http.disconnect":
                 return
+            chunk_count += 1
+            if chunk_count > self._max_chunks:
+                await self._send_error(
+                    send,
+                    400,
+                    "too_many_body_chunks",
+                    "Request body exceeded maximum chunk count",
+                )
+                return
             body = message.get("body", b"")
-            received_total += len(body)
-            if received_total > self._max_body_bytes:
+            if len(body) > self._max_body_bytes or received_total + len(body) > self._max_body_bytes:
                 await self._send_error(
                     send,
                     413,
@@ -329,6 +372,7 @@ class BodySizeLimitMiddleware:
                     f"Request body exceeds {self._max_body_bytes} byte limit",
                 )
                 return
+            received_total += len(body)
             chunks.append(message)
             more_body = bool(message.get("more_body", False))
 

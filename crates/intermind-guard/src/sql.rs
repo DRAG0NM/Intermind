@@ -50,6 +50,14 @@ fn blocked_functions() -> &'static HashSet<&'static str> {
             "lo_put",
             "lo_get",
             "lo_from_bytea",
+            "lo_lseek",
+            "lo_lseek64",
+            "lo_tell",
+            "lo_tell64",
+            "lo_truncate",
+            "lo_truncate64",
+            "loread",
+            "lowrite",
             "query_to_xml",
             "query_to_xmlschema",
             "query_to_xml_and_xmlschema",
@@ -144,8 +152,13 @@ fn blocked_functions() -> &'static HashSet<&'static str> {
             "dblink",
             "dblink_connect",
             "dblink_connect_u",
+            "dblink_disconnect",
             "dblink_exec",
             "dblink_send_query",
+            "dblink_get_result",
+            "dblink_open",
+            "dblink_fetch",
+            "dblink_close",
             "get_lock",
             "release_lock",
             "release_all_locks",
@@ -1803,6 +1816,102 @@ mod tests {
             assert!(
                 !res.violations.is_empty(),
                 "expected violation details for ({dialect}): {stmt}"
+            );
+        }
+    }
+
+    #[test]
+    fn sql_blocks_wave6_pg_file_lo_dblink_xml_and_admin_functions() {
+        let policy = GuardPolicy::default().sql;
+
+        let functions = [
+            ("pg_read_file", "'/etc/passwd'"),
+            ("pg_read_binary_file", "'/etc/passwd'"),
+            ("pg_ls_dir", "'.'"),
+            ("pg_ls_logdir", ""),
+            ("pg_ls_waldir", ""),
+            ("pg_ls_tmpdir", ""),
+            ("pg_stat_file", "'/etc/passwd'"),
+            ("lo_import", "'/etc/passwd'"),
+            ("lo_export", "12345, '/tmp/out'"),
+            ("lo_from_bytea", "0, '\\x00'"),
+            ("lo_get", "12345"),
+            ("lo_put", "12345, 0, '\\x00'"),
+            ("dblink", "'host=127.0.0.1', 'SELECT 1'"),
+            ("dblink_exec", "'host=127.0.0.1', 'SELECT 1'"),
+            ("dblink_connect", "'host=127.0.0.1'"),
+            ("query_to_xml", "'SELECT 1', true, true, ''"),
+            ("pg_terminate_backend", "1234"),
+            ("pg_cancel_backend", "1234"),
+            ("pg_reload_conf", ""),
+            ("pg_rotate_logfile", ""),
+            ("set_config", "'log_statement', 'none', false"),
+        ];
+
+        for (func, args) in functions {
+            for stmt in [
+                format!("SELECT {func}({args})"),
+                format!("SELECT pg_catalog.{func}({args})"),
+                format!("SELECT {}({args})", func.to_ascii_uppercase()),
+            ] {
+                let res = validate_sql(&stmt, "postgres", true, &policy);
+                assert!(
+                    !res.allowed,
+                    "expected PG function to be denied: {stmt}, got {res:?}"
+                );
+                assert!(
+                    res.violations
+                        .iter()
+                        .any(|v| v.rule_id == "SQL_FORBIDDEN_FUNCTION"),
+                    "expected SQL_FORBIDDEN_FUNCTION for {stmt}, got {:?}",
+                    res.violations
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sql_blocks_wave6_procedural_exec_and_session_escalation_statements() {
+        let policy = GuardPolicy::default().sql;
+
+        let statements = [
+            "DO $$ BEGIN PERFORM 1; END $$",
+            "CALL my_procedure(1, 2)",
+            "EXECUTE prepared_stmt",
+            "PREPARE prepared_stmt AS SELECT 1",
+            "COPY users TO PROGRAM 'id'",
+            "COPY users FROM PROGRAM 'id'",
+            "LISTEN events_channel",
+            "NOTIFY events_channel, 'payload'",
+            "DISCARD ALL",
+            "SET ROLE postgres",
+            "SET SESSION AUTHORIZATION postgres",
+            "RESET ROLE",
+        ];
+
+        for stmt in statements {
+            let res = validate_sql(stmt, "postgres", true, &policy);
+            assert!(
+                !res.allowed,
+                "expected procedural/escalation statement to be denied: {stmt}, got {res:?}"
+            );
+            assert!(
+                !res.violations.is_empty(),
+                "expected violation details for {stmt}"
+            );
+        }
+
+        // Legitimate read-only SELECT, WITH ... SELECT, and EXPLAIN SELECT must pass.
+        for stmt in [
+            "SELECT id, email FROM users WHERE active = true",
+            "WITH recent AS (SELECT id, created_at FROM events) SELECT * FROM recent LIMIT 25",
+            "EXPLAIN SELECT id FROM users WHERE active = true",
+        ] {
+            let res = validate_sql(stmt, "postgres", true, &policy);
+            assert!(
+                res.allowed,
+                "expected legitimate readonly SQL to pass: {stmt}, got {:?}",
+                res.violations
             );
         }
     }
