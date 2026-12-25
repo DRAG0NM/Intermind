@@ -1,5 +1,5 @@
-/* Intermind v1.23.0 service worker: network-first navigation + bounded versioned shell cache */
-const CACHE_NAME = 'intermind-shell-v1.23.0';
+/* Intermind v1.24.0 service worker: network-first navigation + bounded versioned shell cache */
+const CACHE_NAME = 'intermind-shell-v1.24.0';
 const MAX_CACHE_ENTRIES = 50;
 const SHELL_ASSETS = [
   '/',
@@ -8,6 +8,26 @@ const SHELL_ASSETS = [
   '/intermind-icon.svg',
 ];
 const BYPASS_PATHS = ['/sw.js', '/healthz', '/metrics', '/cp-livez', '/cp-healthz'];
+const SENSITIVE_QUERY_KEYS = new Set([
+  'token',
+  'access_token',
+  'id_token',
+  'code',
+  'auth',
+  'key',
+  'api_key',
+  'secret',
+  'sig',
+  'signature',
+]);
+
+function hasSensitiveQueryParam(url) {
+  if (!url.search) return false;
+  for (const key of url.searchParams.keys()) {
+    if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) return true;
+  }
+  return false;
+}
 
 function isCacheableResponse(response) {
   if (!response.ok || response.type !== 'basic') return false;
@@ -52,6 +72,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
   if ((request.headers.get('accept') || '').includes('text/event-stream')) return;
+  if (hasSensitiveQueryParam(url)) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(
@@ -62,7 +83,8 @@ self.addEventListener('fetch', (event) => {
             void caches
               .open(CACHE_NAME)
               .then((cache) => cache.put('/index.html', copy))
-              .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES));
+              .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES))
+              .catch(() => {});
           }
           return response;
         })
@@ -81,16 +103,19 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.match(request).then((cached) => {
       if (cached) return cached;
-      return fetch(request).then((response) => {
-        if (isCacheableResponse(response)) {
-          const copy = response.clone();
-          void caches
-            .open(CACHE_NAME)
-            .then((cache) => cache.put(request, copy))
-            .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES));
-        }
-        return response;
-      });
+      return fetch(request)
+        .then((response) => {
+          if (isCacheableResponse(response)) {
+            const copy = response.clone();
+            void caches
+              .open(CACHE_NAME)
+              .then((cache) => cache.put(request, copy))
+              .then(() => trimCache(CACHE_NAME, MAX_CACHE_ENTRIES))
+              .catch(() => {});
+          }
+          return response;
+        })
+        .catch(() => Response.error());
     }),
   );
 });

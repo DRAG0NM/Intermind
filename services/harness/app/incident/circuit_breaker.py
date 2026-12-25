@@ -88,18 +88,111 @@ class ZeroLLMReport(BaseModel):
 class CostCircuitBreaker:
     """In-memory 4-level FinOps circuit breaker tracking spend and token usage."""
 
-    def __init__(self, policy: CircuitBreakerPolicy | None = None) -> None:
+    def __init__(
+        self,
+        policy: CircuitBreakerPolicy | None = None,
+        *,
+        max_tracked_scopes: int = MAX_TRACKED_SCOPES,
+        max_tracked_days: int = MAX_TRACKED_DAYS,
+    ) -> None:
         self._policy = policy or CircuitBreakerPolicy()
+        self._max_tracked_scopes = max(1, int(max_tracked_scopes))
+        self._max_tracked_days = max(1, int(max_tracked_days))
         self._workspace_spend: OrderedDict[str, float] = OrderedDict()
         self._workspace_tokens: OrderedDict[str, int] = OrderedDict()
         self._env_spend: OrderedDict[str, float] = OrderedDict()
         self._workflow_spend: OrderedDict[str, float] = OrderedDict()
         self._workflow_tokens: OrderedDict[str, int] = OrderedDict()
         self._daily_spend: OrderedDict[str, float] = OrderedDict()
+        self._workspace_overflow_tripped = False
+        self._env_overflow_tripped = False
+        self._workflow_overflow_tripped = False
 
     @property
     def policy(self) -> CircuitBreakerPolicy:
         return self._policy
+
+    def _evict_oldest_untripped(
+        self,
+        spend_map: OrderedDict[str, float],
+        token_map: OrderedDict[str, int] | None,
+        *,
+        budget_usd: float,
+        token_cap: int | None,
+    ) -> bool:
+        """Evict the oldest non-tripped key so exhausted scopes are never reset.
+
+        Returns ``True`` if a non-tripped slot was freed, or ``False`` when every
+        tracked entry has reached or exceeded budget/token caps.
+        """
+        for candidate, spend in spend_map.items():
+            tok = token_map.get(candidate, 0) if token_map is not None else 0
+            tok_under_cap = token_cap is None or tok < token_cap
+            if spend < budget_usd and tok_under_cap:
+                spend_map.pop(candidate, None)
+                if token_map is not None:
+                    token_map.pop(candidate, None)
+                return True
+        return False
+
+    def _record_paired_scope(
+        self,
+        spend_map: OrderedDict[str, float],
+        token_map: OrderedDict[str, int],
+        key: str,
+        cost: float,
+        tokens: int,
+        *,
+        budget_usd: float,
+        token_cap: int,
+    ) -> bool:
+        """Record spend/tokens in paired maps using fail-safe eviction.
+
+        Returns ``False`` if tracking capacity is full of tripped scopes.
+        """
+        if key in spend_map:
+            spend_map.move_to_end(key)
+            if key in token_map:
+                token_map.move_to_end(key)
+            spend_map[key] += cost
+            token_map[key] = token_map.get(key, 0) + tokens
+            return True
+        if len(spend_map) < self._max_tracked_scopes or self._evict_oldest_untripped(
+            spend_map,
+            token_map,
+            budget_usd=budget_usd,
+            token_cap=token_cap,
+        ):
+            spend_map[key] = cost
+            token_map[key] = tokens
+            return True
+        return False
+
+    def _record_single_scope(
+        self,
+        spend_map: OrderedDict[str, float],
+        key: str,
+        cost: float,
+        *,
+        budget_usd: float,
+    ) -> bool:
+        """Record spend in a single map using fail-safe eviction.
+
+        Returns ``False`` if tracking capacity is full of tripped scopes.
+        """
+        if key in spend_map:
+            spend_map.move_to_end(key)
+            spend_map[key] += cost
+            return True
+        if len(spend_map) < self._max_tracked_scopes or self._evict_oldest_untripped(
+            spend_map,
+            None,
+            budget_usd=budget_usd,
+            token_cap=None,
+        ):
+            spend_map[key] = cost
+            return True
+        return False
 
     def record_usage(
         self,
@@ -128,17 +221,37 @@ class CostCircuitBreaker:
         env_key = env.strip().lower()
         wf_key = f"{ws}:{workflow.strip().lower()}"
 
-        _touch_bounded(self._workspace_spend, ws, MAX_TRACKED_SCOPES)
-        self._workspace_spend[ws] = self._workspace_spend.get(ws, 0.0) + cost
-        _touch_bounded(self._workspace_tokens, ws, MAX_TRACKED_SCOPES)
-        self._workspace_tokens[ws] = self._workspace_tokens.get(ws, 0) + tok
-        _touch_bounded(self._env_spend, env_key, MAX_TRACKED_SCOPES)
-        self._env_spend[env_key] = self._env_spend.get(env_key, 0.0) + cost
-        _touch_bounded(self._workflow_spend, wf_key, MAX_TRACKED_SCOPES)
-        self._workflow_spend[wf_key] = self._workflow_spend.get(wf_key, 0.0) + cost
-        _touch_bounded(self._workflow_tokens, wf_key, MAX_TRACKED_SCOPES)
-        self._workflow_tokens[wf_key] = self._workflow_tokens.get(wf_key, 0) + tok
-        _touch_bounded(self._daily_spend, day, MAX_TRACKED_DAYS)
+        if not self._record_paired_scope(
+            self._workspace_spend,
+            self._workspace_tokens,
+            ws,
+            cost,
+            tok,
+            budget_usd=self._policy.workspace_budget_usd,
+            token_cap=self._policy.workspace_token_cap,
+        ):
+            self._workspace_overflow_tripped = True
+
+        if not self._record_single_scope(
+            self._env_spend,
+            env_key,
+            cost,
+            budget_usd=self._policy.env_budget_usd,
+        ):
+            self._env_overflow_tripped = True
+
+        if not self._record_paired_scope(
+            self._workflow_spend,
+            self._workflow_tokens,
+            wf_key,
+            cost,
+            tok,
+            budget_usd=self._policy.workflow_budget_usd,
+            token_cap=self._policy.workflow_token_cap,
+        ):
+            self._workflow_overflow_tripped = True
+
+        _touch_bounded(self._daily_spend, day, self._max_tracked_days)
         self._daily_spend[day] = self._daily_spend.get(day, 0.0) + cost
 
     def evaluate(
@@ -209,6 +322,10 @@ class CostCircuitBreaker:
                 remaining_budgets_usd=remaining,
             )
 
+        ws_overflow = self._workspace_overflow_tripped and ws not in self._workspace_spend
+        env_overflow = self._env_overflow_tripped and env_key not in self._env_spend
+        wf_overflow = self._workflow_overflow_tripped and wf_key not in self._workflow_spend
+
         ws_used = self._workspace_spend.get(ws, 0.0) + max(0.0, estimated_cost_usd)
         ws_tok = self._workspace_tokens.get(ws, 0) + max(0, estimated_tokens)
         env_used = self._env_spend.get(env_key, 0.0) + max(0.0, estimated_cost_usd)
@@ -217,29 +334,58 @@ class CostCircuitBreaker:
         day_used = self._daily_spend.get(day, 0.0) + max(0.0, estimated_cost_usd)
 
         remaining = {
-            "workspace": round(max(0.0, self._policy.workspace_budget_usd - ws_used), 6),
-            "env": round(max(0.0, self._policy.env_budget_usd - env_used), 6),
-            "workflow": round(max(0.0, self._policy.workflow_budget_usd - wf_used), 6),
+            "workspace": (
+                0.0
+                if ws_overflow
+                else round(max(0.0, self._policy.workspace_budget_usd - ws_used), 6)
+            ),
+            "env": (
+                0.0
+                if env_overflow
+                else round(max(0.0, self._policy.env_budget_usd - env_used), 6)
+            ),
+            "workflow": (
+                0.0
+                if wf_overflow
+                else round(max(0.0, self._policy.workflow_budget_usd - wf_used), 6)
+            ),
             "daily": round(max(0.0, self._policy.daily_budget_usd - day_used), 6),
         }
 
         checks: tuple[tuple[BudgetLevel, bool, str], ...] = (
             (
                 "workspace",
-                ws_used > self._policy.workspace_budget_usd
+                ws_overflow
+                or ws_used > self._policy.workspace_budget_usd
                 or ws_tok > self._policy.workspace_token_cap,
-                f"Workspace '{ws}' budget exceeded (spend={ws_used:.4f}/{self._policy.workspace_budget_usd:.4f} USD, tokens={ws_tok}/{self._policy.workspace_token_cap})",
+                (
+                    f"Workspace '{ws}' budget tracking capacity exhausted with all "
+                    f"{self._max_tracked_scopes} tracked scopes tripped (fail-closed)"
+                    if ws_overflow
+                    else f"Workspace '{ws}' budget exceeded (spend={ws_used:.4f}/{self._policy.workspace_budget_usd:.4f} USD, tokens={ws_tok}/{self._policy.workspace_token_cap})"
+                ),
             ),
             (
                 "env",
-                env_used > self._policy.env_budget_usd,
-                f"Environment '{env_key}' budget exceeded ({env_used:.4f}/{self._policy.env_budget_usd:.4f} USD)",
+                env_overflow or env_used > self._policy.env_budget_usd,
+                (
+                    f"Environment '{env_key}' budget tracking capacity exhausted with all "
+                    f"{self._max_tracked_scopes} tracked scopes tripped (fail-closed)"
+                    if env_overflow
+                    else f"Environment '{env_key}' budget exceeded ({env_used:.4f}/{self._policy.env_budget_usd:.4f} USD)"
+                ),
             ),
             (
                 "workflow",
-                wf_used > self._policy.workflow_budget_usd
+                wf_overflow
+                or wf_used > self._policy.workflow_budget_usd
                 or wf_tok > self._policy.workflow_token_cap,
-                f"Workflow '{workflow}' budget exceeded (spend={wf_used:.4f}/{self._policy.workflow_budget_usd:.4f} USD, tokens={wf_tok}/{self._policy.workflow_token_cap})",
+                (
+                    f"Workflow '{workflow}' budget tracking capacity exhausted with all "
+                    f"{self._max_tracked_scopes} tracked scopes tripped (fail-closed)"
+                    if wf_overflow
+                    else f"Workflow '{workflow}' budget exceeded (spend={wf_used:.4f}/{self._policy.workflow_budget_usd:.4f} USD, tokens={wf_tok}/{self._policy.workflow_token_cap})"
+                ),
             ),
             (
                 "daily",

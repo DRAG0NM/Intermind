@@ -12,6 +12,7 @@ pub const MIN_BURST_INTERVAL: Duration = Duration::from_secs(1);
 pub const MAX_BURST_INTERVAL: Duration = Duration::from_secs(2);
 pub const DEFAULT_COOLDOWN: Duration = Duration::from_secs(30);
 pub const MAX_TOP_PROCESSES: usize = 100;
+pub const MAX_PROC_READ_BYTES: usize = 4 * 1024 * 1024;
 
 /// Sanitize a percentage metric for wire emission: non-finite values become `0.0`,
 /// and finite values are clamped to `[0.0, 100.0]`.
@@ -106,6 +107,8 @@ pub struct AdaptiveSampler {
     thresholds: SamplerThresholds,
     mode: SamplingMode,
     last_cpu_totals: Option<(u64, u64)>,
+    last_net_totals: Option<(u64, u64)>,
+    last_disk_totals: Option<(u64, u64)>,
 }
 
 impl AdaptiveSampler {
@@ -117,6 +120,8 @@ impl AdaptiveSampler {
             thresholds,
             mode: SamplingMode::Baseline,
             last_cpu_totals: None,
+            last_net_totals: None,
+            last_disk_totals: None,
         }
     }
 
@@ -216,12 +221,24 @@ impl AdaptiveSampler {
         self.last_cpu_totals = next_totals;
         let (memory_used_bytes, memory_total_bytes) = read_mem_bytes();
         let load_avg_1m = read_load_avg_1m();
+        let ((net_rx_bytes_delta, net_tx_bytes_delta), next_net_totals) =
+            compute_counter_delta(self.last_net_totals, read_net_bytes_totals());
+        self.last_net_totals = next_net_totals;
+        let ((disk_read_bytes_delta, disk_write_bytes_delta), next_disk_totals) =
+            compute_counter_delta(self.last_disk_totals, read_disk_bytes_totals());
+        self.last_disk_totals = next_disk_totals;
+        let open_fds = read_open_fds();
         HostMetrics {
             cpu_usage_pct,
             memory_used_bytes,
             memory_total_bytes,
             load_avg_1m,
-            ..HostMetrics::default()
+            net_rx_bytes_delta,
+            net_tx_bytes_delta,
+            disk_read_bytes_delta,
+            disk_write_bytes_delta,
+            error_rate_pct: 0.0,
+            open_fds,
         }
     }
 
@@ -411,6 +428,181 @@ fn read_load_avg_1m() -> f64 {
 #[cfg(not(target_os = "linux"))]
 fn read_load_avg_1m() -> f64 {
     0.0
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn read_proc_bounded(path: &str, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(8192));
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
+    String::from_utf8(buf).ok()
+}
+
+pub(crate) fn compute_counter_delta(
+    prev: Option<(u64, u64)>,
+    curr: Option<(u64, u64)>,
+) -> ((u64, u64), Option<(u64, u64)>) {
+    match (prev, curr) {
+        (Some((pr, pt)), Some((cr, ct))) => (
+            (cr.saturating_sub(pr), ct.saturating_sub(pt)),
+            Some((cr, ct)),
+        ),
+        (None, Some(c)) => ((0, 0), Some(c)),
+        (p, None) => ((0, 0), p),
+    }
+}
+
+/// Parse `/proc/net/dev`, skipping the 2 header lines and loopback `lo`, summing
+/// `(rx_bytes, tx_bytes)` (fields 0 and 8 after `:`) with saturating addition.
+pub(crate) fn parse_proc_net_dev(content: &str) -> (u64, u64) {
+    let mut rx_total = 0u64;
+    let mut tx_total = 0u64;
+    for line in content.lines().skip(2) {
+        let Some((iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let iface = iface.trim();
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let mut fields = rest.split_whitespace();
+        let Some(rx_str) = fields.next() else {
+            continue;
+        };
+        let Some(tx_str) = fields.nth(7) else {
+            continue;
+        };
+        let (Ok(rx), Ok(tx)) = (rx_str.parse::<u64>(), tx_str.parse::<u64>()) else {
+            continue;
+        };
+        rx_total = rx_total.saturating_add(rx);
+        tx_total = tx_total.saturating_add(tx);
+    }
+    (rx_total, tx_total)
+}
+
+fn is_whole_block_device(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if name.starts_with("loop")
+        || name.starts_with("ram")
+        || name.starts_with("zram")
+        || name.starts_with("dm-")
+        || name.starts_with("md")
+        || name.starts_with("sr")
+    {
+        return false;
+    }
+    if let Some(rest) = name
+        .strip_prefix("xvd")
+        .or_else(|| name.strip_prefix("sd"))
+        .or_else(|| name.strip_prefix("vd"))
+        .or_else(|| name.strip_prefix("hd"))
+    {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_lowercase());
+    }
+    if let Some(rest) = name.strip_prefix("nvme") {
+        let Some((ctrl, ns)) = rest.split_once('n') else {
+            return false;
+        };
+        return !ctrl.is_empty()
+            && !ns.is_empty()
+            && ctrl.bytes().all(|b| b.is_ascii_digit())
+            && ns.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(rest) = name.strip_prefix("mmcblk") {
+        return !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit());
+    }
+    if let Some(pos) = name.rfind('p') {
+        let before = &name[..pos];
+        let after = &name[pos + 1..];
+        if !after.is_empty()
+            && after.bytes().all(|b| b.is_ascii_digit())
+            && before.bytes().last().is_some_and(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Parse `/proc/diskstats` across whole block devices (excluding virtual devices and
+/// partitions to avoid double-counting), summing `(sectors_read * 512, sectors_written * 512)`
+/// from fields 5 and 9 with saturating arithmetic.
+pub(crate) fn parse_proc_diskstats(content: &str) -> (u64, u64) {
+    let mut read_bytes = 0u64;
+    let mut write_bytes = 0u64;
+    for line in content.lines() {
+        let mut fields = line.split_whitespace();
+        let Some(dev) = fields.nth(2) else {
+            continue;
+        };
+        if !is_whole_block_device(dev) {
+            continue;
+        }
+        let Some(read_str) = fields.nth(2) else {
+            continue;
+        };
+        let Some(write_str) = fields.nth(3) else {
+            continue;
+        };
+        let (Ok(sectors_read), Ok(sectors_written)) =
+            (read_str.parse::<u64>(), write_str.parse::<u64>())
+        else {
+            continue;
+        };
+        read_bytes = read_bytes.saturating_add(sectors_read.saturating_mul(512));
+        write_bytes = write_bytes.saturating_add(sectors_written.saturating_mul(512));
+    }
+    (read_bytes, write_bytes)
+}
+
+/// Parse `/proc/sys/fs/file-nr` (`allocated - unused`), saturating at 0 and clamping to `u32::MAX`.
+pub(crate) fn parse_proc_file_nr(content: &str) -> u32 {
+    let mut fields = content.split_whitespace();
+    let Some(allocated) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return 0;
+    };
+    let Some(unused) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
+        return 0;
+    };
+    allocated.saturating_sub(unused).min(u32::MAX as u64) as u32
+}
+
+#[cfg(target_os = "linux")]
+fn read_net_bytes_totals() -> Option<(u64, u64)> {
+    let content = read_proc_bounded("/proc/net/dev", MAX_PROC_READ_BYTES)?;
+    Some(parse_proc_net_dev(&content))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_net_bytes_totals() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_disk_bytes_totals() -> Option<(u64, u64)> {
+    let content = read_proc_bounded("/proc/diskstats", MAX_PROC_READ_BYTES)?;
+    Some(parse_proc_diskstats(&content))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_disk_bytes_totals() -> Option<(u64, u64)> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_open_fds() -> u32 {
+    read_proc_bounded("/proc/sys/fs/file-nr", MAX_PROC_READ_BYTES)
+        .map(|content| parse_proc_file_nr(&content))
+        .unwrap_or(0)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn read_open_fds() -> u32 {
+    0
 }
 
 #[cfg(target_os = "linux")]
@@ -628,5 +820,141 @@ mod tests {
 
         let capped = read_top_processes(MAX_TOP_PROCESSES + 50);
         assert!(capped.len() <= MAX_TOP_PROCESSES);
+    }
+
+    #[test]
+    fn parse_proc_net_dev_excludes_loopback_handles_malformed_and_saturates() {
+        let sample = "\
+Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo: 99999999  1000    0    0    0     0          0         0 88888888  1000    0    0    0     0       0          0
+  eth0: 1000         5    0    0    0     0          0         0     2000     6    0    0    0     0       0          0
+ens3f0:500           2    0    0    0     0          0         0      700     3    0    0    0     0       0          0
+  bad1: no_colon_missing_fields
+  bad2: 100 1 0
+  bad3: notanumber 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0
+  bad4: 123 1 0 0 0 0 0 0 notanumber 1 0 0 0 0 0 0
+      : 400 1 0 0 0 0 0 0 500 1 0 0 0 0 0 0
+";
+        assert_eq!(parse_proc_net_dev(sample), (1500, 2700));
+        assert_eq!(parse_proc_net_dev(""), (0, 0));
+
+        let overflow = format!(
+            "h1\nh2\n  eth0: {} 1 0 0 0 0 0 0 {} 1 0 0 0 0 0 0\n  eth1: 10 1 0 0 0 0 0 0 20 1 0 0 0 0 0 0\n",
+            u64::MAX - 5,
+            u64::MAX - 3
+        );
+        assert_eq!(parse_proc_net_dev(&overflow), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn parse_proc_diskstats_filters_virtual_and_partitions_and_converts_sectors() {
+        let sample = "\
+   8       0 sda 100 0 10 1 50 0 20 2 0 1 3
+   8       1 sda1 90 0 9 1 40 0 18 2 0 1 3
+   8      16 sdaa 1 0 2 1 1 0 4 2 0 1 3
+   8      17 sdaa1 1 0 999 1 1 0 999 2 0 1 3
+ 254       0 vda 10 0 3 1 10 0 5 2 0 1 3
+ 254       2 vda2 10 0 999 1 10 0 999 2 0 1 3
+ 202       0 xvda 1 0 1 1 1 0 1 2 0 1 3
+ 202       1 xvda1 1 0 999 1 1 0 999 2 0 1 3
+ 259       0 nvme0n1 10 0 4 1 10 0 6 2 0 1 3
+ 259       1 nvme0n1p1 10 0 999 1 10 0 999 2 0 1 3
+ 259       2 nvme0c0n1 10 0 999 1 10 0 999 2 0 1 3
+ 179       0 mmcblk0 10 0 5 1 10 0 7 2 0 1 3
+ 179       1 mmcblk0p1 10 0 999 1 10 0 999 2 0 1 3
+ 179       2 mmcblk0boot0 10 0 999 1 10 0 999 2 0 1 3
+   7       0 loop0 10 0 999 1 10 0 999 2 0 1 3
+   1       0 ram0 10 0 999 1 10 0 999 2 0 1 3
+ 253       0 zram0 10 0 999 1 10 0 999 2 0 1 3
+ 252       0 dm-0 10 0 999 1 10 0 999 2 0 1 3
+   9       0 md0 10 0 999 1 10 0 999 2 0 1 3
+  11       0 sr0 10 0 999 1 10 0 999 2 0 1 3
+  43       0 nbd0 1 0 2 1 1 0 3 2 0 1 3
+  43       1 nbd0p1 1 0 999 1 1 0 999 2 0 1 3
+   8      32 malformed
+   8      33 sdb 1 0 bad 1 1 0 5 2 0 1 3
+";
+        // read sectors: sda(10) + sdaa(2) + vda(3) + xvda(1) + nvme0n1(4) + mmcblk0(5) + nbd0(2) = 27
+        // write sectors: sda(20) + sdaa(4) + vda(5) + xvda(1) + nvme0n1(6) + mmcblk0(7) + nbd0(3) = 46
+        assert_eq!(parse_proc_diskstats(sample), (27 * 512, 46 * 512));
+
+        let overflow = format!(
+            "   8 0 sda 0 0 {} 0 0 0 {} 0 0 0 0\n",
+            u64::MAX,
+            u64::MAX
+        );
+        assert_eq!(parse_proc_diskstats(&overflow), (u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn parse_proc_file_nr_handles_normal_underflow_clamp_and_invalid() {
+        assert_eq!(parse_proc_file_nr("1472\t0\t9223372036854775807\n"), 1472);
+        assert_eq!(parse_proc_file_nr("1000 250 65536\n"), 750);
+        assert_eq!(parse_proc_file_nr("100 250 65536\n"), 0);
+        assert_eq!(parse_proc_file_nr("5000000000 0 9999999999\n"), u32::MAX);
+        assert_eq!(
+            parse_proc_file_nr(&format!("{} 10 99999999999\n", (u32::MAX as u64) + 50)),
+            u32::MAX
+        );
+        assert_eq!(parse_proc_file_nr(""), 0);
+        assert_eq!(parse_proc_file_nr("not-a-number 0 100"), 0);
+        assert_eq!(parse_proc_file_nr("100"), 0);
+        assert_eq!(parse_proc_file_nr("100 bad 1000"), 0);
+    }
+
+    #[test]
+    fn compute_counter_delta_handles_baseline_deltas_reset_and_read_error() {
+        // First sample yields zero delta and stores baseline.
+        let (delta, state) = compute_counter_delta(None, Some((1000, 2000)));
+        assert_eq!(delta, (0, 0));
+        assert_eq!(state, Some((1000, 2000)));
+
+        // Second sample yields exact deltas.
+        let (delta, state) = compute_counter_delta(state, Some((1450, 2900)));
+        assert_eq!(delta, (450, 900));
+        assert_eq!(state, Some((1450, 2900)));
+
+        // Transient read error preserves previous baseline.
+        let (delta, state) = compute_counter_delta(state, None);
+        assert_eq!(delta, (0, 0));
+        assert_eq!(state, Some((1450, 2900)));
+
+        // Counter reset saturates to zero and resets baseline.
+        let (delta, state) = compute_counter_delta(state, Some((100, 200)));
+        assert_eq!(delta, (0, 0));
+        assert_eq!(state, Some((100, 200)));
+
+        // Subsequent sample measures from the new baseline.
+        let (delta, state) = compute_counter_delta(state, Some((175, 250)));
+        assert_eq!(delta, (75, 50));
+        assert_eq!(state, Some((175, 250)));
+    }
+
+    #[test]
+    fn read_proc_bounded_truncates_at_max_bytes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("bounded.txt");
+        std::fs::write(&path, "0123456789abcdef").expect("write");
+        let read = read_proc_bounded(path.to_str().expect("utf8 path"), 8).expect("read");
+        assert_eq!(read, "01234567");
+        assert!(read_proc_bounded(dir.path().join("missing.txt").to_str().expect("utf8 path"), 8).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sample_host_metrics_linux_populates_open_fds_and_computes_two_sample_deltas() {
+        let mut sampler = AdaptiveSampler::new(SamplerThresholds::default());
+        let first = sampler.sample_host_metrics();
+        assert!(first.open_fds > 0, "expected /proc/sys/fs/file-nr open_fds > 0 on Linux");
+        assert_eq!(first.net_rx_bytes_delta, 0);
+        assert_eq!(first.net_tx_bytes_delta, 0);
+        assert_eq!(first.disk_read_bytes_delta, 0);
+        assert_eq!(first.disk_write_bytes_delta, 0);
+        assert!(sampler.last_net_totals.is_some());
+        assert!(sampler.last_disk_totals.is_some());
+
+        let second = sampler.sample_host_metrics();
+        assert!(second.open_fds > 0);
     }
 }

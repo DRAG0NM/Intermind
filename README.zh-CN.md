@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.23.0" src="https://img.shields.io/badge/release-v1.23.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.24.0" src="https://img.shields.io/badge/release-v1.24.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-3%2F3%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-702%20tests%20%2F%2045%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-722%20tests%20%2F%2052%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -241,15 +241,15 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 <details>
 <summary>查看 9 项自动化 CI 校验（定义于 <code>.github/workflows/ci.yml</code>）</summary>
 
-| 校验项 | 工具 | `v1.23.0` 结果 |
+| 校验项 | 工具 | `v1.24.0` 结果 |
 | :--- | :--- | :--- |
 | **1. 命名、契约与 L2 插件** | `scripts/check_naming.py` + L2 MCP 插件 `unittest` + `buf lint` | 全仓 0 违规；L2 FinOps MCP 单元与 HTTP 测试 **24 通过**；Protobuf 与 RFC 8785 UTF-16 CloudEvents 黄金向量通过 |
-| **2. Compose、密钥与 SBOM** | `docker compose config` + `validate_env.py`（`11` 测试）+ `generate_sbom.py`（`3` 测试 + `--check`） | Base-only、`upgrade-v16` 与 Overlay `full` 15 互异密钥 fail-closed；**14 通过**；CycloneDX 1.5 SBOM（`v1.23.0`、`48/48` Go SHA-256 哈希、`58` SPDX 许可证）已内嵌全部 4 个生产镜像 |
-| **3. Rust 工作区** | `cargo test --workspace --locked`（`RUSTFLAGS="-D warnings"`） | **146 通过**（`guard` 69 含超出 `Content-Length` 尾部字节拦截、`plugin-host` 24 含生产态 `invoke_json` fail-closed、`agent` 53） |
-| **4. Go 控制面** | `go vet ./...` + `go test -race ./...` + `go-arch-lint` + 原生模糊测试 | **45 个测试包通过**（`-race`，`OutboxRelay.DrainTick` 高吞吐连续派发 + 补齐 6 个领域/应用层测试包）；`OK` |
-| **5. Python 研判、真机 PG17 与 Rust Guard** | `tach` + `pytest` + `evals` + 真机联动 | 全模块通过；**387 实机全通过**（371 离线 + 14 PG 17 + 2 Rust Guard）；因果关系语义与跨证据桥接校验 + 指标基数上限；**6/6** 混沌（`PAVE 1.00`）、**12/12** 评测、**5/5** 盲测 |
+| **2. Compose、密钥与 SBOM** | `docker compose config` + `validate_env.py`（`11` 测试）+ `generate_sbom.py`（`3` 测试 + `--check`） | Base-only、`upgrade-v16` 与 Overlay `full` 15 互异密钥 fail-closed；**14 通过**；CycloneDX 1.5 SBOM（`v1.24.0`、`48/48` Go SHA-256 哈希、**370/773** 已核验 SPDX 许可证）已内嵌全部 4 个生产镜像 |
+| **3. Rust 工作区** | `cargo test --workspace --locked`（`RUSTFLAGS="-D warnings"`） | **152 通过**（`guard` 69、`plugin-host` 24、`agent` 59 含 Linux `/proc/net/dev`、`/proc/diskstats` 与 `/proc/sys/fs/file-nr` 真实采集） |
+| **4. Go 控制面** | `go vet ./...` + `go test -race ./...` + `go-arch-lint` + 原生模糊测试 | **52 个测试包通过**（`-race`，新增 `console`/`database`/`pki` 应用层与 `asset`/`health`/`iam`/`telemetry`/`topology` HTTP 处理器 8 个测试包）；`OK` |
+| **5. Python 研判、真机 PG17 与 Rust Guard** | `tach` + `pytest` + `evals` + 真机联动 | 全模块通过；**392 实机全通过**（376 离线 + 14 PG 17 + 2 Rust Guard）；`CostCircuitBreaker` 防遗忘淘汰 + PG 修订缓存有界化；**6/6** 混沌（`PAVE 1.00`）、**12/12** 评测、**5/5** 盲测 |
 | **6. 混沌靶场** | `pytest deploy/chaos-lab` | **23 通过**（6 场景含 `nginx_upstream_reload_5xx` 恢复 + 恶化自动回滚双路径） |
-| **7. 前端与 6 语种** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **108 通过**；`pnpm audit` **0 漏洞**；98 模块 0 违规；SSE 4 MiB 单帧前移拦截与无损分块 `StateDeltaBatcher`；入口 `144 kB`（gzip `41.6 kB`） |
+| **7. 前端与 6 语种** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **117 通过**（15 测试文件含 9 项 Service Worker 安全测试）；`pnpm audit` **0 漏洞**；102 模块 0 违规；入口 `144 kB`（gzip `41.6 kB`） |
 | **8. 真机 PG 17 与 NATS 集成（CI）** | `pgvector/pgvector:pg17` + `nats:2.10-alpine` | `cp_migrator` 12 Go + 6 Alembic 迁移、9 项 Go 实机测试、双向 Go↔Python UTF-16 JCS Wire 验签、实时 NATS JetStream、14 项 Python PG 17 测试 |
 | **9. 跨进程实时 Guard 与 K8s/Nginx TNR（CI）** | 真实 Rust `guard-server` + Go `control-plane` + Python `uvicorn` Harness + K8s/Nginx/PromQL | 2/2 实时 Rust Guard 测试 + 三服务实时 `/metrics` + 真实 TCP Path A（K8s 恢复）、Path B（K8s 自动回滚）与 Path C（Nginx 磁盘按字节自动回滚，`simulated=false`） |
 
@@ -310,7 +310,8 @@ intermind/
 - **`v1.20.0`：** Go（`unicode/utf16`）与 Python（`utf-16-be`）双端严格落地 RFC 8785 §3.2.3 UTF-16 code units 键排序，与 ECMAScript 在代理对与 BMP 键顺序上完全一致（`😀` < `U+E000`）；Rust `guard-server` 新增真实 `2 MiB` 栈 Tokio 多线程 HTTP SQL 深度不溢出回归证明，并重构 `redact.rs` 为 Aho-Corasick 预筛 + `=`/`:` 快路径消除纯文本正则性能回退（`141/141 --locked`，CI 显式启用 `--locked` 与 `RUSTFLAGS="-D warnings"`）；Go `AtomicFileNginxReloader` 在默认 `signal` 模式下无 `NGINX_BIN` 时严格 fail-closed 并如实上报 `syntax_validated`，同时全三语言统一 `INTERMIND_ENV=prod`/`production` 严格校验（`38` 测试包 `-race`）；Python 收紧 `CitationVerifier` 跨租户 URN Scope 精确校验、如实修正人工 `reconcile` 审计与事故状态联动，并在生产态强制 `INTERMIND_EVENT_SIGNING_SECRET`（`370` 实机测试）；前端 `IntermindAgUiClient` 接通 `StateDeltaBatcher` `onError`（毒补丁立即取消流且永不触发 `onComplete`）并将 TNR 写超时提升至 `20000ms`（`103/103` Vitest）；SBOM 改为动态读取发布版本号（`1.20.0`）；Compose 新增显式 `--profile upgrade-v16` 与 `just upgrade-v16` 升级入口。
 - **`v1.21.0`：** Rust `guard-server` 为 gRPC `GuardService` 全部 4 个 RPC 补齐 Bearer Token 鉴权（`Status::unauthenticated`）并在生产态校验 `INTERMIND_GUARD_HMAC_KEY` 解码后 ≥32 有效字节（`143/143 --locked`）；Go `PgOutboxStore` 落地跨轮次可恢复工作空间发现游标消除 >10,000 陈旧指针饥饿并修复幂等 `Append` 造陈旧指针，同时在 Go（`38` 测试包 `-race`）与 Python 双端实装 `INTERMIND_EVENT_SIGNING_KEYS` 多密钥 `kid` 轮换验签；Python `AMemRetriever` 重构为 `4096` 笔记有界 `OrderedDict` + `note_id` 倒排索引淘汰，并在 `HarnessEventsWorker` 与 `TelemetryAlertConsumer` 剥离所有未签名 `extensions`（`374` 实机测试）；SBOM 补全 `48/48` Go `go.sum` SHA-256 哈希与 `58` 项组件 SPDX 许可证并新增 `scripts/test_generate_sbom.py` 接入 CI；CI 真机 Go↔Python 双向 Wire 互认新增 `U+E000` vs `😀` UTF-16 顺序实测。
 - **`v1.22.0`：** Rust `DiskWal::append` 在写入或 `sync_data` 失败时立即截断回滚活跃段文件（保持 `next_seq` 不推进且无尾部脏字节），`intermind-plugin-host` 将 `max_wasm_stack_bytes` 真实接入 `wasmi::Config::set_stack_limits` 并通过深递归对抗陷阱验证（`145/145 --locked`）；Go 控制面落地跨区域故障切换与 Outbox 单事务原子提交（`ExecuteFailoverAtomicWithOutbox` + 确定性 UUIDv5 幂等重放恢复），在生产环境（`INTERMIND_ENV=prod`/`production`）默认强制 `KUBE_REQUIRE_WORKSPACE_TOKEN` fail-closed 禁止共享 ServiceAccount 回退，并将 `go vet ./...` 纳入 CI（`38` 测试包 `-race`）；Python `HippoRAGRetriever` 通过 16,384 条预归一化单位向量缓存与 Top-K 堆筛选消除 N=8000 缓存抖动（热查询 ~33ms，提速 4.3×），并加固 `AsyncMonty` 进程退出与生命周期关闭清理（`380` 实机测试）；全部 4 个生产 Dockerfile 打包 `/licenses/`（`LICENSE`、`THIRD-PARTY-NOTICES.md`、`sbom.cdx.json`）；Nginx `/assets/` 取消 `Cache-Control: immutable` 的 `always` 修饰，彻底杜绝 404 响应被长缓存。
-- **`v1.23.0`（当前版本）：** Rust `intermind-plugin-host` 在生产环境（`INTERMIND_ENV`/`APP_ENV=prod`/`production`）强制拒绝旧版无签名 `invoke_json`/`invoke_json_with_digest` 调用，`guard-server` 对超出 `Content-Length` 的尾部走私字节返回 `400 Bad Request`（`146/146 --locked`）；Go 控制面落地 `OutboxRelay.DrainTick` 连续满批派发（单周期吞吐提升 >10× 且在发布失败或租约丢失时不空转），并为 `asset`、`topology`、`gateway`、`plugin`、`console`、`nginx` 6 个零测试包补齐竞态安全单元测试（Go `-race` 测试包增至 **45** 个）；Python `CitationVerifier` 增加因果关系语义接地与跨证据租户/Scope 桥接校验（阻断伪造关系与跨租户硬拼），`IntermindMetricsRegistry` 为辅助序列落地 `64` 基数上限并过滤 `NaN`/`Inf` 直方图污染（`387` 实机测试、`6/6` 混沌、`12/12` 评测、`5/5` 盲测）；前端 `IntermindAgUiClient` 将 `4 MiB` SSE 帧上限前移至解码与帧切分之前，并重构 `StateDeltaBatcher` 为无损顺序分块刷写（`108/108` Vitest，98 模块 0 违规，0 CVE）。
+- **`v1.23.0`：** Rust `intermind-plugin-host` 在生产环境（`INTERMIND_ENV`/`APP_ENV=prod`/`production`）强制拒绝旧版无签名 `invoke_json`/`invoke_json_with_digest` 调用，`guard-server` 对超出 `Content-Length` 的尾部走私字节返回 `400 Bad Request`（`146/146 --locked`）；Go 控制面落地 `OutboxRelay.DrainTick` 连续满批派发（单周期吞吐提升 >10× 且在发布失败或租约丢失时不空转），并为 `asset`、`topology`、`gateway`、`plugin`、`console`、`nginx` 6 个零测试包补齐竞态安全单元测试；Python `CitationVerifier` 增加因果关系语义接地与跨证据租户/Scope 桥接校验（阻断伪造关系与跨租户硬拼），`IntermindMetricsRegistry` 为辅助序列落地 `64` 基数上限并过滤 `NaN`/`Inf` 直方图污染（`387` 实机测试、`6/6` 混沌、`12/12` 评测、`5/5` 盲测）；前端 `IntermindAgUiClient` 将 `4 MiB` SSE 帧上限前移至解码与帧切分之前，并重构 `StateDeltaBatcher` 为无损顺序分块刷写（`108/108` Vitest，98 模块 0 违规，0 CVE）。
+- **`v1.24.0`（当前版本）：** Rust `intermind-agent` `probe.rs` 补齐有界 Linux `/proc/net/dev`（非回环网卡 RX/TX 增量）、`/proc/diskstats`（整盘 512B 扇区 I/O 增量并过滤虚拟设备与分区）及 `/proc/sys/fs/file-nr`（`open_fds`）真实采集（`152/152 --locked`）；Python `CostCircuitBreaker` 落地防遗忘淘汰机制（优先淘汰未超支作用域，全超支饱和时自动 fail-closed 切入 `zero_llm`）并为 `PgBiTemporalRepository` 多租户修订缓存落地 `4096` 上限 `OrderedDict`（`392` 实机测试、`6/6` 混沌、`12/12` 评测、`5/5` 盲测）；Go 控制面再为 8 个零测试包补齐 `-race` 单元测试（`console/app`、`database/app`、`pki/app` 及 `asset`/`health`/`iam`/`telemetry`/`topology` HTTP 处理器，Go `-race` 测试包跃升至 **52** 个）；前端 `sw.js` 对含敏感查询参数（`token`/`code`/`auth`/`api_key`/`secret`/`sig`）的请求彻底绕过缓存并隔离存储配额异常，新增 9 项 Service Worker 单元测试（`117/117` Vitest，102 模块 0 违规）；CycloneDX 1.5 SBOM 四栈已核验上游 SPDX 许可证覆盖由 `58` 项大幅提升 6.4× 至 **`370/773`** 项。
 
 ---
 

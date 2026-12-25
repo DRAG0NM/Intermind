@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import math
 import time
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol, Sequence, runtime_checkable
@@ -165,6 +165,24 @@ class BiTemporalStorePort(Protocol):
     ) -> list[UUID]: ...
 
 
+MAX_CACHED_WORKSPACES = 4096
+
+
+def _lru_set(
+    mapping: OrderedDict[str, Any],
+    key: str,
+    value: Any,
+    limit: int,
+) -> None:
+    """Insert or update a key in an OrderedDict, evicting the oldest entry if full."""
+    if key in mapping:
+        mapping.move_to_end(key)
+    else:
+        while len(mapping) >= limit:
+            mapping.popitem(last=False)
+    mapping[key] = value
+
+
 class PgBiTemporalRepository:
     """Real PostgreSQL ``psycopg`` async repository for ``harness.bi_temporal_facts``."""
 
@@ -177,6 +195,7 @@ class PgBiTemporalRepository:
         min_size: int = 1,
         max_size: int = 10,
         revision_ttl_sec: float = 1.0,
+        max_cached_workspaces: int = MAX_CACHED_WORKSPACES,
     ) -> None:
         if max_scan_tuples <= 0:
             raise ValueError("max_scan_tuples must be positive")
@@ -186,9 +205,12 @@ class PgBiTemporalRepository:
         self._min_size = min_size
         self._max_size = max_size
         self._owns_pool = False
-        self._ws_revisions: dict[str, int] = defaultdict(int)
+        self._max_cached_workspaces = max(1, int(max_cached_workspaces))
+        self._ws_revisions: OrderedDict[str, int] = OrderedDict()
         self._revision_ttl_sec = max(0.0, float(revision_ttl_sec))
-        self._db_revision_cache: dict[str, tuple[float, tuple[int, float, float]]] = {}
+        self._db_revision_cache: OrderedDict[
+            str, tuple[float, tuple[int, float, float]]
+        ] = OrderedDict()
 
     def revision(self, workspace_id: str | UUID) -> int:
         """Return local monotonic write revision for a workspace."""
@@ -216,6 +238,7 @@ class PgBiTemporalRepository:
         if not bypass_ttl and self._revision_ttl_sec > 0.0:
             cached = self._db_revision_cache.get(canonical_ws)
             if cached is not None and (now - cached[0]) < self._revision_ttl_sec:
+                self._db_revision_cache.move_to_end(canonical_ws)
                 return cached[1]
 
         pool = self._require_pool()
@@ -237,11 +260,17 @@ class PgBiTemporalRepository:
                     else:
                         token = (int(row[0]), float(row[1]), float(row[2]))
 
-        self._db_revision_cache[canonical_ws] = (time.monotonic(), token)
+        _lru_set(
+            self._db_revision_cache,
+            canonical_ws,
+            (time.monotonic(), token),
+            self._max_cached_workspaces,
+        )
         return token
 
     def _bump_revision(self, canonical_ws: str) -> None:
-        self._ws_revisions[canonical_ws] += 1
+        next_rev = self._ws_revisions.get(canonical_ws, 0) + 1
+        _lru_set(self._ws_revisions, canonical_ws, next_rev, self._max_cached_workspaces)
         self._db_revision_cache.pop(canonical_ws, None)
 
     async def open(self) -> None:
