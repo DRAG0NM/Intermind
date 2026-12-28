@@ -47,7 +47,7 @@ const (
 	envGinMode              = "GIN_MODE"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.37.0"
+	serviceVersion = "2.0.0"
 
 	minProductionSecretBytes       = 32
 	minProductionSecretUniqueBytes = 8

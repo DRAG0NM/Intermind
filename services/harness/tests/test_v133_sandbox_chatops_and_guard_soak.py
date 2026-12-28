@@ -949,18 +949,18 @@ async def test_guard_router_local_biscuit_always_fails_closed() -> None:
 @pytest.mark.asyncio
 async def test_v133_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.37.0"
-    assert PLATFORM_VERSION == "1.37.0"
+    assert pyproject["project"]["version"] == "2.0.0"
+    assert PLATFORM_VERSION == "2.0.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v133",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.37.0"
+    assert card.platform_version == "2.0.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.37.0"
+    assert test_app.version == "2.0.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -972,11 +972,11 @@ async def test_v133_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.37.0"
+        assert hz.json()["version"] == "2.0.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.37.0"
+        assert tnr_status.json()["version"] == "2.0.0"

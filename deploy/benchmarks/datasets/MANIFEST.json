@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "manifest_version": "1.34.0",
+  "manifest_version": "2.0.0",
   "repository": "https://github.com/DRAG0NM/Intermind",
   "base_dir": "deploy/benchmarks/datasets",
   "datasets": [

@@ -732,14 +732,14 @@ def test_h16_live_llm_eval_rejects_bool_and_non_finite_confidence() -> None:
 async def test_v137_version_consistency() -> None:
     pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
     pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.37.0"
-    assert PLATFORM_VERSION == "1.37.0"
+    assert pyproject["project"]["version"] == "2.0.0"
+    assert PLATFORM_VERSION == "2.0.0"
 
     app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert app.version == "1.37.0"
+    assert app.version == "2.0.0"
 
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         hz = await client.get("/healthz")
         tnr_status = await client.get("/api/v1/remediation/tnr/status")
-    assert hz.status_code == 200 and hz.json()["version"] == "1.37.0"
-    assert tnr_status.status_code == 200 and tnr_status.json()["version"] == "1.37.0"
+    assert hz.status_code == 200 and hz.json()["version"] == "2.0.0"
+    assert tnr_status.status_code == 200 and tnr_status.json()["version"] == "2.0.0"

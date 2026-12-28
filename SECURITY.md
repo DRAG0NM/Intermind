@@ -8,8 +8,8 @@ Security fixes are backported to the latest minor release series only.
 
 | Version | Supported |
 | --- | --- |
-| `v1.37.x` (latest) | Yes |
-| `< v1.37.0` | No — please upgrade to the latest release |
+| `v2.0.x` (latest) | Yes |
+| `< v2.0.0` | No — please upgrade to the latest release |
 
 ## Reporting a Vulnerability
 

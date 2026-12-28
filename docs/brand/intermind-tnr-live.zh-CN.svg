@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 300" fill="none">
+  <defs>
+    <style>
+      .tnr-flow {
+        stroke-dasharray: 6 6;
+        animation: tnr-dash 1.2s linear infinite;
+      }
+      .tnr-flow-ok {
+        stroke-dasharray: 5 5;
+        animation: tnr-dash 1.4s linear infinite;
+      }
+      .tnr-flow-rb {
+        stroke-dasharray: 5 5;
+        animation: tnr-dash 1.8s linear infinite;
+      }
+      .tnr-pulse {
+        animation: tnr-soft-pulse 2.2s ease-in-out infinite;
+      }
+      @keyframes tnr-dash {
+        to { stroke-dashoffset: -12; }
+      }
+      @keyframes tnr-soft-pulse {
+        0%, 100% { opacity: 0.45; }
+        50% { opacity: 1; }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        .tnr-flow, .tnr-flow-ok, .tnr-flow-rb, .tnr-pulse { animation: none; }
+      }
+    </style>
+    <marker id="tnrz-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#2563EB" />
+    </marker>
+    <marker id="tnrz-arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#059669" />
+    </marker>
+    <marker id="tnrz-arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#D97706" />
+    </marker>
+  </defs>
+
+  <!-- Crisp Swiss-Grid Canvas -->
+  <rect width="1280" height="300" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+
+  <!-- Figure Header with Official Guarded Topology Mark -->
+  <g transform="translate(36, 20)">
+    <g transform="scale(0.54)">
+      <path d="M22 7H42L57 22V42L42 57H22L7 42V22L22 7Z" stroke="#0F172A" stroke-width="4.5" stroke-linejoin="round" />
+      <path d="M22 39L32 23L43 37" stroke="#0F172A" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M22 39H43" stroke="#94A3B8" stroke-width="2.4" stroke-dasharray="3 3" />
+      <circle cx="22" cy="39" r="4.6" fill="#0F172A" />
+      <circle cx="43" cy="37" r="4.6" fill="#0F172A" />
+      <circle cx="32" cy="22" r="5.8" fill="#2563EB" />
+    </g>
+    <text x="48" y="15" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="16" font-weight="700">事务无回退（TNR）变更与自动回滚流程</text>
+    <text x="48" y="33" fill="#64748B" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="12">每次生产变更均须通过证据哈希溯源、双人审批令牌、前置快照与实时 SLO 探针，指标异常或 NaN 时自动确定性回滚</text>
+  </g>
+  <line x1="36" y1="68" x2="1244" y2="68" stroke="#E2E8F0" stroke-width="1" />
+
+  <!-- Stage 1 -->
+  <rect x="36" y="106" width="144" height="132" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="48" y="128" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700">阶段 01</text>
+  <text x="48" y="150" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">告警与 T=0ms</text>
+  <text x="48" y="166" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">现场预取</text>
+  <text x="48" y="188" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5">Singleflight 去重采集</text>
+  <rect x="48" y="202" width="120" height="24" rx="4" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="108" y="218" text-anchor="middle" fill="#334155" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="9.5">零 LLM 降级可用</text>
+
+  <!-- Connector 1 -> 2 -->
+  <line x1="180" y1="172" x2="200" y2="172" stroke="#2563EB" stroke-width="1.8" class="tnr-flow" marker-end="url(#tnrz-arr-blue)" />
+
+  <!-- Stage 2 -->
+  <rect x="204" y="106" width="144" height="132" rx="8" fill="#F8FAFC" stroke="#2563EB" stroke-opacity="0.55" stroke-width="1.3" />
+  <text x="216" y="128" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700">阶段 02</text>
+  <text x="216" y="150" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">污点隔离</text>
+  <text x="216" y="166" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">根因研判</text>
+  <text x="216" y="188" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5">CaMeL 双模隔离</text>
+  <rect x="216" y="202" width="120" height="24" rx="4" fill="#EFF6FF" stroke="#BFDBFE" />
+  <text x="276" y="218" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5">tainted=true</text>
+
+  <!-- Connector 2 -> 3 -->
+  <line x1="348" y1="172" x2="368" y2="172" stroke="#2563EB" stroke-width="1.8" class="tnr-flow" marker-end="url(#tnrz-arr-blue)" />
+
+  <!-- Stage 3 -->
+  <rect x="372" y="106" width="144" height="132" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="384" y="128" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700">阶段 03</text>
+  <text x="384" y="150" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">SHA-256</text>
+  <text x="384" y="166" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">引用溯源门禁</text>
+  <text x="384" y="188" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5">100% 证据核验</text>
+  <rect x="384" y="202" width="120" height="24" rx="4" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="444" y="218" text-anchor="middle" fill="#334155" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="9.5">拒绝幻觉结论</text>
+
+  <!-- Connector 3 -> 4 -->
+  <line x1="516" y1="172" x2="536" y2="172" stroke="#2563EB" stroke-width="1.8" class="tnr-flow" marker-end="url(#tnrz-arr-blue)" />
+
+  <!-- Stage 4 -->
+  <rect x="540" y="106" width="144" height="132" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="552" y="128" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700">阶段 04</text>
+  <text x="552" y="150" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">双人 HITL</text>
+  <text x="552" y="166" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">签名审批令牌</text>
+  <text x="552" y="188" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5">Biscuit Ed25519</text>
+  <rect x="552" y="202" width="120" height="24" rx="4" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="612" y="218" text-anchor="middle" fill="#334155" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="9.5">预演与 Diff 审查</text>
+
+  <!-- Connector 4 -> 5 -->
+  <line x1="684" y1="172" x2="704" y2="172" stroke="#2563EB" stroke-width="1.8" class="tnr-flow" marker-end="url(#tnrz-arr-blue)" />
+
+  <!-- Stage 5 -->
+  <rect x="708" y="106" width="144" height="132" rx="8" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="720" y="128" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700">阶段 05</text>
+  <text x="720" y="150" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">前置快照</text>
+  <text x="720" y="166" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">与受控执行</text>
+  <text x="720" y="188" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5">幂等事务步骤</text>
+  <rect x="720" y="202" width="120" height="24" rx="4" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="780" y="218" text-anchor="middle" fill="#334155" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="9.5">回滚基线已落盘</text>
+
+  <!-- Connector 5 -> 6 -->
+  <line x1="852" y1="172" x2="872" y2="172" stroke="#2563EB" stroke-width="1.8" class="tnr-flow" marker-end="url(#tnrz-arr-blue)" />
+
+  <!-- Stage 6 -->
+  <rect x="876" y="106" width="140" height="132" rx="8" fill="#EFF6FF" stroke="#2563EB" stroke-width="1.6" />
+  <circle cx="998" cy="124" r="4" fill="#2563EB" class="tnr-pulse" />
+  <text x="888" y="128" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="9.5" font-weight="700">阶段 06</text>
+  <text x="888" y="150" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">实时 SLO</text>
+  <text x="888" y="166" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="12.5" font-weight="700">健康探针</text>
+  <text x="888" y="188" fill="#334155" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5">错误率 · p99 · NaN</text>
+  <rect x="888" y="202" width="116" height="24" rx="4" fill="#FFFFFF" stroke="#BFDBFE" />
+  <text x="946" y="218" text-anchor="middle" fill="#1D4ED8" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="9.5">无回退不变量</text>
+
+  <!-- Branch Arrows from Stage 6 -->
+  <path d="M1016 146 H1036 V132 H1054" stroke="#059669" stroke-width="1.9" class="tnr-flow-ok" marker-end="url(#tnrz-arr-green)" />
+  <path d="M1016 198 H1036 V212 H1054" stroke="#D97706" stroke-width="1.9" class="tnr-flow-rb" marker-end="url(#tnrz-arr-amber)" />
+
+  <!-- Outcome 1: COMMITTED (Emerald) -->
+  <rect x="1058" y="96" width="186" height="68" rx="9" fill="#ECFDF5" stroke="#059669" stroke-width="1.4" />
+  <text x="1074" y="118" fill="#059669" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5" font-weight="700">SLO 正常</text>
+  <text x="1074" y="140" fill="#065F46" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="13.5" font-weight="800">→ 已提交</text>
+  <text x="1074" y="155" fill="#047857" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10">验证通过 · 固化 L4 技能</text>
+
+  <!-- Outcome 2: AUTO-ROLLED BACK (Amber) -->
+  <rect x="1058" y="180" width="186" height="68" rx="9" fill="#FFFBEB" stroke="#D97706" stroke-width="1.4" />
+  <text x="1074" y="202" fill="#D97706" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5" font-weight="700">指标恶化 / NaN</text>
+  <text x="1074" y="224" fill="#92400E" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="13.5" font-weight="800">→ 自动回滚</text>
+  <text x="1074" y="239" fill="#B45309" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10">恢复前置快照基线</text>
+
+  <!-- Footer Invariant Note -->
+  <line x1="36" y1="262" x2="1244" y2="262" stroke="#F1F5F9" stroke-width="1" />
+  <circle cx="46" cy="279" r="3.5" fill="#2563EB" class="tnr-pulse" />
+  <text x="58" y="283" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', sans-serif" font-size="10.5">核心不变量 · 补偿失败（CompensationFailed）立即升级至值班人员 · 每次状态跃迁写入 VerifyAuditChain SHA-256 哈希链</text>
+</svg>

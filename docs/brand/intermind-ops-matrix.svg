@@ -1,0 +1,148 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 540" fill="none">
+  <defs>
+    <marker id="om-arr-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#475569" />
+    </marker>
+    <marker id="om-arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M0 1L10 5L0 9Z" fill="#2563EB" />
+    </marker>
+  </defs>
+
+  <!-- Crisp Swiss-Grid Canvas -->
+  <rect width="1280" height="540" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+
+  <!-- Figure Header with Official Guarded Topology Mark -->
+  <g transform="translate(36, 22)">
+    <g transform="scale(0.54)">
+      <path d="M22 7H42L57 22V42L42 57H22L7 42V22L22 7Z" stroke="#0F172A" stroke-width="4.5" stroke-linejoin="round" />
+      <path d="M22 39L32 23L43 37" stroke="#0F172A" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M22 39H43" stroke="#94A3B8" stroke-width="2.4" stroke-dasharray="3 3" />
+      <circle cx="22" cy="39" r="4.6" fill="#0F172A" />
+      <circle cx="43" cy="37" r="4.6" fill="#0F172A" />
+      <circle cx="32" cy="22" r="5.8" fill="#2563EB" />
+    </g>
+    <text x="48" y="15" fill="#0F172A" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="700">Multi-Platform Operations Control Plane</text>
+    <text x="48" y="34" fill="#64748B" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Six production ops domains unified behind Rust zero-trust security gates, PostgreSQL 17 FORCE RLS, and tamper-evident audit chains</text>
+  </g>
+  <line x1="36" y1="70" x2="1244" y2="70" stroke="#E2E8F0" stroke-width="1" />
+
+  <!-- LAYER 1: 6 Infrastructure & Ops Domains -->
+  <rect x="36" y="88" width="1208" height="156" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="110" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">LAYER 01 · 6 INFRASTRUCTURE &amp; OPS DOMAINS</text>
+  <rect x="1062" y="96" width="164" height="22" rx="4" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="1144" y="111" text-anchor="middle" fill="#334155" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">Unified Execution</text>
+
+  <!-- Card 1 -->
+  <rect x="54" y="124" width="186" height="104" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <rect x="54" y="124" width="186" height="4" rx="2" fill="#2563EB" />
+  <text x="68" y="148" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700">Hosts &amp; Edge Agents</text>
+  <text x="68" y="168" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">intermind-agent daemon</text>
+  <text x="68" y="185" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">systemd · journald · proc</text>
+  <text x="68" y="212" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">15s base → 1–2s burst</text>
+
+  <!-- Card 2 -->
+  <rect x="251" y="124" width="186" height="104" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <rect x="251" y="124" width="186" height="4" rx="2" fill="#2563EB" />
+  <text x="265" y="148" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700">Kubernetes Clusters</text>
+  <text x="265" y="168" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Pods · Deployments · HPA</text>
+  <text x="265" y="185" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Events · Rollout YAML diff</text>
+  <text x="265" y="212" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Multi-cluster RBAC</text>
+
+  <!-- Card 3 -->
+  <rect x="448" y="124" width="186" height="104" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <rect x="448" y="124" width="186" height="4" rx="2" fill="#2563EB" />
+  <text x="462" y="148" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700">Databases</text>
+  <text x="462" y="168" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">PostgreSQL · MySQL · Redis</text>
+  <text x="462" y="185" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Slow query · Lock diagnostics</text>
+  <text x="462" y="212" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Read-only AST policy</text>
+
+  <!-- Card 4 -->
+  <rect x="645" y="124" width="186" height="104" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <rect x="645" y="124" width="186" height="4" rx="2" fill="#059669" />
+  <text x="659" y="148" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700">Nginx / TLS Reload</text>
+  <text x="659" y="168" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Atomic rename &amp; pre-flight</text>
+  <text x="659" y="185" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Zero-downtime cert swap</text>
+  <text x="659" y="212" fill="#059669" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">26,321 reads / 0 corrupt</text>
+
+  <!-- Card 5 -->
+  <rect x="842" y="124" width="186" height="104" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <rect x="842" y="124" width="186" height="4" rx="2" fill="#2563EB" />
+  <text x="856" y="148" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700">mTLS Gateways</text>
+  <text x="856" y="168" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">QUIC (quinn) + TCP-Yamux</text>
+  <text x="856" y="185" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">SPIFFE identity rotation</text>
+  <text x="856" y="212" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">64KB zstd + CRC32 WAL</text>
+
+  <!-- Card 6 -->
+  <rect x="1039" y="124" width="187" height="104" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <rect x="1039" y="124" width="187" height="4" rx="2" fill="#D97706" />
+  <text x="1053" y="148" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12.5" font-weight="700">SSH / SQL &amp; ChatOps</text>
+  <text x="1053" y="168" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Guarded SSH / SQL consoles</text>
+  <text x="1053" y="185" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Feishu · WeCom · DingTalk</text>
+  <text x="1053" y="212" fill="#D97706" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">+ Slack HITL cards</text>
+
+  <!-- Connectors Layer 1 -> Layer 2 -->
+  <line x1="244" y1="244" x2="244" y2="274" stroke="#2563EB" stroke-width="1.6" marker-end="url(#om-arr-blue)" />
+  <text x="256" y="264" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">AST Inspect</text>
+
+  <line x1="640" y1="244" x2="640" y2="274" stroke="#2563EB" stroke-width="1.6" marker-end="url(#om-arr-blue)" />
+  <text x="652" y="264" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Attenuated Biscuit</text>
+
+  <line x1="1036" y1="244" x2="1036" y2="274" stroke="#475569" stroke-width="1.5" marker-end="url(#om-arr-dark)" />
+  <text x="1048" y="264" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Framed mTLS Stream</text>
+
+  <!-- LAYER 2: Rust Zero-Trust Security Gate -->
+  <rect x="36" y="278" width="1208" height="112" rx="10" fill="#EFF6FF" stroke="#2563EB" stroke-opacity="0.6" stroke-width="1.5" />
+  <text x="54" y="300" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">LAYER 02 · RUST ZERO-TRUST SECURITY GATE</text>
+  <rect x="1028" y="286" width="198" height="22" rx="4" fill="#FFFFFF" stroke="#BFDBFE" />
+  <text x="1127" y="301" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">PyO3 · gRPC · Wasm</text>
+
+  <rect x="54" y="314" width="224" height="60" rx="7" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2" />
+  <text x="68" y="338" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700">brush-parser</text>
+  <text x="68" y="357" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">POSIX Shell AST enforcement</text>
+
+  <rect x="291" y="314" width="224" height="60" rx="7" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2" />
+  <text x="305" y="338" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700">sqlparser</text>
+  <text x="305" y="357" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Multi-dialect SQL AST guard</text>
+
+  <rect x="528" y="314" width="224" height="60" rx="7" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2" />
+  <text x="542" y="338" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700">Ed25519 Biscuit</text>
+  <text x="542" y="357" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Datalog verify · ~145 µs offline</text>
+
+  <rect x="765" y="314" width="224" height="60" rx="7" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2" />
+  <text x="779" y="338" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700">Pure-Rust wasmi</text>
+  <text x="779" y="357" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Metered Wasm L1 sandbox</text>
+
+  <rect x="1002" y="314" width="224" height="60" rx="7" fill="#FFFFFF" stroke="#BFDBFE" stroke-width="1.2" />
+  <text x="1016" y="338" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700">Zstd + XXH64 mTLS</text>
+  <text x="1016" y="357" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Bitflip-proof 8.01× frames</text>
+
+  <!-- Connectors Layer 2 -> Layer 3 -->
+  <line x1="244" y1="390" x2="244" y2="418" stroke="#2563EB" stroke-width="1.6" marker-end="url(#om-arr-blue)" />
+  <text x="256" y="409" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">SET LOCAL RLS</text>
+
+  <line x1="640" y1="390" x2="640" y2="418" stroke="#475569" stroke-width="1.5" marker-end="url(#om-arr-dark)" />
+  <text x="652" y="409" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">CloudEvents 1.0</text>
+
+  <line x1="1036" y1="390" x2="1036" y2="418" stroke="#059669" stroke-width="1.6" marker-end="url(#om-arr-dark)" />
+  <text x="1048" y="409" fill="#059669" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">Hash-Chained Write</text>
+
+  <!-- LAYER 3: PostgreSQL 17 FORCE RLS & Tamper-Evident Audit Chain -->
+  <rect x="36" y="422" width="1208" height="96" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="54" y="443" fill="#475569" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="600">LAYER 03 · POSTGRESQL 17 FORCE RLS &amp; TAMPER-EVIDENT AUDIT CHAIN</text>
+
+  <rect x="54" y="454" width="281" height="50" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="68" y="476" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700">cp.* ⊥ harness.*</text>
+  <text x="68" y="494" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Physical role &amp; tenant FORCE RLS</text>
+
+  <rect x="351" y="454" width="281" height="50" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="365" y="476" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="700">Partitioned Outbox Relay</text>
+  <text x="365" y="494" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">Atomic commit with domain writes</text>
+
+  <rect x="648" y="454" width="281" height="50" rx="7" fill="#FFFFFF" stroke="#CBD5E1" />
+  <text x="662" y="476" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="700">NATS JetStream</text>
+  <text x="662" y="494" fill="#475569" font-family="Inter, -apple-system, sans-serif" font-size="11">One-way CQRS topology projection</text>
+
+  <rect x="945" y="454" width="281" height="50" rx="7" fill="#ECFDF5" stroke="#059669" stroke-opacity="0.65" />
+  <text x="959" y="476" fill="#065F46" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="12" font-weight="700">VerifyAuditChain</text>
+  <text x="959" y="494" fill="#047857" font-family="Inter, -apple-system, sans-serif" font-size="11">SHA-256 chain · LegalHold ready</text>
+</svg>

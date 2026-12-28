@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 500" fill="none">
+  <!-- Crisp Swiss-Grid Canvas -->
+  <rect width="1280" height="500" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
+
+  <!-- Figure Header with Official Guarded Topology Mark -->
+  <g transform="translate(36, 22)">
+    <g transform="scale(0.54)">
+      <path d="M22 7H42L57 22V42L42 57H22L7 42V22L22 7Z" stroke="#0F172A" stroke-width="4.5" stroke-linejoin="round" />
+      <path d="M22 39L32 23L43 37" stroke="#0F172A" stroke-width="3.8" stroke-linecap="round" stroke-linejoin="round" />
+      <path d="M22 39H43" stroke="#94A3B8" stroke-width="2.4" stroke-dasharray="3 3" />
+      <circle cx="22" cy="39" r="4.6" fill="#0F172A" />
+      <circle cx="43" cy="37" r="4.6" fill="#0F172A" />
+      <circle cx="32" cy="22" r="5.8" fill="#2563EB" />
+    </g>
+    <text x="48" y="15" fill="#0F172A" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="700">Intermind v2.0 Verified Benchmarks &amp; Adversarial Security Matrix</text>
+    <text x="48" y="34" fill="#64748B" font-family="Inter, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Measured across test &amp; race suites, OWASP red-team probes, fuzzing harnesses, five public AIOps benchmarks, and real production logs</text>
+  </g>
+  <line x1="36" y1="70" x2="1244" y2="70" stroke="#E2E8F0" stroke-width="1" />
+
+  <!-- TOP ROW: 4 KPI Cards -->
+  <!-- KPI 1 -->
+  <rect x="36" y="88" width="287" height="98" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <rect x="36" y="88" width="287" height="4" rx="2" fill="#2563EB" />
+  <text x="56" y="114" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">VERIFIED TEST SUITE</text>
+  <text x="56" y="148" fill="#2563EB" font-family="Inter, -apple-system, sans-serif" font-size="26" font-weight="800" letter-spacing="-0.6">1,182 + 73</text>
+  <text x="56" y="170" fill="#334155" font-family="Inter, -apple-system, sans-serif" font-size="11.5" font-weight="500">Tests + Go -race Pkgs (0 failures)</text>
+
+  <!-- KPI 2 -->
+  <rect x="343" y="88" width="287" height="98" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <rect x="343" y="88" width="287" height="4" rx="2" fill="#059669" />
+  <text x="363" y="114" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">ADVERSARIAL SECURITY</text>
+  <text x="363" y="148" fill="#059669" font-family="Inter, -apple-system, sans-serif" font-size="26" font-weight="800" letter-spacing="-0.6">100 / 100</text>
+  <text x="363" y="170" fill="#334155" font-family="Inter, -apple-system, sans-serif" font-size="11.5" font-weight="500">OWASP Red-Team Blocked (11.8 ms)</text>
+
+  <!-- KPI 3 -->
+  <rect x="650" y="88" width="287" height="98" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <rect x="650" y="88" width="287" height="4" rx="2" fill="#0F172A" />
+  <text x="670" y="114" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">REAL-LOG EFFICIENCY</text>
+  <text x="670" y="148" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="26" font-weight="800" letter-spacing="-0.6">0.12% FP</text>
+  <text x="670" y="170" fill="#334155" font-family="Inter, -apple-system, sans-serif" font-size="11.5" font-weight="500">8.01× Zstd on 24k Real Logs</text>
+
+  <!-- KPI 4 -->
+  <rect x="957" y="88" width="287" height="98" rx="10" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.2" />
+  <rect x="957" y="88" width="287" height="4" rx="2" fill="#059669" />
+  <text x="977" y="114" fill="#64748B" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="600">SUPPLY-CHAIN COMPLIANCE</text>
+  <text x="977" y="148" fill="#059669" font-family="Inter, -apple-system, sans-serif" font-size="26" font-weight="800" letter-spacing="-0.6">773 / 773</text>
+  <text x="977" y="170" fill="#334155" font-family="Inter, -apple-system, sans-serif" font-size="11.5" font-weight="500">100% SPDX CycloneDX SBOM</text>
+
+  <!-- BOTTOM LEFT: Security & Fuzz Matrix -->
+  <rect x="36" y="206" width="594" height="264" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="56" y="232" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="13.5" font-weight="700">Security &amp; Fuzz Matrix</text>
+  <rect x="524" y="216" width="88" height="22" rx="11" fill="#ECFDF5" stroke="#A7F3D0" />
+  <text x="568" y="231" text-anchor="middle" fill="#065F46" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="700">100% PASS</text>
+  <line x1="56" y1="246" x2="610" y2="246" stroke="#F1F5F9" stroke-width="1.2" />
+
+  <!-- Bar 1 -->
+  <text x="56" y="272" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="600">OWASP Red-Team (ASI01–ASI10)</text>
+  <text x="610" y="272" text-anchor="end" fill="#059669" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="700">100 / 100</text>
+  <rect x="56" y="280" width="554" height="9" rx="4.5" fill="#E2E8F0" />
+  <rect x="56" y="280" width="554" height="9" rx="4.5" fill="#059669" />
+
+  <!-- Bar 2 -->
+  <text x="56" y="314" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="600">Rust AST &amp; Biscuit Gate</text>
+  <text x="610" y="314" text-anchor="end" fill="#059669" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="700">248 / 248</text>
+  <rect x="56" y="322" width="554" height="9" rx="4.5" fill="#E2E8F0" />
+  <rect x="56" y="322" width="554" height="9" rx="4.5" fill="#059669" />
+
+  <!-- Bar 3 -->
+  <text x="56" y="356" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="600">Wasm Binary Fuzz (wasmi)</text>
+  <text x="610" y="356" text-anchor="end" fill="#059669" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="700">1,000 / 1,000</text>
+  <rect x="56" y="364" width="554" height="9" rx="4.5" fill="#E2E8F0" />
+  <rect x="56" y="364" width="554" height="9" rx="4.5" fill="#059669" />
+
+  <!-- Bar 4 -->
+  <text x="56" y="398" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="600">Zstd XXH64 Bitflip Tamper</text>
+  <text x="610" y="398" text-anchor="end" fill="#059669" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="700">188 / 188</text>
+  <rect x="56" y="406" width="554" height="9" rx="4.5" fill="#E2E8F0" />
+  <rect x="56" y="406" width="554" height="9" rx="4.5" fill="#059669" />
+
+  <!-- Bar 5 -->
+  <text x="56" y="440" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="600">Loghub-2k Canary Recall</text>
+  <text x="610" y="440" text-anchor="end" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="11.5" font-weight="700">240 / 240</text>
+  <rect x="56" y="448" width="554" height="9" rx="4.5" fill="#E2E8F0" />
+  <rect x="56" y="448" width="554" height="9" rx="4.5" fill="#2563EB" />
+
+  <!-- BOTTOM RIGHT: Open-Source Benchmarks & Latency -->
+  <rect x="650" y="206" width="594" height="264" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.2" />
+  <text x="670" y="232" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="13.5" font-weight="700">Open-Source Benchmarks &amp; Latency</text>
+  <rect x="1116" y="216" width="110" height="22" rx="11" fill="#EFF6FF" stroke="#BFDBFE" />
+  <text x="1171" y="231" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10" font-weight="700">5 CORPORA</text>
+  <line x1="670" y1="246" x2="1224" y2="246" stroke="#F1F5F9" stroke-width="1.2" />
+
+  <!-- Row 1 -->
+  <rect x="668" y="254" width="558" height="32" rx="6" fill="#F8FAFC" />
+  <text x="682" y="274" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="500">Loghub-2k (12 sys / 24k lines)</text>
+  <rect x="1096" y="259" width="118" height="22" rx="4" fill="#EFF6FF" stroke="#BFDBFE" />
+  <text x="1155" y="274" text-anchor="middle" fill="#1D4ED8" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">97.65% dedup</text>
+
+  <!-- Row 2 -->
+  <text x="682" y="309" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="500">RCAEval RE1–RE3 (10 / 10)</text>
+  <rect x="1096" y="294" width="118" height="22" rx="4" fill="#ECFDF5" stroke="#A7F3D0" />
+  <text x="1155" y="309" text-anchor="middle" fill="#065F46" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">1.00 PAVE</text>
+
+  <!-- Row 3 -->
+  <rect x="668" y="324" width="558" height="32" rx="6" fill="#F8FAFC" />
+  <text x="682" y="344" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="500">OpenRCA (8 / 8)</text>
+  <rect x="1096" y="329" width="118" height="22" rx="4" fill="#ECFDF5" stroke="#A7F3D0" />
+  <text x="1155" y="344" text-anchor="middle" fill="#065F46" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">1.00 PAVE</text>
+
+  <!-- Row 4 -->
+  <text x="682" y="379" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="500">AIOpsLab (4 / 4) &amp; ITBench (4 / 4)</text>
+  <rect x="1096" y="364" width="118" height="22" rx="4" fill="#ECFDF5" stroke="#A7F3D0" />
+  <text x="1155" y="379" text-anchor="middle" fill="#065F46" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">1.00 PAVE</text>
+
+  <!-- Row 5 -->
+  <rect x="668" y="394" width="558" height="32" rx="6" fill="#F8FAFC" />
+  <text x="682" y="414" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="500">HippoRAG 41-svc Graph Retrieval</text>
+  <rect x="1096" y="399" width="118" height="22" rx="4" fill="#F1F5F9" stroke="#CBD5E1" />
+  <text x="1155" y="414" text-anchor="middle" fill="#0F172A" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">10.2 ms warm</text>
+
+  <!-- Row 6 -->
+  <text x="682" y="449" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="12" font-weight="500">Nginx Atomic Disk Soak</text>
+  <rect x="1062" y="434" width="152" height="22" rx="4" fill="#ECFDF5" stroke="#A7F3D0" />
+  <text x="1138" y="449" text-anchor="middle" fill="#065F46" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10.5" font-weight="700">26,321 / 0 corrupt</text>
+</svg>

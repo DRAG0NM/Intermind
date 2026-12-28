@@ -2,7 +2,7 @@
   "$schema": "http://cyclonedx.org/schema/bom-1.5.schema.json",
   "bomFormat": "CycloneDX",
   "specVersion": "1.5",
-  "serialNumber": "urn:uuid:64e0b16c-a171-5cf3-9ff1-833ee33b787b",
+  "serialNumber": "urn:uuid:c187966d-5553-537f-b857-1e9e6809b227",
   "version": 1,
   "metadata": {
     "tools": {
@@ -10,15 +10,15 @@
         {
           "type": "application",
           "name": "intermind-sbom-generator",
-          "version": "1.37.0"
+          "version": "2.0.0"
         }
       ]
     },
     "component": {
       "type": "application",
-      "bom-ref": "pkg:generic/intermind@1.37.0",
+      "bom-ref": "pkg:generic/intermind@2.0.0",
       "name": "intermind",
-      "version": "1.37.0",
+      "version": "2.0.0",
       "description": "Intermind multi-language SRE control plane, AI harness, Rust guard/agent, and Web console",
       "licenses": [
         {

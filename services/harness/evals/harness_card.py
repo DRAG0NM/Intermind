@@ -19,7 +19,7 @@ from app.shared.config import is_production_env
 from evals.pave_scorer import EvalCaseResult
 
 DEFAULT_EVALUATION_MODE = "deterministic_vcr_regression"
-PLATFORM_VERSION = "1.37.0"
+PLATFORM_VERSION = "2.0.0"
 SigningKeyMode = Literal["configured_hmac", "ephemeral_dev"]
 _ENV_SIGNING_SECRET = (
     os.getenv("INTERMIND_HARNESS_CARD_HMAC_SECRET", "").strip()
