@@ -1,6 +1,6 @@
 # Third-Party Legal Notices & License Inventory
 
-**Product**: Intermind v1.25.0  
+**Product**: Intermind v1.26.0  
 **Document Scope**: First-party licensing statement, third-party dependency license notices, and deterministic CycloneDX 1.5 SBOM reference across the Rust workspace, Go control plane, Python AI harness, and Web console.
 **Machine-Readable SBOM**: [docs/compliance/sbom.cdx.json](./docs/compliance/sbom.cdx.json) (CycloneDX 1.5 JSON, generated from `Cargo.lock`, `services/control-plane/go.mod`, `services/harness/uv.lock`, and `apps/web/pnpm-lock.yaml`).
 
@@ -42,9 +42,9 @@ Intermind first-party source code is licensed under the **PolyForm Noncommercial
 | `tokio` | `1` | `MIT` | Permissive | Asynchronous runtime for Guard gRPC server and edge agent |
 | `tonic` | `0.12` | `MIT` | Permissive | gRPC transport & codegen for `guard-server` |
 | `prost` | `0.13` | `Apache-2.0` | Permissive | Protocol Buffers runtime serialization |
-| `rustls` / `tokio-rustls` | `0.23` / `0.26` | `Apache-2.0 OR ISC OR MIT` | Permissive | Pure-Rust TLS 1.2/1.3 & mTLS transport security |
-| `yamux` (Rust) | `0.13` | `MIT` | Permissive | Stream multiplexing over TCP fallback tunnels |
-| `zstd` | `0.13` | `MIT` | Permissive | Dictionary-backed telemetry frame compression |
+| `rustls` / `tokio-rustls` | `0.23` / `0.26` | `Apache-2.0 OR ISC OR MIT` / `MIT OR Apache-2.0` | Permissive | Pure-Rust TLS 1.2/1.3 & mTLS transport security |
+| `yamux` (Rust) | `0.13` | `Apache-2.0 OR MIT` | Permissive | Stream multiplexing over TCP fallback tunnels |
+| `zstd` | `0.13` | `BSD-3-Clause` | Permissive | Dictionary-backed telemetry frame compression |
 | `wat` | `=1.228.0` | `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` | Permissive | WebAssembly Text format parsing in plugin host |
 | `serde` / `serde_json` | `1` | `MIT OR Apache-2.0` | Permissive | Structured serialization and deserialization |
 | `sha2` / `hmac` | `0.10` / `0.12` | `MIT OR Apache-2.0` | Permissive | SHA-256 digests and HMAC-based redaction / integrity |

@@ -21,7 +21,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class GenerateSbomTests(unittest.TestCase):
     def test_resolve_intermind_version(self) -> None:
-        self.assertEqual(generate_sbom.resolve_intermind_version(_REPO_ROOT), "1.25.0")
+        self.assertEqual(generate_sbom.resolve_intermind_version(_REPO_ROOT), "1.26.0")
 
     def test_parse_go_sum_hashes_skips_gomod_and_decodes_h1_sha256(self) -> None:
         raw_digest = bytes(range(32))
@@ -57,8 +57,8 @@ class GenerateSbomTests(unittest.TestCase):
         rendered_second = generate_sbom.render_sbom_json(second)
         self.assertEqual(rendered_first, rendered_second)
 
-        self.assertEqual(first["metadata"]["component"]["version"], "1.25.0")
-        self.assertEqual(first["metadata"]["tools"]["components"][0]["version"], "1.25.0")
+        self.assertEqual(first["metadata"]["component"]["version"], "1.26.0")
+        self.assertEqual(first["metadata"]["tools"]["components"][0]["version"], "1.26.0")
 
         components = first["components"]
         go_with_sha256 = [
@@ -92,9 +92,48 @@ class GenerateSbomTests(unittest.TestCase):
                     break
         self.assertGreaterEqual(
             len(licensed),
-            550,
-            f"Expected >= 550 components with SPDX licenses, got {len(licensed)}",
+            770,
+            f"Expected >= 770 components with SPDX licenses, got {len(licensed)}",
         )
+
+    def test_version_keyed_licenses_and_full_ecosystem_coverage(self) -> None:
+        sbom = generate_sbom.build_sbom(_REPO_ROOT)
+        components = sbom["components"]
+
+        def _ecosystem(comp: dict) -> str:
+            return next(
+                p["value"] for p in comp.get("properties", []) if p["name"] == "intermind:ecosystem"
+            )
+
+        def _spdx_value(comp: dict) -> str | None:
+            for entry in comp.get("licenses") or []:
+                lic = entry.get("license")
+                if isinstance(lic, dict) and isinstance(lic.get("id"), str) and lic["id"].strip():
+                    return lic["id"].strip()
+                expr = entry.get("expression")
+                if isinstance(expr, str) and expr.strip():
+                    return expr.strip()
+            return None
+
+        lru_versions = {
+            comp["version"]: _spdx_value(comp)
+            for comp in components
+            if _ecosystem(comp) == "web" and comp["name"] == "lru-cache"
+        }
+        self.assertEqual(lru_versions.get("5.1.1"), "ISC")
+        self.assertEqual(lru_versions.get("11.6.4"), "BlueOak-1.0.0")
+
+        for eco in ("go", "python", "web", "rust"):
+            eco_comps = [c for c in components if _ecosystem(c) == eco]
+            self.assertTrue(eco_comps, f"Expected components for ecosystem {eco}")
+            unlicensed = [
+                f"{c['name']}@{c['version']}" for c in eco_comps if _spdx_value(c) is None
+            ]
+            self.assertEqual(
+                unlicensed,
+                [],
+                f"Expected 100% SPDX coverage for {eco}, missing: {unlicensed}",
+            )
 
 
 if __name__ == "__main__":

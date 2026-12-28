@@ -90,12 +90,17 @@ _LOCAL_FORBIDDEN_SHELL_BINARIES: frozenset[str] = frozenset(
         "chown",
         "curl",
         "dd",
+        "env",
         "eval",
         "exec",
+        "gdb",
         "kill",
+        "ltrace",
         "mkfs",
         "nc",
         "ncat",
+        "nice",
+        "nohup",
         "perl",
         "pkill",
         "python",
@@ -107,9 +112,12 @@ _LOCAL_FORBIDDEN_SHELL_BINARIES: frozenset[str] = frozenset(
         "sh",
         "shutdown",
         "ssh",
+        "strace",
         "su",
         "sudo",
+        "timeout",
         "wget",
+        "xargs",
         "zsh",
     }
 )
@@ -128,6 +136,46 @@ _SHELL_SENSITIVE_PATH_RE = re.compile(
     r"|\.aws|\.kube|\.pgpass|\.netrc|id_(?:rsa|ed25519|ecdsa|dsa)(?:_sk)?)"
 )
 _AWK_FORBIDDEN_RE = re.compile(r"(?i)\b(system\s*\(|getline\b|popen\s*\()")
+_AWK_ENVIRON_RE = re.compile(r"\bENVIRON\b")
+_AWK_BINARIES: frozenset[str] = frozenset({"awk", "gawk", "mawk", "nawk"})
+_FIND_FORBIDDEN_ACTIONS: frozenset[str] = frozenset(
+    {
+        "-exec",
+        "-execdir",
+        "-ok",
+        "-okdir",
+        "-delete",
+        "-fls",
+        "-fprint",
+        "-fprint0",
+        "-fprintf",
+    }
+)
+_TAR_FORBIDDEN_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--checkpoint-action",
+        "--to-command",
+        "--use-compress-program",
+        "--rsh-command",
+        "--info-script",
+    }
+)
+_TAR_VALUE_SHORT_FLAGS: frozenset[str] = frozenset(
+    {"f", "C", "T", "X", "b", "H", "L", "g", "K", "N", "V"}
+)
+_TAR_VALUE_LONG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--file",
+        "--directory",
+        "--files-from",
+        "--exclude",
+        "--exclude-from",
+        "--format",
+        "--tape-length",
+        "--label",
+        "--listed-incremental",
+    }
+)
 _SED_EXEC_OR_WRITE_RE = re.compile(
     r"(?:s([^a-zA-Z0-9\s]).*?\1.*?\1[a-zA-Z]*[ewEW]|(?:^|[;\s])e(?:\s|$|;)|(?:^|[;\s])[wr]\s+\S)"
 )
@@ -150,12 +198,18 @@ _KUBECTL_FORBIDDEN_RESOURCES: frozenset[str] = frozenset(
 
 _SQL_FORBIDDEN_FUNCTIONS_RE = re.compile(
     r"(?i)\b("
-    r"pg_read_file|pg_read_binary_file|pg_ls_dir|pg_write_file|"
+    r"pg_read_file|pg_read_binary_file|pg_ls_dir|pg_ls_logdir|pg_ls_waldir|"
+    r"pg_ls_tmpdir|pg_stat_file|pg_write_file|pg_rotate_logfile|"
     r"pg_execute_server_program|pg_terminate_backend|pg_cancel_backend|"
     r"pg_reload_conf|pg_sleep|pg_sleep_for|pg_sleep_until|"
     r"pg_advisory_\w*|pg_try_advisory_\w*|"
+    r"query_to_xml|"
     r"nextval|setval|currval|set_config|"
-    r"lo_import|lo_export|dblink|dblink_exec|dblink_connect|dblink_send_query|"
+    r"lo_import|lo_export|lo_from_bytea|lo_get|lo_put|"
+    r"lo_lseek|lo_lseek64|lo_tell|lo_tell64|lo_truncate|lo_truncate64|"
+    r"loread|lowrite|"
+    r"dblink|dblink_exec|dblink_connect|dblink_disconnect|"
+    r"dblink_send_query|dblink_get_result|dblink_open|dblink_fetch|dblink_close|"
     r"xp_cmdshell|load_file"
     r")\s*\("
 )
@@ -166,7 +220,8 @@ _SQL_FORBIDDEN_CLAUSES_RE = re.compile(
 _SQL_WRITE_KEYWORDS_RE = re.compile(
     r"(?i)\b("
     r"insert|update|delete|drop|alter|truncate|create|grant|revoke|"
-    r"merge|call|do|vacuum|copy|lock|set|replace|execute"
+    r"merge|call|do|vacuum|copy|lock|set|replace|execute|"
+    r"prepare|listen|notify|discard|reset"
     r")\b"
 )
 _SQL_READONLY_START_RE = re.compile(r"(?i)^\s*(select|with|explain|show)\b")
@@ -230,6 +285,415 @@ _REDACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 def _secret_placeholder(secret_value: str) -> str:
     digest = hashlib.sha256(secret_value.encode("utf-8")).hexdigest()[:16]
     return f"<SECRET:{digest}>"
+
+
+def _awk_script_has_pipe_or_redirect(script: str) -> bool:
+    """Detect pipe-to/from-command ('|', '|&') or output redirection ('>', '>>') in awk scripts."""
+    n = len(script)
+    i = 0
+    in_string = False
+    in_print_stmt = False
+
+    while i < n:
+        c = script[i]
+        if in_string:
+            if c == "\\":
+                i += 2
+                continue
+            if c == '"':
+                in_string = False
+            i += 1
+            continue
+        if c == '"':
+            in_string = True
+            i += 1
+            continue
+        if c == "#":
+            while i < n and script[i] != "\n":
+                i += 1
+            in_print_stmt = False
+            continue
+        if c in (";", "\n", "{", "}"):
+            in_print_stmt = False
+            i += 1
+            continue
+        if c.isalpha() or c == "_":
+            start = i
+            while i < n and (script[i].isalnum() or script[i] == "_"):
+                i += 1
+            word = script[start:i]
+            if word in ("print", "printf"):
+                in_print_stmt = True
+            continue
+        if c == "|":
+            if i + 1 < n and script[i + 1] == "|":
+                i += 2
+                continue
+            return True
+        if c == ">" and i + 1 < n and script[i + 1] == ">":
+            return True
+        if c == ">" and not (i + 1 < n and script[i + 1] == "="):
+            if in_print_stmt:
+                return True
+            j = i + 1
+            while j < n and script[j].isspace():
+                j += 1
+            if j < n and script[j] in ('"', "'"):
+                return True
+        i += 1
+
+    return False
+
+
+def _sed_skip_delimited(script: str, start: int, delim: str) -> int:
+    n = len(script)
+    i = start
+    while i < n:
+        c = script[i]
+        if c == "\\":
+            i += 2
+            continue
+        if c == delim:
+            return i + 1
+        i += 1
+    return n
+
+
+def _sed_script_has_forbidden_command(script: str) -> str | None:
+    """Detect sed execute ('e') or file write ('w'/'W') commands and substitution flags."""
+    n = len(script)
+    i = 0
+    while i < n:
+        while i < n and (script[i].isspace() or script[i] in (";", "{", "}")):
+            i += 1
+        if i >= n:
+            break
+        if script[i] == "#":
+            while i < n and script[i] != "\n":
+                i += 1
+            continue
+        while i < n:
+            c = script[i]
+            if c.isspace() or c.isdigit() or c in ("$", ",", "~", "+", "!"):
+                i += 1
+            elif c == "/":
+                i = _sed_skip_delimited(script, i + 1, "/")
+            elif c == "\\" and i + 1 < n:
+                delim = script[i + 1]
+                i = _sed_skip_delimited(script, i + 2, delim)
+            else:
+                break
+        if i >= n:
+            break
+        cmd = script[i]
+        i += 1
+        if cmd in (";", "\n", "{", "}"):
+            continue
+        if cmd == "e":
+            return "execute command 'e'"
+        if cmd in ("w", "W"):
+            return "file write command 'w'/'W'"
+        if cmd in ("r", "R"):
+            return "file read command 'r'/'R'"
+        if cmd == "s":
+            if i >= n:
+                break
+            delim = script[i]
+            i = _sed_skip_delimited(script, i + 1, delim)
+            i = _sed_skip_delimited(script, i, delim)
+            while i < n:
+                fc = script[i]
+                if fc in (";", "\n", "}"):
+                    break
+                if fc == "e":
+                    return "substitution execute flag 'e'"
+                if fc in ("w", "W"):
+                    return "substitution write flag 'w'/'W'"
+                i += 1
+        elif cmd == "y":
+            if i >= n:
+                break
+            delim = script[i]
+            i = _sed_skip_delimited(script, i + 1, delim)
+            i = _sed_skip_delimited(script, i, delim)
+        elif cmd in ("a", "i", "c"):
+            while i < n:
+                if script[i] == "\\" and i + 1 < n and script[i + 1] == "\n":
+                    i += 2
+                    continue
+                if script[i] == "\n":
+                    i += 1
+                    break
+                i += 1
+        else:
+            while i < n and script[i] not in (";", "\n", "}"):
+                i += 1
+    return None
+
+
+def _check_local_find_args(args: list[str]) -> GuardViolation | None:
+    for arg in args:
+        flag = arg.split("=", 1)[0]
+        if flag in _FIND_FORBIDDEN_ACTIONS or flag.startswith(
+            ("-exec", "-okdir", "-fprint", "-fls")
+        ):
+            return GuardViolation(
+                rule_id="SHELL_FORBIDDEN_FIND_ACTION",
+                message=f"find action '{arg}' is forbidden (exec/delete/file-write blocked)",
+                token=arg,
+            )
+    return None
+
+
+def _check_local_tar_args(args: list[str]) -> GuardViolation | None:
+    expect_value = False
+    after_double_dash = False
+
+    if args and not args[0].startswith("-"):
+        for c in args[0]:
+            if c in ("I", "F"):
+                return GuardViolation(
+                    rule_id="SHELL_FORBIDDEN_TAR_FLAG",
+                    message=f"tar option '{c}' in '{args[0]}' is forbidden",
+                    token=args[0],
+                )
+
+    for arg in args:
+        if expect_value:
+            expect_value = False
+            continue
+        if after_double_dash:
+            continue
+        if arg == "--":
+            after_double_dash = True
+            continue
+        if arg.startswith("--"):
+            flag_name = arg.split("=", 1)[0]
+            if flag_name in _TAR_FORBIDDEN_LONG_FLAGS:
+                return GuardViolation(
+                    rule_id="SHELL_FORBIDDEN_TAR_FLAG",
+                    message=f"tar flag '{flag_name}' is forbidden",
+                    token=arg,
+                )
+            if flag_name in _TAR_VALUE_LONG_FLAGS and "=" not in arg:
+                expect_value = True
+        elif arg.startswith("-") and len(arg) > 1:
+            cluster = arg[1:]
+            for idx, c in enumerate(cluster):
+                if c in ("I", "F"):
+                    return GuardViolation(
+                        rule_id="SHELL_FORBIDDEN_TAR_FLAG",
+                        message=f"tar short flag '-{c}' in '{arg}' is forbidden",
+                        token=arg,
+                    )
+                if c in _TAR_VALUE_SHORT_FLAGS:
+                    if idx == len(cluster) - 1:
+                        expect_value = True
+                    break
+    return None
+
+
+def _check_awk_script_content(binary: str, script: str, raw: str) -> GuardViolation | None:
+    if (
+        _AWK_FORBIDDEN_RE.search(script)
+        or _AWK_ENVIRON_RE.search(script)
+        or _awk_script_has_pipe_or_redirect(script)
+    ):
+        return GuardViolation(
+            rule_id="SHELL_AWK_EXEC_FORBIDDEN",
+            message=f"{binary} system()/getline/popen()/ENVIRON/pipe/redirection is forbidden",
+            token=raw,
+        )
+    return None
+
+
+def _check_local_awk_args(binary: str, args: list[str]) -> GuardViolation | None:
+    expect_script = False
+    expect_assign = False
+    expect_skip = False
+    after_double_dash = False
+    has_explicit_script = False
+    first_positional_seen = False
+
+    for arg in args:
+        if expect_script:
+            expect_script = False
+            has_explicit_script = True
+            viol = _check_awk_script_content(binary, arg, arg)
+            if viol is not None:
+                return viol
+            continue
+        if expect_assign:
+            expect_assign = False
+            viol = _check_awk_script_content(binary, arg, arg)
+            if viol is not None:
+                return viol
+            continue
+        if expect_skip:
+            expect_skip = False
+            continue
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and arg.startswith("--"):
+            if "=" in arg:
+                flag_name, val = arg.split("=", 1)
+            else:
+                flag_name, val = arg, None
+            if flag_name in ("--file", "--include", "--load"):
+                return GuardViolation(
+                    rule_id="SHELL_FORBIDDEN_AWK_FLAG",
+                    message=f"{binary} flag '{flag_name}' is forbidden",
+                    token=arg,
+                )
+            if flag_name == "--source":
+                if val is not None:
+                    has_explicit_script = True
+                    viol = _check_awk_script_content(binary, val, arg)
+                    if viol is not None:
+                        return viol
+                else:
+                    expect_script = True
+            elif flag_name == "--assign":
+                if val is not None:
+                    viol = _check_awk_script_content(binary, val, arg)
+                    if viol is not None:
+                        return viol
+                else:
+                    expect_assign = True
+            elif flag_name == "--field-separator" and val is None:
+                expect_skip = True
+            continue
+        if not after_double_dash and arg.startswith("-") and len(arg) > 1:
+            cluster = arg[1:]
+            for idx, c in enumerate(cluster):
+                if c in ("f", "i", "l"):
+                    return GuardViolation(
+                        rule_id="SHELL_FORBIDDEN_AWK_FLAG",
+                        message=f"{binary} flag '-{c}' in '{arg}' is forbidden",
+                        token=arg,
+                    )
+                if c == "e":
+                    rest = cluster[idx + 1 :]
+                    if not rest:
+                        expect_script = True
+                    else:
+                        has_explicit_script = True
+                        viol = _check_awk_script_content(binary, rest, arg)
+                        if viol is not None:
+                            return viol
+                    break
+                if c == "v":
+                    rest = cluster[idx + 1 :]
+                    if not rest:
+                        expect_assign = True
+                    else:
+                        viol = _check_awk_script_content(binary, rest, arg)
+                        if viol is not None:
+                            return viol
+                    break
+                if c == "F":
+                    if idx == len(cluster) - 1:
+                        expect_skip = True
+                    break
+            continue
+        if not has_explicit_script and not first_positional_seen:
+            first_positional_seen = True
+            viol = _check_awk_script_content(binary, arg, arg)
+            if viol is not None:
+                return viol
+    return None
+
+
+def _check_local_sed_args(args: list[str]) -> GuardViolation | None:
+    expect_expr = False
+    expect_skip = False
+    after_double_dash = False
+    has_explicit_expr = False
+    first_positional_seen = False
+
+    for arg in args:
+        if expect_expr:
+            expect_expr = False
+            has_explicit_expr = True
+            reason = _sed_script_has_forbidden_command(arg)
+            if reason is not None or _SED_EXEC_OR_WRITE_RE.search(arg):
+                return GuardViolation(
+                    rule_id="SHELL_SED_EXEC_FORBIDDEN",
+                    message=f"sed {reason or 'command execution/write'} is forbidden",
+                    token=arg,
+                )
+            continue
+        if expect_skip:
+            expect_skip = False
+            continue
+        if not after_double_dash and arg == "--":
+            after_double_dash = True
+            continue
+        if not after_double_dash and arg.startswith("--"):
+            if "=" in arg:
+                flag_name, val = arg.split("=", 1)
+            else:
+                flag_name, val = arg, None
+            if flag_name in ("--in-place", "--file"):
+                return GuardViolation(
+                    rule_id="SHELL_INPLACE_WRITE_FORBIDDEN",
+                    message=f"sed flag '{flag_name}' is forbidden",
+                    token=arg,
+                )
+            if flag_name == "--expression":
+                if val is not None:
+                    has_explicit_expr = True
+                    reason = _sed_script_has_forbidden_command(val)
+                    if reason is not None or _SED_EXEC_OR_WRITE_RE.search(val):
+                        return GuardViolation(
+                            rule_id="SHELL_SED_EXEC_FORBIDDEN",
+                            message=f"sed {reason or 'command execution/write'} is forbidden",
+                            token=arg,
+                        )
+                else:
+                    expect_expr = True
+            elif flag_name == "--line-length" and val is None:
+                expect_skip = True
+            continue
+        if not after_double_dash and arg.startswith("-") and len(arg) > 1:
+            cluster = arg[1:]
+            for idx, c in enumerate(cluster):
+                if c in ("i", "f"):
+                    return GuardViolation(
+                        rule_id="SHELL_INPLACE_WRITE_FORBIDDEN",
+                        message=f"sed in-place editing (-i) and script files (-f) are forbidden",
+                        token=arg,
+                    )
+                if c == "e":
+                    rest = cluster[idx + 1 :]
+                    if not rest:
+                        expect_expr = True
+                    else:
+                        has_explicit_expr = True
+                        reason = _sed_script_has_forbidden_command(rest)
+                        if reason is not None or _SED_EXEC_OR_WRITE_RE.search(rest):
+                            return GuardViolation(
+                                rule_id="SHELL_SED_EXEC_FORBIDDEN",
+                                message=f"sed {reason or 'command execution/write'} is forbidden",
+                                token=arg,
+                            )
+                    break
+                if c == "l":
+                    if idx == len(cluster) - 1:
+                        expect_skip = True
+                    break
+            continue
+        if not has_explicit_expr and not first_positional_seen:
+            first_positional_seen = True
+            reason = _sed_script_has_forbidden_command(arg)
+            if reason is not None or _SED_EXEC_OR_WRITE_RE.search(arg):
+                return GuardViolation(
+                    rule_id="SHELL_SED_EXEC_FORBIDDEN",
+                    message=f"sed {reason or 'command execution/write'} is forbidden",
+                    token=arg,
+                )
+    return None
 
 
 def _local_validate_shell(command: str) -> GuardValidationResult:
@@ -355,6 +819,46 @@ def _local_validate_shell(command: str) -> GuardValidationResult:
                 detected_binaries=tuple(detected_binaries),
             )
 
+        # Defense-in-depth argument checks matching Rust intermind-guard Wave 6
+        # (run before allowlist so dangerous flags report explicit violation codes
+        # without widening _LOCAL_ALLOWED_SHELL_BINARIES).
+        if binary == "find":
+            viol = _check_local_find_args(tokens[1:])
+            if viol is not None:
+                return GuardValidationResult(
+                    allowed=False,
+                    reason=f"{viol.rule_id}: {viol.message}",
+                    violations=(viol,),
+                    detected_binaries=tuple(detected_binaries),
+                )
+        elif binary == "tar":
+            viol = _check_local_tar_args(tokens[1:])
+            if viol is not None:
+                return GuardValidationResult(
+                    allowed=False,
+                    reason=f"{viol.rule_id}: {viol.message}",
+                    violations=(viol,),
+                    detected_binaries=tuple(detected_binaries),
+                )
+        elif binary in _AWK_BINARIES:
+            viol = _check_local_awk_args(binary, tokens[1:])
+            if viol is not None:
+                return GuardValidationResult(
+                    allowed=False,
+                    reason=f"{viol.rule_id}: {viol.message}",
+                    violations=(viol,),
+                    detected_binaries=tuple(detected_binaries),
+                )
+        elif binary == "sed":
+            viol = _check_local_sed_args(tokens[1:])
+            if viol is not None:
+                return GuardValidationResult(
+                    allowed=False,
+                    reason=f"{viol.rule_id}: {viol.message}",
+                    violations=(viol,),
+                    detected_binaries=tuple(detected_binaries),
+                )
+
         if binary not in _LOCAL_ALLOWED_SHELL_BINARIES:
             viol = GuardViolation(
                 rule_id="SHELL_BINARY_NOT_ALLOWLISTED",
@@ -380,54 +884,6 @@ def _local_validate_shell(command: str) -> GuardValidationResult:
                 violations=(viol,),
                 detected_binaries=tuple(detected_binaries),
             )
-
-        if binary == "awk":
-            joined_args = " ".join(tokens[1:])
-            if _AWK_FORBIDDEN_RE.search(joined_args) or any(
-                t in ("-f", "--file") or t.startswith("-f") for t in tokens[1:]
-            ):
-                viol = GuardViolation(
-                    rule_id="SHELL_AWK_EXEC_FORBIDDEN",
-                    message="awk system()/getline/file execution is forbidden",
-                    token="awk",
-                )
-                return GuardValidationResult(
-                    allowed=False,
-                    reason=f"{viol.rule_id}: {viol.message}",
-                    violations=(viol,),
-                    detected_binaries=tuple(detected_binaries),
-                )
-
-        if binary == "sed":
-            if any(
-                t in ("-i", "-f", "--in-place", "--file")
-                or t.startswith("-i")
-                or t.startswith("-f")
-                for t in tokens[1:]
-            ):
-                viol = GuardViolation(
-                    rule_id="SHELL_INPLACE_WRITE_FORBIDDEN",
-                    message="sed in-place editing (-i) and script files (-f) are forbidden",
-                    token="sed -i",
-                )
-                return GuardValidationResult(
-                    allowed=False,
-                    reason=f"{viol.rule_id}: {viol.message}",
-                    violations=(viol,),
-                    detected_binaries=tuple(detected_binaries),
-                )
-            if any(_SED_EXEC_OR_WRITE_RE.search(t) for t in tokens[1:]):
-                viol = GuardViolation(
-                    rule_id="SHELL_SED_EXEC_FORBIDDEN",
-                    message="sed command execution (e) or file write/read (w/r) is forbidden",
-                    token="sed e",
-                )
-                return GuardValidationResult(
-                    allowed=False,
-                    reason=f"{viol.rule_id}: {viol.message}",
-                    violations=(viol,),
-                    detected_binaries=tuple(detected_binaries),
-                )
 
         if binary == "ps":
             for arg in tokens[1:]:

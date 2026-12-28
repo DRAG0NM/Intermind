@@ -17,6 +17,31 @@ pub const MAX_BISCUIT_TOKEN_B64_BYTES: usize = 64 * 1024;
 /// Maximum allowed attenuation block depth (excluding the authority block).
 pub const MAX_ATTENUATION_DEPTH: u32 = 16;
 
+/// Maximum allowed length in bytes for any Biscuit claim/request string.
+pub const MAX_BISCUIT_CLAIM_BYTES: usize = 1024;
+
+/// Validate a Biscuit claim or request identifier before embedding it in a token
+/// or evaluating Datalog authorization.
+fn validate_biscuit_claim(label: &str, value: &str) -> Result<(), GuardError> {
+    if value.trim().is_empty() {
+        return Err(GuardError::Biscuit(format!(
+            "{label} must not be empty or whitespace-only"
+        )));
+    }
+    if value.len() > MAX_BISCUIT_CLAIM_BYTES {
+        return Err(GuardError::Biscuit(format!(
+            "{label} length {} exceeds maximum {MAX_BISCUIT_CLAIM_BYTES} bytes",
+            value.len()
+        )));
+    }
+    if value.chars().any(|c| c.is_control()) {
+        return Err(GuardError::Biscuit(format!(
+            "{label} must not contain control characters"
+        )));
+    }
+    Ok(())
+}
+
 /// Static Datalog authorization policy with zero string interpolation.
 const AUTHORIZER_POLICY: &str = r#"
 allow if
@@ -45,6 +70,22 @@ pub fn mint_root_token(
     operations: &[&str],
     expires_at: DateTime<Utc>,
 ) -> Result<String, GuardError> {
+    validate_biscuit_claim("workspace_id", workspace_id)?;
+    if resource_prefixes.is_empty() {
+        return Err(GuardError::Biscuit(
+            "resource_prefixes must not be empty".to_string(),
+        ));
+    }
+    for prefix in resource_prefixes {
+        validate_biscuit_claim("resource_prefix", prefix)?;
+    }
+    if operations.is_empty() {
+        return Err(GuardError::Biscuit("operations must not be empty".to_string()));
+    }
+    for op in operations {
+        validate_biscuit_claim("operation", op)?;
+    }
+
     let mut builder = Biscuit::builder();
 
     builder
@@ -104,6 +145,23 @@ pub fn attenuate_token(
             token_b64.len(),
             MAX_BISCUIT_TOKEN_B64_BYTES
         )));
+    }
+
+    if let Some(ws) = workspace_id {
+        validate_biscuit_claim("workspace_id", ws)?;
+    }
+    if let Some(prefix) = resource_prefix {
+        validate_biscuit_claim("resource_prefix", prefix)?;
+    }
+    if let Some(ops) = allowed_operations {
+        if ops.is_empty() {
+            return Err(GuardError::Biscuit(
+                "allowed_operations must not be empty".to_string(),
+            ));
+        }
+        for op in ops {
+            validate_biscuit_claim("operation", op)?;
+        }
     }
 
     let unverified = UnverifiedBiscuit::from_base64(token_b64)
@@ -251,6 +309,21 @@ pub fn verify_biscuit_at(
             error_code: ERROR_CODE_BISCUIT_INVALID.to_string(),
             attenuation_depth: 0,
         };
+    }
+
+    for (label, value) in [
+        ("workspace_id", workspace_id),
+        ("resource_urn", resource_urn),
+        ("operation", operation),
+    ] {
+        if let Err(err) = validate_biscuit_claim(label, value) {
+            return BiscuitVerificationResult {
+                valid: false,
+                reason: err.to_string(),
+                error_code: ERROR_CODE_BISCUIT_INVALID.to_string(),
+                attenuation_depth: 0,
+            };
+        }
     }
 
     let biscuit = match Biscuit::from_base64(token_b64, *root_public_key) {
@@ -402,7 +475,18 @@ mod tests {
                 res_op.reason
             );
 
-            // 2. Round-trip with literal special/Unicode strings in mint + attenuate + verify works cleanly.
+            // 2. Payloads containing control characters are rejected on mint;
+            //    all other special/Unicode strings round-trip as literals.
+            if payload.chars().any(|c| c.is_control()) {
+                let err = mint_root_token(&root, payload, &[payload], &[payload], exp)
+                    .expect_err("control chars must be rejected in mint_root_token");
+                assert!(
+                    err.to_string().contains("control characters"),
+                    "unexpected error for {payload:?}: {err}"
+                );
+                continue;
+            }
+
             let special_tok = mint_root_token(
                 &root,
                 payload,
@@ -508,7 +592,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_allowed_operations_denies_all() {
+    fn empty_allowed_operations_rejected_and_raw_empty_set_denies() {
         let root = generate_keypair();
         let pub_key = root.public();
         let now = Utc::now();
@@ -516,9 +600,137 @@ mod tests {
 
         let root_tok = mint_root_token(&root, "ws_prod", &["urn:k8s:prod/"], &["read"], exp)
             .expect("mint root token");
-        let att_tok = attenuate_token(&root_tok, None, None, Some(&[]), None)
-            .expect("attenuate with empty operations");
-        let res = verify_biscuit_at(&att_tok, &pub_key, "ws_prod", "urn:k8s:prod/a", "read", now);
-        assert!(!res.valid, "empty allowed_operations must deny read");
+        let err = attenuate_token(&root_tok, None, None, Some(&[]), None)
+            .expect_err("attenuate with empty operations must be rejected");
+        assert!(
+            err.to_string().contains("must not be empty"),
+            "unexpected error: {err}"
+        );
+
+        // Even a crafted raw token with an empty allowed-operations check must deny at verify time.
+        let unverified = UnverifiedBiscuit::from_base64(&root_tok).expect("decode root token");
+        let mut block = BlockBuilder::new();
+        let mut check = Check::try_from("check if req_operation($op), {ops}.contains($op)")
+            .expect("parse operation check");
+        check
+            .set("ops", Term::Set(BTreeSet::new()))
+            .expect("bind empty set");
+        block.add_check(check).expect("add check");
+        let raw_b64 = unverified
+            .append(block)
+            .expect("append block")
+            .to_base64()
+            .expect("encode token");
+        let res = verify_biscuit_at(&raw_b64, &pub_key, "ws_prod", "urn:k8s:prod/a", "read", now);
+        assert!(!res.valid, "raw empty allowed_operations must deny read");
+    }
+
+    #[test]
+    fn mint_root_token_rejects_empty_wildcard_and_control_chars() {
+        let root = generate_keypair();
+        let exp = Utc::now() + ChronoDuration::hours(1);
+        let too_long = "a".repeat(MAX_BISCUIT_CLAIM_BYTES + 1);
+
+        // Empty / whitespace workspace_id
+        for bad_ws in ["", "   ", "\t", "ws\nprod", "ws\0prod", "ws\x7fprod", too_long.as_str()] {
+            assert!(
+                mint_root_token(&root, bad_ws, &["urn:k8s:prod/"], &["read"], exp).is_err(),
+                "mint_root_token must reject workspace_id={bad_ws:?}"
+            );
+        }
+
+        // Empty resource_prefixes slice
+        assert!(
+            mint_root_token(&root, "ws_prod", &[], &["read"], exp).is_err(),
+            "mint_root_token must reject empty resource_prefixes"
+        );
+
+        // Empty / whitespace / control-char / oversized resource prefix (prevents wildcard "")
+        for bad_prefix in ["", "   ", "urn:k8s:prod/\n", "urn:k8s:prod/\0", too_long.as_str()] {
+            assert!(
+                mint_root_token(&root, "ws_prod", &[bad_prefix], &["read"], exp).is_err(),
+                "mint_root_token must reject resource_prefix={bad_prefix:?}"
+            );
+            assert!(
+                mint_root_token(&root, "ws_prod", &["urn:k8s:prod/", bad_prefix], &["read"], exp)
+                    .is_err(),
+                "mint_root_token must reject bad secondary resource_prefix={bad_prefix:?}"
+            );
+        }
+
+        // Empty operations slice
+        assert!(
+            mint_root_token(&root, "ws_prod", &["urn:k8s:prod/"], &[], exp).is_err(),
+            "mint_root_token must reject empty operations"
+        );
+
+        // Empty / whitespace / control-char / oversized operation
+        for bad_op in ["", "  ", "read\n", "read\0", "read\x7f", too_long.as_str()] {
+            assert!(
+                mint_root_token(&root, "ws_prod", &["urn:k8s:prod/"], &[bad_op], exp).is_err(),
+                "mint_root_token must reject operation={bad_op:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attenuate_token_rejects_empty_and_control_char_claims() {
+        let root = generate_keypair();
+        let exp = Utc::now() + ChronoDuration::hours(1);
+        let tok = mint_root_token(&root, "ws_prod", &["urn:k8s:prod/"], &["read", "write"], exp)
+            .expect("mint valid root token");
+        let too_long = "b".repeat(MAX_BISCUIT_CLAIM_BYTES + 1);
+
+        for bad in ["", "   ", "a\nb", "a\0b", "a\rb", "a\x7fb", too_long.as_str()] {
+            assert!(
+                attenuate_token(&tok, Some(bad), None, None, None).is_err(),
+                "attenuate_token must reject workspace_id={bad:?}"
+            );
+            assert!(
+                attenuate_token(&tok, None, Some(bad), None, None).is_err(),
+                "attenuate_token must reject resource_prefix={bad:?}"
+            );
+            assert!(
+                attenuate_token(&tok, None, None, Some(&[bad]), None).is_err(),
+                "attenuate_token must reject operation={bad:?}"
+            );
+        }
+
+        assert!(
+            attenuate_token(&tok, None, None, Some(&[]), None).is_err(),
+            "attenuate_token must reject empty allowed_operations"
+        );
+    }
+
+    #[test]
+    fn verify_biscuit_at_rejects_invalid_request_inputs() {
+        let root = generate_keypair();
+        let pub_key = root.public();
+        let now = Utc::now();
+        let exp = now + ChronoDuration::hours(1);
+        let tok = mint_root_token(&root, "ws_prod", &["urn:k8s:prod/"], &["read"], exp)
+            .expect("mint valid root token");
+        let too_long = "c".repeat(MAX_BISCUIT_CLAIM_BYTES + 1);
+
+        // Sanity: valid request authorizes.
+        let ok = verify_biscuit_at(&tok, &pub_key, "ws_prod", "urn:k8s:prod/pod/a", "read", now);
+        assert!(ok.valid, "valid request should authorize: {}", ok.reason);
+
+        for bad in ["", "   ", "bad\nval", "bad\0val", "bad\x7fval", too_long.as_str()] {
+            let r_ws = verify_biscuit_at(&tok, &pub_key, bad, "urn:k8s:prod/pod/a", "read", now);
+            assert!(!r_ws.valid, "verify must reject workspace_id={bad:?}");
+            assert_eq!(r_ws.error_code, ERROR_CODE_BISCUIT_INVALID);
+            assert_eq!(r_ws.attenuation_depth, 0);
+
+            let r_res = verify_biscuit_at(&tok, &pub_key, "ws_prod", bad, "read", now);
+            assert!(!r_res.valid, "verify must reject resource_urn={bad:?}");
+            assert_eq!(r_res.error_code, ERROR_CODE_BISCUIT_INVALID);
+            assert_eq!(r_res.attenuation_depth, 0);
+
+            let r_op = verify_biscuit_at(&tok, &pub_key, "ws_prod", "urn:k8s:prod/pod/a", bad, now);
+            assert!(!r_op.valid, "verify must reject operation={bad:?}");
+            assert_eq!(r_op.error_code, ERROR_CODE_BISCUIT_INVALID);
+            assert_eq!(r_op.attenuation_depth, 0);
+        }
     }
 }
