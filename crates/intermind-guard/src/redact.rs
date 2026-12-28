@@ -68,19 +68,19 @@ fn marker_gated_regexes() -> &'static [(Regex, usize)] {
                 0,
             ),
             (
-                Regex::new(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")
+                Regex::new(r"(?-u:\b)(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}(?-u:\b)")
                     .expect("valid AWS key regex"),
                 0,
             ),
             (
                 Regex::new(
-                    r"\b(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9\-_]{20,}|hf_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,}|xox[bapreos]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{30,})\b",
+                    r"(?-u:\b)(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{22,}|glpat-[A-Za-z0-9\-_]{20,}|hf_[A-Za-z0-9]{20,}|pypi-[A-Za-z0-9_-]{20,}|npm_[A-Za-z0-9]{20,}|sk-(?:proj-|ant-)?[A-Za-z0-9\-_]{20,}|xox[bapreos]-[A-Za-z0-9\-]{10,}|AIza[0-9A-Za-z\-_]{30,})(?-u:\b)",
                 )
                 .expect("valid API token regex"),
                 0,
             ),
             (
-                Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+                Regex::new(r"(?-u:\b)eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}(?-u:\b)")
                     .expect("valid JWT regex"),
                 0,
             ),
@@ -92,12 +92,12 @@ fn marker_gated_regexes() -> &'static [(Regex, usize)] {
                 1,
             ),
             (
-                Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9\-._~+/]+=*)").expect("valid Bearer regex"),
+                Regex::new(r"(?i)(?-u:\b)Bearer\s+([A-Za-z0-9\-._~+/]+=*)").expect("valid Bearer regex"),
                 1,
             ),
             (
                 Regex::new(
-                    r#"(?i)\b(?:Proxy-)?Authorization["']?\s*[:=]\s*["']?Basic\s+([A-Za-z0-9+/_=-]{4,})"#,
+                    r#"(?i)(?-u:\b)(?:Proxy-)?Authorization["']?\s*[:=]\s*["']?Basic\s+([A-Za-z0-9+/_=-]{4,})"#,
                 )
                 .expect("valid Basic Auth regex"),
                 1,
@@ -446,7 +446,9 @@ impl Redactor {
                 break;
             };
             let start = search_from + rel_pos;
-            let end = start + total_len;
+            let Some(end) = start.checked_add(total_len) else {
+                break;
+            };
             if end <= text.len()
                 && text.is_char_boundary(end)
                 && self.is_valid_placeholder(&text[start..end])
@@ -788,5 +790,209 @@ mod tests {
                 res.redacted_text
             );
         }
+    }
+
+    #[test]
+    fn multibyte_utf8_cjk_and_emoji_surrounding_secrets_are_boundary_safe() {
+        let policy = GuardPolicy::default().redaction;
+        let redactor = Redactor::new(b"session-key-utf8-bounds".to_vec(), policy);
+
+        let gh_pat = "ghp_0123456789abcdef0123456789abcdef0123";
+        let gh_fine = "github_pat_11ABCDEFG0123456789_abcdefghijklmnop";
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let aws_key = "AKIAIOSFODNN7EXAMPLE";
+        let sk_proj = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let api_key_val = "k_utf8_secret_987654321";
+
+        let cases = [
+            (
+                "github_pat_cjk",
+                format!("密钥{gh_pat}结束"),
+                gh_pat,
+                Some(("密钥", "结束")),
+            ),
+            (
+                "github_pat_emoji",
+                format!("🔐{gh_pat}🔥"),
+                gh_pat,
+                Some(("🔐", "🔥")),
+            ),
+            (
+                "github_fine_cjk",
+                format!("令牌{gh_fine}完毕"),
+                gh_fine,
+                Some(("令牌", "完毕")),
+            ),
+            (
+                "jwt_cjk",
+                format!("中文前缀{jwt}中文后缀"),
+                jwt,
+                Some(("中文前缀", "中文后缀")),
+            ),
+            (
+                "jwt_emoji",
+                format!("🚀{jwt}✅"),
+                jwt,
+                Some(("🚀", "✅")),
+            ),
+            (
+                "aws_cjk",
+                format!("密钥{aws_key}结束"),
+                aws_key,
+                Some(("密钥", "结束")),
+            ),
+            (
+                "aws_emoji",
+                format!("⚠️{aws_key}🛡️"),
+                aws_key,
+                Some(("⚠️", "🛡️")),
+            ),
+            (
+                "sk_proj_cjk",
+                format!("凭证{sk_proj}完成"),
+                sk_proj,
+                Some(("凭证", "完成")),
+            ),
+            (
+                "sk_proj_emoji",
+                format!("🔑{sk_proj}✨"),
+                sk_proj,
+                Some(("🔑", "✨")),
+            ),
+            (
+                "bearer_cjk",
+                "头Bearer my_opaque_token_1234尾".to_string(),
+                "my_opaque_token_1234",
+                Some(("头Bearer ", "尾")),
+            ),
+            (
+                "basic_auth_cjk",
+                "认证Authorization: Basic dXNlcjpwYXNz尾".to_string(),
+                "dXNlcjpwYXNz",
+                Some(("认证Authorization: Basic ", "尾")),
+            ),
+            (
+                "url_query_cjk",
+                format!("请求https://api.example.com/v1?api_key={api_key_val} 结束"),
+                api_key_val,
+                Some(("请求https://api.example.com/v1?api_key=", " 结束")),
+            ),
+            (
+                "url_query_cjk_adjacent",
+                format!("请求https://api.example.com/v1?api_key={api_key_val}结束"),
+                api_key_val,
+                None,
+            ),
+            (
+                "url_query_emoji_adjacent",
+                format!("🔍https://api.example.com/v1?api_key={api_key_val}🔥"),
+                api_key_val,
+                None,
+            ),
+        ];
+
+        for (label, input, secret, expected_edges) in cases {
+            let res = redactor.redact(&input);
+            assert!(
+                std::str::from_utf8(res.redacted_text.as_bytes()).is_ok(),
+                "invalid UTF-8 output for {label}"
+            );
+            assert!(res.contains_secrets, "expected {label} to detect secret");
+            assert!(
+                !res.redacted_text.contains(secret),
+                "raw secret leaked for {label}: {}",
+                res.redacted_text
+            );
+            assert!(
+                res.redacted_text.contains("<SECRET:"),
+                "missing placeholder for {label}: {}",
+                res.redacted_text
+            );
+            if let Some((prefix, suffix)) = expected_edges {
+                assert!(
+                    res.redacted_text.starts_with(prefix),
+                    "prefix lost for {label}: expected start '{prefix}', got '{}'",
+                    res.redacted_text
+                );
+                assert!(
+                    res.redacted_text.ends_with(suffix),
+                    "suffix lost for {label}: expected end '{suffix}', got '{}'",
+                    res.redacted_text
+                );
+            }
+
+            let second = redactor.redact(&res.redacted_text);
+            assert_eq!(
+                second.redacted_text, res.redacted_text,
+                "idempotency failed for {label}"
+            );
+            assert!(!second.contains_secrets, "second pass flagged {label}");
+        }
+    }
+
+    #[test]
+    fn adjacent_and_overlapping_secrets_in_single_line() {
+        let policy = GuardPolicy::default().redaction;
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let api_key = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+        let query_sig = "sig_adjacent_99887766";
+        let known_overlap = "AbCdEfGhIjKlMnOpQrStUvWxYz012345";
+
+        let redactor = Redactor::with_known_secrets(
+            b"session-key-adjacent".to_vec(),
+            policy,
+            &[known_overlap],
+        );
+
+        let line = format!(
+            "Authorization: Bearer {jwt} https://api.example.com/v1?api_key={api_key}&sig={query_sig}"
+        );
+        let res = redactor.redact(&line);
+        assert!(res.contains_secrets);
+        assert!(!res.redacted_text.contains(jwt));
+        assert!(!res.redacted_text.contains(api_key));
+        assert!(!res.redacted_text.contains(known_overlap));
+        assert!(!res.redacted_text.contains(query_sig));
+        assert!(res.redacted_text.contains("Authorization: Bearer <SECRET:"));
+        assert!(res.redacted_text.contains("?api_key=<SECRET:"));
+        assert!(res.redacted_text.contains("&sig=<SECRET:"));
+        assert_eq!(res.entries.len(), 3);
+        // Overlapping known secret + policy pattern merges under higher priority `hmac_secret`.
+        assert!(res.entries.iter().any(|e| e.category == "hmac_secret"));
+
+        // Direct `&` boundary between Bearer JWT and query param without whitespace.
+        let tight = format!("Bearer {jwt}&api_key={query_sig}&token={api_key}");
+        let tight_res = redactor.redact(&tight);
+        assert!(tight_res.contains_secrets);
+        assert!(!tight_res.redacted_text.contains(jwt));
+        assert!(!tight_res.redacted_text.contains(query_sig));
+        assert!(!tight_res.redacted_text.contains(api_key));
+        assert_eq!(tight_res.entries.len(), 3);
+
+        let again = redactor.redact(&res.redacted_text);
+        assert_eq!(again.redacted_text, res.redacted_text);
+        assert!(!again.contains_secrets);
+    }
+
+    #[test]
+    fn empty_hmac_key_redacts_deterministically_without_panicking() {
+        let policy = GuardPolicy::default().redaction;
+        let redactor = Redactor::new(Vec::new(), policy.clone());
+        let secret = "AKIAIOSFODNN7EXAMPLE";
+        let input = format!("key={secret}");
+
+        let first = redactor.redact(&input);
+        let second = redact_text(&input, &[], &policy);
+
+        assert!(first.contains_secrets);
+        assert!(!first.redacted_text.contains(secret));
+        assert_eq!(first.redacted_text, second.redacted_text);
+        assert_eq!(first.entries, second.entries);
+        assert_eq!(first.entries.len(), 1);
+        assert!(redactor.is_valid_placeholder(&first.entries[0].placeholder));
+
+        let idempotent = redactor.redact(&first.redacted_text);
+        assert_eq!(idempotent.redacted_text, first.redacted_text);
+        assert!(!idempotent.contains_secrets);
     }
 }

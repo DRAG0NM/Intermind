@@ -463,28 +463,28 @@ async def test_lifespan_calls_shutdown_even_when_warmup_disabled(
 @pytest.mark.asyncio
 async def test_v122_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.26.0"
-    assert PLATFORM_VERSION == "1.26.0"
+    assert pyproject["project"]["version"] == "1.27.0"
+    assert PLATFORM_VERSION == "1.27.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v122",
         signing_secret="test-card-secret-0123456789abcdef",
     )
-    assert card.platform_version == "1.26.0"
+    assert card.platform_version == "1.27.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.26.0"
+    assert test_app.version == "1.27.0"
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=test_app), base_url="http://test"
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.26.0"
+        assert hz.json()["version"] == "1.27.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers=_auth_headers("viewer-1", roles=("viewer",)),
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.26.0"
+        assert tnr_status.json()["version"] == "1.27.0"

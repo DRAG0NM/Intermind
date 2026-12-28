@@ -1,6 +1,6 @@
 [package]
 name = "intermind-plugin-host"
-version = "1.26.0"
+version = "1.27.0"
 edition = "2021"
 rust-version = "1.85"
 description = "Intermind v1.1 capability-isolated L1 WASM micro-plugin host (wasmi pure-Rust interpreter, fuel and memory limits, zero WASI)"

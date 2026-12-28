@@ -82,8 +82,8 @@ func TestPGXLiveTopologyRepoFederatedPersistenceAndRLSIsolation(t *testing.T) {
 	wsA := contracts.WorkspaceID(testUUID(t))
 	wsB := contracts.WorkspaceID(testUUID(t))
 	t.Cleanup(func() {
-		cleanupWorkspaceRows(t, pool, wsA, "cp.topology_edges", "cp.topology_nodes", "cp.outbox_events")
-		cleanupWorkspaceRows(t, pool, wsB, "cp.topology_edges", "cp.topology_nodes", "cp.outbox_events")
+		cleanupWorkspaceRows(t, pool, wsA, "cp.topology_edges", "cp.topology_nodes", "cp.outbox_events", "cp.outbox_pending_workspaces")
+		cleanupWorkspaceRows(t, pool, wsB, "cp.topology_edges", "cp.topology_nodes", "cp.outbox_events", "cp.outbox_pending_workspaces")
 	})
 
 	now := time.Now().UTC()
@@ -148,6 +148,17 @@ func TestPGXLiveTopologyRepoFederatedPersistenceAndRLSIsolation(t *testing.T) {
 		NextRetryAt:  now,
 	}); err != nil {
 		t.Fatalf("UpsertEdgeWithOutbox failed: %v", err)
+	}
+
+	// Verify UpsertNodeWithOutbox / UpsertEdgeWithOutbox populated cp.outbox_pending_workspaces atomically.
+	for _, ws := range []contracts.WorkspaceID{wsA, wsB} {
+		var pendingCount int
+		if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM cp.outbox_pending_workspaces WHERE workspace_id = $1::uuid`, ws.String()).Scan(&pendingCount); err != nil {
+			t.Fatalf("query cp.outbox_pending_workspaces for ws %s failed: %v", ws, err)
+		}
+		if pendingCount != 1 {
+			t.Fatalf("expected 1 row in cp.outbox_pending_workspaces for ws %s, got %d", ws, pendingCount)
+		}
 	}
 
 	// Verify workspace A persistence, federated cluster summaries, and cross-cluster blast radius.

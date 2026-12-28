@@ -465,14 +465,14 @@ async def test_v113_version_reported_consistently() -> None:
     pyproject = tomllib.loads(
         (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8")
     )
-    assert pyproject["project"]["version"] == "1.26.0"
-    assert PLATFORM_VERSION == "1.26.0"
+    assert pyproject["project"]["version"] == "1.27.0"
+    assert PLATFORM_VERSION == "1.27.0"
 
     card = build_harness_card([], tool_manifest_hash="sha256:test")
-    assert card.platform_version == "1.26.0"
+    assert card.platform_version == "1.27.0"
 
     app = create_app(auth_secret=AUTH_SECRET)
-    assert app.version == "1.26.0"
+    assert app.version == "1.27.0"
     token = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -486,11 +486,11 @@ async def test_v113_version_reported_consistently() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.26.0"
+        assert hz.json()["version"] == "1.27.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {token}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.26.0"
+        assert tnr_status.json()["version"] == "1.27.0"

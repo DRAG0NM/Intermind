@@ -50,6 +50,11 @@ INSERT INTO cp.outbox_events (
 )
 ON CONFLICT DO NOTHING`
 
+	sqlUpsertTopologyPendingOutboxWorkspace = `
+INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at)
+VALUES ($1::uuid, NOW())
+ON CONFLICT (workspace_id) DO UPDATE SET updated_at = NOW()`
+
 	sqlSelectTopologyNodeByURN = `
 SELECT
 	id::text, workspace_id::text, urn, entity_kind, name, cluster_id, region,
@@ -172,6 +177,10 @@ func NewPGXRepository(pool *pgxpool.Pool) *PGXTopologyRepository {
 	return &PGXTopologyRepository{db: db}
 }
 
+// PersistsOutboxAtomically reports that UpsertNodeWithOutbox and UpsertEdgeWithOutbox
+// persist entity, outbox event, and pending-workspace pointer in one DB transaction.
+func (*PGXTopologyRepository) PersistsOutboxAtomically() bool { return true }
+
 func (r *PGXTopologyRepository) withWorkspaceTx(ctx context.Context, ws contracts.WorkspaceID, fn func(tx pgxTx) error) error {
 	if r == nil || r.db == nil {
 		return errors.New("pgx topology repository pool is nil")
@@ -259,6 +268,9 @@ func (r *PGXTopologyRepository) UpsertNodeWithOutbox(ctx context.Context, node d
 		); err != nil {
 			return fmt.Errorf("insert topology node outbox %q: %w", rec.ID, err)
 		}
+		if err := tx.Exec(ctx, sqlUpsertTopologyPendingOutboxWorkspace, rec.WorkspaceID.String()); err != nil {
+			return fmt.Errorf("upsert pending outbox workspace %q: %w", rec.WorkspaceID, err)
+		}
 		return nil
 	})
 }
@@ -340,6 +352,9 @@ func (r *PGXTopologyRepository) UpsertEdgeWithOutbox(ctx context.Context, edge d
 			nextRetryAt,
 		); err != nil {
 			return fmt.Errorf("insert topology edge outbox %q: %w", rec.ID, err)
+		}
+		if err := tx.Exec(ctx, sqlUpsertTopologyPendingOutboxWorkspace, rec.WorkspaceID.String()); err != nil {
+			return fmt.Errorf("upsert pending outbox workspace %q: %w", rec.WorkspaceID, err)
 		}
 		return nil
 	})

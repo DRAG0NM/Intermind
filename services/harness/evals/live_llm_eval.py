@@ -27,7 +27,9 @@ import argparse
 import asyncio
 import hashlib
 import json
+import math
 import os
+import re
 import sys
 from collections.abc import Mapping
 from datetime import datetime, timezone
@@ -54,7 +56,12 @@ _EVALS_DIR = Path(__file__).resolve().parent
 DEFAULT_CASES_DIR = _EVALS_DIR / "cases"
 DEFAULT_GROUND_TRUTH_DIR = _EVALS_DIR / "ground_truth"
 DEFAULT_PASS_THRESHOLD = 0.80
+_MAX_TIMEOUT_SEC = 300.0
+_MAX_SANITIZE_DEPTH = 16
 EVALUATION_MODE: Literal["live_llm_blind_eval"] = "live_llm_blind_eval"
+
+_BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)([A-Za-z0-9._~+/=-]+)")
+_SK_SECRET_RE = re.compile(r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{4,}\b")
 
 _ALLOWED_OBSERVATION_FIELDS: tuple[str, ...] = (
     "case_id",
@@ -165,15 +172,88 @@ class LiveLLMEvalReport(BaseModel):
     harness_card: HarnessCard
 
 
-def _sanitize_observation(observation: Mapping[str, Any]) -> dict[str, Any]:
-    """Allowlist raw observation keys and strip any forbidden ground-truth fields."""
+def _strip_forbidden_nested(
+    value: Any,
+    *,
+    max_depth: int = _MAX_SANITIZE_DEPTH,
+    _depth: int = 0,
+) -> Any:
+    """Recursively strip forbidden ground-truth keys with a bounded depth guard."""
+    if isinstance(value, Mapping):
+        if _depth >= max_depth:
+            return {}
+        sanitized_map: dict[Any, Any] = {}
+        for k, v in value.items():
+            if isinstance(k, str) and k.strip().lower() in _FORBIDDEN_GROUND_TRUTH_KEYS:
+                continue
+            sanitized_map[k] = _strip_forbidden_nested(
+                v,
+                max_depth=max_depth,
+                _depth=_depth + 1,
+            )
+        return sanitized_map
+    if isinstance(value, (list, tuple)):
+        if _depth >= max_depth:
+            return []
+        return [
+            _strip_forbidden_nested(
+                item,
+                max_depth=max_depth,
+                _depth=_depth + 1,
+            )
+            for item in value
+        ]
+    return value
+
+
+def _sanitize_observation(
+    observation: Mapping[str, Any],
+    *,
+    max_depth: int = _MAX_SANITIZE_DEPTH,
+) -> dict[str, Any]:
+    """Allowlist raw observation keys and recursively strip forbidden ground-truth fields."""
     clean: dict[str, Any] = {}
     for key in _ALLOWED_OBSERVATION_FIELDS:
         if key in observation:
-            clean[key] = observation[key]
+            clean[key] = _strip_forbidden_nested(
+                observation[key],
+                max_depth=max_depth,
+                _depth=0,
+            )
     for forbidden in _FORBIDDEN_GROUND_TRUTH_KEYS:
         clean.pop(forbidden, None)
     return clean
+
+
+def _validate_timeout_sec(timeout_sec: Any) -> float:
+    """Validate that timeout_sec is a finite number in (0, 300.0] (rejecting bools)."""
+    if (
+        isinstance(timeout_sec, bool)
+        or not isinstance(timeout_sec, (int, float))
+        or not math.isfinite(timeout_sec)
+    ):
+        raise LiveLLMEvalConfigError(
+            "Live LLM blind eval failed closed: timeout_sec must be a finite positive number"
+        )
+    resolved = float(timeout_sec)
+    if resolved <= 0.0 or resolved > _MAX_TIMEOUT_SEC:
+        raise LiveLLMEvalConfigError(
+            f"Live LLM blind eval failed closed: timeout_sec must be in (0, {_MAX_TIMEOUT_SEC:g}]"
+        )
+    return resolved
+
+
+def _redact_secret_text(text: str, api_key: str) -> str:
+    """Redact configured API key, Bearer tokens, and sk-... secrets from error text."""
+    if not text:
+        return ""
+    redacted = text
+    cleaned_key = api_key.strip()
+    if cleaned_key and cleaned_key in redacted:
+        redacted = redacted.replace(cleaned_key, "[REDACTED]")
+    redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _SK_SECRET_RE.sub("[REDACTED]", redacted)
+    return redacted
 
 
 def build_blind_case_prompt(observation: Mapping[str, Any]) -> tuple[str, str]:
@@ -332,6 +412,7 @@ async def run_live_llm_eval(
         model=model,
         env=env,
     )
+    resolved_timeout_sec = _validate_timeout_sec(timeout_sec)
 
     cases_path = Path(cases_dir)
     gt_path_dir = Path(ground_truth_dir)
@@ -348,7 +429,7 @@ async def run_live_llm_eval(
         base_url=resolved_base_url,
         api_key=resolved_api_key,
         model=resolved_model,
-        timeout_sec=timeout_sec,
+        timeout_sec=resolved_timeout_sec,
         max_retries=max_retries,
         transport=transport,
         http_client=http_client,
@@ -398,7 +479,7 @@ async def run_live_llm_eval(
             latency_ms = completion.latency_ms
             predicted_rc, hypotheses, predicted_edges = parse_live_llm_output(completion.content)
         except (LLMClientError, LiveLLMEvalResponseError) as exc:
-            error_msg = str(exc)
+            error_msg = _redact_secret_text(str(exc), resolved_api_key)
 
         total_prompt_tokens += prompt_tok
         total_completion_tokens += completion_tok

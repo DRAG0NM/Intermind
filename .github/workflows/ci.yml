@@ -112,6 +112,73 @@ jobs:
       - name: Verify CycloneDX 1.5 SBOM is up to date
         run: python3 scripts/generate_sbom.py --check
 
+      - name: Enforce 100% SBOM SPDX license coverage & copyleft policy gate
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+          from pathlib import Path
+
+          sbom = json.loads(Path("docs/compliance/sbom.cdx.json").read_text(encoding="utf-8"))
+          components = sbom.get("components") or []
+          if not components:
+              sys.exit("ERROR: SBOM contains zero components")
+
+          # Documented weak-copyleft exceptions (THIRD-PARTY-NOTICES.md Section 5.1)
+          ALLOWED_LGPL_PACKAGES = frozenset({"psycopg", "psycopg-binary", "psycopg-pool"})
+          PERMISSIVE_OR_TOKENS = frozenset({"MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC"})
+          ALLOWED_DUAL_COPYLEFT = frozenset({"LGPL-2.1-or-later", "GPL-2.0-or-later"})
+          COPYLEFT_TOKEN_RE = re.compile(r"\b(AGPL|GPL|LGPL)\b", re.IGNORECASE)
+
+          def extract_spdx_values(comp: dict) -> list[str]:
+              values: list[str] = []
+              for entry in comp.get("licenses") or []:
+                  if not isinstance(entry, dict):
+                      continue
+                  expr = entry.get("expression")
+                  if isinstance(expr, str) and expr.strip():
+                      values.append(expr.strip())
+                      continue
+                  lic = entry.get("license")
+                  if isinstance(lic, dict) and isinstance(lic.get("id"), str) and lic["id"].strip():
+                      values.append(lic["id"].strip())
+              return values
+
+          def is_permitted_copyleft(name: str, spdx: str) -> bool:
+              if name in ALLOWED_LGPL_PACKAGES and spdx == "LGPL-3.0-only":
+                  return True
+              if " OR " in spdx and " AND " not in spdx and "(" not in spdx and ")" not in spdx:
+                  branches = [b.strip() for b in spdx.split(" OR ")]
+                  has_permissive = any(b in PERMISSIVE_OR_TOKENS for b in branches)
+                  copyleft_branches = [b for b in branches if COPYLEFT_TOKEN_RE.search(b)]
+                  if has_permissive and all(b in ALLOWED_DUAL_COPYLEFT for b in copyleft_branches):
+                      return True
+              return False
+
+          unlicensed: list[str] = []
+          forbidden: list[str] = []
+          for comp in components:
+              name = str(comp.get("name") or "<unknown>")
+              version = str(comp.get("version") or "<unknown>")
+              ref = f"{name}@{version}"
+              values = extract_spdx_values(comp)
+              if not values:
+                  unlicensed.append(ref)
+                  continue
+              for val in values:
+                  if COPYLEFT_TOKEN_RE.search(val) and not is_permitted_copyleft(name, val):
+                      forbidden.append(f"{ref}: {val}")
+
+          if unlicensed:
+              sys.exit(f"ERROR: Unlicensed SBOM components ({len(unlicensed)}): {unlicensed[:20]}")
+          if forbidden:
+              sys.exit(f"ERROR: Forbidden strong-copyleft SBOM components ({len(forbidden)}): {forbidden[:20]}")
+
+          total = len(components)
+          print(f"OK: SBOM license policy passed ({total}/{total} licensed, 0 forbidden strong-copyleft)")
+          PY
+
   rust-workspace:
     name: Rust Workspace (1.85)
     runs-on: ubuntu-latest

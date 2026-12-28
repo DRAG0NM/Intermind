@@ -121,3 +121,74 @@ func TestTelemetryBoundedBufferEvictsOldestAlerts(t *testing.T) {
 		t.Fatalf("expected oldest 2 alerts evicted, got [%s, %s, %s]", items[0].AlertID, items[1].AlertID, items[2].AlertID)
 	}
 }
+
+type recordingOutboxWriter struct {
+	records []kernel.OutboxRecord
+}
+
+func (w *recordingOutboxWriter) Append(_ context.Context, rec kernel.OutboxRecord) error {
+	w.records = append(w.records, rec)
+	return nil
+}
+
+type atomicAlertRepoStub struct {
+	atomic bool
+	saved  int
+}
+
+func (r *atomicAlertRepoStub) PersistsOutboxAtomically() bool { return r.atomic }
+func (r *atomicAlertRepoStub) SaveWithOutbox(_ context.Context, _ domain.AlertObservation, _ kernel.OutboxRecord) error {
+	r.saved++
+	return nil
+}
+func (r *atomicAlertRepoStub) Query(_ context.Context, _ app.AlertQuery) ([]domain.AlertObservation, error) {
+	return nil, nil
+}
+
+func TestTelemetryAtomicOutboxPersisterSkipsRedundantAppend(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_atomic_tel")
+
+	// Atomic repo skips external outboxStore.Append.
+	atomicRepo := &atomicAlertRepoStub{atomic: true}
+	atomicWriter := &recordingOutboxWriter{}
+	atomicPub := kernel.NewInMemoryEventPublisher()
+	atomicSvc := app.NewService(atomicRepo, atomicPub).WithOutboxStore(atomicWriter)
+
+	if _, err := atomicSvc.IngestAlert(ctx, app.IngestAlertInput{
+		WorkspaceID:  ws,
+		AlertID:      "alt-atomic-1",
+		Severity:     domain.SeverityCritical,
+		Title:        "Atomic outbox alert",
+		TargetURN:    "urn:k8s:prod:checkout/deployment/checkout-api",
+		SourceSystem: "prometheus",
+	}); err != nil {
+		t.Fatalf("IngestAlert failed: %v", err)
+	}
+	if atomicRepo.saved != 1 {
+		t.Fatalf("expected 1 repo SaveWithOutbox call, got %d", atomicRepo.saved)
+	}
+	if len(atomicWriter.records) != 0 {
+		t.Fatalf("expected atomic repo to skip external outboxStore.Append, got %d calls", len(atomicWriter.records))
+	}
+	if len(atomicPub.Events()) != 0 {
+		t.Fatalf("expected no direct publish when outboxStore is configured, got %d", len(atomicPub.Events()))
+	}
+
+	// Non-atomic (in-memory) repo still calls external outboxStore.Append.
+	memWriter := &recordingOutboxWriter{}
+	memSvc := app.NewService(nil, kernel.NewInMemoryEventPublisher()).WithOutboxStore(memWriter)
+	if _, err := memSvc.IngestAlert(ctx, app.IngestAlertInput{
+		WorkspaceID:  ws,
+		AlertID:      "alt-mem-1",
+		Severity:     domain.SeverityWarning,
+		Title:        "In-memory outbox alert",
+		TargetURN:    "urn:k8s:prod:checkout/deployment/checkout-api",
+		SourceSystem: "prometheus",
+	}); err != nil {
+		t.Fatalf("IngestAlert (mem) failed: %v", err)
+	}
+	if len(memWriter.records) != 1 {
+		t.Fatalf("expected non-atomic in-memory repo to call outboxStore.Append once, got %d", len(memWriter.records))
+	}
+}

@@ -126,6 +126,9 @@ func TestTelemetryRepositoryRejectsNonUUIDWorkspaceBeforeDB(t *testing.T) {
 	if r == nil {
 		t.Fatal("expected non-nil repository")
 	}
+	if !r.PersistsOutboxAtomically() {
+		t.Fatal("expected telemetry Repository to report PersistsOutboxAtomically() == true")
+	}
 	ctx := context.Background()
 	badWS := contracts.WorkspaceID("ws_not_a_uuid")
 

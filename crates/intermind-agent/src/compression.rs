@@ -148,6 +148,12 @@ impl DictCodec {
         input: &[u8],
         max_output_bytes: usize,
     ) -> Result<Vec<u8>, CompressionError> {
+        if input.is_empty() {
+            return Err(CompressionError::Decompress(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "compressed zstd frame must not be empty",
+            )));
+        }
         if input.len() > MAX_COMPRESSED_FRAME_BYTES {
             return Err(CompressionError::InputTooLarge {
                 size: input.len(),
@@ -155,11 +161,15 @@ impl DictCodec {
             });
         }
         let effective_limit = max_output_bytes.min(MAX_DECOMPRESSED_FRAME_BYTES);
-        let decoder = zstd::stream::read::Decoder::with_prepared_dictionary(
+        let mut decoder = zstd::stream::read::Decoder::with_prepared_dictionary(
             input,
             &self.decoder_dict,
         )
         .map_err(CompressionError::Decompress)?;
+        // Cap zstd internal sliding window allocation to MAX_DECOMPRESSED_FRAME_BYTES (32 MiB = 2^25).
+        decoder
+            .window_log_max(25)
+            .map_err(CompressionError::Decompress)?;
         let initial_cap = input
             .len()
             .saturating_mul(4)
@@ -474,6 +484,131 @@ mod tests {
                 } if size == MAX_COMPRESSED_FRAME_BYTES + 1 && limit == MAX_COMPRESSED_FRAME_BYTES
             ),
             "unexpected error: {err:?}"
+        );
+    }
+
+    #[test]
+    fn empty_payload_round_trip_and_zero_limit() {
+        let codec = DictCodec::train_default().unwrap();
+        let compressed = codec.compress(&[]).expect("compress empty payload");
+        assert!(!compressed.is_empty(), "valid zstd frame must be non-empty");
+
+        let roundtrip = codec
+            .decompress(&compressed, 0)
+            .expect("empty payload must fit in 0-byte limit");
+        assert!(roundtrip.is_empty());
+
+        let err = codec
+            .decompress(&[], 1024)
+            .expect_err("empty raw bytes must not decode as a valid zstd frame");
+        assert!(
+            matches!(err, CompressionError::Decompress(_)),
+            "unexpected error for empty input: {err:?}"
+        );
+    }
+
+    #[test]
+    fn large_payload_round_trip() {
+        let codec = DictCodec::train_default().unwrap();
+        let mut payload = Vec::with_capacity(2 * 1024 * 1024);
+        for i in 0..(2 * 1024 * 1024usize) {
+            payload.push(((i.wrapping_mul(31) ^ (i >> 5)) & 0xff) as u8);
+        }
+        let compressed = codec.compress(&payload).expect("compress 2MiB payload");
+        let roundtrip = codec
+            .decompress(&compressed, payload.len())
+            .expect("decompress 2MiB payload");
+        assert_eq!(roundtrip, payload);
+    }
+
+    #[test]
+    fn decompress_rejects_truncated_headers_and_partial_frames() {
+        let codec = DictCodec::train_default().unwrap();
+        let sample = build_default_training_corpus().remove(0);
+        let valid = codec.compress(&sample).unwrap();
+
+        // Truncate across every prefix length smaller than the full frame.
+        for prefix_len in [1usize, 2, 3, 4, 5, valid.len() / 2, valid.len() - 1] {
+            let err = codec
+                .decompress(&valid[..prefix_len], 64 * 1024)
+                .expect_err(&format!("truncated frame of len {prefix_len} must fail"));
+            assert!(
+                matches!(err, CompressionError::Decompress(_)),
+                "unexpected error for truncated len {prefix_len}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decompress_rejects_bad_magic_and_corrupt_payload() {
+        let codec = DictCodec::train_default().unwrap();
+
+        for bad in [
+            vec![0xDE, 0xAD, 0xBE, 0xEF, 0x00, 0x01, 0x02, 0x03],
+            vec![0x00; 32],
+            vec![0xFF; 32],
+        ] {
+            let err = codec
+                .decompress(&bad, 64 * 1024)
+                .expect_err("bad magic must be rejected");
+            assert!(
+                matches!(err, CompressionError::Decompress(_)),
+                "unexpected error for bad magic: {err:?}"
+            );
+        }
+
+        // Flip bits in the body of a valid frame and append trailing garbage.
+        let sample = build_default_training_corpus().remove(0);
+        let valid = codec.compress(&sample).unwrap();
+
+        let mut flipped = valid.clone();
+        let mid = flipped.len() / 2;
+        flipped[mid] ^= 0xFF;
+        let err = codec
+            .decompress(&flipped, 64 * 1024)
+            .expect_err("corrupted zstd body must be rejected");
+        assert!(
+            matches!(err, CompressionError::Decompress(_)),
+            "unexpected error for corrupt body: {err:?}"
+        );
+
+        let mut trailing = valid;
+        trailing.extend_from_slice(&[0x13, 0x37, 0xCA, 0xFE]);
+        let err = codec
+            .decompress(&trailing, 64 * 1024)
+            .expect_err("trailing garbage must be rejected");
+        assert!(
+            matches!(err, CompressionError::Decompress(_)),
+            "unexpected error for trailing garbage: {err:?}"
+        );
+    }
+
+    #[test]
+    fn decompress_rejects_forged_oversized_content_size_without_large_alloc() {
+        let codec = DictCodec::train_default().unwrap();
+        // Valid zstd magic (little-endian 0xFD2FB528), frame header descriptor:
+        // FCS_Flag = 3 (8-byte content size), Single_Segment = 1 -> 0b11_1_0_0_0_0_0 = 0xE0.
+        // Followed by 8-byte LE uncompressed size = 1 TiB (no block payload).
+        let mut forged = vec![0x28, 0xB5, 0x2F, 0xFD, 0xE0];
+        forged.extend_from_slice(&(1u64 << 40).to_le_bytes());
+
+        let err = codec
+            .decompress(&forged, MAX_DECOMPRESSED_FRAME_BYTES)
+            .expect_err("forged 1TiB header must fail cleanly without OOM");
+        assert!(
+            matches!(err, CompressionError::Decompress(_)),
+            "unexpected error for forged header: {err:?}"
+        );
+
+        // Same test with an oversized Window_Descriptor (window_log = 27 -> 128 MiB > 32 MiB cap).
+        let mut window_bomb = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x88, 0x00, 0x00, 0x00];
+        window_bomb.extend_from_slice(&[0u8; 8]);
+        let err = codec
+            .decompress(&window_bomb, MAX_DECOMPRESSED_FRAME_BYTES)
+            .expect_err("oversized window_log must be rejected");
+        assert!(
+            matches!(err, CompressionError::Decompress(_)),
+            "unexpected error for window bomb: {err:?}"
         );
     }
 }

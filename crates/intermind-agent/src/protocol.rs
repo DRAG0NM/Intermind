@@ -413,6 +413,9 @@ where
     reader.read_exact(&mut header).await?;
     let kind = FrameKind::from_byte(header[0])?;
     let flags = header[1];
+    if flags & !FLAG_ZSTD_DICT != 0 {
+        return Err(ProtocolError::UnknownFlags(flags));
+    }
     let len = u32::from_be_bytes([header[2], header[3], header[4], header[5]]) as usize;
     if len > MAX_FRAME_PAYLOAD_BYTES {
         return Err(ProtocolError::FrameTooLarge(len, MAX_FRAME_PAYLOAD_BYTES));
@@ -449,6 +452,9 @@ where
     reader.read_exact(&mut header).await?;
     let kind = FrameKind::from_byte(header[0])?;
     let flags = header[1];
+    if flags & !FLAG_ZSTD_DICT != 0 {
+        return Err(ProtocolError::UnknownFlags(flags));
+    }
     let len = u32::from_be_bytes([header[2], header[3], header[4], header[5]]) as usize;
     if len > MAX_FRAME_PAYLOAD_BYTES {
         return Err(ProtocolError::FrameTooLarge(len, MAX_FRAME_PAYLOAD_BYTES));
@@ -477,5 +483,23 @@ mod tests {
             matches!(err, ProtocolError::UnknownFlags(0x02)),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn decode_framed_rejects_truncated_header_and_unknown_kind() {
+        for len in 0..FRAME_HEADER_LEN {
+            let buf = vec![0u8; len];
+            let err = WireEnvelope::decode_framed(&buf, None)
+                .expect_err("truncated header must fail");
+            assert!(matches!(
+                err,
+                ProtocolError::TruncatedFrame { expected: FRAME_HEADER_LEN, actual } if actual == len
+            ));
+        }
+
+        let bad_kind = [0xFFu8, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let err = WireEnvelope::decode_framed(&bad_kind, None)
+            .expect_err("unknown frame kind must fail");
+        assert!(matches!(err, ProtocolError::UnknownFrameKind(0xFF)));
     }
 }

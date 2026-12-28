@@ -48,6 +48,15 @@ type IngestAlertInput struct {
 	Annotations  map[string]string
 }
 
+type atomicOutboxPersister interface {
+	PersistsOutboxAtomically() bool
+}
+
+func (s *Service) repoPersistsOutboxAtomically() bool {
+	p, ok := s.repo.(atomicOutboxPersister)
+	return ok && p.PersistsOutboxAtomically()
+}
+
 type Service struct {
 	repo              AlertRepository
 	publisher         kernel.EventPublisher
@@ -156,7 +165,7 @@ func (s *Service) IngestAlert(ctx context.Context, in IngestAlertInput) (domain.
 	if err := s.repo.SaveWithOutbox(ctx, alert, rec); err != nil {
 		return domain.AlertObservation{}, err
 	}
-	if s.outboxStore != nil {
+	if s.outboxStore != nil && !s.repoPersistsOutboxAtomically() {
 		if err := s.outboxStore.Append(ctx, rec); err != nil {
 			return domain.AlertObservation{}, err
 		}

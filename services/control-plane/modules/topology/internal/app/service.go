@@ -62,6 +62,15 @@ type UpsertEdgeInput struct {
 	TargetURN    string
 }
 
+type atomicOutboxPersister interface {
+	PersistsOutboxAtomically() bool
+}
+
+func (s *Service) repoPersistsOutboxAtomically() bool {
+	p, ok := s.repo.(atomicOutboxPersister)
+	return ok && p.PersistsOutboxAtomically()
+}
+
 type Service struct {
 	repo              TopologyRepository
 	publisher         kernel.EventPublisher
@@ -157,7 +166,7 @@ func (s *Service) UpsertNode(ctx context.Context, in UpsertNodeInput) (domain.To
 	if err := s.repo.UpsertNodeWithOutbox(ctx, node, rec); err != nil {
 		return domain.TopologyNode{}, err
 	}
-	if s.outboxStore != nil {
+	if s.outboxStore != nil && !s.repoPersistsOutboxAtomically() {
 		if err := s.outboxStore.Append(ctx, rec); err != nil {
 			return domain.TopologyNode{}, err
 		}
@@ -212,7 +221,7 @@ func (s *Service) UpsertEdge(ctx context.Context, in UpsertEdgeInput) (domain.To
 	if err := s.repo.UpsertEdgeWithOutbox(ctx, edge, rec); err != nil {
 		return domain.TopologyEdge{}, err
 	}
-	if s.outboxStore != nil {
+	if s.outboxStore != nil && !s.repoPersistsOutboxAtomically() {
 		if err := s.outboxStore.Append(ctx, rec); err != nil {
 			return domain.TopologyEdge{}, err
 		}

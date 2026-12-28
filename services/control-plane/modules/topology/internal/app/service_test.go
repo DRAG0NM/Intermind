@@ -9,6 +9,7 @@ import (
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/kernel"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology/internal/app"
+	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
@@ -388,5 +389,87 @@ func TestTopologyBatchGetNodesByURNsCapAndDedup(t *testing.T) {
 	tooMany[app.MaxBatchURNs] = "urn:k8s:prod/svc/overflow"
 	if _, err := svc.BatchGetNodesByURNs(ctx, ws, tooMany); !errors.Is(err, app.ErrBatchTooLarge) {
 		t.Fatalf("expected ErrBatchTooLarge for %d URNs, got %v", len(tooMany), err)
+	}
+}
+
+type recordingOutboxWriter struct {
+	records []kernel.OutboxRecord
+}
+
+func (w *recordingOutboxWriter) Append(_ context.Context, rec kernel.OutboxRecord) error {
+	w.records = append(w.records, rec)
+	return nil
+}
+
+type atomicTopologyRepoStub struct {
+	atomic bool
+	nodes  int
+	edges  int
+}
+
+func (r *atomicTopologyRepoStub) PersistsOutboxAtomically() bool { return r.atomic }
+func (r *atomicTopologyRepoStub) UpsertNodeWithOutbox(_ context.Context, _ domain.TopologyNode, _ kernel.OutboxRecord) error {
+	r.nodes++
+	return nil
+}
+func (r *atomicTopologyRepoStub) UpsertEdgeWithOutbox(_ context.Context, _ domain.TopologyEdge, _ kernel.OutboxRecord) error {
+	r.edges++
+	return nil
+}
+func (r *atomicTopologyRepoStub) GetNodeByURN(_ context.Context, _ contracts.WorkspaceID, _ string) (domain.TopologyNode, error) {
+	return domain.TopologyNode{}, app.ErrNodeNotFound
+}
+func (r *atomicTopologyRepoStub) BatchGetNodesByURNs(_ context.Context, _ contracts.WorkspaceID, _ []string) ([]domain.TopologyNode, error) {
+	return nil, nil
+}
+func (r *atomicTopologyRepoStub) ListGraph(_ context.Context, _ contracts.WorkspaceID) ([]domain.TopologyNode, []domain.TopologyEdge, error) {
+	return nil, nil, nil
+}
+
+func TestTopologyAtomicOutboxPersisterSkipsRedundantAppend(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_atomic_topo")
+
+	// Atomic repo skips external outboxStore.Append.
+	atomicRepo := &atomicTopologyRepoStub{atomic: true}
+	atomicWriter := &recordingOutboxWriter{}
+	atomicPub := kernel.NewInMemoryEventPublisher()
+	atomicSvc := app.NewService(atomicRepo, atomicPub).WithOutboxStore(atomicWriter)
+
+	if _, err := atomicSvc.UpsertNode(ctx, app.UpsertNodeInput{
+		WorkspaceID: ws, URN: "urn:k8s:prod/svc/a", EntityKind: "service", Name: "a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := atomicSvc.UpsertEdge(ctx, app.UpsertEdgeInput{
+		WorkspaceID: ws, SourceWS: ws, SourceURN: "urn:k8s:prod/svc/a", RelationType: "calls", TargetWS: ws, TargetURN: "urn:k8s:prod/svc/b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if atomicRepo.nodes != 1 || atomicRepo.edges != 1 {
+		t.Fatalf("expected repo writes (1 node, 1 edge), got (%d, %d)", atomicRepo.nodes, atomicRepo.edges)
+	}
+	if len(atomicWriter.records) != 0 {
+		t.Fatalf("expected atomic repo to skip external outboxStore.Append, got %d calls", len(atomicWriter.records))
+	}
+	if len(atomicPub.Events()) != 0 {
+		t.Fatalf("expected no direct publish when outboxStore is configured, got %d", len(atomicPub.Events()))
+	}
+
+	// Non-atomic (in-memory) repo still calls external outboxStore.Append.
+	memWriter := &recordingOutboxWriter{}
+	memSvc := app.NewService(nil, kernel.NewInMemoryEventPublisher()).WithOutboxStore(memWriter)
+	if _, err := memSvc.UpsertNode(ctx, app.UpsertNodeInput{
+		WorkspaceID: ws, URN: "urn:k8s:prod/svc/a", EntityKind: "service", Name: "a",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := memSvc.UpsertEdge(ctx, app.UpsertEdgeInput{
+		WorkspaceID: ws, SourceWS: ws, SourceURN: "urn:k8s:prod/svc/a", RelationType: "calls", TargetWS: ws, TargetURN: "urn:k8s:prod/svc/b",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(memWriter.records) != 2 {
+		t.Fatalf("expected non-atomic in-memory repo to call outboxStore.Append twice, got %d", len(memWriter.records))
 	}
 }

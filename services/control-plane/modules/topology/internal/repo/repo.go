@@ -18,6 +18,10 @@ type Repository struct {
 
 func NewRepository(db *gorm.DB) *Repository { return &Repository{db: db} }
 
+// PersistsOutboxAtomically reports that UpsertNodeWithOutbox and UpsertEdgeWithOutbox
+// persist entity, outbox event, and pending-workspace pointer in one DB transaction.
+func (*Repository) PersistsOutboxAtomically() bool { return true }
+
 func withWorkspaceTx(ctx context.Context, db *gorm.DB, ws contracts.WorkspaceID, fn func(tx *gorm.DB) error) error {
 	if err := ws.ValidateUUID(); err != nil {
 		return err
@@ -43,7 +47,16 @@ func (r *Repository) UpsertNodeWithOutbox(ctx context.Context, node domain.Topol
 		}).Create(&m).Error; err != nil {
 			return err
 		}
-		return tx.Create(&ob).Error
+		if err := tx.Create(&ob).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(
+			"INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at) VALUES (?::uuid, NOW()) ON CONFLICT (workspace_id) DO UPDATE SET updated_at = NOW()",
+			rec.WorkspaceID.String(),
+		).Error; err != nil {
+			return fmt.Errorf("upsert pending outbox workspace: %w", err)
+		}
+		return nil
 	})
 }
 
@@ -57,7 +70,16 @@ func (r *Repository) UpsertEdgeWithOutbox(ctx context.Context, edge domain.Topol
 		}).Create(&m).Error; err != nil {
 			return err
 		}
-		return tx.Create(&ob).Error
+		if err := tx.Create(&ob).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec(
+			"INSERT INTO cp.outbox_pending_workspaces (workspace_id, updated_at) VALUES (?::uuid, NOW()) ON CONFLICT (workspace_id) DO UPDATE SET updated_at = NOW()",
+			rec.WorkspaceID.String(),
+		).Error; err != nil {
+			return fmt.Errorf("upsert pending outbox workspace: %w", err)
+		}
+		return nil
 	})
 }
 

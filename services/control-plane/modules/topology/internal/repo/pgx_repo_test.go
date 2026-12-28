@@ -72,6 +72,7 @@ func (r *stubPgRows) Scan(dest ...any) error {
 
 type stubTx struct {
 	execCalls  []recordedCall
+	execFn     func(sql string, args ...any) error
 	queryCalls []recordedCall
 	queryFn    func(sql string, args ...any) (pgx.Rows, error)
 	rowFn      func(sql string, args ...any) pgx.Row
@@ -81,6 +82,9 @@ type stubTx struct {
 
 func (t *stubTx) Exec(_ context.Context, sql string, args ...any) error {
 	t.execCalls = append(t.execCalls, recordedCall{sql: sql, args: args})
+	if t.execFn != nil {
+		return t.execFn(sql, args...)
+	}
 	return nil
 }
 func (t *stubTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
@@ -173,8 +177,11 @@ func TestPGXTopologyRepositoryEnforcesRLSAndSQLContracts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpsertNodeWithOutbox failed: %v", err)
 	}
-	if !tx.committed || len(tx.execCalls) != 4 {
-		t.Fatalf("expected committed tx with 4 exec calls (set_config + node + federated_clusters + outbox), committed=%v calls=%d", tx.committed, len(tx.execCalls))
+	if !repo.PersistsOutboxAtomically() {
+		t.Fatal("expected PGXTopologyRepository to report PersistsOutboxAtomically() == true")
+	}
+	if !tx.committed || len(tx.execCalls) != 5 {
+		t.Fatalf("expected committed tx with 5 exec calls (set_config + node + federated_clusters + outbox + outbox_pending_workspaces), committed=%v calls=%d", tx.committed, len(tx.execCalls))
 	}
 	if !strings.Contains(tx.execCalls[0].sql, "app.current_workspace_id") || tx.execCalls[0].args[0] != ws.String() {
 		t.Fatalf("expected RLS set_config first with ws=%s, got %+v", ws, tx.execCalls[0])
@@ -187,6 +194,95 @@ func TestPGXTopologyRepositoryEnforcesRLSAndSQLContracts(t *testing.T) {
 	}
 	if !strings.Contains(tx.execCalls[3].sql, "cp.outbox_events") {
 		t.Fatalf("expected outbox insert SQL targeting cp.outbox_events, got:\n%s", tx.execCalls[3].sql)
+	}
+	if !strings.Contains(tx.execCalls[4].sql, "cp.outbox_pending_workspaces") || len(tx.execCalls[4].args) != 1 || tx.execCalls[4].args[0] != ws.String() {
+		t.Fatalf("expected outbox_pending_workspaces upsert with ws=%s right after cp.outbox_events, got %+v", ws, tx.execCalls[4])
+	}
+
+	// UpsertEdgeWithOutbox also upserts cp.outbox_pending_workspaces inside the same transaction.
+	edge, err := domain.NewTopologyEdge(
+		"44444444-4444-4444-4444-444444444444",
+		ws,
+		ws,
+		node.URN,
+		"calls",
+		ws,
+		"urn:k8s:prod-us-east/svc/backend",
+		now,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edgeRec := kernel.OutboxRecord{
+		ID:           "55555555-5555-5555-5555-555555555555",
+		WorkspaceID:  ws,
+		EventType:    "topology.relation.changed.v1",
+		Subject:      "intermind.v1.ws.topology.relation_changed",
+		AggregateURN: edge.SourceURN,
+		Payload:      json.RawMessage(`{"edge":true}`),
+		CreatedAt:    now,
+	}
+	edgeTx := &stubTx{}
+	repo.db = &stubPool{tx: edgeTx}
+	if err := repo.UpsertEdgeWithOutbox(ctx, edge, edgeRec); err != nil {
+		t.Fatalf("UpsertEdgeWithOutbox failed: %v", err)
+	}
+	if !edgeTx.committed || len(edgeTx.execCalls) != 4 {
+		t.Fatalf("expected committed edge tx with 4 exec calls (set_config + edge + outbox + outbox_pending_workspaces), committed=%v calls=%d", edgeTx.committed, len(edgeTx.execCalls))
+	}
+	if !strings.Contains(edgeTx.execCalls[0].sql, "app.current_workspace_id") || edgeTx.execCalls[0].args[0] != ws.String() {
+		t.Fatalf("expected RLS set_config first for edge tx, got %+v", edgeTx.execCalls[0])
+	}
+	if !strings.Contains(edgeTx.execCalls[1].sql, "cp.topology_edges") {
+		t.Fatalf("expected cp.topology_edges upsert SQL, got:\n%s", edgeTx.execCalls[1].sql)
+	}
+	if !strings.Contains(edgeTx.execCalls[2].sql, "cp.outbox_events") {
+		t.Fatalf("expected cp.outbox_events insert SQL for edge, got:\n%s", edgeTx.execCalls[2].sql)
+	}
+	if !strings.Contains(edgeTx.execCalls[3].sql, "cp.outbox_pending_workspaces") || len(edgeTx.execCalls[3].args) != 1 || edgeTx.execCalls[3].args[0] != ws.String() {
+		t.Fatalf("expected outbox_pending_workspaces upsert with ws=%s right after edge outbox insert, got %+v", ws, edgeTx.execCalls[3])
+	}
+
+	// Failure inserting cp.outbox_pending_workspaces rolls back both node and edge transactions.
+	pointerErr := errors.New("pending pointer write failed")
+	failNodeTx := &stubTx{
+		execFn: func(sql string, _ ...any) error {
+			if strings.Contains(sql, "cp.outbox_pending_workspaces") {
+				return pointerErr
+			}
+			return nil
+		},
+	}
+	repo.db = &stubPool{tx: failNodeTx}
+	if err := repo.UpsertNodeWithOutbox(ctx, node, kernel.OutboxRecord{
+		ID:           "66666666-6666-6666-6666-666666666666",
+		WorkspaceID:  ws,
+		EventType:    "topology.entity.upserted.v1",
+		Subject:      "intermind.v1.ws.topology.entity_upserted",
+		AggregateURN: node.URN,
+		Payload:      json.RawMessage(`{"ok":true}`),
+		CreatedAt:    now,
+	}); !errors.Is(err, pointerErr) {
+		t.Fatalf("expected pending pointer error on UpsertNodeWithOutbox, got %v", err)
+	}
+	if failNodeTx.committed || !failNodeTx.rolledBack {
+		t.Fatalf("expected node tx rollback on pending pointer failure, committed=%v rolledBack=%v", failNodeTx.committed, failNodeTx.rolledBack)
+	}
+
+	failEdgeTx := &stubTx{
+		execFn: func(sql string, _ ...any) error {
+			if strings.Contains(sql, "cp.outbox_pending_workspaces") {
+				return pointerErr
+			}
+			return nil
+		},
+	}
+	repo.db = &stubPool{tx: failEdgeTx}
+	if err := repo.UpsertEdgeWithOutbox(ctx, edge, edgeRec); !errors.Is(err, pointerErr) {
+		t.Fatalf("expected pending pointer error on UpsertEdgeWithOutbox, got %v", err)
+	}
+	if failEdgeTx.committed || !failEdgeTx.rolledBack {
+		t.Fatalf("expected edge tx rollback on pending pointer failure, committed=%v rolledBack=%v", failEdgeTx.committed, failEdgeTx.rolledBack)
 	}
 
 	// UpsertCluster persists directly to cp.federated_clusters under RLS.
