@@ -124,6 +124,7 @@ _LOCAL_FORBIDDEN_SHELL_BINARIES: frozenset[str] = frozenset(
 
 MAX_LOCAL_SHELL_BYTES = 16 * 1024
 MAX_LOCAL_SQL_BYTES = 256 * 1024
+MAX_LOCAL_SQL_PAREN_DEPTH = 20
 
 _SHELL_ARITH_SUBST_RE = re.compile(r"\(\([^)]*(\$\(|`)")
 _SHELL_CMD_SUBST_RE = re.compile(r"(\$\(|`|\$\{|\$')")
@@ -1011,6 +1012,33 @@ def _local_validate_sql(
             rule_id="SQL_COMMENT_FORBIDDEN",
             message="inline SQL comments are forbidden by strict policy",
             token="--",
+        )
+        return GuardValidationResult(
+            allowed=False,
+            reason=f"{viol.rule_id}: {viol.message}",
+            violations=(viol,),
+        )
+
+    paren_depth = 0
+    max_depth = 0
+    in_single_quote = False
+    for ch in body:
+        if ch == "'":
+            in_single_quote = not in_single_quote
+            continue
+        if in_single_quote:
+            continue
+        if ch == "(":
+            paren_depth += 1
+            if paren_depth > max_depth:
+                max_depth = paren_depth
+        elif ch == ")" and paren_depth > 0:
+            paren_depth -= 1
+    if max_depth > MAX_LOCAL_SQL_PAREN_DEPTH:
+        viol = GuardViolation(
+            rule_id="SQL_EXCESSIVE_NESTING",
+            message=f"SQL parenthesis nesting depth {max_depth} exceeds {MAX_LOCAL_SQL_PAREN_DEPTH} limit",
+            token=str(max_depth),
         )
         return GuardValidationResult(
             allowed=False,

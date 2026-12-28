@@ -13,6 +13,7 @@ Architecture invariants:
 
 from __future__ import annotations
 
+import base64
 import re
 import unicodedata
 from collections.abc import Mapping, Sequence
@@ -25,6 +26,30 @@ from app.shared.types import ErrorCode, TaintedValue
 SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+_B64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,512}={0,2}(?![A-Za-z0-9+/=])")
+_MAX_B64_CANDIDATES = 8
+
+
+def _extract_b64_decoded_texts(text: str) -> list[str]:
+    """Boundedly decode printable UTF-8 base64 candidates to catch wrapped prompt injections (v1.35.0)."""
+    decoded_texts: list[str] = []
+    for idx, match in enumerate(_B64_CANDIDATE_RE.finditer(text)):
+        if idx >= _MAX_B64_CANDIDATES:
+            break
+        candidate = match.group(0)
+        if len(candidate) % 4 != 0:
+            continue
+        try:
+            raw = base64.b64decode(candidate, validate=True)
+            decoded = raw.decode("utf-8", errors="strict")
+        except Exception:
+            continue
+        if not decoded:
+            continue
+        printable = sum(1 for ch in decoded if 0x20 <= ord(ch) <= 0x7E or ch in "\t\r\n")
+        if printable / len(decoded) >= 0.9:
+            decoded_texts.append(normalize_for_inspection(decoded))
+    return decoded_texts
 
 _INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -111,13 +136,18 @@ class LogSignalExtraction(BaseModel):
 
 
 def detect_prompt_injection(text: str) -> list[str]:
-    """Detect indirect prompt-injection control overrides after NFKC + zero-width stripping."""
+    """Detect indirect prompt-injection control overrides after NFKC, zero-width stripping, and bounded base64 decode."""
     normalized = normalize_for_inspection(text)
-    return [
+    hits = [
         rule_name
         for rule_name, pattern in _INJECTION_PATTERNS
         if pattern.search(normalized)
     ]
+    for decoded in _extract_b64_decoded_texts(normalized):
+        for rule_name, pattern in _INJECTION_PATTERNS:
+            if pattern.search(decoded) and rule_name not in hits:
+                hits.append(rule_name)
+    return hits
 
 
 def _find_tainted_and_injected_paths(

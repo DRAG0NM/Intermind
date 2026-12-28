@@ -18,10 +18,11 @@ pub const MAX_SQL_BYTES: usize = 262_144; // 256 KiB
 pub const MAX_SQL_AST_DEPTH: usize = 64;
 /// Maximum allowed lexical parenthesis/subquery nesting depth before invoking `sqlparser`.
 /// Prevents stack overflow in `sqlparser`'s recursive-descent parser on 2 MiB worker stacks.
-pub const MAX_SQL_PAREN_DEPTH: usize = 24;
+/// Nested `SELECT * FROM (...) t` subqueries overflow a 2 MiB debug stack starting at depth 15.
+pub const MAX_SQL_PAREN_DEPTH: usize = 12;
 /// Maximum allowed consecutive unary/boolean/CASE nesting depth before invoking `sqlparser`.
 pub const MAX_SQL_UNARY_DEPTH: usize = 16;
-const MAX_SQL_PARSER_RECURSION_LIMIT: usize = 20;
+const MAX_SQL_PARSER_RECURSION_LIMIT: usize = 14;
 
 fn blocked_functions() -> &'static HashSet<&'static str> {
     static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();

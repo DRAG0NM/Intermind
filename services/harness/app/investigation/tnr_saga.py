@@ -29,6 +29,7 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -135,9 +136,12 @@ def compute_request_fingerprint(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+_ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
+
+
 def _normalize_actor_id(actor_id: str) -> str:
-    """Normalize actor identities for case-insensitive dual-party approval guards (M3-04)."""
-    return actor_id.strip().lower()
+    """Normalize actor identities (NFKC, zero-width strip, casefold) for dual-party approval guards (M3-04, v1.35.0)."""
+    return _ZERO_WIDTH_RE.sub("", unicodedata.normalize("NFKC", actor_id)).strip().casefold()
 
 
 _B64URL_RE = re.compile(r"[A-Za-z0-9_-]+")

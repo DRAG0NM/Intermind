@@ -69,6 +69,24 @@ func (h *Handler) ListAuditLogs(c *gin.Context) {
 	writeJSON(c, http.StatusOK, gin.H{"audit_logs": out, "count": len(out)})
 }
 
+func (h *Handler) VerifyAuditChain(c *gin.Context) {
+	actor, ok := kernel.ActorFromGin(c)
+	if !ok || actor.WorkspaceID == "" {
+		writeJSON(c, http.StatusUnauthorized, gin.H{"error_code": "UNAUTHORIZED", "message": "authenticated workspace context required"})
+		return
+	}
+	count, err := h.svc.VerifyAuditChain(c.Request.Context(), actor.WorkspaceID)
+	if errors.Is(err, app.ErrAuditChainTampered) {
+		writeJSON(c, http.StatusConflict, gin.H{"valid": false, "error": "audit_chain_tampered"})
+		return
+	}
+	if err != nil {
+		writeJSON(c, http.StatusInternalServerError, gin.H{"error_code": "AUDIT_VERIFY_FAILED", "message": "failed to verify audit chain"})
+		return
+	}
+	writeJSON(c, http.StatusOK, gin.H{"valid": true, "verified_count": count})
+}
+
 func (h *Handler) CreateLegalHold(c *gin.Context) {
 	actor, _ := kernel.ActorFromGin(c)
 	createdBy := actor.ActorID

@@ -55,6 +55,7 @@ func (m *Module) RegisterRoutes(router gin.IRoutes) {
 	writeGuard := kernel.RequireRoles("operator", "admin")
 
 	router.GET("/api/v1/compliance/audit-logs", readGuard, m.handler.ListAuditLogs)
+	router.GET("/api/v1/compliance/audit/verify", readGuard, m.handler.VerifyAuditChain)
 	router.POST("/api/v1/compliance/legal-holds", writeGuard, m.handler.CreateLegalHold)
 	router.GET("/api/v1/compliance/legal-holds", readGuard, m.handler.ListLegalHolds)
 	router.POST("/api/v1/compliance/evidence-bundles", writeGuard, m.handler.CreateEvidenceBundle)
