@@ -1,0 +1,4 @@
+instruction,scoring_points,task_index
+"On 2026-03-04 between 02:00:00 and 02:15:00 UTC, bank settlement transfers experienced severe HTTP 500 errors and latency spikes. Identify the root cause component, failure reason, and occurrence datetime.","component=bank-db-pool;reason=connection_pool_exhausted;occurrence_datetime=2026-03-04 02:05:00",0
+"On 2026-03-04 between 06:00:00 and 06:15:00 UTC, telecom CDR rating throughput dropped sharply with HTTP 504 timeouts. Identify the root cause component, failure reason, and occurrence datetime.","component=telecom-billing-engine;reason=cpu_gc_pause_saturation;occurrence_datetime=2026-03-04 06:05:00",1
+"On 2026-03-04 between 10:00:00 and 10:15:00 UTC, market order execution APIs began returning HTTP 503 service unavailable. Identify the root cause component, failure reason, and occurrence datetime.","component=market-order-matcher;reason=memory_leak_oom;occurrence_datetime=2026-03-04 10:05:00",2

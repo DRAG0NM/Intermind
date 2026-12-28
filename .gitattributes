@@ -1,0 +1,3 @@
+# Preserve exact upstream bytes for vendored benchmark datasets so SHA-256 checksums
+# in deploy/benchmarks/datasets/MANIFEST.json match identically on Windows and Linux CI.
+deploy/benchmarks/datasets/loghub/** -text

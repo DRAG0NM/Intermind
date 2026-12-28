@@ -1,0 +1,9 @@
+time,timestamp,container_name,message
+1700001360,2023-11-14T22:36:00Z,frontend,INFO order response status=200 latency=36ms
+1700001480,2023-11-14T22:38:00Z,checkoutservice,INFO checkout completed status=200
+1700001540,2023-11-14T22:39:00Z,currencyservice,INFO conversion ok latency=11ms
+1700001605,2023-11-14T22:40:05Z,checkoutservice,ERROR outbound network delay 1450ms timeout cascade status=504
+1700001610,2023-11-14T22:40:10Z,frontend,ERROR upstream checkoutservice timed out status=504
+1700001665,2023-11-14T22:41:05Z,checkoutservice,ERROR socket delay exceeded rpc deadline status=504
+1700001670,2023-11-14T22:41:10Z,frontend,ERROR http 504 gateway timeout from checkoutservice
+1700001725,2023-11-14T22:42:05Z,currencyservice,INFO healthy latency=11ms errors=0

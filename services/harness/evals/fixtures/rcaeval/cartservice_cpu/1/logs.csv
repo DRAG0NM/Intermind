@@ -1,0 +1,11 @@
+time,timestamp,container_name,message
+1700000360,2023-11-14T22:19:20Z,frontend,INFO request completed status=200 latency=34ms
+1700000480,2023-11-14T22:21:20Z,cartservice,INFO get cart succeeded items=3
+1700000540,2023-11-14T22:22:20Z,productcatalogservice,INFO catalog refresh ok items=42
+1700000605,2023-11-14T22:23:25Z,cartservice,ERROR cpu quota throttled 98% queue_depth=412 status=500
+1700000610,2023-11-14T22:23:30Z,checkoutservice,ERROR upstream cartservice rpc deadline exceeded status=500
+1700000665,2023-11-14T22:24:25Z,cartservice,ERROR cpu saturation worker pool exhausted status=500
+1700000670,2023-11-14T22:24:30Z,checkoutservice,ERROR failed to retrieve cart from cartservice status=500
+1700000675,2023-11-14T22:24:35Z,frontend,ERROR http 500 calling checkoutservice PlaceOrder
+1700000725,2023-11-14T22:25:25Z,cartservice,ERROR cpu throttling active requests dropped status=500
+1700000730,2023-11-14T22:25:30Z,productcatalogservice,INFO healthy cache_hit_ratio=0.99

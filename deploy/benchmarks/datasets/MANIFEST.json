@@ -1,0 +1,117 @@
+{
+  "schema_version": "1.0",
+  "manifest_version": "1.28.0",
+  "repository": "https://github.com/DRAG0NM/Intermind",
+  "base_dir": "deploy/benchmarks/datasets",
+  "datasets": [
+    {
+      "id": "aiopslab",
+      "name": "AIOpsLab",
+      "status": "optional-live-k8s",
+      "license": "MIT",
+      "upstream_url": "https://github.com/microsoft/AIOpsLab",
+      "citation": "Microsoft Research, 'AIOpsLab: A Holistic Framework to Evaluate AI Agents for Enabling Autonomous Clouds,' https://github.com/microsoft/AIOpsLab.",
+      "description": "Optional live Kubernetes fault-injection and autonomous cloud agent evaluation target (not vendored).",
+      "files": []
+    },
+    {
+      "id": "itbench",
+      "name": "ITBench",
+      "status": "optional-live-k8s",
+      "license": "Apache-2.0",
+      "upstream_url": "https://github.com/ibm-research/ITBench",
+      "citation": "IBM Research, 'ITBench: Evaluating AI Agents across Diverse Real-World IT Automation Tasks,' https://github.com/ibm-research/ITBench.",
+      "description": "Optional live Kubernetes SRE and IT automation evaluation target (not vendored).",
+      "files": []
+    },
+    {
+      "id": "loghub-2k",
+      "name": "Loghub-2k",
+      "status": "vendored",
+      "license": "Academic/Research",
+      "license_notes": "Provided by LogPAI for academic and research use; see upstream repository LICENSE/README for terms.",
+      "upstream_url": "https://github.com/logpai/loghub",
+      "allowed_fetch_prefix": "https://raw.githubusercontent.com/logpai/loghub/",
+      "citation": "Jieming Zhu et al., 'Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics,' IEEE ISSRE 2023.",
+      "description": "Vendored 2,000-line system log samples and ground-truth templates for Linux, Apache, OpenStack, and HDFS.",
+      "files": [
+        {
+          "path": "loghub/Apache_2k.log",
+          "subsystem": "Apache",
+          "kind": "logs",
+          "bytes": 171239,
+          "lines": 2000,
+          "sha256": "c7efa3eb686e3a96bd2f8f4457b2a7887e9cf2f3649327f1b4e87af841363ce8",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Apache/Apache_2k.log"
+        },
+        {
+          "path": "loghub/Apache_2k.log_templates.csv",
+          "subsystem": "Apache",
+          "kind": "templates",
+          "bytes": 287,
+          "lines": 7,
+          "sha256": "64e4bf77bb87e6762e59df8ea7eef95ee4dd9be7f29702c767dff88ec951d11f",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Apache/Apache_2k.log_templates.csv"
+        },
+        {
+          "path": "loghub/HDFS_2k.log",
+          "subsystem": "HDFS",
+          "kind": "logs",
+          "bytes": 287848,
+          "lines": 2000,
+          "sha256": "7c967000980c086ed55fa6544ba4f05fe66d44622795e890c68caf8bbb635035",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/HDFS/HDFS_2k.log"
+        },
+        {
+          "path": "loghub/Linux_2k.log",
+          "subsystem": "Linux",
+          "kind": "logs",
+          "bytes": 216485,
+          "lines": 2000,
+          "sha256": "b3e20bc1afe732ab1bf3ed1de4bf9c809e4194e02f7dea911d918e5342e8e173",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Linux/Linux_2k.log"
+        },
+        {
+          "path": "loghub/Linux_2k.log_templates.csv",
+          "subsystem": "Linux",
+          "kind": "templates",
+          "bytes": 5469,
+          "lines": 119,
+          "sha256": "60ed088e0aa899a467c66863c30e2ae460d7bc1def1a65bff70ec47a668df0f7",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Linux/Linux_2k.log_templates.csv"
+        },
+        {
+          "path": "loghub/OpenStack_2k.log",
+          "subsystem": "OpenStack",
+          "kind": "logs",
+          "bytes": 595119,
+          "lines": 2000,
+          "sha256": "025a1bc64ff5b2ef4a4bda6c4ad5c5c5f18478b71cd1ad2b0676e01625629f2f",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/OpenStack/OpenStack_2k.log"
+        }
+      ]
+    },
+    {
+      "id": "openrca",
+      "name": "OpenRCA",
+      "status": "schema-fixtures+external",
+      "license": "MIT",
+      "upstream_url": "https://github.com/microsoft/OpenRCA",
+      "cli_flag": "--openrca-dir",
+      "citation": "Junjielong Xu et al., 'OpenRCA: Can Large Language Models Locate the Root Cause of Software Failures?,' ICLR 2025.",
+      "description": "Multi-modal telemetry root cause analysis benchmark. Offline schema fixtures are bundled in the eval harness; pass --openrca-dir for the full downloaded upstream corpus.",
+      "files": []
+    },
+    {
+      "id": "rcaeval",
+      "name": "RCAEval",
+      "status": "schema-fixtures+external",
+      "license": "MIT",
+      "upstream_url": "https://github.com/phamquiluan/RCAEval",
+      "cli_flag": "--rcaeval-dir",
+      "citation": "Luan Pham et al., 'RCAEval: A Benchmark for Root Cause Analysis of Microservice Systems with Telemetry Data,' ACM WWW 2025.",
+      "description": "Microservice root cause analysis benchmark. Offline schema fixtures are bundled in the eval harness; pass --rcaeval-dir for the full downloaded upstream corpus.",
+      "files": []
+    }
+  ]
+}

@@ -22,7 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 PLUGIN_ID = "l2-finops-billing-mcp"
-PLUGIN_VERSION = "1.27.0"
+PLUGIN_VERSION = "1.28.0"
 TOOL_NAME = "finops.cloud_cost_summary"
 AUTH_SECRET_ENV = "INTERMIND_PLUGIN_AUTH_SECRET"
 MIN_AUTH_SECRET_LENGTH = 32

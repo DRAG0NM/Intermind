@@ -1,0 +1,19 @@
+timestamp,cmdb_id,service,level,message
+1772589660,bank-api-gateway-01,bank-api-gateway,INFO,transfer request completed status=200
+1772589905,bank-db-pool-01,bank-db-pool,ERROR,JDBC connection pool exhausted active=200 max=200 wait_timeout=3000ms status=500
+1772589910,bank-settlement-01,bank-settlement,ERROR,failed acquiring connection from bank-db-pool status=500
+1772589915,bank-api-gateway-01,bank-api-gateway,ERROR,HTTP 500 from upstream bank-settlement transfer failed
+1772589965,bank-db-pool-01,bank-db-pool,ERROR,connection acquire rejected pool saturated 100% status=500
+1772589970,bank-audit-log-01,bank-audit-log,INFO,audit flush ok backlog=0
+1772604060,telecom-ingress-01,telecom-ingress,INFO,cdr batch ingested status=200
+1772604305,telecom-billing-engine-02,telecom-billing-engine,ERROR,CPU saturation 98% GC stop-the-world pause 2400ms status=504
+1772604310,telecom-cdr-router-01,telecom-cdr-router,ERROR,rpc deadline exceeded calling telecom-billing-engine status=504
+1772604315,telecom-ingress-01,telecom-ingress,ERROR,HTTP 504 gateway timeout from telecom-cdr-router
+1772604365,telecom-billing-engine-02,telecom-billing-engine,ERROR,worker threads stalled in GC pause cpu=98% status=504
+1772604370,telecom-sms-notifier-01,telecom-sms-notifier,INFO,sms dispatch healthy errors=0
+1772618460,market-edge-api-01,market-edge-api,INFO,order submit ok status=200
+1772618705,market-order-matcher-01,market-order-matcher,ERROR,memory leak detected rss=99% OOMKilled restart status=503
+1772618710,market-order-router-01,market-order-router,ERROR,upstream market-order-matcher unavailable status=503
+1772618715,market-edge-api-01,market-edge-api,ERROR,HTTP 503 service unavailable from market-order-router
+1772618765,market-order-matcher-01,market-order-matcher,ERROR,heap allocation failed OOMKilled status=503
+1772618770,market-ticker-feed-01,market-ticker-feed,INFO,market feed streaming ok drops=0

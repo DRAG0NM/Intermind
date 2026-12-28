@@ -1,0 +1,10 @@
+time,timestamp,container_name,message
+1700002360,2023-11-14T22:52:40Z,paymentservice,INFO charge authorized status=200
+1700002480,2023-11-14T22:54:40Z,checkoutservice,INFO checkout ok status=200
+1700002540,2023-11-14T22:55:40Z,emailservice,INFO receipt sent status=200
+1700002605,2023-11-14T22:56:45Z,paymentservice,ERROR heap memory leak detected rss=98% oom risk status=503
+1700002610,2023-11-14T22:56:50Z,checkoutservice,ERROR paymentservice returned HTTP 503 service unavailable
+1700002665,2023-11-14T22:57:45Z,paymentservice,ERROR OOMKilled container restarting status=503
+1700002670,2023-11-14T22:57:50Z,checkoutservice,ERROR charge failed upstream paymentservice status=503
+1700002675,2023-11-14T22:57:55Z,frontend,ERROR http 503 from checkoutservice order placement failed
+1700002725,2023-11-14T22:58:45Z,emailservice,INFO healthy queue_depth=0

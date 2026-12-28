@@ -1,0 +1,9 @@
+time,timestamp,container_name,message
+1700003360,2023-11-14T23:09:20Z,ts-preserve-service,INFO ticket preserve ok status=200
+1700003480,2023-11-14T23:11:20Z,ts-order-service,INFO order created status=200
+1700003540,2023-11-14T23:12:20Z,ts-route-service,INFO route lookup ok status=200
+1700003605,2023-11-14T23:13:25Z,ts-order-service,ERROR socket exhaustion ECONNRESET open_sockets=240 status=500
+1700003610,2023-11-14T23:13:30Z,ts-preserve-service,ERROR upstream ts-order-service connection reset status=500
+1700003665,2023-11-14T23:14:25Z,ts-order-service,ERROR too many open sockets EMFILE status=500
+1700003670,2023-11-14T23:14:30Z,ts-preserve-service,ERROR http 500 from ts-order-service create order failed
+1700003725,2023-11-14T23:15:25Z,ts-route-service,INFO healthy latency=25ms errors=0

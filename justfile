@@ -55,3 +55,11 @@ lint-arch:
     cd services/control-plane && go-arch-lint check
     cd services/harness && uv run tach check
     cd apps/web && pnpm exec depcruise src --config .dependency-cruiser.cjs
+
+# Verify SHA-256 integrity of vendored open-source benchmark datasets
+verify-datasets:
+    python3 scripts/fetch_datasets.py --verify
+
+# Run open-source dataset benchmark (Loghub-2k + RCAEval + OpenRCA)
+eval-datasets:
+    cd services/harness && uv run python -m evals.dataset_benchmark

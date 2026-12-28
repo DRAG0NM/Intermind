@@ -21,7 +21,7 @@ _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 class GenerateSbomTests(unittest.TestCase):
     def test_resolve_intermind_version(self) -> None:
-        self.assertEqual(generate_sbom.resolve_intermind_version(_REPO_ROOT), "1.27.0")
+        self.assertEqual(generate_sbom.resolve_intermind_version(_REPO_ROOT), "1.28.0")
 
     def test_parse_go_sum_hashes_skips_gomod_and_decodes_h1_sha256(self) -> None:
         raw_digest = bytes(range(32))
@@ -57,8 +57,8 @@ class GenerateSbomTests(unittest.TestCase):
         rendered_second = generate_sbom.render_sbom_json(second)
         self.assertEqual(rendered_first, rendered_second)
 
-        self.assertEqual(first["metadata"]["component"]["version"], "1.27.0")
-        self.assertEqual(first["metadata"]["tools"]["components"][0]["version"], "1.27.0")
+        self.assertEqual(first["metadata"]["component"]["version"], "1.28.0")
+        self.assertEqual(first["metadata"]["tools"]["components"][0]["version"], "1.28.0")
 
         components = first["components"]
         go_with_sha256 = [

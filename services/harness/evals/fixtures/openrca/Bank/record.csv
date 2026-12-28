@@ -1,0 +1,4 @@
+datetime,service,instance,message,level,component,reason
+2026-03-04 02:05:00,bank-settlement,bank-db-pool-01,Active JDBC connections hit 100% maxPoolSize=200 causing settlement HTTP 500 cascade,ERROR,bank-db-pool,connection_pool_exhausted
+2026-03-04 06:05:00,telecom-billing,telecom-billing-engine-02,JVM CPU saturation 97% with stop-the-world GC pause 2400ms causing HTTP 504 timeouts,ERROR,telecom-billing-engine,cpu_gc_pause_saturation
+2026-03-04 10:05:00,market-trading,market-order-matcher-01,Resident memory reached 98% triggering OOMKilled restarts and HTTP 503 errors,ERROR,market-order-matcher,memory_leak_oom

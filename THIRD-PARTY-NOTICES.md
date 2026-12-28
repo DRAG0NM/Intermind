@@ -1,6 +1,6 @@
 # Third-Party Legal Notices & License Inventory
 
-**Product**: Intermind v1.27.0  
+**Product**: Intermind v1.28.0  
 **Document Scope**: First-party licensing statement, third-party dependency license notices, and deterministic CycloneDX 1.5 SBOM reference across the Rust workspace, Go control plane, Python AI harness, and Web console.
 **Machine-Readable SBOM**: [docs/compliance/sbom.cdx.json](./docs/compliance/sbom.cdx.json) (CycloneDX 1.5 JSON, generated from `Cargo.lock`, `services/control-plane/go.mod`, `services/harness/uv.lock`, and `apps/web/pnpm-lock.yaml`).
 
@@ -124,7 +124,19 @@ Intermind first-party source code is licensed under the **PolyForm Noncommercial
 
 ---
 
-## 8. Regenerating the CycloneDX 1.5 SBOM & Transitive License Inventories
+## 8. Open-Source Benchmark & Evaluation Datasets
+
+| Dataset | Upstream Repository | License | Venue / Citation | Role in Intermind |
+| --- | --- | --- | --- | --- |
+| **Loghub-2k** | `logpai/loghub` (<https://github.com/logpai/loghub>) | `Academic/Research` | Zhu et al., IEEE ISSRE 2023 | Vendored 2k-line log samples and templates under `deploy/benchmarks/datasets/loghub/` (verified by `MANIFEST.json`) |
+| **RCAEval** | `phamquiluan/RCAEval` (<https://github.com/phamquiluan/RCAEval>) | `MIT` | Pham et al., ACM WWW 2025 | Microservice RCA schema fixtures; full upstream corpus supported via `--rcaeval-dir` |
+| **OpenRCA** | `microsoft/OpenRCA` (<https://github.com/microsoft/OpenRCA>) | `MIT` | Xu et al., ICLR 2025 | Multi-modal failure RCA schema fixtures; full upstream corpus supported via `--openrca-dir` |
+
+> **Optional Live Kubernetes Targets**: `deploy/benchmarks/datasets/MANIFEST.json` also tracks external references for `microsoft/AIOpsLab` (`MIT`) and `ibm-research/ITBench` (`Apache-2.0`); neither repository is vendored into Intermind.
+
+---
+
+## 9. Regenerating the CycloneDX 1.5 SBOM & Transitive License Inventories
 
 Intermind ships a deterministic, stdlib-only **CycloneDX 1.5 JSON SBOM** generator covering all four language stacks (`Cargo.lock`, `services/control-plane/go.mod`, `services/harness/uv.lock`, and `apps/web/pnpm-lock.yaml`):
 

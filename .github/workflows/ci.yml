@@ -179,6 +179,12 @@ jobs:
           print(f"OK: SBOM license policy passed ({total}/{total} licensed, 0 forbidden strong-copyleft)")
           PY
 
+      - name: Run dataset verifier unit tests
+        run: python3 -m unittest scripts/test_fetch_datasets.py -v
+
+      - name: Verify vendored open-source dataset SHA-256 manifest
+        run: python3 scripts/fetch_datasets.py --verify
+
   rust-workspace:
     name: Rust Workspace (1.85)
     runs-on: ubuntu-latest
@@ -268,6 +274,9 @@ jobs:
 
       - name: Run multi-agent chaos benchmark
         run: uv run python -m evals.chaos_benchmark
+
+      - name: Run open-source dataset benchmark (Loghub-2k + RCAEval + OpenRCA)
+        run: uv run python -m evals.dataset_benchmark
 
   chaos-lab:
     name: Chaos Lab
