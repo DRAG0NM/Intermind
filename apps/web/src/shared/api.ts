@@ -30,6 +30,9 @@ export function sanitizeBaseUrl(raw: string, fallback: string): string {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return fallback;
     }
+    if (parsed.username || parsed.password) {
+      return fallback;
+    }
     return trimmed.replace(/\/+$/, '');
   } catch {
     return fallback;

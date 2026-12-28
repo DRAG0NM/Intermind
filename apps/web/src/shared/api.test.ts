@@ -28,10 +28,14 @@ import {
   fetchNginxUpstreams,
   fetchRegionLeases,
   fetchTNRStatus,
+  getControlPlaneBaseUrl,
+  getHarnessBaseUrl,
+  getHarnessStreamUrl,
   postInvestigationTnr,
   postMemoryRollback,
   postSleepConsolidation,
   reconcileTNRExecution,
+  sanitizeBaseUrl,
   triggerRegionFailover,
 } from './api';
 
@@ -1387,5 +1391,44 @@ describe('shared/api dual-mode client & strict write honesty', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('rejects embedded URL credentials across API/SSE base URL helpers and non-VCHAR bearer token overrides (v1.33.0)', async () => {
+    const credentialedUrls = [
+      'https://user:pass@api.example.com',
+      'https://token@api.example.com',
+      'http://user:@api.example.com:8000',
+      'http://:pass@api.example.com:8080',
+    ];
+    for (const badUrl of credentialedUrls) {
+      expect(sanitizeBaseUrl(badUrl, 'http://localhost:8000')).toBe('http://localhost:8000');
+      expect(getHarnessBaseUrl(badUrl)).toBe('http://localhost:8000');
+      expect(getControlPlaneBaseUrl(badUrl)).toBe('http://localhost:8080');
+      expect(getHarnessStreamUrl('INC-2041', badUrl)).toBe(
+        'http://localhost:8000/api/v1/investigations/INC-2041/stream',
+      );
+    }
+
+    const fetchSpy = vi.fn();
+    const badTokens = [
+      'tok\u0080bad',
+      'tok\u0085bad',
+      'tok\u009fbad',
+      'tok\u200bbad',
+      'tok\u202ebad',
+      'tok\u2066bad',
+      'tok\ufeffbad',
+      'tok\u00e9bad',
+      'tok中bad',
+    ];
+    for (const badToken of badTokens) {
+      const res = await postSleepConsolidation({
+        authToken: badToken,
+        fetchFn: fetchSpy as unknown as typeof fetch,
+      });
+      expect(res.ok).toBe(false);
+      expect(res.error).toContain('Invalid bearer token');
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 });

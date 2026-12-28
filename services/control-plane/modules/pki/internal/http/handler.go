@@ -2,7 +2,10 @@
 package http
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"time"
@@ -20,6 +23,10 @@ type issueSVIDReq struct {
 	TTLSeconds  *int64   `json:"ttl_seconds,omitempty"`
 	DNSNames    []string `json:"dns_names,omitempty"`
 	IPs         []string `json:"ips,omitempty"`
+}
+
+type revokeSVIDReq struct {
+	Serial string `json:"serial"`
 }
 
 type Handler struct {
@@ -85,6 +92,41 @@ func (h *Handler) IssueSVID(c *gin.Context) {
 		"spiffe_id":  issued.SPIFFEID,
 		"cert_pem":   issued.CertPEM,
 		"expires_at": issued.ExpiresAt.Format(time.RFC3339Nano),
+	})
+}
+
+func (h *Handler) RevokeSVID(c *gin.Context) {
+	ws, ok := kernel.WorkspaceIDFromGin(c)
+	if !ok {
+		writeJSON(c, http.StatusUnauthorized, gin.H{"error_code": "UNAUTHORIZED", "message": "authenticated workspace_id is required"})
+		return
+	}
+	var req revokeSVIDReq
+	dec := json.NewDecoder(c.Request.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "INVALID_BODY", "message": "request body must be valid JSON with serial"})
+		return
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "INVALID_BODY", "message": "request body must contain a single JSON object"})
+		return
+	}
+	if req.Serial == "" {
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "INVALID_SERIAL", "message": "serial is required"})
+		return
+	}
+	if err := h.svc.RevokeSVID(c.Request.Context(), ws.String(), req.Serial); err != nil {
+		if errors.Is(err, app.ErrCrossWorkspaceRevocation) {
+			writeJSON(c, http.StatusForbidden, gin.H{"error_code": "WORKSPACE_FORBIDDEN", "message": err.Error()})
+			return
+		}
+		writeJSON(c, http.StatusBadRequest, gin.H{"error_code": "PKI_REVOKE_FAILED", "message": err.Error()})
+		return
+	}
+	writeJSON(c, http.StatusOK, gin.H{
+		"revoked": true,
+		"serial":  req.Serial,
 	})
 }
 

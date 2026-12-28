@@ -25,14 +25,16 @@ export type AuthSessionListener = (session: AuthSession) => void;
 const STORAGE_KEY = 'intermind.auth.session.v1';
 export const DEFAULT_WORKSPACE_ID = '01944000-0000-7000-8000-000000000001';
 export const MAX_AUTH_TOKEN_LENGTH = 16384;
-// Reject ASCII control chars (incl. CR/LF), DEL, and whitespace to prevent HTTP header injection.
-const INVALID_TOKEN_CHAR_RE = /[\u0000-\u0020\u007f\s]/;
+// Strictly require printable ASCII visible characters (RFC 7230 VCHAR: 0x21-0x7E)
+// so C0/DEL, whitespace, C1 controls, zero-width/format chars, bidi overrides, and
+// non-ASCII header injection vectors are all rejected deterministically.
+const VALID_BEARER_TOKEN_RE = /^[\x21-\x7e]+$/;
 
 export function sanitizeBearerToken(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > MAX_AUTH_TOKEN_LENGTH) return null;
-  if (INVALID_TOKEN_CHAR_RE.test(trimmed)) return null;
+  if (!VALID_BEARER_TOKEN_RE.test(trimmed)) return null;
   return trimmed;
 }
 

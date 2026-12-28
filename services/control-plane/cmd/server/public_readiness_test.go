@@ -119,6 +119,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 			{"iam", http.MethodGet, "/api/v1/iam/roles"},
 			{"iam", http.MethodGet, "/api/v1/workspaces"},
 			{"pki", http.MethodGet, "/api/v1/pki/ca.pem"},
+			{"pki", http.MethodPost, "/api/v1/pki/svids/revoke"},
 			{"telemetry", http.MethodGet, "/api/v1/telemetry/alerts"},
 			{"gateway", http.MethodGet, "/api/v1/gateway/tunnels"},
 		}
@@ -167,6 +168,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 			{http.MethodPost, "/api/v1/compliance/legal-holds", `{"reason":"audit","scope":"all"}`},
 			{http.MethodPost, "/api/v1/telemetry/alerts", `{"title":"high cpu","severity":"warning"}`},
 			{http.MethodPost, "/api/v1/pki/svids", `{"agent_id":"agent-1"}`},
+			{http.MethodPost, "/api/v1/pki/svids/revoke", `{"serial":"12345"}`},
 			{http.MethodPost, "/api/v1/gateway/tunnels/tun-1/revoke", `{}`},
 		}
 		for _, tc := range cases {
@@ -187,6 +189,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 			{"/api/v1/topology/regions/leases/acquire", `{"region":"us-east-1","leader_instance_id":"cp-1","ttl_seconds":30}`},
 			{"/api/v1/workspaces", `{"slug":"ws-op-denied","name":"Denied"}`},
 			{"/api/v1/pki/svids", `{"agent_id":"agent-1"}`},
+			{"/api/v1/pki/svids/revoke", `{"serial":"12345"}`},
 		}
 		for _, tc := range adminOnly {
 			w := call(operatorTok, http.MethodPost, tc.path, tc.body)
@@ -196,7 +199,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 		}
 	})
 
-	// 4. /livez returns 200 with version 1.32.0 and /metrics returns valid Prometheus 0.0.4 exposition.
+	// 4. /livez returns 200 with version 1.33.0 and /metrics returns valid Prometheus 0.0.4 exposition.
 	t.Run("livez_version_and_metrics_exposition", func(t *testing.T) {
 		w := call("", http.MethodGet, "/livez", "")
 		if w.Code != http.StatusOK {
@@ -210,7 +213,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &livez); err != nil {
 			t.Fatalf("decode /livez JSON: %v", err)
 		}
-		if livez.Status != "ok" || livez.Service != "intermind-control-plane" || livez.Version != "1.32.0" {
+		if livez.Status != "ok" || livez.Service != "intermind-control-plane" || livez.Version != "1.33.0" {
 			t.Fatalf("unexpected /livez payload: %+v", livez)
 		}
 
@@ -245,6 +248,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 			"/api/v1/telemetry/alerts",
 			"/api/v1/workspaces",
 			"/api/v1/pki/svids",
+			"/api/v1/pki/svids/revoke",
 		}
 		malformedPayloads := []string{
 			`{not-valid-json`,

@@ -42,6 +42,10 @@ describe('shared security hardening (v1.15.0)', () => {
       '/\\evil.example.com',
       'http://ok.example/\r\nX-Injected: 1',
       'http://ok.example/\x00bad',
+      'https://user:pass@api.example.com',
+      'https://token@api.example.com',
+      'http://user:@api.example.com:8000',
+      'http://:pass@api.example.com:8000',
     ];
 
     for (const unsafe of unsafeUrls) {
@@ -66,6 +70,15 @@ describe('shared security hardening (v1.15.0)', () => {
       'tok\x00foo',
       'tok\x1ffoo',
       'tok\x7ffoo',
+      'tok\u0080foo',
+      'tok\u0085foo',
+      'tok\u009ffoo',
+      'tok\u200bfoo',
+      'tok\u202efoo',
+      'tok\u2066foo',
+      'tok\ufefffoo',
+      'tok\u00e9foo',
+      'tok中foo',
       'two words',
       'a'.repeat(MAX_AUTH_TOKEN_LENGTH + 1),
     ];

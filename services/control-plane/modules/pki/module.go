@@ -49,6 +49,7 @@ func (m *Module) RegisterRoutes(router gin.IRoutes) {
 
 	router.GET("/api/v1/pki/ca.pem", readGuard, m.handler.GetCABundle)
 	router.POST("/api/v1/pki/svids", adminGuard, m.handler.IssueSVID)
+	router.POST("/api/v1/pki/svids/revoke", adminGuard, m.handler.RevokeSVID)
 }
 
 func (m *Module) RegisterCapabilities() error {

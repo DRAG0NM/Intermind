@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -32,21 +33,27 @@ func setupPKIRouter(t *testing.T) (*gin.Engine, *app.Service, []byte) {
 	r := gin.New()
 	r.Use(kernel.WorkspaceActorMiddleware(secret, true), kernel.RequireRoles("admin"))
 	r.POST("/api/v1/pki/svids", h.IssueSVID)
+	r.POST("/api/v1/pki/svids/revoke", h.RevokeSVID)
 	return r, svc, secret
 }
 
-func mintAdminToken(t *testing.T, secret []byte, ws string) string {
+func mintRoleToken(t *testing.T, secret []byte, ws, role string) string {
 	t.Helper()
 	tok, err := kernel.MintSignedToken(secret, kernel.SignedTokenClaims{
 		WorkspaceID: contractsWorkspaceID(ws),
-		ActorID:     "pki-admin",
-		Roles:       []string{"admin"},
+		ActorID:     "pki-" + role,
+		Roles:       []string{role},
 		Exp:         time.Now().UTC().Add(5 * time.Minute).Unix(),
 	})
 	if err != nil {
 		t.Fatalf("MintSignedToken failed: %v", err)
 	}
 	return tok
+}
+
+func mintAdminToken(t *testing.T, secret []byte, ws string) string {
+	t.Helper()
+	return mintRoleToken(t, secret, ws, "admin")
 }
 
 func contractsWorkspaceID(ws string) contracts.WorkspaceID {
@@ -199,5 +206,136 @@ func TestIssueSVIDHTTPRejectsBadTTLAndSANs(t *testing.T) {
 				t.Fatalf("expected 400 for %s, got %d: %s", tc.name, w.Code, w.Body.String())
 			}
 		})
+	}
+}
+
+func TestRevokeSVIDHTTPLifecycleIsolationAndValidation(t *testing.T) {
+	r, svc, secret := setupPKIRouter(t)
+	alphaAdmin := mintAdminToken(t, secret, "ws_alpha_01")
+	betaAdmin := mintAdminToken(t, secret, "ws_beta_02")
+	alphaViewer := mintRoleToken(t, secret, "ws_alpha_01", "viewer")
+	alphaOperator := mintRoleToken(t, secret, "ws_alpha_01", "operator")
+
+	// 1. Issue SVID for ws_alpha_01 and verify it succeeds.
+	issueW := httptest.NewRecorder()
+	issueReq := httptest.NewRequest(http.MethodPost, "/api/v1/pki/svids", bytes.NewBufferString(`{"agent_id":"agent-rev-01"}`))
+	issueReq.Header.Set(kernel.HeaderAuthorization, "Bearer "+alphaAdmin)
+	issueReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(issueW, issueReq)
+	if issueW.Code != http.StatusCreated {
+		t.Fatalf("expected 201 issuing svid, got %d: %s", issueW.Code, issueW.Body.String())
+	}
+	var issued struct {
+		CertPEM string `json:"cert_pem"`
+	}
+	if err := json.Unmarshal(issueW.Body.Bytes(), &issued); err != nil {
+		t.Fatalf("decode issued response: %v", err)
+	}
+	block, _ := pem.Decode([]byte(issued.CertPEM))
+	if block == nil {
+		t.Fatalf("expected PEM cert block, got %q", issued.CertPEM)
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse cert: %v", err)
+	}
+	if _, err := svc.VerifySVID(leaf); err != nil {
+		t.Fatalf("expected fresh SVID to verify, got %v", err)
+	}
+	serial := leaf.SerialNumber.String()
+	revokeBody := fmt.Sprintf(`{"serial":%q}`, serial)
+
+	// 2. Viewer and operator tokens are denied with 403.
+	for name, tok := range map[string]string{
+		"viewer":   alphaViewer,
+		"operator": alphaOperator,
+	} {
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/pki/svids/revoke", bytes.NewBufferString(revokeBody))
+		req.Header.Set(kernel.HeaderAuthorization, "Bearer "+tok)
+		req.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s revoke, got %d: %s", name, w.Code, w.Body.String())
+		}
+	}
+
+	// 3. Cross-workspace revoke is denied with 403 and leaves SVID valid.
+	crossW := httptest.NewRecorder()
+	crossReq := httptest.NewRequest(http.MethodPost, "/api/v1/pki/svids/revoke", bytes.NewBufferString(revokeBody))
+	crossReq.Header.Set(kernel.HeaderAuthorization, "Bearer "+betaAdmin)
+	crossReq.Header.Set("Content-Type", "application/json")
+	r.ServeHTTP(crossW, crossReq)
+	if crossW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-workspace revoke, got %d: %s", crossW.Code, crossW.Body.String())
+	}
+	if _, err := svc.VerifySVID(leaf); err != nil {
+		t.Fatalf("cross-workspace revoke should not invalidate SVID, got %v", err)
+	}
+
+	// 4. Malformed JSON, unknown fields, trailing payload, empty/invalid serial return 400.
+	badCases := []struct {
+		name string
+		body string
+	}{
+		{"malformed_json", `{not-valid`},
+		{"array_json", `[]`},
+		{"empty_body", ``},
+		{"unknown_field", fmt.Sprintf(`{"serial":%q,"extra":true}`, serial)},
+		{"trailing_garbage", fmt.Sprintf(`{"serial":%q}{"serial":"extra"}`, serial)},
+		{"missing_serial", `{}`},
+		{"empty_serial", `{"serial":""}`},
+		{"whitespace_serial", `{"serial":"  12345  "}`},
+		{"control_char_serial", `{"serial":"123\n45"}`},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/pki/svids/revoke", bytes.NewBufferString(tc.body))
+			req.Header.Set(kernel.HeaderAuthorization, "Bearer "+alphaAdmin)
+			req.Header.Set("Content-Type", "application/json")
+			r.ServeHTTP(w, req)
+			if w.Code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d: %s", tc.name, w.Code, w.Body.String())
+			}
+		})
+	}
+
+	// 5. Missing workspace context fails closed with 401.
+	unauthed := gin.New()
+	unauthed.POST("/api/v1/pki/svids/revoke", pkihttp.NewHandler(svc).RevokeSVID)
+	unauthW := httptest.NewRecorder()
+	unauthReq := httptest.NewRequest(http.MethodPost, "/api/v1/pki/svids/revoke", bytes.NewBufferString(revokeBody))
+	unauthReq.Header.Set("Content-Type", "application/json")
+	unauthed.ServeHTTP(unauthW, unauthReq)
+	if unauthW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without workspace context, got %d: %s", unauthW.Code, unauthW.Body.String())
+	}
+
+	// 6. Owner admin revokes SVID -> 200 {"revoked": true, "serial": "..."}, repeat is idempotent.
+	for attempt := 1; attempt <= 2; attempt++ {
+		revW := httptest.NewRecorder()
+		revReq := httptest.NewRequest(http.MethodPost, "/api/v1/pki/svids/revoke", bytes.NewBufferString(revokeBody))
+		revReq.Header.Set(kernel.HeaderAuthorization, "Bearer "+alphaAdmin)
+		revReq.Header.Set("Content-Type", "application/json")
+		r.ServeHTTP(revW, revReq)
+		if revW.Code != http.StatusOK {
+			t.Fatalf("attempt %d: expected 200 revoking svid, got %d: %s", attempt, revW.Code, revW.Body.String())
+		}
+		var revResp struct {
+			Revoked bool   `json:"revoked"`
+			Serial  string `json:"serial"`
+		}
+		if err := json.Unmarshal(revW.Body.Bytes(), &revResp); err != nil {
+			t.Fatalf("decode revoke response: %v", err)
+		}
+		if !revResp.Revoked || revResp.Serial != serial {
+			t.Fatalf("unexpected revoke response: %+v (want revoked=true serial=%q)", revResp, serial)
+		}
+	}
+
+	// 7. Verify now returns ErrSVIDRevoked.
+	if _, err := svc.VerifySVID(leaf); !errors.Is(err, app.ErrSVIDRevoked) {
+		t.Fatalf("expected ErrSVIDRevoked after HTTP revoke, got %v", err)
 	}
 }

@@ -41,10 +41,23 @@ const FORBIDDEN_TOKEN_CHARS = [
   '\x7f',
   ' ',
   '\t',
+  '\u0080', // C1 Padding Character
+  '\u0085', // C1 Next Line (NEL)
+  '\u009f', // C1 Application Program Command
   '\u00a0', // NBSP (\s)
+  '\u200b', // Zero-Width Space
+  '\u200c', // Zero-Width Non-Joiner
+  '\u200d', // Zero-Width Joiner
   '\u2028', // Line Separator (\s)
   '\u2029', // Paragraph Separator (\s)
+  '\u202e', // Right-to-Left Override (Bidi)
+  '\u2060', // Word Joiner
+  '\u2066', // Left-to-Right Isolate (Bidi)
+  '\u2069', // Pop Directional Isolate (Bidi)
   '\ufeff', // BOM (\s)
+  '\u00e9', // Non-ASCII Latin-1
+  '中', // Non-ASCII CJK
+  '🔑', // Non-ASCII emoji
 ];
 const FALLBACK_URL = 'http://localhost:8000';
 
@@ -88,10 +101,24 @@ describe('shared adversarial fuzz suite', () => {
       expect(sanitizeBearerToken(val)).toBeNull();
     }
 
-    // Note: auth.ts rejects [\u0000-\u0020\u007f\s]; non-whitespace Unicode format/bidi
-    // characters like U+202E / U+200B are tracked as a hardening follow-up.
-    expect(sanitizeBearerToken('tok\u2028bad')).toBeNull();
-    expect(sanitizeBearerToken('tok\u2029bad')).toBeNull();
+    // Reject C1 controls, zero-width/format chars, bidi overrides, and non-ASCII tokens (RFC 7230 VCHAR only).
+    const unicodeRejected = [
+      'tok\u0080bad',
+      'tok\u0085bad',
+      'tok\u009fbad',
+      'tok\u200bbad',
+      'tok\u2028bad',
+      'tok\u2029bad',
+      'tok\u202ebad',
+      'tok\u2066bad',
+      'tok\ufeffbad',
+      'tok\u00e9bad',
+      'tok中bad',
+      'tok🔑bad',
+    ];
+    for (const bad of unicodeRejected) {
+      expect(sanitizeBearerToken(bad)).toBeNull();
+    }
   });
 
   it('maintains clean auth roundtrip and clears prior token on invalid update or clearAuthSession', () => {
@@ -154,10 +181,16 @@ describe('shared adversarial fuzz suite', () => {
     );
     expect(sanitizeBaseUrl('/api/v1/', FALLBACK_URL)).toBe('/api/v1');
 
-    // Note: sanitizeBaseUrl currently allows http/https URLs without stripping user:pass@;
-    // explicitly verify URL parse stability here and track credential rejection in api.ts.
-    const withCreds = sanitizeBaseUrl('https://user:pass@example.com/api/', FALLBACK_URL);
-    expect(withCreds).toBe('https://user:pass@example.com/api');
+    // Fail closed when embedded URL credentials are present (parity with Go & Python validators).
+    const credentialedUrls = [
+      'https://user:pass@example.com/api/',
+      'https://token@api.example.com',
+      'http://user:@api.example.com:8000',
+      'http://:pass@api.example.com:8000',
+    ];
+    for (const credUrl of credentialedUrls) {
+      expect(sanitizeBaseUrl(credUrl, FALLBACK_URL)).toBe(FALLBACK_URL);
+    }
   });
 
   it('rejects oversized Content-Length and multi-byte UTF-8 JSON bodies exceeding MAX_API_JSON_BYTES', async () => {
