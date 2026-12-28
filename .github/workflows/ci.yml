@@ -284,6 +284,9 @@ jobs:
       - name: Run open-source dataset benchmark (Loghub-2k + RCAEval + OpenRCA)
         run: uv run python -m evals.dataset_benchmark
 
+      - name: Run 50-case OWASP agentic red-team benchmark
+        run: uv run python -m evals.redteam_benchmark
+
   chaos-lab:
     name: Chaos Lab
     runs-on: ubuntu-latest

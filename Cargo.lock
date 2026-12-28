@@ -961,7 +961,7 @@ dependencies = [
 
 [[package]]
 name = "intermind-agent"
-version = "1.29.0"
+version = "1.30.0"
 dependencies = [
  "chrono",
  "crc32fast",
@@ -989,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "intermind-guard"
-version = "1.29.0"
+version = "1.30.0"
 dependencies = [
  "aho-corasick",
  "base64 0.22.1",
@@ -1018,7 +1018,7 @@ dependencies = [
 
 [[package]]
 name = "intermind-plugin-host"
-version = "1.29.0"
+version = "1.30.0"
 dependencies = [
  "hex",
  "hmac",

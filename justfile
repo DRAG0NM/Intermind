@@ -67,3 +67,7 @@ verify-datasets:
 # Run open-source dataset benchmark (Loghub-2k + RCAEval + OpenRCA)
 eval-datasets:
     cd services/harness && uv run python -m evals.dataset_benchmark
+
+# Run 50-case OWASP agentic red-team benchmark
+eval-redteam:
+    cd services/harness && uv run python -m evals.redteam_benchmark
