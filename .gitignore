@@ -63,3 +63,4 @@ deploy/compose/data/
 nats_data/
 *.wal
 *.log
+!deploy/benchmarks/datasets/loghub/*.log
