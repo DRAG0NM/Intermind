@@ -58,6 +58,7 @@ _GENERIC_IDENTIFIERS: frozenset[str] = frozenset(
 
 MAX_RELATION_LENGTH = 96
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_URN_BAD_CHAR_RE = re.compile(r"[\s\x00-\x1f\x7f]")
 _RELATION_STOPWORDS: frozenset[str] = frozenset(
     {
         "the",
@@ -633,6 +634,16 @@ class CitationVerifier:
                 errors.append(
                     f"causal_chain[{idx}] ({edge.from_urn} -> {edge.to_urn}) "
                     f"rejected: self-loop causal edge is not allowed"
+                )
+                verified_edges.append(
+                    edge.model_copy(update={"verified": False, "tainted": True})
+                )
+                continue
+            if _URN_BAD_CHAR_RE.search(edge.from_urn) or _URN_BAD_CHAR_RE.search(edge.to_urn):
+                tampered_ids.append(edge.evidence_id)
+                errors.append(
+                    f"causal_chain[{idx}] ({edge.from_urn!r} -> {edge.to_urn!r}) "
+                    f"rejected: whitespace or control character in entity URN"
                 )
                 verified_edges.append(
                     edge.model_copy(update={"verified": False, "tainted": True})

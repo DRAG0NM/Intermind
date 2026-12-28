@@ -276,9 +276,14 @@ func NewKubeRESTClient(cfg KubeClientConfig) (*KubeRESTClient, error) {
 			}
 		}
 		httpClient = &http.Client{
-			Timeout:   timeout,
-			Transport: transport,
+			Timeout:       timeout,
+			Transport:     transport,
+			CheckRedirect: disallowKubeRedirects,
 		}
+	} else {
+		cloned := *httpClient
+		cloned.CheckRedirect = disallowKubeRedirects
+		httpClient = &cloned
 	}
 
 	tokenFile := strings.TrimSpace(cfg.TokenFile)
@@ -470,6 +475,18 @@ type kubeScaleWire struct {
 	} `json:"spec"`
 }
 
+func disallowKubeRedirects(_ *http.Request, _ []*http.Request) error {
+	return http.ErrUseLastResponse
+}
+
+func redactKubeToken(s, tok string) string {
+	if tok == "" || s == "" {
+		return s
+	}
+	s = strings.ReplaceAll(s, "Bearer "+tok, "Bearer [REDACTED]")
+	return strings.ReplaceAll(s, tok, "[REDACTED]")
+}
+
 func (c *KubeRESTClient) doJSON(ctx context.Context, namespace, method, endpoint, contentType string, body any, out any) error {
 	var bodyReader io.Reader
 	if body != nil {
@@ -495,18 +512,31 @@ func (c *KubeRESTClient) doJSON(ctx context.Context, namespace, method, endpoint
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 
-	resp, err := c.httpClient.Do(req)
+	httpClient := c.httpClient
+	if httpClient.CheckRedirect == nil {
+		cloned := *httpClient
+		cloned.CheckRedirect = disallowKubeRedirects
+		httpClient = &cloned
+	}
+
+	resp, err := httpClient.Do(req)
 	if err != nil {
+		if tok != "" && strings.Contains(err.Error(), tok) {
+			return fmt.Errorf("kubernetes API %s %s: %s", method, endpoint, redactKubeToken(err.Error(), tok))
+		}
 		return fmt.Errorf("kubernetes API %s %s: %w", method, endpoint, err)
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxKubeResponseBytes))
 	if err != nil {
+		if tok != "" && strings.Contains(err.Error(), tok) {
+			return fmt.Errorf("read kubernetes API response: %s", redactKubeToken(err.Error(), tok))
+		}
 		return fmt.Errorf("read kubernetes API response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(respBytes))
+		msg := redactKubeToken(strings.TrimSpace(string(respBytes)), tok)
 		if len(msg) > 512 {
 			msg = msg[:512]
 		}

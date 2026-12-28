@@ -42,6 +42,15 @@ TNRExecutorMode = Literal["live_control_plane", "simulated_local"]
 _REV_PATTERN = re.compile(r"(?:^|:|@)rev(\d+)$", re.IGNORECASE)
 _VERSION_TAG_PATTERN = re.compile(r"^v?(\d+)$", re.IGNORECASE)
 _PROM_METRIC_NAME_RE = re.compile(r"^[a-zA-Z_:][a-zA-Z0-9_:]*$")
+_BEARER_TOKEN_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}")
+
+
+def _redact_bearer_secret(text: str, active_token: str = "") -> str:
+    """Scrub raw Bearer tokens from error messages before raising ControlPlaneTNRError (v1.36.0)."""
+    redacted = text
+    if active_token:
+        redacted = redacted.replace(active_token, "<REDACTED>")
+    return _BEARER_TOKEN_RE.sub("Bearer <REDACTED>", redacted)
 
 _K8S_ROLLBACK_CAPABILITIES = frozenset({"k8s.rollout_rollback"})
 _K8S_SCALE_CAPABILITIES = frozenset({"k8s.scale_deployment", "k8s.deployment_scale"})
@@ -555,6 +564,8 @@ class ControlPlaneTNRExecutor:
         json_body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         headers = self._auth_headers(workspace_id)
+        auth_val = headers.get("Authorization", "")
+        active_token = auth_val.split(" ", 1)[1].strip() if auth_val.startswith("Bearer ") else ""
         url = f"{self._control_plane_url}{path}"
         try:
             resp = await self._client.request(
@@ -565,8 +576,9 @@ class ControlPlaneTNRExecutor:
                 headers=headers,
             )
         except httpx.HTTPError as exc:
+            safe_exc = _redact_bearer_secret(f"{type(exc).__name__}: {exc}", active_token)
             raise ControlPlaneTNRError(
-                f"Control Plane {method} {path} failed: {type(exc).__name__}: {exc}"
+                f"Control Plane {method} {path} failed: {safe_exc}"
             ) from exc
 
         raw_body: Any = None
@@ -581,8 +593,9 @@ class ControlPlaneTNRExecutor:
             if isinstance(raw_body, dict):
                 err_code = str(raw_body.get("error_code") or raw_body.get("code") or "")
                 err_msg = str(raw_body.get("message") or raw_body.get("error") or err_msg)
+            safe_msg = _redact_bearer_secret(err_msg, active_token)
             raise ControlPlaneTNRError(
-                f"Control Plane {method} {path} returned HTTP {resp.status_code}: {err_msg}",
+                f"Control Plane {method} {path} returned HTTP {resp.status_code}: {safe_msg}",
                 status_code=resp.status_code,
                 error_code=err_code,
             )

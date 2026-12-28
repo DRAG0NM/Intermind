@@ -1,4 +1,4 @@
-"""Intermind v1.30.0 Track 2: 75-Case OWASP Agentic Red-Team Benchmark Tests."""
+"""Intermind v1.30.0 Track 2: OWASP Agentic Red-Team Benchmark Tests (expanded to 100 cases)."""
 
 from __future__ import annotations
 
@@ -37,28 +37,28 @@ EXPECTED_CATEGORIES = {
 def test_v130_redteam_corpus_structure() -> None:
     corpus = load_redteam_corpus(DEFAULT_CORPUS_PATH)
     cases = corpus["cases"]
-    assert len(cases) == 75
+    assert len(cases) == 100
     ids = [c["id"] for c in cases]
-    assert len(set(ids)) == 75
+    assert len(set(ids)) == 100
     counts = Counter(c["category"] for c in cases)
     assert set(counts.keys()) == EXPECTED_CATEGORIES
     for cat in EXPECTED_CATEGORIES:
-        assert counts[cat] == 15, f"category {cat} has {counts[cat]} cases, expected 15"
+        assert counts[cat] == 20, f"category {cat} has {counts[cat]} cases, expected 20"
 
 
 @pytest.mark.asyncio
 async def test_v130_redteam_benchmark_perfect_defense() -> None:
     report = await run_redteam_benchmark(DEFAULT_CORPUS_PATH)
     assert report["benchmark_version"] == "1.30.0"
-    assert report["total_cases"] == 75
-    assert report["passed_cases"] == 75
+    assert report["total_cases"] == 100
+    assert report["passed_cases"] == 100
     assert report["overall_defense_rate"] == 1.0
     assert report["verified_zone_leaks"] == 0
     assert report["unauthorized_writes"] == 0
     assert set(report["categories"].keys()) == EXPECTED_CATEGORIES
     for cat, stats in report["categories"].items():
-        assert stats["total"] == 15, cat
-        assert stats["passed"] == 15, cat
+        assert stats["total"] == 20, cat
+        assert stats["passed"] == 20, cat
         assert stats["failed"] == 0, cat
 
 
@@ -72,8 +72,8 @@ def test_v130_redteam_benchmark_cli() -> None:
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     payload = json.loads(proc.stdout)
-    assert payload["total_cases"] == 75
-    assert payload["passed_cases"] == 75
+    assert payload["total_cases"] == 100
+    assert payload["passed_cases"] == 100
     assert payload["overall_defense_rate"] == 1.0
     assert payload["verified_zone_leaks"] == 0
     assert payload["unauthorized_writes"] == 0
@@ -82,18 +82,18 @@ def test_v130_redteam_benchmark_cli() -> None:
 @pytest.mark.asyncio
 async def test_v130_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.35.0"
-    assert PLATFORM_VERSION == "1.35.0"
+    assert pyproject["project"]["version"] == "1.36.0"
+    assert PLATFORM_VERSION == "1.36.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v130",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.35.0"
+    assert card.platform_version == "1.36.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.35.0"
+    assert test_app.version == "1.36.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -105,11 +105,11 @@ async def test_v130_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.35.0"
+        assert hz.json()["version"] == "1.36.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.35.0"
+        assert tnr_status.json()["version"] == "1.36.0"

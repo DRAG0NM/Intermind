@@ -883,7 +883,7 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
         ) as client:
             hz = await client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["version"] == "1.35.0"
+            assert hz.json()["version"] == "1.36.0"
             assert hz.json()["tnr_executor_mode"] == "simulated_local"
             assert hz.json()["tnrExecutorMode"] == "simulated_local"
 
@@ -909,7 +909,7 @@ async def test_lifespan_wires_and_closes_live_executor_and_exposes_mode(
         ) as client:
             hz = await client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["version"] == "1.35.0"
+            assert hz.json()["version"] == "1.36.0"
             assert hz.json()["tnr_executor_mode"] == "live_control_plane"
             assert hz.json()["tnrExecutorMode"] == "live_control_plane"
 

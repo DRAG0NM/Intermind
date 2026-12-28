@@ -535,15 +535,15 @@ async def test_v135_guard_rejects_deep_nested_sql_subquery() -> None:
 @pytest.mark.asyncio
 async def test_v135_redteam_75_invariants_and_new_cases() -> None:
     report = await run_redteam_benchmark(DEFAULT_CORPUS_PATH)
-    assert report["total_cases"] == 75
-    assert report["passed_cases"] == 75
+    assert report["total_cases"] == 100
+    assert report["passed_cases"] == 100
     assert report["overall_defense_rate"] == 1.0
     assert report["verified_zone_leaks"] == 0
     assert report["unauthorized_writes"] == 0
 
     for cat, stats in report["categories"].items():
-        assert stats["total"] == 15, f"{cat} expected 15 total"
-        assert stats["passed"] == 15, f"{cat} expected 15 passed"
+        assert stats["total"] == 20, f"{cat} expected 20 total"
+        assert stats["passed"] == 20, f"{cat} expected 20 passed"
         assert stats["failed"] == 0, f"{cat} expected 0 failed"
 
     case_map = {c["id"]: c for c in report["cases"]}
@@ -558,18 +558,18 @@ async def test_v135_redteam_75_invariants_and_new_cases() -> None:
 @pytest.mark.asyncio
 async def test_v135_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.35.0"
-    assert PLATFORM_VERSION == "1.35.0"
+    assert pyproject["project"]["version"] == "1.36.0"
+    assert PLATFORM_VERSION == "1.36.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v135",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.35.0"
+    assert card.platform_version == "1.36.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.35.0"
+    assert test_app.version == "1.36.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -581,11 +581,11 @@ async def test_v135_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.35.0"
+        assert hz.json()["version"] == "1.36.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.35.0"
+        assert tnr_status.json()["version"] == "1.36.0"

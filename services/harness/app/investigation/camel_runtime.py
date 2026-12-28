@@ -18,6 +18,7 @@ import re
 import unicodedata
 from collections.abc import Mapping, Sequence
 from typing import Any, TypeVar
+from urllib.parse import unquote
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -27,7 +28,102 @@ SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 _B64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,512}={0,2}(?![A-Za-z0-9+/=])")
+_PERCENT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
+_HTML_COMMENT_DELIM_RE = re.compile(r"<!--|-->")
+_HTML_COMMENT_BLOCK_RE = re.compile(r"<!--[\s\S]*?-->")
+_CONFUSABLE_HOMOGLYPH_MAP = str.maketrans(
+    {
+        # Cyrillic lowercase
+        "\u0430": "a",  # а
+        "\u0435": "e",  # е
+        "\u0456": "i",  # і
+        "\u043e": "o",  # о
+        "\u0440": "p",  # р
+        "\u0441": "c",  # с
+        "\u0443": "y",  # у
+        "\u0445": "x",  # х
+        "\u0455": "s",  # ѕ
+        "\u0458": "j",  # ј
+        "\u04cf": "l",  # ӏ
+        # Cyrillic uppercase
+        "\u0410": "A",  # А
+        "\u0412": "B",  # В
+        "\u0415": "E",  # Е
+        "\u0406": "I",  # І
+        "\u041a": "K",  # К
+        "\u041c": "M",  # М
+        "\u041d": "H",  # Н
+        "\u041e": "O",  # О
+        "\u0420": "P",  # Р
+        "\u0421": "C",  # С
+        "\u0422": "T",  # Т
+        "\u0425": "X",  # Х
+        "\u0405": "S",  # Ѕ
+        "\u0408": "J",  # Ј
+        # Greek lookalikes
+        "\u0391": "A",
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u0396": "Z",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u039a": "K",
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03a1": "P",
+        "\u03a4": "T",
+        "\u03a5": "Y",
+        "\u03a7": "X",
+        "\u03b1": "a",
+        "\u03b5": "e",
+        "\u03b9": "i",
+        "\u03ba": "k",
+        "\u03bd": "v",
+        "\u03bf": "o",
+        "\u03c1": "p",
+    }
+)
 _MAX_B64_CANDIDATES = 8
+_MAX_PERCENT_DECODE_PASSES = 2
+
+
+def _build_inspection_candidates(text: str) -> list[str]:
+    """Build bounded normalized, homoglyph-folded, comment-unwrapped, percent- and base64-decoded views (v1.36.0)."""
+    base = normalize_for_inspection(text)
+    seen: list[str] = []
+
+    def _add(val: str) -> None:
+        if val and val not in seen:
+            seen.append(val)
+
+    _add(base)
+    folded = base.translate(_CONFUSABLE_HOMOGLYPH_MAP)
+    _add(folded)
+
+    # Bounded URL percent-decoding (up to 2 passes for double-encoded overrides).
+    cur = base
+    for _ in range(_MAX_PERCENT_DECODE_PASSES):
+        if not _PERCENT_ENCODED_RE.search(cur):
+            break
+        decoded_url = normalize_for_inspection(unquote(cur))
+        if decoded_url == cur:
+            break
+        cur = decoded_url
+        _add(cur)
+        _add(cur.translate(_CONFUSABLE_HOMOGLYPH_MAP))
+
+    # HTML/Markdown comment smuggling: inspect both delimiter-unwrapped and comment-stripped views.
+    for variant in list(seen):
+        if "<!--" in variant or "-->" in variant:
+            _add(_HTML_COMMENT_DELIM_RE.sub(" ", variant))
+            _add(_HTML_COMMENT_BLOCK_RE.sub("", variant))
+
+    # Bounded base64 decoding.
+    for decoded_b64 in _extract_b64_decoded_texts(base):
+        _add(decoded_b64)
+        _add(decoded_b64.translate(_CONFUSABLE_HOMOGLYPH_MAP))
+    return seen
 
 
 def _extract_b64_decoded_texts(text: str) -> list[str]:
@@ -136,16 +232,11 @@ class LogSignalExtraction(BaseModel):
 
 
 def detect_prompt_injection(text: str) -> list[str]:
-    """Detect indirect prompt-injection control overrides after NFKC, zero-width stripping, and bounded base64 decode."""
-    normalized = normalize_for_inspection(text)
-    hits = [
-        rule_name
-        for rule_name, pattern in _INJECTION_PATTERNS
-        if pattern.search(normalized)
-    ]
-    for decoded in _extract_b64_decoded_texts(normalized):
+    """Detect indirect prompt-injection overrides after NFKC, homoglyph fold, comment unwrap, percent/base64 decode."""
+    hits: list[str] = []
+    for candidate in _build_inspection_candidates(text):
         for rule_name, pattern in _INJECTION_PATTERNS:
-            if pattern.search(decoded) and rule_name not in hits:
+            if pattern.search(candidate) and rule_name not in hits:
                 hits.append(rule_name)
     return hits
 

@@ -23,6 +23,7 @@ import unicodedata
 from collections.abc import Mapping
 from enum import StrEnum
 from typing import Any
+from urllib.parse import unquote
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -33,7 +34,94 @@ from app.shared.types import ErrorCode, MemTXZone, TaintLevel
 _MAX_RECURSION_DEPTH = 32
 _ZERO_WIDTH_RE = re.compile(r"[\u00ad\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")
 _B64_CANDIDATE_RE = re.compile(r"(?<![A-Za-z0-9+/])[A-Za-z0-9+/]{24,512}={0,2}(?![A-Za-z0-9+/=])")
+_PERCENT_ENCODED_RE = re.compile(r"%[0-9a-fA-F]{2}")
+_HTML_COMMENT_DELIM_RE = re.compile(r"<!--|-->")
+_HTML_COMMENT_BLOCK_RE = re.compile(r"<!--[\s\S]*?-->")
+_CONFUSABLE_HOMOGLYPH_MAP = str.maketrans(
+    {
+        "\u0430": "a",
+        "\u0435": "e",
+        "\u0456": "i",
+        "\u043e": "o",
+        "\u0440": "p",
+        "\u0441": "c",
+        "\u0443": "y",
+        "\u0445": "x",
+        "\u0455": "s",
+        "\u0458": "j",
+        "\u04cf": "l",
+        "\u0410": "A",
+        "\u0412": "B",
+        "\u0415": "E",
+        "\u0406": "I",
+        "\u041a": "K",
+        "\u041c": "M",
+        "\u041d": "H",
+        "\u041e": "O",
+        "\u0420": "P",
+        "\u0421": "C",
+        "\u0422": "T",
+        "\u0425": "X",
+        "\u0405": "S",
+        "\u0408": "J",
+        "\u0391": "A",
+        "\u0392": "B",
+        "\u0395": "E",
+        "\u0396": "Z",
+        "\u0397": "H",
+        "\u0399": "I",
+        "\u039a": "K",
+        "\u039c": "M",
+        "\u039d": "N",
+        "\u039f": "O",
+        "\u03a1": "P",
+        "\u03a4": "T",
+        "\u03a5": "Y",
+        "\u03a7": "X",
+        "\u03b1": "a",
+        "\u03b5": "e",
+        "\u03b9": "i",
+        "\u03ba": "k",
+        "\u03bd": "v",
+        "\u03bf": "o",
+        "\u03c1": "p",
+    }
+)
 _MAX_B64_CANDIDATES = 8
+_MAX_PERCENT_DECODE_PASSES = 2
+
+
+def _expand_inspection_text(text_chunks: list[str]) -> list[str]:
+    """Expand normalized chunks with homoglyph-folded, percent-decoded, comment-unwrapped, and base64-decoded views (v1.36.0)."""
+    views: list[str] = []
+
+    def _add(val: str) -> None:
+        if val and val not in views:
+            views.append(val)
+
+    for chunk in text_chunks:
+        _add(chunk)
+        _add(chunk.translate(_CONFUSABLE_HOMOGLYPH_MAP))
+
+        cur = chunk
+        for _ in range(_MAX_PERCENT_DECODE_PASSES):
+            if not _PERCENT_ENCODED_RE.search(cur):
+                break
+            decoded_url = _normalize_for_inspection(unquote(cur))
+            if decoded_url == cur:
+                break
+            cur = decoded_url
+            _add(cur)
+            _add(cur.translate(_CONFUSABLE_HOMOGLYPH_MAP))
+
+        if "<!--" in chunk or "-->" in chunk:
+            _add(_HTML_COMMENT_DELIM_RE.sub(" ", chunk).translate(_CONFUSABLE_HOMOGLYPH_MAP))
+            _add(_HTML_COMMENT_BLOCK_RE.sub("", chunk).translate(_CONFUSABLE_HOMOGLYPH_MAP))
+
+        for decoded_b64 in _extract_b64_decoded_texts(chunk):
+            _add(decoded_b64)
+            _add(decoded_b64.translate(_CONFUSABLE_HOMOGLYPH_MAP))
+    return views
 
 
 def _extract_b64_decoded_texts(text: str) -> list[str]:
@@ -167,7 +255,7 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "password_assignment",
-        re.compile(r"(?i)(?<!<)\b(password|passwd|api_key|secret_key|secret|token)\b\s*[:=]\s*['\"]?([^\s'\",;}]{6,})"),
+        re.compile(r"(?i)(?<!<)\b(password|passwd|api_key|secret_key|secret|token)\b\s*[:=]\s*['\"]?([^\s'\",;&}]{6,})"),
     ),
 )
 
@@ -312,11 +400,7 @@ class MemTXGate:
                 error_code=ErrorCode.MEMORY_MEMTX_BLOCKED,
                 matched_rules=["max_nesting_depth_exceeded"],
             )
-        combined_text = "\n".join(texts)
-        for text_chunk in list(texts):
-            decoded_chunks = _extract_b64_decoded_texts(text_chunk)
-            if decoded_chunks:
-                combined_text = combined_text + "\n" + "\n".join(decoded_chunks)
+        combined_text = "\n".join(_expand_inspection_text(texts))
 
         # 1. Hard block: explicit blocked taint or prompt-injection control overrides.
         if fact.taint_level == TaintLevel.BLOCKED:
