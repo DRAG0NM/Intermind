@@ -157,14 +157,19 @@ _CANONICAL_OPERATIONAL_RELATIONS: frozenset[str] = frozenset(
         "client_saturation",
         "crashloop_consumer_lag",
         "dropped_ssh_tunnel",
+        "acquire_timeout_503_spike",
+        "cgroup_oomkilled_exit_137",
+        "client_wait_queue_saturation",
         "exclusive_migration_lock",
         "exhausted_pool",
         "impacted_dependency",
         "investigated_dependency",
+        "memory_limit_regression_and_leak",
         "mtls_503_handshake_failure",
         "pool_config_cut_and_unindexed_query",
         "pool_exhausted",
         "pool_reduced",
+        "pool_size_regression_rev5",
         "propagated_502",
         "propagated_504_timeout",
         "propagated_5xx",
@@ -185,6 +190,7 @@ _CANONICAL_OPERATIONAL_RELATIONS: frozenset[str] = frozenset(
         "unreachable_backend_mismatch",
         "upstream_502",
         "upstream_502_503_spike",
+        "upstream_503_cascade",
     }
 )
 

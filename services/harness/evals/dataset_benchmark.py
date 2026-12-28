@@ -6,15 +6,15 @@ Runnable via:
 
 Evaluates authentic open-source AIOps/SRE corpora strictly through real Intermind
 harness modules:
-1. ``loghub`` — All 20,000 lines of real ``Loghub-2k`` system logs (10 corpora):
+1. ``loghub`` — All 24,000 lines of real ``Loghub-2k`` system logs (12 corpora):
    - ``ThreeLayerFingerprinter`` dedup/compression ratio & layer breakdown
    - ``GuardEnforcementRouter`` offline secret redaction throughput & 100% canary recall
    - ``MemTXGate`` OWASP ASI06 quarantine & prompt-injection blocking
-2. ``rcaeval`` — ``phamquiluan/RCAEval`` RE2/RE3 multi-modal fault cases (8 cases):
+2. ``rcaeval`` — ``phamquiluan/RCAEval`` RE1/RE2/RE3 fault cases (10 cases):
    - Strict zero ground-truth leakage check
    - Blind observation-only anomaly localization & trace call-graph causal synthesis
    - ``CitationVerifier`` + ``PAVEScorer``
-3. ``openrca`` — ``microsoft/OpenRCA`` enterprise multi-modal cases (6 cases across Bank/Market/Telecom):
+3. ``openrca`` — ``microsoft/OpenRCA`` enterprise multi-modal cases (8 cases across Bank/Market/Telecom):
    - Strict zero ground-truth leakage check
    - Blind causal attribution + ``CitationVerifier`` + ``PAVEScorer``
    - ``HippoRAGRetriever`` vs ``AMemRetriever`` multi-hop recall on parsed topology
@@ -276,7 +276,7 @@ async def run_loghub_benchmark(loghub_dir: Path = DEFAULT_LOGHUB_DIR) -> dict[st
     guard = GuardEnforcementRouter(env={})
     sample_lines: list[str] = []
     for source in sorted(corpus):
-        sample_lines.extend(corpus[source][:125])  # Real lines across all 10 corpora.
+        sample_lines.extend(corpus[source][:125])  # Real lines across all 12 corpora.
 
     canary_hits = 0
     canary_total = 0

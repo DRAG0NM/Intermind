@@ -511,7 +511,7 @@ async def test_monty_lifespan_warmup_and_shutdown(monkeypatch: pytest.MonkeyPatc
     monkeypatch.delenv("NATS_URL", raising=False)
 
     app_v15 = create_app(auth_secret=AUTH_SECRET)
-    assert app_v15.version == "1.31.0"
+    assert app_v15.version == "1.32.0"
     async with app_v15.router.lifespan_context(app_v15):
         assert app_v15.state.monty_pool_warm is True
         async with httpx.AsyncClient(
@@ -519,7 +519,7 @@ async def test_monty_lifespan_warmup_and_shutdown(monkeypatch: pytest.MonkeyPatc
         ) as client:
             hz = await client.get("/healthz")
             assert hz.status_code == 200
-            assert hz.json()["version"] == "1.31.0"
+            assert hz.json()["version"] == "1.32.0"
             assert hz.json()["montyPoolWarm"] is True
 
     assert app_v15.state.monty_pool_warm is False

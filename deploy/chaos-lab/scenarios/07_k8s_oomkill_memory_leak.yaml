@@ -1,0 +1,209 @@
+schema_version: "1.0"
+id: "k8s_oomkill_memory_leak"
+incident_id: "INC-2047"
+workspace_id: "ws_prod_01"
+title: "Checkout Worker OOMKilled (ExitCode 137) — Memory Limit Regression & Heap Leak"
+benchmark_alignment:
+  - "OpenRCA 2.0 (PAVE)"
+  - "RCAEval"
+severity: "critical"
+fault_category: "k8s_oomkill_memory_leak"
+summary: >-
+  Deployment checkout-worker rev19 lowered the container memory limit from
+  2048Mi to 512Mi while introducing an unbounded order-hydration buffer leak.
+  Pods exceeded their cgroup limit and terminated with OOMKilled (ExitCode=137),
+  leaving only 1/5 replicas ready and cascading HTTP 503 timeouts to api-gateway.
+
+timeline:
+  baseline_valid_at: "2026-12-22T10:00:00Z"
+  fault_injected_at: "2026-12-22T10:08:15Z"
+  alert_fired_at: "2026-12-22T10:09:40Z"
+  resolved_target_at: "2026-12-22T10:13:00Z"
+
+topology_entities:
+  - entity_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+    entity_kind: "deployment"
+    name: "checkout-worker"
+    version: 19
+    observed_at: "2026-12-22T10:09:40Z"
+    labels:
+      env: "prod"
+      namespace: "checkout"
+      revision: "19"
+    properties:
+      image_tag: "v4.2.0"
+      previous_image_tag: "v4.1.8"
+      memory_limit_mi: 512
+      previous_memory_limit_mi: 2048
+      peak_rss_mi: 516
+      last_exit_code: 137
+      termination_reason: "OOMKilled"
+      oom_kills_5m: 6
+      ready_replicas: 1
+      desired_replicas: 5
+    relations:
+      - relation_type: "serves"
+        target_urn: "urn:gateway:prod:edge/service/api-gateway"
+
+  - entity_urn: "urn:gateway:prod:edge/service/api-gateway"
+    entity_kind: "service"
+    name: "api-gateway"
+    version: 15
+    observed_at: "2026-12-22T10:09:45Z"
+    labels:
+      env: "prod"
+      tier: "edge"
+    properties:
+      http_503_rate: 0.214
+      p95_latency_ms: 2310
+      route: "POST /v2/checkout/async"
+    relations:
+      - relation_type: "routes_to"
+        target_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+
+  - entity_urn: "urn:pg:prod:orders/db/orders-primary"
+    entity_kind: "database"
+    name: "orders-primary"
+    version: 11
+    observed_at: "2026-12-22T10:09:46Z"
+    labels:
+      env: "prod"
+      engine: "postgresql"
+    properties:
+      active_connections: 28
+      max_connections: 250
+      p95_query_ms: 14
+    relations: []
+
+alerts:
+  - alert_id: "alt-2047-01"
+    fingerprint: "fp:ws_prod_01:checkout-worker:oomkilled_137"
+    severity: "critical"
+    title: "checkout-worker OOMKilled ExitCode=137 (4/5 pods restarting)"
+    summary: "Container RSS reached 516Mi against regressed 512Mi memory limit; 6 OOM kills in 5m."
+    target_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+    source_system: "kube_state_metrics"
+    starts_at: "2026-12-22T10:09:40Z"
+    labels:
+      incident_id: "INC-2047"
+      namespace: "checkout"
+      reason: "OOMKilled"
+      exit_code: "137"
+    annotations:
+      sop_ref: "sop@v3#5.2"
+      evidence_id: "ev-2047-a"
+
+  - alert_id: "alt-2047-02"
+    fingerprint: "fp:ws_prod_01:api-gateway:checkout_async_503"
+    severity: "critical"
+    title: "api-gateway HTTP 503 spike at 21.4% on POST /v2/checkout/async"
+    summary: "Upstream checkout-worker capacity dropped to 1/5 ready replicas during OOM restarts."
+    target_urn: "urn:gateway:prod:edge/service/api-gateway"
+    source_system: "envoy_access_log"
+    starts_at: "2026-12-22T10:09:45Z"
+    labels:
+      incident_id: "INC-2047"
+      service: "api-gateway"
+    annotations:
+      sop_ref: "sop@v3#5.2"
+      evidence_id: "ev-2047-b"
+
+ground_truth_causal_chain:
+  - step: 1
+    from_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+    to_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+    relation: "memory_limit_regression_and_leak"
+    evidence_id: "ev-2047-a"
+    sop_ref: "sop@v3#5.2"
+    pave_weight: 0.45
+    description: "Rollout rev19 cut memory limit from 2048Mi to 512Mi while order-hydration buffer leak pushed RSS to 516Mi."
+  - step: 2
+    from_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+    to_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+    relation: "cgroup_oomkilled_exit_137"
+    evidence_id: "ev-2047-c"
+    sop_ref: "sop@v3#5.2"
+    pave_weight: 0.30
+    description: "Kernel cgroup OOM killer terminated 4/5 checkout-worker pods with ExitCode=137 (6 kills in 5m)."
+  - step: 3
+    from_urn: "urn:gateway:prod:edge/service/api-gateway"
+    to_urn: "urn:k8s:prod:checkout/deployment/checkout-worker"
+    relation: "upstream_503_cascade"
+    evidence_id: "ev-2047-b"
+    sop_ref: "sop@v3#5.2"
+    pave_weight: 0.25
+    description: "Insufficient ready replicas caused api-gateway HTTP 503 error rate to reach 21.4%."
+
+falsified_hypotheses:
+  - id: "H2"
+    title: "orders-primary PostgreSQL saturation stalling worker commits"
+    evidence_id: "ev-2047-d"
+    sop_ref: "sop@v3#2.1"
+    reason: "orders-primary active_connections=28/250 and p95 query latency remained 14ms."
+  - id: "H3"
+    title: "Edge TLS certificate expiry dropping async requests"
+    evidence_id: "ev-2047-e"
+    sop_ref: "sop@v3#6.2"
+    reason: "TLS handshake error rate 0.00%; certificate valid for 64 days."
+
+tnr_contract:
+  capability: "k8s.rollout_rollback"
+  risk_level: "write"
+  requires_hitl: true
+  tnr:
+    requires_idempotency_key: true
+    requires_target_version: true
+    supports_dry_run: true
+    pre_snapshot_tool: "k8s.deployment_snapshot"
+    rollback_tool: "k8s.rollout_restore_snapshot"
+    default_observation_window_sec: 180
+    rollback_timeout_sec: 60
+    invariant_checks:
+      - metric: "oom_kills_5m"
+        op: "=="
+        threshold: 0
+      - metric: "memory_utilization_ratio"
+        op: "<"
+        threshold: 0.80
+      - metric: "ready_replicas_ratio"
+        op: ">="
+        threshold: 0.95
+
+tnr_simulation:
+  txn_id: "tnr_07_inc2047"
+  idempotency_key: "idem_inc2047_rollback_rev18"
+  target: "checkout-worker:rev18"
+  target_version: 18
+  dry_run_command: "kubectl rollout undo deployment/checkout-worker --to-revision=18 --dry-run=server"
+  pre_snapshot:
+    snapshot_id: "snap_checkout_worker_rev19_1009z"
+    captured_at: "2026-12-22T10:10:05Z"
+    state:
+      revision: 19
+      image_tag: "v4.2.0"
+      memory_limit_mi: 512
+      oom_kills_5m: 6
+      memory_utilization_ratio: 1.00
+      ready_replicas_ratio: 0.20
+      http_503_rate: 0.214
+  recover:
+    action_description: "Rollback checkout-worker from rev19 (512Mi, v4.2.0) to rev18 (2048Mi, v4.1.8)."
+    post_metrics:
+      oom_kills_5m: 0
+      memory_utilization_ratio: 0.46
+      ready_replicas_ratio: 1.00
+    final_state:
+      revision: 18
+      image_tag: "v4.1.8"
+      memory_limit_mi: 2048
+      oom_kills_5m: 0
+      memory_utilization_ratio: 0.46
+      ready_replicas_ratio: 1.00
+      http_503_rate: 0.0012
+  regression:
+    action_description: "Simulated partial patch kept 512Mi limit and triggered renewed OOMKilled storm."
+    post_metrics:
+      oom_kills_5m: 9
+      memory_utilization_ratio: 1.00
+      ready_replicas_ratio: 0.0
+    reason: "SLO invariants oom_kills_5m, memory_utilization_ratio, and ready_replicas_ratio failed during 180s observation window; TNR restores snap_checkout_worker_rev19_1009z."

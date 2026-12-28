@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -28,7 +29,9 @@ var (
 	hdfsLogRe      = regexp.MustCompile(`^(\d{6}\s+\d{6})\s+\d+\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+([^:\s]+):\s*(.+)$`)
 	sparkLogRe     = regexp.MustCompile(`^(\d{2}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+([^:\s]+):\s*(.+)$`)
 	hadoopLogRe    = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+)\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+\[([^\]]+)\]\s+([^:\s]+):\s*(.*)$`)
-	proxifierLogRe = regexp.MustCompile(`^\[(\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\]\s+(.+?)\s+-\s+(.+)$`)
+	proxifierLogRe   = regexp.MustCompile(`^\[(\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\]\s+(.+?)\s+-\s+(.+)$`)
+	thunderbirdLogRe = regexp.MustCompile(`^(\S+)\s+(\d+)\s+(\d{4}\.\d{2}\.\d{2})\s+(\S+)\s+[A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2}\s+\S+\s+([^:\s\[]+)(?:\([^)]*\))?(?:\[\d+\])?:\s*(.+)$`)
+	hpcLogRe         = regexp.MustCompile(`^(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\S+)\s+(.+)$`)
 )
 
 func loghubDatasetPath(t *testing.T, filename string) string {
@@ -376,6 +379,46 @@ func classifyProxifierSeverity(msg string) (domain.Severity, bool) {
 	case strings.Contains(low, "0 bytes received") || strings.Contains(low, "0 bytes sent"):
 		return domain.SeverityWarning, true
 	default:
+		return domain.SeverityInfo, false
+	}
+}
+
+func classifyThunderbirdSeverity(label, msg string) (domain.Severity, bool) {
+	if lbl := strings.TrimSpace(label); lbl != "" && lbl != "-" {
+		return domain.SeverityCritical, true
+	}
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "critical") || strings.Contains(low, "fatal") || strings.Contains(low, "panic") || strings.Contains(low, "segfault"):
+		return domain.SeverityCritical, true
+	case strings.Contains(low, "error") || strings.Contains(low, "failed") || strings.Contains(low, "failure") || strings.Contains(low, "denied") || strings.Contains(low, "refused") || strings.Contains(low, "got not answer") || strings.Contains(low, "unavailable"):
+		return domain.SeverityError, true
+	case strings.Contains(low, "warn") || strings.Contains(low, "timeout") || strings.Contains(low, "unknown") || strings.Contains(low, "invalid"):
+		return domain.SeverityWarning, true
+	default:
+		return domain.SeverityInfo, false
+	}
+}
+
+func mapHPCSeverity(component, state, msg string) (domain.Severity, bool) {
+	lowState := strings.ToLower(strings.TrimSpace(state))
+	lowMsg := strings.ToLower(msg)
+	switch {
+	case strings.Contains(lowState, "unavailable") || strings.Contains(lowState, "no_server") || strings.Contains(lowState, "not_served") || strings.Contains(lowState, "fdmn.full") || strings.Contains(lowState, "down") || strings.Contains(lowState, "temphigh"):
+		return domain.SeverityCritical, true
+	case strings.Contains(lowMsg, "critical") || strings.Contains(lowMsg, "fatal") || strings.Contains(lowMsg, "panic"):
+		return domain.SeverityCritical, true
+	case strings.Contains(lowState, "error"):
+		if strings.Contains(lowMsg, "link ok") {
+			return domain.SeverityWarning, true
+		}
+		return domain.SeverityError, true
+	case strings.Contains(lowMsg, "error") || strings.Contains(lowMsg, "fail"):
+		return domain.SeverityError, true
+	case strings.Contains(lowState, "warn") || strings.Contains(lowState, "temperature") || strings.Contains(lowState, "fan") || strings.Contains(lowState, "psu"):
+		return domain.SeverityWarning, true
+	default:
+		_ = component
 		return domain.SeverityInfo, false
 	}
 }
@@ -781,6 +824,121 @@ func loadProxifierAlerts(t *testing.T, limit int) []app.IngestAlertInput {
 	return pickUpTo(t, "proxifier", priority, fallback, limit)
 }
 
+func loadThunderbirdAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "Thunderbird_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := thunderbirdLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		label, rawEpoch, node, rawComp, body := m[1], m[2], m[4], m[5], m[6]
+		ts := time.Now().UTC()
+		if epoch, err := strconv.ParseInt(rawEpoch, 10, 64); err == nil && epoch > 0 {
+			ts = time.Unix(epoch, 0).UTC()
+		}
+		component := filepath.Base(rawComp)
+		if component == "" || component == "." || component == "/" {
+			component = "syslog"
+		}
+		sev, interesting := classifyThunderbirdSeverity(label, body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-thunderbird-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[thunderbird:%s] %s", component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:host:loghub:thunderbird/%s/%s", node, component),
+			SourceSystem: "loghub-thunderbird-2k",
+			StartsAt:     ts,
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "thunderbird",
+				"node":      node,
+				"component": component,
+			},
+			Annotations: map[string]string{
+				"source_line":       fmt.Sprintf("%d", lineNo),
+				"thunderbird_label": label,
+			},
+		}
+		if interesting {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "thunderbird", priority, fallback, limit)
+}
+
+func loadHPCAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "HPC_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := hpcLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		logID, node, component, state, rawEpoch, body := m[1], m[2], m[3], m[4], m[5], m[7]
+		ts := time.Now().UTC()
+		if epoch, err := strconv.ParseInt(rawEpoch, 10, 64); err == nil && epoch > 0 {
+			ts = time.Unix(epoch, 0).UTC()
+		}
+		sev, interesting := mapHPCSeverity(component, state, body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-hpc-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[hpc:%s/%s] %s", component, state, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:host:loghub:hpc/%s/%s", node, component),
+			SourceSystem: "loghub-hpc-2k",
+			StartsAt:     ts,
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "hpc",
+				"node":      node,
+				"component": component,
+				"state":     state,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+				"hpc_log_id":  logID,
+			},
+		}
+		if interesting {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "hpc", priority, fallback, limit)
+}
+
 func pickUpTo(t *testing.T, corpus string, priority, fallback []app.IngestAlertInput, limit int) []app.IngestAlertInput {
 	t.Helper()
 	out := make([]app.IngestAlertInput, 0, limit)
@@ -827,18 +985,20 @@ func TestLoghubRealCorpusTelemetryIngestionAndOutboxDrain(t *testing.T) {
 		{"spark", loadSparkAlerts(t, perCorpus)},
 		{"hadoop", loadHadoopAlerts(t, perCorpus)},
 		{"proxifier", loadProxifierAlerts(t, perCorpus)},
+		{"thunderbird", loadThunderbirdAlerts(t, perCorpus)},
+		{"hpc", loadHPCAlerts(t, perCorpus)},
 	}
 
-	const totalAlerts = 1000
+	const totalAlerts = 1200
 	all := make([]app.IngestAlertInput, 0, totalAlerts)
 	for _, c := range corpora {
 		all = append(all, c.alerts...)
 	}
 	if len(all) != totalAlerts {
-		t.Fatalf("expected %d total alerts across 10 corpora, got %d", totalAlerts, len(all))
+		t.Fatalf("expected %d total alerts across 12 corpora, got %d", totalAlerts, len(all))
 	}
 
-	perWS := totalAlerts / len(workspaces) // 250 per workspace
+	perWS := totalAlerts / len(workspaces) // 300 per workspace
 	batches := make([][]app.IngestAlertInput, len(workspaces))
 	for i, in := range all {
 		idx := i % len(workspaces)
@@ -917,7 +1077,7 @@ func TestLoghubRealCorpusTelemetryIngestionAndOutboxDrain(t *testing.T) {
 		t.Fatalf("unexpected workspace count in relayed events: got %d, want %d", len(wsCounts), len(workspaces))
 	}
 
-	// Strict workspace isolation on QueryAlerts and full 10-corpus coverage.
+	// Strict workspace isolation on QueryAlerts and full 12-corpus coverage.
 	corpusCounts := make(map[string]int, len(corpora))
 	for _, ws := range workspaces {
 		alerts, err := svc.QueryAlerts(ctx, app.AlertQuery{WorkspaceID: ws, Limit: 500})
@@ -955,7 +1115,7 @@ func TestLoghubRealCorpusBoundedBufferEviction(t *testing.T) {
 	const (
 		maxBuf    = 64
 		perCorpus = 50
-		total     = 500
+		total     = 600
 	)
 	inputs := make([]app.IngestAlertInput, 0, total)
 	inputs = append(inputs, loadApacheAlerts(t, perCorpus)...)
@@ -968,6 +1128,8 @@ func TestLoghubRealCorpusBoundedBufferEviction(t *testing.T) {
 	inputs = append(inputs, loadSparkAlerts(t, perCorpus)...)
 	inputs = append(inputs, loadHadoopAlerts(t, perCorpus)...)
 	inputs = append(inputs, loadProxifierAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadThunderbirdAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadHPCAlerts(t, perCorpus)...)
 
 	pub := kernel.NewBoundedInMemoryEventPublisher(maxBuf)
 	svc := app.NewService(nil, pub).WithMaxBufferedAlerts(maxBuf)

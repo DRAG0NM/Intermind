@@ -15,3 +15,13 @@ timestamp,cmdb_id,service,parent_id,span_id,trace_id,duration,status_code
 1772694305,billing-api-01,billing-api,bl200,bl201,blt200,685000,500
 1772694305,billing-engine-01,billing-engine,bl201,bl202,blt200,655000,500
 1772694305,auth-proxy-01,auth-proxy,bl200,bl203,blt200,6100,200
+1772708460,telecom-ingress-01,telecom-ingress,,tc100,tct100,29000,200
+1772708460,telecom-auth-gw-01,telecom-auth-gw,tc100,tc101,tct100,23000,200
+1772708460,telecom-session-proxy-01,telecom-session-proxy,tc101,tc102,tct100,18000,200
+1772708460,telecom-session-store-01,telecom-session-store,tc102,tc103,tct100,10000,200
+1772708460,telecom-sms-notifier-01,telecom-sms-notifier,tc100,tc104,tct100,5000,200
+1772708705,telecom-ingress-01,telecom-ingress,,tc200,tct200,990000,504
+1772708705,telecom-auth-gw-01,telecom-auth-gw,tc200,tc201,tct200,960000,504
+1772708705,telecom-session-proxy-01,telecom-session-proxy,tc201,tc202,tct200,920000,504
+1772708705,telecom-session-store-01,telecom-session-store,tc202,tc203,tct200,880000,504
+1772708705,telecom-sms-notifier-01,telecom-sms-notifier,tc200,tc204,tct200,5100,200

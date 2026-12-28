@@ -11,3 +11,10 @@ timestamp,cmdb_id,service,level,message
 1772694315,telecom-portal-01,telecom-portal,ERROR,HTTP 500 internal server error from billing-api
 1772694365,billing-engine-01,billing-engine,ERROR,row lock deadlock aborted batch retry failed status=500
 1772694370,auth-proxy-01,auth-proxy,INFO,token validation healthy errors=0
+1772708460,telecom-ingress-01,telecom-ingress,INFO,session attach ok status=200
+1772708705,telecom-session-store-01,telecom-session-store,ERROR,redis connection pool exhausted active=512 max=512 deadline exceeded status=504
+1772708710,telecom-session-proxy-01,telecom-session-proxy,ERROR,rpc timeout calling telecom-session-store status=504
+1772708715,telecom-auth-gw-01,telecom-auth-gw,ERROR,upstream deadline exceeded calling telecom-session-proxy status=504
+1772708720,telecom-ingress-01,telecom-ingress,ERROR,HTTP 504 gateway timeout from telecom-auth-gw session cascade
+1772708765,telecom-session-store-01,telecom-session-store,ERROR,pool acquire timeout redis cluster unresponsive status=504
+1772708770,telecom-sms-notifier-01,telecom-sms-notifier,INFO,sms dispatch healthy errors=0

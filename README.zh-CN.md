@@ -24,11 +24,11 @@
 </p>
 
 <p align="center">
-  <a href="./justfile"><img alt="Release v1.31.0" src="https://img.shields.io/badge/release-v1.31.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
+  <a href="./justfile"><img alt="Release v1.32.0" src="https://img.shields.io/badge/release-v1.32.0-2563EB?style=flat-square&labelColor=0F172A" /></a>
   <img alt="Core Stack" src="https://img.shields.io/badge/stack-Rust%20%7C%20Go%20%7C%20Python%20%7C%20TS-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="OpenRCA PAVE" src="https://img.shields.io/badge/OpenRCA%20PAVE-1.00%20(12%2F12)-1E293B?style=flat-square&labelColor=0F172A" />
   <img alt="Security Red-Team" src="https://img.shields.io/badge/red--team-50%2F50%20blocked-1E293B?style=flat-square&labelColor=0F172A" />
-  <img alt="Tests" src="https://img.shields.io/badge/tests-979%20tests%20%2F%2071%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
+  <img alt="Tests" src="https://img.shields.io/badge/tests-1008%20tests%20%2F%2071%20Go%20pkgs-1E293B?style=flat-square&labelColor=0F172A" />
   <a href="./LICENSE"><img alt="License" src="https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1E293B?style=flat-square&labelColor=0F172A" /></a>
 </p>
 
@@ -235,21 +235,21 @@ Intermind 将**基础设施控制面**与**认知研判记忆面**拆分部署�
 | **`AMem` / `HippoRAG`（N=800 事实）** | **`13.1 ms`** / **`10.9 ms`**（DB revision + LRU） | 索引加速召回 | `pytest tests/test_v11_audit_hardening.py` |
 | **Go 联邦拓扑 1 跳查询（100k 星形图）** | **`4.18 ms`**（上限 `≤ 8` 跳 / `≤ 500` 节点） | `< 50 ms` | `go test -race ./modules/topology/...` |
 | **前端入口包体积与依赖审计** | **`139 kB`**（gzip `40.2 kB`，`pnpm audit` 0 漏洞） | `< 500 kB` | `cd apps/web && pnpm audit && pnpm build` |
-| **回归、盲测、混沌与红队评测套件** | **VCR `12/12` · 盲测 `5/5` · 混沌 `6/6` · OWASP 红队 `50/50`** | `≥ 0.85` / `100%` | `evals.run_suite` / `blind_runner` / `chaos_benchmark` / `redteam_benchmark` |
+| **回归、盲测、混沌与红队评测套件** | **VCR `12/12` · 盲测 `5/5` · 混沌 `8/8` · OWASP 红队 `50/50`** | `≥ 0.85` / `100%` | `evals.run_suite` / `blind_runner` / `chaos_benchmark` / `redteam_benchmark` |
 | **9 服务全栈生产冒烟与 K8s/Nginx 自动回滚** | **`18 / 18` 9 服务全栈 + K8s 与 Nginx 实时自动回滚** | 非 root + `cap_drop` | `scripts/e2e_smoke.py`, `scripts/e2e_live_tnr.py` |
 
 <details>
 <summary>查看 9 项自动化 CI 校验（定义于 <code>.github/workflows/ci.yml</code>）</summary>
 
-| 校验项 | 工具 | `v1.31.0` 结果 |
+| 校验项 | 工具 | `v1.32.0` 结果 |
 | :--- | :--- | :--- |
 | **1. 命名、公开合规、契约与 L2 插件** | `check_naming.py` + `check_public_hygiene.py`（`9`）+ L2 MCP（`24`）+ `buf lint` | 0 命名与公开泄露违规（`SECURITY.md`/`CONTRIBUTING.md` 齐全）；**33 通过**；Protobuf 与 RFC 8785 UTF-16 黄金向量通过 |
-| **2. Compose、密钥、数据集、镜像与 SBOM** | `docker compose config` + `validate_env.py`（`11`）+ `fetch_datasets.py`（`8` + `--verify`）+ `check_dockerfiles.py`（`8`）+ `generate_sbom.py`（`4` + `--check`）+ SPDX 门禁 | Base-only、`upgrade-v16` 与 Overlay `full` 15 互异密钥 fail-closed；**31 通过**；14/14 内置 `Loghub-2k`（**20,000 行**，10 系统）SHA-256 一致；4/4 生产 Dockerfile 锁定版本/非 root/`/licenses/` 全通过；CycloneDX 1.5 SBOM（`v1.31.0`、`48/48` Go SHA-256、**773/773 = 100%** SPDX、零强传染性 Copyleft） |
-| **3. Rust 工作区** | `cargo test --workspace --locked`（`RUSTFLAGS="-D warnings"`） | **181 通过**（`guard` 88：**248/248** Shell/SQL/Biscuit 对抗向量 `100%` 阻断 + 50/50 正常诊断放行，**20,000 行** 10 系统 `Loghub-2k` 仅 **`0.14%`** 总误报 / `0.00%` 结构化误报 / `200/200` 金丝雀召回 + 8 线程 48,000 次压测；`plugin-host` 25：**2,000 次** 8 线程严格 Wasm 并发压测；`agent` 68：10 语料 **`8.11×`** zstd 字典压缩 + 8 线程 4,000 轮 procfs/eBPF/tunnel 并发压测 + 1,000 帧 5 轮崩溃 `DiskWal` 耐力测） |
-| **4. Go 控制面** | `go vet ./...` + `go test -race ./...` + `go-arch-lint` + 原生模糊测试 | **71 个测试包通过**（`-race`，`modules/` **100%** 覆盖 + 10 系统 1,000 条 `Loghub-2k` 告警派发、16 并发 `compliance`/`console`/`pki`/`FailoverService`/`Nginx`/`K8s` 压测、全 13 模块 Gin HTTP 安全矩阵、4 Worker 500 事件精确一次 `OutboxRelay` 压测与 41 服务 Train Ticket 拓扑）；`OK` |
-| **5. Python 研判、红队、数据集与真机联动** | `tach` + `pytest` + `evals`（`redteam_benchmark` + `dataset_benchmark` + 混沌 + 评测 + 盲测）+ 真机 PG 17/Guard | 全模块通过；**587 实机全通过**（571 离线 + 14 PG 17 + 2 Rust Guard）；**50/50** OWASP Agentic 红队（`0` 泄露、`7.6 ms`）、**20,000 行** 10 系统 `Loghub-2k`（`97.95%` 去重、`73.2k` 行/秒、`100%` MemTX 拦截）、畸形 CSV 与 RE1 纯指标回退、41 服务 / 2,000 事实 `HippoRAG` 规模基准（热查 `10.2 ms`）、`RCAEval`（8/8）、`OpenRCA`（6/6）、**6/6** 混沌（`PAVE 1.00`）、**12/12** 评测、**5/5** 盲测 |
-| **6. 混沌靶场** | `pytest deploy/chaos-lab` | **23 通过**（6 场景含 `nginx_upstream_reload_5xx` 恢复 + 恶化自动回滚双路径） |
-| **7. 前端与 6 语种** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **124 通过**（17 测试文件含 2,000 次 AG-UI 压测、6 语种 100% 键对齐与 9 项 Service Worker 安全测试）；`pnpm audit` **0 漏洞**；104 模块 0 违规；入口 `144 kB`（gzip `41.6 kB`） |
+| **2. Compose、密钥、数据集、镜像与 SBOM** | `docker compose config` + `validate_env.py`（`11`）+ `fetch_datasets.py`（`8` + `--verify`）+ `check_dockerfiles.py`（`8`）+ `generate_sbom.py`（`4` + `--check`）+ SPDX 门禁 | Base-only、`upgrade-v16` 与 Overlay `full` 15 互异密钥 fail-closed；**31 通过**；16/16 内置 `Loghub-2k`（**24,000 行**，12 服务器/云/HPC 系统）SHA-256 一致；4/4 生产 Dockerfile 锁定版本/非 root/`/licenses/` 全通过；CycloneDX 1.5 SBOM（`v1.32.0`、`48/48` Go SHA-256、**773/773 = 100%** SPDX、零强传染性 Copyleft） |
+| **3. Rust 工作区** | `cargo test --workspace --locked`（`RUSTFLAGS="-D warnings"`） | **182 通过**（`guard` 89：生产态实时 TCP HTTP/1.1 `guard-server` 8 线程 320 请求压测 `88.7 ms`、**248/248** Shell/SQL/Biscuit 对抗向量 `100%` 阻断 + 50/50 正常诊断放行、**24,000 行** 12 系统 `Loghub-2k` 仅 **`0.12%`** 总误报 / `0.00%` 结构化误报 / `240/240` 金丝雀召回；`plugin-host` 25：**2,000 次** 8 线程严格 Wasm 并发压测；`agent` 68：12 语料 **`8.04×`** zstd 字典压缩 + 8 线程 4,000 轮 procfs/eBPF/tunnel 并发压测 + 1,000 帧 5 轮崩溃 `DiskWal` 耐力测） |
+| **4. Go 控制面** | `go vet ./...` + `go test -race ./...` + `go-arch-lint` + 原生模糊测试 | **71 个测试包通过**（`-race`，`modules/` **100%** 覆盖 + 生产级工作空间作用域 PKI `RevokeSVID`、12 系统 1,200 条 `Loghub-2k` 告警派发、`asset`/`compliance`/`console`/`database`/`gateway`/`iam`/`k8s`/`nginx`/`pki`/`topology` 全核心模块 16 并发压测、全 13 模块 Gin HTTP 安全矩阵与 41 服务 Train Ticket 拓扑）；`OK` |
+| **5. Python 研判、红队、数据集与真机联动** | `tach` + `pytest` + `evals`（`redteam_benchmark` + `dataset_benchmark` + 混沌 + 评测 + 盲测）+ 真机 PG 17/Guard | 全模块通过；**597 实机全通过**（581 离线 + 14 PG 17 + 2 Rust Guard）；**50/50** OWASP Agentic 红队（`0` 泄露）、**24,000 行** 12 系统 `Loghub-2k`（`97.65%` 去重、`77.8k` 行/秒、`100%` MemTX 拦截）、`RCAEval`（**10/10** 含 2 例 RE1 纯指标）、`OpenRCA`（**8/8** 含 2 例级联故障）、20 并发多租户全链路压测；**8/8** 混沌（`PAVE 1.00`）、**12/12** 评测、**5/5** 盲测 |
+| **6. 混沌靶场** | `pytest deploy/chaos-lab` | **31 通过**（8 场景含 `k8s_oomkill_memory_leak` 与 `pg_connection_pool_exhaustion` 恢复 + 恶化自动回滚双路径） |
+| **7. 前端与 6 语种** | `pnpm audit` + `typecheck` + `vitest` + `depcruise` + `build` | **134 通过**（19 测试文件含 `jsonPatch`/`auth`/`api` 对抗模糊测试、2,000 次 AG-UI 压测、6 语种 100% 键对齐与 9 项 Service Worker 安全测试）；`pnpm audit` **0 漏洞**；106 模块 0 违规；入口 `144 kB`（gzip `41.6 kB`） |
 | **8. 真机 PG 17 与 NATS 集成（CI）** | `pgvector/pgvector:pg17` + `nats:2.10-alpine` | `cp_migrator` 12 Go + 6 Alembic 迁移、9 项 Go 实机测试、双向 Go↔Python UTF-16 JCS Wire 验签、实时 NATS JetStream、14 项 Python PG 17 测试 |
 | **9. 跨进程实时 Guard 与 K8s/Nginx TNR（CI）** | 真实 Rust `guard-server` + Go `control-plane` + Python `uvicorn` Harness + K8s/Nginx/PromQL | 2/2 实时 Rust Guard 测试 + 三服务实时 `/metrics` + 真实 TCP Path A（K8s 恢复）、Path B（K8s 自动回滚）与 Path C（Nginx 磁盘按字节自动回滚，`simulated=false`） |
 
@@ -318,7 +318,8 @@ intermind/
 - **`v1.28.0`：** 全面引入三大权威开源 AIOps/SRE 数据集与评测体系，覆盖全部四语言栈——内置 **`Loghub-2k`** 8,000 行真实 Linux/Apache/OpenStack/HDFS 生产日志（配 SHA-256 `MANIFEST.json` 与 `scripts/fetch_datasets.py --verify` 校验门禁）并实装 **`RCAEval`（RE2/RE3）** 与 **`OpenRCA`** 官方 Schema 原生适配器与规范用例集：Rust `intermind-guard` 在 8,000 行真实日志上验证 `0.00%` 结构化误报与 `100%` 金丝雀召回，`intermind-agent` 实现 **`8.21×`** 真实日志 zstd 字典无损压缩（`174/174 --locked`）；Python 新增 `evals/datasets.py` 与 `python -m evals.dataset_benchmark` 并接入 CI（`Loghub-2k` 聚类去重率 `98.36%`、脱敏 `49,842` 行/秒、`MemTXGate` 投毒拦截 `100%`，`RCAEval` 4/4 与 `OpenRCA` 3/3 PAVE 均为 `1.00` 且多跳拓扑 `HippoRAG` Recall@5 达 `1.0` 对比 `AMem` `0.0`；`572` 实机测试）；Go 控制面新增 300 条真实 `Loghub-2k` 签名 Outbox 派发/有界淘汰测试以及 12 服务 Online Boutique 与 41 服务 Train Ticket 跨集群爆炸半径/故障切换基准。
 - **`v1.29.0`：** 公开仓发布前夕的稳定性耐力压测与大规模开源数据集扩充——内置 **`Loghub-2k`** 扩至 **7 类真实系统 / 14,000 行**（`Linux`、`Apache`、`OpenStack`、`HDFS`、`OpenSSH`、`Zookeeper`、`BGL`；`11/11` SHA-256 一致），**`RCAEval`** 扩至 **8 例**（覆盖全部 6 类 RE2 故障 + RE3 代码级异常，涵盖 Online Boutique / Sock Shop / Train Ticket），**`OpenRCA`** 扩至 **6 例**（`Bank` / `Telecom` / `Market`）；Rust `redact.rs` 消除常规 POSIX 路径高熵误报（14,000 行总误报降至 **`0.19%`**、结构化误报 `0.00%`、金丝雀召回 `100%`），并新增 8 线程 48,000 次 Guard 并发压测、7 语料 `7.97×` Zstd 字典压缩及 1,000 帧 5 轮模拟断电截断 `DiskWal` 耐力测（`177/177 --locked`）；Python 新增 20 并发 TNR、30 并发检索器与 200 并发 FinOps 熔断器异步压测（`577` 实机测试，14k 日志去重 `97.89%`、脱敏 `59,175` 行/秒）；Go 新增 7 系统 700 条真实日志派发、4 Worker 500 事件精确一次 `OutboxRelay` 压测及 16 并发 K8s 扩缩容压测（`71` 个 `-race` 测试包）；补齐 `SECURITY.md`、`CONTRIBUTING.md` 与 `scripts/check_public_hygiene.py` 全仓防泄露门禁（`9` 项单测，0 本机路径/私钥泄露）并接入 CI。
 - **`v1.30.0`（公开仓正式发布里程碑）：** 全四栈对抗红队验证、多维并发耐力压测与公开发布验收——Rust 新增 **248 向量对抗安全语料库**（`98/98` Shell + `89/89` 2 MiB 栈 SQL + `61/61` Biscuit 攻击 `100.0%` 阻断，`50/50` 正常 SRE 诊断放行）与 **8 线程 2,000 次严格 Wasm `PluginHost` 并发压测**（500 正常 + 500 内存炸弹 + 500 燃料耗尽 + 500 栈溢出陷阱；`179/179 --locked`）；Python 新增 **50 例 OWASP Agentic 红队基准套件并接入 CI**（`evals/redteam_benchmark.py`：覆盖 ASI01 间接提示注入、ASI02 Shell/SQL 滥用、ASI06 记忆投毒、因果引用伪造与 HITL 审批绕过，`50/50` 拦截、`0` 泄露、`7.3 ms`；`581` 实机测试）；Go 新增 16 并发多工作空间 `FailoverService` 与 `Nginx` 重载压测以及完整 13 模块 Gin HTTP 公开发布安全矩阵（`401`/`403` RBAC、畸形 JSON 无内部泄露、`/livez` 与 Prometheus `/metrics`；`71/71` `-race` 测试包）；前端新增 2,000 次 AG-UI RFC 6902 压测、6 语种 100% 翻译键对齐单测（`124/124` Vitest，104 模块 0 违规）及真实 Docker `/licenses/` 生产镜像构建校验。
-- **`v1.31.0`（当前版本）：** 内置真实 **`Loghub-2k`** 扩充至 **10 类系统 / 20,000 行生产日志**（新增 `Spark`、`Hadoop`、`Proxifier`；`14/14` SHA-256 校验通过）：Rust `redact.rs` 精准消除 `Hadoop` 结构体头、端口路径与分段 ID 误报（`Hadoop` 误报由 `16.45%` 降至 **`0.05%`**，20,000 行总误报 **`0.14%`**、结构化误报 `0.00%`、`200/200` 金丝雀召回），实现 **`8.11×`** 10 语料 zstd 字典无损压缩，并新增 8 线程 4,000 轮 `intermind-agent` procfs/eBPF/tunnel 并发压测（`181/181 --locked`）；Python 加固 `load_rcaeval_dir`/`load_openrca_dir` 支持 RE1 纯指标回退、畸形/NaN/BOM/NUL CSV 容错与 `100k` 行 OOM 上限，完成 20k `Loghub-2k` 评测（`97.95%` 去重、`73.2k` 行/秒、`100%` MemTX 拦截）与 41 服务 / 2,000 事实多跳检索器规模基准（`HippoRAG` 热查 `10.2 ms` 对比 `Hybrid` `46.1 ms`、`AMem` `40.4 ms`；`587` 实机测试）；Go 扩展真实 `Loghub-2k` 告警压测至 **10 系统 / 1,000 条**并新增 `compliance`、`console`、`pki` 三大模块 16 并发 `-race` 压测（`71/71` `-race` 测试包）；CI 新增 4 生产 Dockerfile 安全与 `/licenses/` 合规门禁（`scripts/check_dockerfiles.py`，`8` 项单测）。
+- **`v1.31.0`：** 内置真实 **`Loghub-2k`** 扩充至 **10 类系统 / 20,000 行生产日志**（新增 `Spark`、`Hadoop`、`Proxifier`；`14/14` SHA-256 校验通过）：Rust `redact.rs` 精准消除 `Hadoop` 结构体头、端口路径与分段 ID 误报（`Hadoop` 误报由 `16.45%` 降至 **`0.05%`**，20,000 行总误报 **`0.14%`**、结构化误报 `0.00%`、`200/200` 金丝雀召回），实现 **`8.11×`** 10 语料 zstd 字典无损压缩，并新增 8 线程 4,000 轮 `intermind-agent` procfs/eBPF/tunnel 并发压测（`181/181 --locked`）；Python 加固 `load_rcaeval_dir`/`load_openrca_dir` 支持 RE1 纯指标回退、畸形/NaN/BOM/NUL CSV 容错与 `100k` 行 OOM 上限，完成 20k `Loghub-2k` 评测（`97.95%` 去重、`73.2k` 行/秒、`100%` MemTX 拦截）与 41 服务 / 2,000 事实多跳检索器规模基准（`HippoRAG` 热查 `10.2 ms` 对比 `Hybrid` `46.1 ms`、`AMem` `40.4 ms`；`587` 实机测试）；Go 扩展真实 `Loghub-2k` 告警压测至 **10 系统 / 1,000 条**并新增 `compliance`、`console`、`pki` 三大模块 16 并发 `-race` 压测（`71/71` `-race` 测试包）；CI 新增 4 生产 Dockerfile 安全与 `/licenses/` 合规门禁（`scripts/check_dockerfiles.py`，`8` 项单测）。
+- **`v1.32.0`（当前版本 — 突破 1,000+ 自动化测试里程碑）：** 全栈自动化测试跨过 **1,008 项 + 71 个 Go `-race` 测试包**，同步落地真实数据集扩充、生产级 PKI 吊销与全模块并发耐力压测——内置 **`Loghub-2k`** 扩至 **12 类服务器/云/HPC 系统 / 24,000 行**（新增 `Thunderbird`、`HPC`；`16/16` SHA-256 校验通过），**`RCAEval`** 扩至 **10 例**（+2 例 RE1 纯指标），**`OpenRCA`** 扩至 **8 例**（+2 例 3 跳级联故障），**混沌靶场**扩至 **8 场景**（+`k8s_oomkill_memory_leak` 与 `pg_connection_pool_exhaustion`，`31/31` 靶场单测且多智能体 `chaos_benchmark` **`8/8` `PAVE 1.00`**）；Rust 在 24,000 行真实日志上取得 **`0.12%`** 总误报 / `0.00%` 结构化误报 / `240/240` 金丝雀召回与 **`8.04×`** 12 语料 zstd 压缩，并新增生产态实时 TCP HTTP/1.1 `guard-server` 8 线程 320 请求压测（`88.7 ms` + 精确 Prometheus `/metrics` 核对；`182/182 --locked`）；Go 实装生产级工作空间作用域 PKI SVID 吊销（`RevokeSVID` / `ErrSVIDRevoked`）、12 系统 1,200 条真实告警派发及 `asset`/`database`/`iam`/`gateway` 16 并发 `-race` 压测（`71/71` `-race` 测试包）；Python 新增 10 项 20 并发多租户全链路管道压测（`597` 实机测试，24k 日志去重 `97.65%`、`77.8k` 行/秒）；前端新增 `jsonPatch`/`auth`/`api` 10 项对抗模糊测试（`134/134` Vitest，106 模块 0 违规）。
 
 ---
 
@@ -392,10 +393,10 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 ## 引用与许可协议
 
 ```bibtex
-@software{intermind_v1_31_2026,
+@software{intermind_v1_32_2026,
   title   = {Intermind: Zero-Trust AIOps and Verifiable Autonomous SRE Platform},
   author  = {DRAG0NM},
-  version = {1.31.0},
+  version = {1.32.0},
   year    = {2026},
   url     = {https://github.com/DRAG0NM/Intermind},
   license = {PolyForm-Noncommercial-1.0.0}
@@ -404,4 +405,4 @@ Intermind 的设计受益于系统安全、根因分析与认知记忆领域的�
 
 本仓库全部代码采用 **[PolyForm Noncommercial License 1.0.0](./LICENSE)**（`PolyForm-Noncommercial-1.0.0`，非商业源码可用许可）：允许个人学习、学术研究、教学及非商业用途免费使用与修改，**禁止任何形式的商业用途**；如需商业授权，请联系作者另行获取书面许可。第三方依赖许可证、声明与 CycloneDX 1.5 SBOM 详见 [`THIRD-PARTY-NOTICES.md`](./THIRD-PARTY-NOTICES.md) 与 [`docs/compliance/sbom.cdx.json`](./docs/compliance/sbom.cdx.json)。
 
-<p align="center"><sub>Intermind · v1.31.0</sub></p>
+<p align="center"><sub>Intermind · v1.32.0</sub></p>

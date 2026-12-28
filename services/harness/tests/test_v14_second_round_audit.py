@@ -79,7 +79,7 @@ AUTH_SECRET = "second-round-audit-auth-secret"
 async def test_h2_18_specialists_have_zero_ground_truth_leakage() -> None:
     """Deleting ground_truth_causal_chain and falsified_hypotheses produces identical inference."""
     scenarios, _ = load_chaos_scenarios()
-    assert len(scenarios) == 6
+    assert len(scenarios) == 8
 
     for scenario in scenarios:
         full_copy = copy.deepcopy(scenario)

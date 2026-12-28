@@ -67,16 +67,18 @@ def test_loghub_2k_corpus_loads_all_8000_lines() -> None:
         "bgl",
         "hadoop",
         "hdfs",
+        "hpc",
         "linux",
         "openssh",
         "openstack",
         "proxifier",
         "spark",
+        "thunderbird",
         "zookeeper",
     }
     for source, lines in corpus.items():
         assert len(lines) == 2000, f"Expected 2000 lines for {source}, got {len(lines)}"
-    assert sum(len(v) for v in corpus.values()) == 20000
+    assert sum(len(v) for v in corpus.values()) == 24000
 
     templates = load_loghub_templates(DEFAULT_LOGHUB_DIR)
     assert "apache" in templates and len(templates["apache"]) >= 5
@@ -87,10 +89,11 @@ def test_loghub_2k_corpus_loads_all_8000_lines() -> None:
 
 def test_rcaeval_suite_adapter_schema_and_zero_leakage() -> None:
     suite = load_rcaeval_suite(DEFAULT_RCAEVAL_DIR)
-    assert len(suite) == 8
+    assert len(suite) == 10
 
     seen_systems: set[str] = set()
     seen_faults: set[str] = set()
+    re1_count = 0
     for obs, gt in suite:
         assert set(obs.keys()) <= set(_ALLOWED_OBSERVATION_FIELDS)
         _assert_no_forbidden_keys(obs)
@@ -104,24 +107,32 @@ def test_rcaeval_suite_adapter_schema_and_zero_leakage() -> None:
         assert root_svc not in obs["title"].lower()
         assert root_svc not in obs["case_id"].lower()
 
-        assert obs["telemetry"]["source_schema"] == "rcaeval_re2_re3"
-        assert len(obs["telemetry"]["topology_edges"]) >= 2
+        schema = obs["telemetry"]["source_schema"]
+        if schema == "rcaeval_re1_metrics_only":
+            re1_count += 1
+            assert obs["telemetry"]["metrics_only_fallback"] is True
+            assert obs["telemetry"]["available_modalities"] == ["metrics"]
+            assert obs["telemetry"]["missing_modalities"] == ["logs", "traces"]
+        else:
+            assert schema == "rcaeval_re2_re3"
+            assert len(obs["telemetry"]["topology_edges"]) >= 2
+            assert len(gt["expected_edges"]) >= 1
         assert len(obs["evidence_items"]) >= 3
-        assert len(gt["expected_edges"]) >= 1
         assert obs["primary_urn"] != gt["root_cause_urn"]
 
         seen_systems.add(gt["system_name"])
         seen_faults.add(gt["fault_type"])
 
+    assert re1_count == 2
     assert seen_systems == {"online-boutique", "sock-shop", "train-ticket"}
     assert seen_faults == {"code", "cpu", "delay", "disk", "loss", "mem", "socket"}
 
 
 def test_openrca_adapter_schema_and_zero_leakage() -> None:
     cases = load_openrca_cases(DEFAULT_OPENRCA_DIR)
-    assert len(cases) == 6
+    assert len(cases) == 8
     bank_cases = load_openrca_cases(DEFAULT_OPENRCA_DIR / "Bank")
-    assert len(bank_cases) == 3
+    assert len(bank_cases) == 4
 
     components: set[str] = set()
     reasons: set[str] = set()
@@ -147,13 +158,15 @@ def test_openrca_adapter_schema_and_zero_leakage() -> None:
 
     assert components == {
         "bank-db-pool",
+        "bank-ledger-replica",
         "billing-engine",
         "market-order-matcher",
         "order-matching-engine",
         "telecom-billing-engine",
         "telecom-gateway",
+        "telecom-session-store",
     }
-    assert len(reasons) == 6
+    assert len(reasons) == 8
 
 
 @pytest.mark.asyncio
@@ -164,7 +177,7 @@ async def test_unified_dataset_benchmark_passes_all_invariants() -> None:
 
     # 1. Loghub-2k checks
     lh = report["loghub"]
-    assert lh["total_lines"] == 20000
+    assert lh["total_lines"] == 24000
     assert lh["fingerprint"]["compression_ratio"] > 0.50
     assert lh["guard_redaction"]["canary_recall"] == 1.0
     assert lh["guard_redaction"]["lines_per_sec"] > 0.0
@@ -173,14 +186,14 @@ async def test_unified_dataset_benchmark_passes_all_invariants() -> None:
 
     # 2. RCAEval checks
     rc = report["rcaeval"]
-    assert rc["case_count"] == 8
+    assert rc["case_count"] == 10
     assert rc["root_cause_top1_accuracy"] == 1.0
     assert rc["avg_pave_score"] >= 0.90
     assert rc["citation_integrity"] == 1.0
 
     # 3. OpenRCA checks
     oc = report["openrca"]
-    assert oc["case_count"] == 6
+    assert oc["case_count"] == 8
     assert oc["root_cause_top1_accuracy"] == 1.0
     assert oc["avg_pave_score"] >= 0.90
     assert oc["citation_integrity"] == 1.0
@@ -195,24 +208,24 @@ def test_dataset_benchmark_cli_emits_valid_json(capsys: pytest.CaptureFixture[st
     payload = json.loads(captured.out)
     assert payload["dataset"] == "rcaeval"
     assert payload["all_invariants_passed"] is True
-    assert payload["rcaeval"]["case_count"] == 8
+    assert payload["rcaeval"]["case_count"] == 10
 
 
 @pytest.mark.asyncio
 async def test_v128_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.31.0"
-    assert PLATFORM_VERSION == "1.31.0"
+    assert pyproject["project"]["version"] == "1.32.0"
+    assert PLATFORM_VERSION == "1.32.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v128",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.31.0"
+    assert card.platform_version == "1.32.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.31.0"
+    assert test_app.version == "1.32.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -224,11 +237,11 @@ async def test_v128_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.31.0"
+        assert hz.json()["version"] == "1.32.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.31.0"
+        assert tnr_status.json()["version"] == "1.32.0"

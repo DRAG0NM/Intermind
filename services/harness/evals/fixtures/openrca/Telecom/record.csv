@@ -1,3 +1,4 @@
 datetime,service,instance,message,level,component,reason
 2026-03-05 03:05:00,telecom-router,telecom-gateway-01,NIC ring buffer drops reached 48% causing HTTP 504 timeout cascade,ERROR,telecom-gateway,packet_drop_saturation
 2026-03-05 07:05:00,billing-api,billing-engine-01,PostgreSQL row lock deadlock detected aborting billing batch with HTTP 500,ERROR,billing-engine,db_row_lock_deadlock
+2026-03-05 11:05:00,telecom-session-store,telecom-session-store-01,Redis connection pool saturated at 100% cascading HTTP 504 deadline exceeded through telecom-session-proxy and telecom-auth-gw,ERROR,telecom-session-store,cascading_redis_pool_exhaustion

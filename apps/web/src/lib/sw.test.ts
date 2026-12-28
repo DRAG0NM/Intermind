@@ -210,9 +210,9 @@ function createSwSandbox(options?: { failCacheOpen?: boolean }) {
 }
 
 describe('Intermind service worker (public/sw.js)', () => {
-  it('uses versioned CACHE_NAME intermind-shell-v1.31.0', () => {
+  it('uses versioned CACHE_NAME intermind-shell-v1.32.0', () => {
     const { exports } = createSwSandbox();
-    expect(exports.CACHE_NAME).toBe('intermind-shell-v1.31.0');
+    expect(exports.CACHE_NAME).toBe('intermind-shell-v1.32.0');
   });
 
   it('precaches shell assets on install and deletes old caches on activate', async () => {

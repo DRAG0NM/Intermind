@@ -21,14 +21,16 @@ EXPECTED_SCENARIOS = [
     "04_tls_cert_expiry.yaml",
     "05_gateway_packet_loss.yaml",
     "06_nginx_upstream_reload_5xx.yaml",
+    "07_k8s_oomkill_memory_leak.yaml",
+    "08_pg_connection_pool_exhaustion.yaml",
 ]
 
 
-def test_all_six_scenarios_present_and_loadable() -> None:
+def test_all_eight_scenarios_present_and_loadable() -> None:
     actual_files = sorted(p.name for p in runner.SCENARIOS_DIR.glob("*.yaml"))
     assert actual_files == EXPECTED_SCENARIOS
     scenarios = runner.load_all_scenarios()
-    assert len(scenarios) == 6
+    assert len(scenarios) == 8
 
 
 @pytest.mark.parametrize("filename", EXPECTED_SCENARIOS)
@@ -223,4 +225,94 @@ def test_scenario_06_nginx_upstream_reload_5xx_and_vcr_export(tmp_path: pathlib.
 
     out_file_2 = tmp_path / "inc_2046_nginx_upstream_reload_5xx_second.json"
     runner.export_vcr_cassette(sc6, out_file_2)
+    assert out_file.read_text(encoding="utf-8") == out_file_2.read_text(encoding="utf-8")
+
+
+def test_scenario_07_k8s_oomkill_memory_leak_and_vcr_export(tmp_path: pathlib.Path) -> None:
+    sc7 = runner.load_scenario(runner.SCENARIOS_DIR / "07_k8s_oomkill_memory_leak.yaml")
+    assert sc7["id"] == "k8s_oomkill_memory_leak"
+    assert sc7["incident_id"] == "INC-2047"
+    assert sc7["fault_category"] == "k8s_oomkill_memory_leak"
+    assert sc7["tnr_contract"]["capability"] == "k8s.rollout_rollback"
+    assert sc7["tnr_contract"]["tnr"]["supports_dry_run"] is True
+    assert sc7["tnr_contract"]["tnr"]["pre_snapshot_tool"] == "k8s.deployment_snapshot"
+    assert sc7["tnr_contract"]["tnr"]["rollback_tool"] == "k8s.rollout_restore_snapshot"
+    invariant_metrics = {c["metric"] for c in sc7["tnr_contract"]["tnr"]["invariant_checks"]}
+    assert invariant_metrics == {"oom_kills_5m", "memory_utilization_ratio", "ready_replicas_ratio"}
+
+    recover = runner.simulate_tnr(sc7, mode="recover")
+    assert recover["status"] == "committed"
+    assert recover["rollback_triggered"] is False
+    assert recover["final_state"]["oom_kills_5m"] == 0
+    assert recover["final_state"]["memory_limit_mi"] == 2048
+    assert recover["final_state"]["ready_replicas_ratio"] == 1.0
+
+    regression = runner.simulate_tnr(sc7, mode="regression")
+    assert regression["status"] == "rolled_back"
+    assert regression["rollback_triggered"] is True
+    assert regression["restored_snapshot_id"] == "snap_checkout_worker_rev19_1009z"
+    assert regression["final_state"] == sc7["tnr_simulation"]["pre_snapshot"]["state"]
+
+    out_file = tmp_path / "inc_2047_k8s_oomkill_memory_leak.json"
+    runner.export_vcr_cassette(sc7, out_file)
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["cassette_id"] == "inc_2047_k8s_oomkill_memory_leak"
+    assert payload["scenario_id"] == "k8s_oomkill_memory_leak"
+    assert payload["incident_id"] == "INC-2047"
+    assert payload["deterministic"] is True
+    assert payload["zero_llm_key_required"] is True
+    assert len(payload["cloudevents"]) == 5
+    for ev in payload["cloudevents"]:
+        runner.validate_cloudevent(ev)
+    assert payload["tnr_execution"]["recover"]["status"] == "committed"
+    assert payload["tnr_execution"]["regression"]["status"] == "rolled_back"
+    assert payload["harness_card"]["paveCausalScore"] >= 0.8
+
+    out_file_2 = tmp_path / "inc_2047_k8s_oomkill_memory_leak_second.json"
+    runner.export_vcr_cassette(sc7, out_file_2)
+    assert out_file.read_text(encoding="utf-8") == out_file_2.read_text(encoding="utf-8")
+
+
+def test_scenario_08_pg_connection_pool_exhaustion_and_vcr_export(tmp_path: pathlib.Path) -> None:
+    sc8 = runner.load_scenario(runner.SCENARIOS_DIR / "08_pg_connection_pool_exhaustion.yaml")
+    assert sc8["id"] == "pg_connection_pool_exhaustion"
+    assert sc8["incident_id"] == "INC-2048"
+    assert sc8["fault_category"] == "pg_connection_pool_exhaustion"
+    assert sc8["tnr_contract"]["capability"] == "pgbouncer.pool_config_rollback"
+    assert sc8["tnr_contract"]["tnr"]["supports_dry_run"] is True
+    assert sc8["tnr_contract"]["tnr"]["pre_snapshot_tool"] == "pgbouncer.config_snapshot"
+    assert sc8["tnr_contract"]["tnr"]["rollback_tool"] == "pgbouncer.config_restore"
+    invariant_metrics = {c["metric"] for c in sc8["tnr_contract"]["tnr"]["invariant_checks"]}
+    assert invariant_metrics == {"http_503_rate", "pool_utilization_ratio", "waiting_clients"}
+
+    recover = runner.simulate_tnr(sc8, mode="recover")
+    assert recover["status"] == "committed"
+    assert recover["rollback_triggered"] is False
+    assert recover["final_state"]["default_pool_size"] == 120
+    assert recover["final_state"]["waiting_clients"] == 0
+    assert recover["final_state"]["http_503_rate"] < 0.01
+
+    regression = runner.simulate_tnr(sc8, mode="regression")
+    assert regression["status"] == "rolled_back"
+    assert regression["rollback_triggered"] is True
+    assert regression["restored_snapshot_id"] == "snap_pgbouncer_rev5_1106z"
+    assert regression["final_state"] == sc8["tnr_simulation"]["pre_snapshot"]["state"]
+
+    out_file = tmp_path / "inc_2048_pg_connection_pool_exhaustion.json"
+    runner.export_vcr_cassette(sc8, out_file)
+    payload = json.loads(out_file.read_text(encoding="utf-8"))
+    assert payload["cassette_id"] == "inc_2048_pg_connection_pool_exhaustion"
+    assert payload["scenario_id"] == "pg_connection_pool_exhaustion"
+    assert payload["incident_id"] == "INC-2048"
+    assert payload["deterministic"] is True
+    assert payload["zero_llm_key_required"] is True
+    assert len(payload["cloudevents"]) == 5
+    for ev in payload["cloudevents"]:
+        runner.validate_cloudevent(ev)
+    assert payload["tnr_execution"]["recover"]["status"] == "committed"
+    assert payload["tnr_execution"]["regression"]["status"] == "rolled_back"
+    assert payload["harness_card"]["paveCausalScore"] >= 0.8
+
+    out_file_2 = tmp_path / "inc_2048_pg_connection_pool_exhaustion_second.json"
+    runner.export_vcr_cassette(sc8, out_file_2)
     assert out_file.read_text(encoding="utf-8") == out_file_2.read_text(encoding="utf-8")

@@ -1,3 +1,4 @@
 instruction,scoring_points,task_index
 "On 2026-03-05 between 03:00:00 and 03:15:00 UTC, telecom signaling ingress experienced severe HTTP 504 timeouts and packet drops. Identify the root cause component, failure reason, and occurrence datetime.","component=telecom-gateway;reason=packet_drop_saturation;occurrence_datetime=2026-03-05 03:05:00",0
 "On 2026-03-05 between 07:00:00 and 07:15:00 UTC, telecom billing transactions stalled with HTTP 500 errors. Identify the root cause component, failure reason, and occurrence datetime.","component=billing-engine;reason=db_row_lock_deadlock;occurrence_datetime=2026-03-05 07:05:00",1
+"On 2026-03-05 between 11:00:00 and 11:15:00 UTC, telecom session authentication cascaded into HTTP 504 timeouts across proxy and ingress tiers. Identify the root cause component, failure reason, and occurrence datetime.","component=telecom-session-store;reason=cascading_redis_pool_exhaustion;occurrence_datetime=2026-03-05 11:05:00",2

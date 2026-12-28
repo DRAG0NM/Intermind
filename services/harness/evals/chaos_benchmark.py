@@ -1,6 +1,6 @@
 """Multi-Agent Chaos Benchmark Runner CLI: ``python -m evals.chaos_benchmark`` (v1.4.0 Track 3).
 
-Loads all 6 deterministic Chaos Lab YAML scenarios from ``deploy/chaos-lab/scenarios/*.yaml``
+Loads all 8 deterministic Chaos Lab YAML scenarios from ``deploy/chaos-lab/scenarios/*.yaml``
 (with an embedded fallback only when running in a container image where ``deploy/chaos-lab``
 is not mounted, while ALWAYS preferring live YAML files when present).
 
@@ -709,6 +709,247 @@ def _build_embedded_fallback_scenarios() -> list[dict[str, Any]]:
                 "regression": {"post_metrics": {"http_5xx_rate": 0.42, "worker_healthy": 0.0}},
             },
         },
+        {
+            "id": "k8s_oomkill_memory_leak",
+            "incident_id": "INC-2047",
+            "workspace_id": "ws_prod_01",
+            "title": "Checkout Worker OOMKilled (ExitCode 137) — Memory Limit Regression & Heap Leak",
+            "severity": "critical",
+            "fault_category": "k8s_oomkill_memory_leak",
+            "summary": "Deployment checkout-worker rev19 lowered memory limit from 2048Mi to 512Mi with an unbounded buffer leak causing OOMKilled (ExitCode=137) and api-gateway HTTP 503 cascade.",
+            "timeline": {"alert_fired_at": "2026-12-22T10:09:40Z"},
+            "topology_entities": [
+                {
+                    "entity_urn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+                    "entity_kind": "deployment",
+                    "name": "checkout-worker",
+                    "version": 19,
+                    "properties": {
+                        "image_tag": "v4.2.0",
+                        "previous_image_tag": "v4.1.8",
+                        "memory_limit_mi": 512,
+                        "previous_memory_limit_mi": 2048,
+                        "peak_rss_mi": 516,
+                        "last_exit_code": 137,
+                        "termination_reason": "OOMKilled",
+                        "oom_kills_5m": 6,
+                        "ready_replicas": 1,
+                        "desired_replicas": 5,
+                    },
+                    "relations": [{"relation_type": "serves", "target_urn": "urn:gateway:prod:edge/service/api-gateway"}],
+                },
+                {
+                    "entity_urn": "urn:gateway:prod:edge/service/api-gateway",
+                    "entity_kind": "service",
+                    "name": "api-gateway",
+                    "version": 15,
+                    "properties": {"http_503_rate": 0.214, "p95_latency_ms": 2310, "route": "POST /v2/checkout/async"},
+                    "relations": [{"relation_type": "routes_to", "target_urn": "urn:k8s:prod:checkout/deployment/checkout-worker"}],
+                },
+                {
+                    "entity_urn": "urn:pg:prod:orders/db/orders-primary",
+                    "entity_kind": "database",
+                    "name": "orders-primary",
+                    "version": 11,
+                    "properties": {"active_connections": 28, "max_connections": 250, "p95_query_ms": 14},
+                    "relations": [],
+                },
+            ],
+            "alerts": [
+                {
+                    "alert_id": "alt-2047-01",
+                    "title": "checkout-worker OOMKilled ExitCode=137 (4/5 pods restarting)",
+                    "summary": "Container RSS reached 516Mi against regressed 512Mi memory limit; 6 OOM kills in 5m.",
+                    "target_urn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+                    "source_system": "kube_state_metrics",
+                    "annotations": {"sop_ref": "sop@v3#5.2", "evidence_id": "ev-2047-a"},
+                },
+                {
+                    "alert_id": "alt-2047-02",
+                    "title": "api-gateway HTTP 503 spike at 21.4% on POST /v2/checkout/async",
+                    "summary": "Upstream checkout-worker capacity dropped to 1/5 ready replicas during OOM restarts.",
+                    "target_urn": "urn:gateway:prod:edge/service/api-gateway",
+                    "source_system": "envoy_access_log",
+                    "annotations": {"sop_ref": "sop@v3#5.2", "evidence_id": "ev-2047-b"},
+                },
+            ],
+            "ground_truth_causal_chain": [
+                {
+                    "step": 1,
+                    "from_urn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+                    "to_urn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+                    "relation": "memory_limit_regression_and_leak",
+                    "evidence_id": "ev-2047-a",
+                    "sop_ref": "sop@v3#5.2",
+                    "description": "Rollout rev19 cut memory limit from 2048Mi to 512Mi while order-hydration buffer leak pushed RSS to 516Mi.",
+                },
+                {
+                    "step": 2,
+                    "from_urn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+                    "to_urn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+                    "relation": "cgroup_oomkilled_exit_137",
+                    "evidence_id": "ev-2047-c",
+                    "sop_ref": "sop@v3#5.2",
+                    "description": "Kernel cgroup OOM killer terminated 4/5 checkout-worker pods with ExitCode=137 (6 kills in 5m).",
+                },
+                {
+                    "step": 3,
+                    "from_urn": "urn:gateway:prod:edge/service/api-gateway",
+                    "to_urn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+                    "relation": "upstream_503_cascade",
+                    "evidence_id": "ev-2047-b",
+                    "sop_ref": "sop@v3#5.2",
+                    "description": "Insufficient ready replicas caused api-gateway HTTP 503 error rate to reach 21.4%.",
+                },
+            ],
+            "falsified_hypotheses": [
+                {"id": "H2", "title": "orders-primary PostgreSQL saturation stalling worker commits", "evidence_id": "ev-2047-d", "reason": "orders-primary active_connections=28/250 and p95 query latency remained 14ms."},
+                {"id": "H3", "title": "Edge TLS certificate expiry dropping async requests", "evidence_id": "ev-2047-e", "reason": "TLS handshake error rate 0.00%; certificate valid for 64 days."},
+            ],
+            "tnr_contract": {
+                "capability": "k8s.rollout_rollback",
+                "risk_level": "write",
+                "requires_hitl": True,
+                "tnr": {
+                    "pre_snapshot_tool": "k8s.deployment_snapshot",
+                    "rollback_tool": "k8s.rollout_restore_snapshot",
+                    "default_observation_window_sec": 180,
+                    "rollback_timeout_sec": 60,
+                    "invariant_checks": [
+                        {"metric": "oom_kills_5m", "op": "==", "threshold": 0},
+                        {"metric": "memory_utilization_ratio", "op": "<", "threshold": 0.80},
+                        {"metric": "ready_replicas_ratio", "op": ">=", "threshold": 0.95},
+                    ],
+                },
+            },
+            "tnr_simulation": {
+                "txn_id": "tnr_07_inc2047",
+                "idempotency_key": "idem_inc2047_rollback_rev18",
+                "target": "checkout-worker:rev18",
+                "pre_snapshot": {"snapshot_id": "snap_checkout_worker_rev19_1009z"},
+                "recover": {"post_metrics": {"oom_kills_5m": 0, "memory_utilization_ratio": 0.46, "ready_replicas_ratio": 1.00}},
+                "regression": {"post_metrics": {"oom_kills_5m": 9, "memory_utilization_ratio": 1.00, "ready_replicas_ratio": 0.0}},
+            },
+        },
+        {
+            "id": "pg_connection_pool_exhaustion",
+            "incident_id": "INC-2048",
+            "workspace_id": "ws_prod_01",
+            "title": "Orders API 503 Spike — PgBouncer Connection Pool Exhaustion",
+            "severity": "critical",
+            "fault_category": "pg_connection_pool_exhaustion",
+            "summary": "PgBouncer config reload rev5 reduced default_pool_size from 120 to 20 causing 94 waiting clients and cascading HTTP 503 (24.5%) on orders-api.",
+            "timeline": {"alert_fired_at": "2026-12-22T11:06:15Z"},
+            "topology_entities": [
+                {
+                    "entity_urn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout",
+                    "entity_kind": "pooler",
+                    "name": "pgbouncer-checkout",
+                    "version": 5,
+                    "properties": {
+                        "default_pool_size": 20,
+                        "previous_default_pool_size": 120,
+                        "max_client_conn": 150,
+                        "previous_max_client_conn": 1000,
+                        "cl_active": 20,
+                        "cl_waiting": 94,
+                        "pool_utilization_ratio": 1.00,
+                    },
+                    "relations": [{"relation_type": "proxies_to", "target_urn": "urn:pg:prod:orders/db/orders-primary"}],
+                },
+                {
+                    "entity_urn": "urn:k8s:prod:orders/deployment/orders-api",
+                    "entity_kind": "deployment",
+                    "name": "orders-api",
+                    "version": 31,
+                    "properties": {"ready_replicas": 6, "desired_replicas": 6, "http_503_rate": 0.245, "p95_latency_ms": 3420},
+                    "relations": [{"relation_type": "depends_on", "target_urn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout"}],
+                },
+                {
+                    "entity_urn": "urn:pg:prod:orders/db/orders-primary",
+                    "entity_kind": "database",
+                    "name": "orders-primary",
+                    "version": 12,
+                    "properties": {"cpu_utilization": 0.22, "active_connections": 20, "max_connections": 250, "lock_waits": 0},
+                    "relations": [],
+                },
+            ],
+            "alerts": [
+                {
+                    "alert_id": "alt-2048-01",
+                    "title": "PgBouncer pgbouncer-checkout saturated (20/20 server conns, 94 waiting)",
+                    "summary": "Transaction pool utilization hit 100% after rev5 lowered default_pool_size to 20.",
+                    "target_urn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout",
+                    "source_system": "pgbouncer_exporter",
+                    "annotations": {"sop_ref": "sop@v3#2.4", "evidence_id": "ev-2048-a"},
+                },
+                {
+                    "alert_id": "alt-2048-02",
+                    "title": "orders-api HTTP 503 spike at 24.5% (DB acquire timeout)",
+                    "summary": "Service healthy (6/6 pods) but failing requests waiting on pgbouncer-checkout pool slots.",
+                    "target_urn": "urn:k8s:prod:orders/deployment/orders-api",
+                    "source_system": "envoy_access_log",
+                    "annotations": {"sop_ref": "sop@v3#2.4", "evidence_id": "ev-2048-b"},
+                },
+            ],
+            "ground_truth_causal_chain": [
+                {
+                    "step": 1,
+                    "from_urn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout",
+                    "to_urn": "urn:pg:prod:orders/db/orders-primary",
+                    "relation": "pool_size_regression_rev5",
+                    "evidence_id": "ev-2048-a",
+                    "sop_ref": "sop@v3#2.4",
+                    "description": "PgBouncer rev5 cut default_pool_size from 120 to 20 and max_client_conn from 1000 to 150.",
+                },
+                {
+                    "step": 2,
+                    "from_urn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout",
+                    "to_urn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout",
+                    "relation": "client_wait_queue_saturation",
+                    "evidence_id": "ev-2048-c",
+                    "sop_ref": "sop@v3#2.4",
+                    "description": "Pool hit 100% saturation with 94 waiting clients while orders-primary stayed idle at 22% CPU.",
+                },
+                {
+                    "step": 3,
+                    "from_urn": "urn:k8s:prod:orders/deployment/orders-api",
+                    "to_urn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout",
+                    "relation": "acquire_timeout_503_spike",
+                    "evidence_id": "ev-2048-b",
+                    "sop_ref": "sop@v3#2.4",
+                    "description": "orders-api returned HTTP 503 on 24.5% of requests with p95 latency spiking to 3420ms.",
+                },
+            ],
+            "falsified_hypotheses": [
+                {"id": "H2", "title": "orders-primary CPU exhaustion or lock contention slowing transactions", "evidence_id": "ev-2048-d", "reason": "orders-primary CPU remained at 22% with 0 lock waits and only 20/250 active connections."},
+                {"id": "H3", "title": "orders-api pod crash loop reducing API serving capacity", "evidence_id": "ev-2048-e", "reason": "All 6/6 orders-api replicas remained ready with zero restarts."},
+            ],
+            "tnr_contract": {
+                "capability": "pgbouncer.pool_config_rollback",
+                "risk_level": "write",
+                "requires_hitl": True,
+                "tnr": {
+                    "pre_snapshot_tool": "pgbouncer.config_snapshot",
+                    "rollback_tool": "pgbouncer.config_restore",
+                    "default_observation_window_sec": 120,
+                    "rollback_timeout_sec": 30,
+                    "invariant_checks": [
+                        {"metric": "http_503_rate", "op": "<", "threshold": 0.01},
+                        {"metric": "pool_utilization_ratio", "op": "<", "threshold": 0.80},
+                        {"metric": "waiting_clients", "op": "<=", "threshold": 2},
+                    ],
+                },
+            },
+            "tnr_simulation": {
+                "txn_id": "tnr_08_inc2048",
+                "idempotency_key": "idem_inc2048_pgbouncer_rev4",
+                "target": "pgbouncer-checkout:rev4",
+                "pre_snapshot": {"snapshot_id": "snap_pgbouncer_rev5_1106z"},
+                "recover": {"post_metrics": {"http_503_rate": 0.0008, "pool_utilization_ratio": 0.44, "waiting_clients": 0}},
+                "regression": {"post_metrics": {"http_503_rate": 0.381, "pool_utilization_ratio": 1.00, "waiting_clients": 142}},
+            },
+        },
     ]
 
 
@@ -817,6 +1058,8 @@ class TopologySpecialist:
             )
 
         has_http_502_edge = False
+        has_oom_503_edge = False
+        has_pooler_exhaustion = False
         has_tls_fault = False
 
         for ent in entities:
@@ -829,6 +1072,25 @@ class TopologySpecialist:
                 or src_kind == "certificate"
             ):
                 has_tls_fault = True
+
+            # 0. PgBouncer / connection pooler wait-queue saturation (self-edge).
+            if src_kind == "pooler":
+                pool_util = float(src_props.get("pool_utilization_ratio") or 0.0)
+                cl_waiting = int(src_props.get("cl_waiting") or 0)
+                if pool_util >= 0.95 and cl_waiting > 0:
+                    has_pooler_exhaustion = True
+                    ev_id = f"ev_topo_waitq_{inc_id}"
+                    _add_edge(
+                        src_urn,
+                        src_urn,
+                        "client_wait_queue_saturation",
+                        ev_id,
+                        (
+                            f"{src_urn} pool utilization reached {pool_util:.2f} with "
+                            f"{cl_waiting} client waiting in queue "
+                            f"(cl_active={src_props.get('cl_active', 0)})"
+                        ),
+                    )
 
             for rel in ent.get("relations") or []:
                 rel_type = str(rel.get("relation_type") or "").lower()
@@ -868,6 +1130,26 @@ class TopologySpecialist:
                             (
                                 f"{src_urn} stalled at p95={p95_ms}ms behind "
                                 f"{int(blocked)} blocked sessions on {dst_urn}"
+                            ),
+                        )
+
+                    # 2.5 PgBouncer pooler acquire timeout cascading HTTP 503 to caller.
+                if rel_type == "depends_on" and dst_kind == "pooler":
+                    src_503 = float(src_props.get("http_503_rate") or 0.0)
+                    dst_util = float(dst_props.get("pool_utilization_ratio") or 0.0)
+                    if src_503 > 0.05 and dst_util >= 0.95:
+                        has_pooler_exhaustion = True
+                        ev_id = alert_ev_by_urn.get(src_urn) or f"ev_topo_acquire_{inc_id}"
+                        _add_edge(
+                            src_urn,
+                            dst_urn,
+                            "acquire_timeout_503_spike",
+                            ev_id,
+                            (
+                                f"{src_urn} experienced HTTP 503 spike ({src_503}) from "
+                                f"acquire timeout waiting on saturated pool {dst_urn} "
+                                f"(pool_utilization_ratio={dst_util:.2f}, "
+                                f"p95_latency_ms={src_props.get('p95_latency_ms', 0)})"
                             ),
                         )
 
@@ -924,6 +1206,29 @@ class TopologySpecialist:
                             (
                                 f"{src_urn} returned HTTP 502 rate={rate_502} "
                                 f"routing to upstream {dst_urn}"
+                            ),
+                        )
+                    elif (
+                        dst_kind == "deployment"
+                        and float(src_props.get("http_503_rate") or 0.0) > 0.05
+                        and (
+                            str(dst_props.get("termination_reason") or "").lower() == "oomkilled"
+                            or int(dst_props.get("last_exit_code") or 0) == 137
+                        )
+                    ):
+                        has_oom_503_edge = True
+                        rate_503 = float(src_props.get("http_503_rate") or 0.0)
+                        ev_id = alert_ev_by_urn.get(src_urn) or f"ev_topo_503_oom_{inc_id}"
+                        _add_edge(
+                            src_urn,
+                            dst_urn,
+                            "upstream_503_cascade",
+                            ev_id,
+                            (
+                                f"{src_urn} suffered upstream HTTP 503 cascade ({rate_503}) "
+                                f"routing to OOMKilled {dst_urn} "
+                                f"(ready_replicas={dst_props.get('ready_replicas', 0)}/"
+                                f"{dst_props.get('desired_replicas', 0)})"
                             ),
                         )
 
@@ -1049,7 +1354,111 @@ class TopologySpecialist:
                     )
                 )
 
-        if has_http_502_edge and not has_tls_fault:
+            elif (
+                ent_kind == "database"
+                and has_oom_503_edge
+                and float(props.get("max_connections") or 0.0) > 0.0
+                and (
+                    float(props.get("active_connections") or 0.0)
+                    / float(props.get("max_connections") or 1.0)
+                )
+                < 0.50
+            ):
+                dec_ev_id = f"ev_refute_db_{inc_id}"
+                reason = (
+                    f"Observed healthy database {ent_urn}: "
+                    f"active_connections={props.get('active_connections')}/"
+                    f"{props.get('max_connections')}, p95_query_ms={props.get('p95_query_ms', 0)}."
+                )
+                evidence_refs.append(
+                    _with_provenance_hash(
+                        EvidenceRef(
+                            evidenceId=dec_ev_id,
+                            source="specialist.topology",
+                            entityUrn=ent_urn,
+                            summary=reason,
+                            tainted=True,
+                        )
+                    )
+                )
+                hypotheses.append(
+                    HypothesisEntry(
+                        id="H2",
+                        title="Database saturation stalling worker commits",
+                        status=HypothesisStatus.REFUTED,
+                        confidence=0.05,
+                        evidence_ids=(dec_ev_id,),
+                        rationale=reason,
+                    )
+                )
+            elif (
+                ent_kind == "database"
+                and has_pooler_exhaustion
+                and float(props.get("cpu_utilization") or 1.0) < 0.50
+                and int(props.get("lock_waits") or 0) == 0
+            ):
+                dec_ev_id = f"ev_refute_db_cpu_{inc_id}"
+                reason = (
+                    f"Observed healthy database {ent_urn}: "
+                    f"cpu_utilization={props.get('cpu_utilization')}, "
+                    f"lock_waits={props.get('lock_waits')}, "
+                    f"active_connections={props.get('active_connections')}/{props.get('max_connections')}."
+                )
+                evidence_refs.append(
+                    _with_provenance_hash(
+                        EvidenceRef(
+                            evidenceId=dec_ev_id,
+                            source="specialist.topology",
+                            entityUrn=ent_urn,
+                            summary=reason,
+                            tainted=True,
+                        )
+                    )
+                )
+                hypotheses.append(
+                    HypothesisEntry(
+                        id="H2",
+                        title="Database CPU exhaustion or lock contention slowing transactions",
+                        status=HypothesisStatus.REFUTED,
+                        confidence=0.05,
+                        evidence_ids=(dec_ev_id,),
+                        rationale=reason,
+                    )
+                )
+            elif (
+                ent_kind == "deployment"
+                and has_pooler_exhaustion
+                and int(props.get("desired_replicas") or 0) > 0
+                and int(props.get("ready_replicas") or 0) >= int(props.get("desired_replicas") or 0)
+            ):
+                dec_ev_id = f"ev_refute_deploy_ready_{inc_id}"
+                reason = (
+                    f"Observed healthy deployment {ent_urn}: "
+                    f"{int(props['ready_replicas'])}/{int(props['desired_replicas'])} replicas ready."
+                )
+                evidence_refs.append(
+                    _with_provenance_hash(
+                        EvidenceRef(
+                            evidenceId=dec_ev_id,
+                            source="specialist.topology",
+                            entityUrn=ent_urn,
+                            summary=reason,
+                            tainted=True,
+                        )
+                    )
+                )
+                hypotheses.append(
+                    HypothesisEntry(
+                        id="H3",
+                        title="API pod crash loop reducing serving capacity",
+                        status=HypothesisStatus.REFUTED,
+                        confidence=0.05,
+                        evidence_ids=(dec_ev_id,),
+                        rationale=reason,
+                    )
+                )
+
+        if (has_http_502_edge or has_oom_503_edge) and not has_tls_fault:
             gw_urn = next(
                 (
                     str(e["entity_urn"])
@@ -1266,10 +1675,36 @@ class ChangeDiffSpecialist:
                     ),
                 )
 
-            # 3. Deployment OOMKilled / memory leak past container limit.
+            # 3. Deployment OOMKilled / memory leak past container limit (incl. limit regression).
             mem_lim = float(props.get("memory_limit_mi") or 0.0)
+            prev_mem_lim = float(props.get("previous_memory_limit_mi") or 0.0)
             peak_rss = float(props.get("peak_rss_mi") or 0.0)
-            if kind == "deployment" and (
+            if kind == "deployment" and prev_mem_lim > mem_lim > 0.0 and peak_rss > mem_lim:
+                ev_reg = alert_ev_by_urn.get(urn) or f"ev_diff_oom_reg_{inc_id}"
+                _emit_root(
+                    urn,
+                    urn,
+                    "memory_limit_regression_and_leak",
+                    ev_reg,
+                    (
+                        f"Rollout rev{ent.get('version', '?')} on {urn} memory limit regression "
+                        f"from {int(prev_mem_lim)}Mi to {int(mem_lim)}Mi while leak pushed "
+                        f"peak_rss_mi={int(peak_rss)}."
+                    ),
+                )
+                if int(props.get("last_exit_code") or 0) == 137:
+                    ev_exit = f"ev_diff_oom_exit_{inc_id}"
+                    _emit_root(
+                        urn,
+                        urn,
+                        "cgroup_oomkilled_exit_137",
+                        ev_exit,
+                        (
+                            f"Kernel cgroup OOMKilled {urn} with ExitCode=137 "
+                            f"(oom_kills_5m={props.get('oom_kills_5m', 0)})."
+                        ),
+                    )
+            elif kind == "deployment" and (
                 int(props.get("last_exit_code") or 0) == 137
                 or (mem_lim > 0.0 and peak_rss > mem_lim)
             ):
@@ -1282,6 +1717,38 @@ class ChangeDiffSpecialist:
                     (
                         f"{urn} exceeded memory_limit_mi={int(mem_lim)} with "
                         f"peak_rss_mi={int(peak_rss)} (exit_code={props.get('last_exit_code')})."
+                    ),
+                )
+
+            # 3.5 Pooler (PgBouncer) config pool_size regression.
+            cur_pool_sz = props.get("default_pool_size")
+            prev_pool_sz = props.get("previous_default_pool_size")
+            if (
+                kind == "pooler"
+                and isinstance(cur_pool_sz, (int, float))
+                and isinstance(prev_pool_sz, (int, float))
+                and 0 < cur_pool_sz < prev_pool_sz
+            ):
+                db_target = next(
+                    (
+                        str(r.get("target_urn"))
+                        for r in (ent.get("relations") or [])
+                        if str(r.get("relation_type") or "").lower() == "proxies_to"
+                    ),
+                    urn,
+                )
+                rev_num = ent.get("version") or (ent.get("labels") or {}).get("config_revision") or "1"
+                ev_id = alert_ev_by_urn.get(urn) or f"ev_diff_pooler_{inc_id}"
+                _emit_root(
+                    urn,
+                    db_target,
+                    f"pool_size_regression_rev{rev_num}",
+                    ev_id,
+                    (
+                        f"Pooler {urn} rev{rev_num} pool size regression targeting {db_target}: "
+                        f"default_pool_size {int(prev_pool_sz)} -> {int(cur_pool_sz)}, "
+                        f"max_client_conn {props.get('previous_max_client_conn')} -> "
+                        f"{props.get('max_client_conn')}."
                     ),
                 )
 

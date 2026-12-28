@@ -1,8 +1,10 @@
 package app_test
 
 import (
+	"context"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"net"
 	"sync"
 	"testing"
@@ -154,5 +156,58 @@ func TestPKIServiceConcurrentIssueAndVerify(t *testing.T) {
 	close(errs)
 	for err := range errs {
 		t.Fatalf("concurrent PKI op failed: %v", err)
+	}
+}
+
+func TestPKIServiceRevokeSVIDAndValidation(t *testing.T) {
+	ctx := context.Background()
+	svc, err := app.NewService(domain.DefaultTrustDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wsA := contracts.WorkspaceID("ws_pki_rev_a")
+	wsB := contracts.WorkspaceID("ws_pki_rev_b")
+
+	issued, err := svc.IssueSVID(wsA, "agent-rev", time.Hour, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serial := issued.Leaf.SerialNumber.String()
+
+	// Reject empty / malformed inputs.
+	if err := svc.RevokeSVID(ctx, "", serial); err == nil {
+		t.Fatal("expected empty workspace_id rejection")
+	}
+	if err := svc.RevokeSVID(ctx, wsA.String(), ""); err == nil {
+		t.Fatal("expected empty serial rejection")
+	}
+	if err := svc.RevokeSVID(ctx, wsA.String(), " "+serial); err == nil {
+		t.Fatal("expected whitespace-padded serial rejection")
+	}
+
+	// Reject cross-workspace revocation without affecting wsA's active cert.
+	if err := svc.RevokeSVID(ctx, wsB.String(), serial); !errors.Is(err, app.ErrCrossWorkspaceRevocation) {
+		t.Fatalf("expected ErrCrossWorkspaceRevocation, got %v", err)
+	}
+	if _, err := svc.VerifySVID(issued.Leaf); err != nil {
+		t.Fatalf("expected active cert to remain valid after denied cross-workspace revoke, got %v", err)
+	}
+
+	// Owner workspace revocation succeeds and VerifySVID immediately returns ErrSVIDRevoked.
+	if err := svc.RevokeSVID(ctx, wsA.String(), serial); err != nil {
+		t.Fatalf("RevokeSVID failed: %v", err)
+	}
+	if err := svc.RevokeSVID(ctx, wsA.String(), serial); err != nil {
+		t.Fatalf("idempotent RevokeSVID failed: %v", err)
+	}
+	if _, err := svc.VerifySVID(issued.Leaf); !errors.Is(err, app.ErrSVIDRevoked) {
+		t.Fatalf("expected ErrSVIDRevoked, got %v", err)
+	}
+
+	// Canceled context is respected.
+	cCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := svc.RevokeSVID(cCtx, wsA.String(), "999999"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }

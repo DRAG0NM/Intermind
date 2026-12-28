@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "manifest_version": "1.31.0",
+  "manifest_version": "1.32.0",
   "repository": "https://github.com/DRAG0NM/Intermind",
   "base_dir": "deploy/benchmarks/datasets",
   "datasets": [
@@ -33,7 +33,7 @@
       "upstream_url": "https://github.com/logpai/loghub",
       "allowed_fetch_prefix": "https://raw.githubusercontent.com/logpai/loghub/",
       "citation": "Jieming Zhu et al., 'Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics,' IEEE ISSRE 2023.",
-      "description": "Vendored 2,000-line system log samples (20,000 lines across 10 subsystems: Apache, BGL, HDFS, Hadoop, Linux, OpenSSH, OpenStack, Proxifier, Spark, Zookeeper) and 4 ground-truth template CSV files.",
+      "description": "Vendored 2,000-line system log samples (24,000 lines across 12 subsystems: Apache, BGL, HDFS, HPC, Hadoop, Linux, OpenSSH, OpenStack, Proxifier, Spark, Thunderbird, Zookeeper) and 4 ground-truth template CSV files.",
       "files": [
         {
           "path": "loghub/Apache_2k.log",
@@ -70,6 +70,15 @@
           "lines": 2000,
           "sha256": "7c967000980c086ed55fa6544ba4f05fe66d44622795e890c68caf8bbb635035",
           "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/HDFS/HDFS_2k.log"
+        },
+        {
+          "path": "loghub/HPC_2k.log",
+          "subsystem": "HPC",
+          "kind": "logs",
+          "bytes": 151178,
+          "lines": 2000,
+          "sha256": "826e5957b461e65780a8bda5c186c2fcf90fd6c1863721ef9c1ccfa9ada86f88",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/HPC/HPC_2k.log"
         },
         {
           "path": "loghub/Hadoop_2k.log",
@@ -144,6 +153,15 @@
           "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Spark/Spark_2k.log"
         },
         {
+          "path": "loghub/Thunderbird_2k.log",
+          "subsystem": "Thunderbird",
+          "kind": "logs",
+          "bytes": 325192,
+          "lines": 2000,
+          "sha256": "903bbfa61c34d4803e4adcb0d726ff2eeb9a2e11971243269a2035fa6c3bbeb0",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Thunderbird/Thunderbird_2k.log"
+        },
+        {
           "path": "loghub/Zookeeper_2k.log",
           "subsystem": "Zookeeper",
           "kind": "logs",
@@ -171,7 +189,7 @@
       "upstream_url": "https://github.com/microsoft/OpenRCA",
       "cli_flag": "--openrca-dir",
       "citation": "Junjielong Xu et al., 'OpenRCA: Can Large Language Models Locate the Root Cause of Software Failures?,' ICLR 2025.",
-      "description": "Multi-modal telemetry root cause analysis benchmark (6 offline schema fixture cases bundled in the eval harness; pass --openrca-dir for the full downloaded upstream corpus).",
+      "description": "Multi-modal telemetry root cause analysis benchmark (8 offline schema fixture cases bundled in the eval harness; pass --openrca-dir for the full downloaded upstream corpus).",
       "files": []
     },
     {
@@ -182,7 +200,7 @@
       "upstream_url": "https://github.com/phamquiluan/RCAEval",
       "cli_flag": "--rcaeval-dir",
       "citation": "Luan Pham et al., 'RCAEval: A Benchmark for Root Cause Analysis of Microservice Systems with Telemetry Data,' ACM WWW 2025.",
-      "description": "Microservice root cause analysis benchmark (8 offline schema fixture cases bundled in the eval harness; pass --rcaeval-dir for the full downloaded upstream corpus).",
+      "description": "Microservice root cause analysis benchmark (10 offline schema fixture cases bundled in the eval harness; pass --rcaeval-dir for the full downloaded upstream corpus).",
       "files": []
     }
   ]

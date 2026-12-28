@@ -39,13 +39,13 @@ class FetchDatasetsTests(unittest.TestCase):
     def test_verify_passes_on_current_repo(self) -> None:
         count, errors = fetch_datasets.verify_datasets()
         self.assertEqual(errors, [])
-        self.assertEqual(count, 14)
+        self.assertEqual(count, 16)
 
         stdout = io.StringIO()
         with redirect_stdout(stdout):
             rc = fetch_datasets.main(["--verify"])
         self.assertEqual(rc, 0)
-        self.assertIn("OK: verified 14/14", stdout.getvalue())
+        self.assertIn("OK: verified 16/16", stdout.getvalue())
 
     def test_verify_fails_on_tampered_file(self) -> None:
         payload = b"original log line\n"

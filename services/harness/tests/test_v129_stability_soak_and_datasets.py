@@ -330,27 +330,29 @@ async def test_finops_circuit_breaker_concurrency_soak_never_untrips() -> None:
 
 @pytest.mark.asyncio
 async def test_v129_expanded_datasets_zero_leakage_and_benchmark() -> None:
-    # 1. Loghub-2k: 10 systems, 20,000 lines
+    # 1. Loghub-2k: 12 systems, 24,000 lines
     corpus = load_loghub_corpus(DEFAULT_LOGHUB_DIR)
     assert set(corpus.keys()) == {
         "apache",
         "bgl",
         "hadoop",
         "hdfs",
+        "hpc",
         "linux",
         "openssh",
         "openstack",
         "proxifier",
         "spark",
+        "thunderbird",
         "zookeeper",
     }
-    assert sum(len(lines) for lines in corpus.values()) == 20000
+    assert sum(len(lines) for lines in corpus.values()) == 24000
     templates = load_loghub_templates(DEFAULT_LOGHUB_DIR)
     assert {"apache", "linux", "openssh", "zookeeper"} <= set(templates.keys())
 
-    # 2. RCAEval: 8 cases across all RE2 fault types + RE3 code faults across 3 systems
+    # 2. RCAEval: 10 cases (8 RE2/RE3 + 2 RE1 metric-only) across 3 systems
     rcaeval_suite = load_rcaeval_suite(DEFAULT_RCAEVAL_DIR)
-    assert len(rcaeval_suite) == 8
+    assert len(rcaeval_suite) == 10
     faults = {gt["fault_type"] for _, gt in rcaeval_suite}
     systems = {gt["system_name"] for _, gt in rcaeval_suite}
     assert faults == {"code", "cpu", "delay", "disk", "loss", "mem", "socket"}
@@ -359,11 +361,11 @@ async def test_v129_expanded_datasets_zero_leakage_and_benchmark() -> None:
         assert set(obs.keys()) <= set(_ALLOWED_OBSERVATION_FIELDS)
         _assert_no_forbidden_keys(obs)
 
-    # 3. OpenRCA: 6 cases across Bank, Market, Telecom + backward compat on Bank/
+    # 3. OpenRCA: 8 cases across Bank, Market, Telecom + backward compat on Bank/
     openrca_cases = load_openrca_cases(DEFAULT_OPENRCA_DIR)
-    assert len(openrca_cases) == 6
+    assert len(openrca_cases) == 8
     assert {gt["source_dataset"] for _, gt in openrca_cases} == {"Bank", "Market", "Telecom"}
-    assert len(load_openrca_cases(DEFAULT_OPENRCA_DIR / "Bank")) == 3
+    assert len(load_openrca_cases(DEFAULT_OPENRCA_DIR / "Bank")) == 4
     for obs, _ in openrca_cases:
         assert set(obs.keys()) <= set(_ALLOWED_OBSERVATION_FIELDS)
         _assert_no_forbidden_keys(obs)
@@ -372,13 +374,13 @@ async def test_v129_expanded_datasets_zero_leakage_and_benchmark() -> None:
     report = await run_dataset_benchmark(dataset="all")
     assert report["benchmark_version"] == "1.29.0"
     assert report["all_invariants_passed"] is True, report["invariant_failures"]
-    assert report["loghub"]["total_lines"] == 20000
+    assert report["loghub"]["total_lines"] == 24000
     assert report["loghub"]["guard_redaction"]["canary_recall"] == 1.0
     assert report["loghub"]["memtx_asi06"]["memtx_poison_blocked"] == 1.0
-    assert report["rcaeval"]["case_count"] == 8
+    assert report["rcaeval"]["case_count"] == 10
     assert report["rcaeval"]["avg_pave_score"] >= 0.90
     assert report["rcaeval"]["citation_integrity"] == 1.0
-    assert report["openrca"]["case_count"] == 6
+    assert report["openrca"]["case_count"] == 8
     assert report["openrca"]["avg_pave_score"] >= 0.90
     assert report["openrca"]["citation_integrity"] == 1.0
 
@@ -386,18 +388,18 @@ async def test_v129_expanded_datasets_zero_leakage_and_benchmark() -> None:
 @pytest.mark.asyncio
 async def test_v129_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.31.0"
-    assert PLATFORM_VERSION == "1.31.0"
+    assert pyproject["project"]["version"] == "1.32.0"
+    assert PLATFORM_VERSION == "1.32.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v129",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.31.0"
+    assert card.platform_version == "1.32.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.31.0"
+    assert test_app.version == "1.32.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -409,11 +411,11 @@ async def test_v129_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.31.0"
+        assert hz.json()["version"] == "1.32.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.31.0"
+        assert tnr_status.json()["version"] == "1.32.0"

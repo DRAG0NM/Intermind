@@ -23,3 +23,13 @@ timestamp,cmdb_id,service,parent_id,span_id,trace_id,duration,status_code
 1772618705,market-order-router-01,market-order-router,m200,m201,mt200,515000,503
 1772618705,market-order-matcher-01,market-order-matcher,m201,m202,mt200,495000,503
 1772618705,market-ticker-feed-01,market-ticker-feed,m200,m203,mt200,3100,200
+1772632860,bank-api-gateway-01,bank-api-gateway,,bc100,bct100,40000,200
+1772632860,bank-settlement-01,bank-settlement,bc100,bc101,bct100,34000,200
+1772632860,bank-tx-coordinator-01,bank-tx-coordinator,bc101,bc102,bct100,26000,200
+1772632860,bank-ledger-replica-01,bank-ledger-replica,bc102,bc103,bct100,15000,200
+1772632860,bank-audit-log-01,bank-audit-log,bc100,bc104,bct100,5500,200
+1772633105,bank-api-gateway-01,bank-api-gateway,,bc200,bct200,920000,500
+1772633105,bank-settlement-01,bank-settlement,bc200,bc201,bct200,880000,500
+1772633105,bank-tx-coordinator-01,bank-tx-coordinator,bc201,bc202,bct200,840000,500
+1772633105,bank-ledger-replica-01,bank-ledger-replica,bc202,bc203,bct200,790000,500
+1772633105,bank-audit-log-01,bank-audit-log,bc200,bc204,bct200,5800,200

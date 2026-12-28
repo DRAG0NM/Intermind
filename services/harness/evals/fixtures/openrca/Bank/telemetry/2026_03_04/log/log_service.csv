@@ -17,3 +17,10 @@ timestamp,cmdb_id,service,level,message
 1772618715,market-edge-api-01,market-edge-api,ERROR,HTTP 503 service unavailable from market-order-router
 1772618765,market-order-matcher-01,market-order-matcher,ERROR,heap allocation failed OOMKilled status=503
 1772618770,market-ticker-feed-01,market-ticker-feed,INFO,market feed streaming ok drops=0
+1772632860,bank-api-gateway-01,bank-api-gateway,INFO,clearing request completed status=200
+1772633105,bank-ledger-replica-01,bank-ledger-replica,ERROR,replication lag 185s write-set deadlock pool saturated status=500
+1772633110,bank-tx-coordinator-01,bank-tx-coordinator,ERROR,distributed commit failed on bank-ledger-replica status=500
+1772633115,bank-settlement-01,bank-settlement,ERROR,upstream error from bank-tx-coordinator clearing aborted status=500
+1772633120,bank-api-gateway-01,bank-api-gateway,ERROR,HTTP 500 from upstream bank-settlement clearing cascade
+1772633165,bank-ledger-replica-01,bank-ledger-replica,ERROR,replica apply worker stalled deadlock retry exhausted status=500
+1772633170,bank-audit-log-01,bank-audit-log,INFO,audit flush ok backlog=0

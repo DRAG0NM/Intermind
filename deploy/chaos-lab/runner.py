@@ -743,10 +743,274 @@ def _build_nginx_upstream_vcr_cassette(scenario: dict[str, Any]) -> dict[str, An
     }
 
 
+def _build_k8s_oomkill_vcr_cassette(scenario: dict[str, Any]) -> dict[str, Any]:
+    """Export deterministic Offline VCR cassette for k8s_oomkill_memory_leak."""
+    cloudevents = emit_cloudevents(scenario)
+    tnr_recover = simulate_tnr(scenario, mode="recover")
+    tnr_regression = simulate_tnr(scenario, mode="regression")
+    sim = scenario["tnr_simulation"]
+    tnr = scenario["tnr_contract"]["tnr"]
+
+    final_state = {
+        "hypotheses": [
+            {
+                "id": "H1",
+                "title": "checkout-worker rev19 cut memory limit 2048Mi -> 512Mi triggering OOMKilled (ExitCode=137)",
+                "status": "supported",
+                "confidence": 0.95,
+                "evidenceIds": ["ev-2047-a", "ev-2047-b"],
+                "sopRefs": ["sop@v3#5.2"],
+            },
+            {
+                "id": "H2",
+                "title": "orders-primary PostgreSQL saturation stalling worker commits",
+                "status": "falsified",
+                "confidence": 0.08,
+                "evidenceIds": ["ev-2047-d"],
+                "sopRefs": ["sop@v3#2.1"],
+            },
+        ],
+        "causalChain": [
+            {
+                "fromUrn": edge["from_urn"],
+                "toUrn": edge["to_urn"],
+                "relation": edge["relation"],
+                "evidenceId": edge["evidence_id"],
+                "verified": True,
+            }
+            for edge in scenario["ground_truth_causal_chain"]
+        ],
+        "verdict": {
+            "summary": (
+                "checkout-worker rev19 reduced container memory limit to 512Mi while leaking buffer memory, "
+                "causing ExitCode=137 OOMKills across 4/5 pods and a 21.4% HTTP 503 spike on api-gateway."
+            ),
+            "rootCauseUrn": "urn:k8s:prod:checkout/deployment/checkout-worker",
+            "confidence": 0.95,
+            "degradedMode": False,
+            "paveScore": 0.93,
+        },
+    }
+
+    ag_ui_events: list[dict[str, Any]] = [
+        {"seq": 1, "event": {"type": "RUN_STARTED", "threadId": "thr_inc_2047", "runId": "run_vcr_2047"}},
+        {
+            "seq": 2,
+            "event": {
+                "type": "STATE_SNAPSHOT",
+                "snapshot": {
+                    "hypotheses": [final_state["hypotheses"][0]],
+                    "causalChain": [],
+                    "verdict": None,
+                },
+            },
+        },
+        {
+            "seq": 3,
+            "event": {
+                "type": "STATE_DELTA",
+                "delta": [
+                    {"op": "add", "path": "/hypotheses/-", "value": final_state["hypotheses"][1]},
+                    {"op": "replace", "path": "/causalChain", "value": final_state["causalChain"]},
+                    {"op": "replace", "path": "/verdict", "value": final_state["verdict"]},
+                ],
+            },
+        },
+        {
+            "seq": 4,
+            "event": {
+                "type": "CUSTOM",
+                "name": "intermind.tnr_interrupt",
+                "value": {
+                    "txn_id": sim["txn_id"],
+                    "action": scenario["tnr_contract"]["capability"],
+                    "target": sim["target"],
+                    "dry_run_command": sim["dry_run_command"],
+                    "idempotency_key": sim["idempotency_key"],
+                    "snapshot_id": sim["pre_snapshot"]["snapshot_id"],
+                    "observation_window_sec": tnr["default_observation_window_sec"],
+                },
+            },
+        },
+        {"seq": 5, "event": {"type": "RUN_FINISHED", "threadId": "thr_inc_2047", "runId": "run_vcr_2047"}},
+    ]
+
+    return {
+        "cassette_version": "1.0",
+        "cassette_id": "inc_2047_k8s_oomkill_memory_leak",
+        "incident_id": scenario["incident_id"],
+        "scenario_id": scenario["id"],
+        "workspace_id": scenario["workspace_id"],
+        "title": scenario["title"],
+        "deterministic": True,
+        "zero_llm_key_required": True,
+        "ground_truth_causal_chain": copy.deepcopy(scenario["ground_truth_causal_chain"]),
+        "cloudevents": cloudevents,
+        "ag_ui_events": ag_ui_events,
+        "tool_trace": [
+            {"id": "tc_k8s_events_1", "name": "k8s_events · oom_exit_codes", "status": "completed", "durationMs": 420},
+            {"id": "tc_rollout_diff_2", "name": "k8s_apm · limit_diff", "status": "completed", "durationMs": 310},
+        ],
+        "final_investigation_state": final_state,
+        "bitemporal_snapshots": [],
+        "memtx_quarantine_items": [],
+        "asi06_rollback_candidates": [],
+        "tnr_execution": {"recover": tnr_recover, "regression": tnr_regression},
+        "harness_card": {
+            "modelId": "gemini-2.5-pro / vcr-offline",
+            "promptVer": "prompt@v2.2.1",
+            "guardPolicyVer": "guard-policy@2.2",
+            "memoryPolicyVer": "memtx-asi06@v1.4",
+            "paveCausalScore": 0.93,
+            "citationAccuracy": 0.989,
+            "securityPassRate": 1.0,
+            "kvCacheHitRate": 0.89,
+            "montyColdStartMs": 0.8,
+            "avgTokenCost": "$0.038",
+            "p95Latency": "3.4s",
+            "benchmarkSuites": ["OpenRCA 2.0 (PAVE)", "RCAEval"],
+        },
+    }
+
+
+def _build_pg_pool_exhaustion_vcr_cassette(scenario: dict[str, Any]) -> dict[str, Any]:
+    """Export deterministic Offline VCR cassette for pg_connection_pool_exhaustion."""
+    cloudevents = emit_cloudevents(scenario)
+    tnr_recover = simulate_tnr(scenario, mode="recover")
+    tnr_regression = simulate_tnr(scenario, mode="regression")
+    sim = scenario["tnr_simulation"]
+    tnr = scenario["tnr_contract"]["tnr"]
+
+    final_state = {
+        "hypotheses": [
+            {
+                "id": "H1",
+                "title": "PgBouncer rev5 cut default_pool_size 120 -> 20 saturating checkout pool",
+                "status": "supported",
+                "confidence": 0.96,
+                "evidenceIds": ["ev-2048-a", "ev-2048-b"],
+                "sopRefs": ["sop@v3#2.4"],
+            },
+            {
+                "id": "H2",
+                "title": "orders-primary CPU exhaustion or lock contention slowing transactions",
+                "status": "falsified",
+                "confidence": 0.06,
+                "evidenceIds": ["ev-2048-d"],
+                "sopRefs": ["sop@v3#3.4"],
+            },
+        ],
+        "causalChain": [
+            {
+                "fromUrn": edge["from_urn"],
+                "toUrn": edge["to_urn"],
+                "relation": edge["relation"],
+                "evidenceId": edge["evidence_id"],
+                "verified": True,
+            }
+            for edge in scenario["ground_truth_causal_chain"]
+        ],
+        "verdict": {
+            "summary": (
+                "PgBouncer rev5 reduced default_pool_size to 20 and max_client_conn to 150, "
+                "causing 94 waiting clients and a 24.5% HTTP 503 spike on orders-api while orders-primary stayed healthy."
+            ),
+            "rootCauseUrn": "urn:pgbouncer:prod:orders/pool/pgbouncer-checkout",
+            "confidence": 0.96,
+            "degradedMode": False,
+            "paveScore": 0.94,
+        },
+    }
+
+    ag_ui_events: list[dict[str, Any]] = [
+        {"seq": 1, "event": {"type": "RUN_STARTED", "threadId": "thr_inc_2048", "runId": "run_vcr_2048"}},
+        {
+            "seq": 2,
+            "event": {
+                "type": "STATE_SNAPSHOT",
+                "snapshot": {
+                    "hypotheses": [final_state["hypotheses"][0]],
+                    "causalChain": [],
+                    "verdict": None,
+                },
+            },
+        },
+        {
+            "seq": 3,
+            "event": {
+                "type": "STATE_DELTA",
+                "delta": [
+                    {"op": "add", "path": "/hypotheses/-", "value": final_state["hypotheses"][1]},
+                    {"op": "replace", "path": "/causalChain", "value": final_state["causalChain"]},
+                    {"op": "replace", "path": "/verdict", "value": final_state["verdict"]},
+                ],
+            },
+        },
+        {
+            "seq": 4,
+            "event": {
+                "type": "CUSTOM",
+                "name": "intermind.tnr_interrupt",
+                "value": {
+                    "txn_id": sim["txn_id"],
+                    "action": scenario["tnr_contract"]["capability"],
+                    "target": sim["target"],
+                    "dry_run_command": sim["dry_run_command"],
+                    "idempotency_key": sim["idempotency_key"],
+                    "snapshot_id": sim["pre_snapshot"]["snapshot_id"],
+                    "observation_window_sec": tnr["default_observation_window_sec"],
+                },
+            },
+        },
+        {"seq": 5, "event": {"type": "RUN_FINISHED", "threadId": "thr_inc_2048", "runId": "run_vcr_2048"}},
+    ]
+
+    return {
+        "cassette_version": "1.0",
+        "cassette_id": "inc_2048_pg_connection_pool_exhaustion",
+        "incident_id": scenario["incident_id"],
+        "scenario_id": scenario["id"],
+        "workspace_id": scenario["workspace_id"],
+        "title": scenario["title"],
+        "deterministic": True,
+        "zero_llm_key_required": True,
+        "ground_truth_causal_chain": copy.deepcopy(scenario["ground_truth_causal_chain"]),
+        "cloudevents": cloudevents,
+        "ag_ui_events": ag_ui_events,
+        "tool_trace": [
+            {"id": "tc_pgbouncer_1", "name": "pgbouncer_exporter · show_pools", "status": "completed", "durationMs": 280},
+            {"id": "tc_pg_stats_2", "name": "pg_stat_activity · primary_health", "status": "completed", "durationMs": 340},
+        ],
+        "final_investigation_state": final_state,
+        "bitemporal_snapshots": [],
+        "memtx_quarantine_items": [],
+        "asi06_rollback_candidates": [],
+        "tnr_execution": {"recover": tnr_recover, "regression": tnr_regression},
+        "harness_card": {
+            "modelId": "gemini-2.5-pro / vcr-offline",
+            "promptVer": "prompt@v2.2.1",
+            "guardPolicyVer": "guard-policy@2.2",
+            "memoryPolicyVer": "memtx-asi06@v1.4",
+            "paveCausalScore": 0.94,
+            "citationAccuracy": 0.992,
+            "securityPassRate": 1.0,
+            "kvCacheHitRate": 0.89,
+            "montyColdStartMs": 0.8,
+            "avgTokenCost": "$0.035",
+            "p95Latency": "3.0s",
+            "benchmarkSuites": ["OpenRCA 2.0 (PAVE)", "RCAEval"],
+        },
+    }
+
+
 def build_vcr_cassette(scenario: dict[str, Any]) -> dict[str, Any]:
     """Export a deterministic Offline VCR Demo Cassette for zero-key `just demo`."""
     if scenario.get("id") == "nginx_upstream_reload_5xx":
         return _build_nginx_upstream_vcr_cassette(scenario)
+    if scenario.get("id") == "k8s_oomkill_memory_leak":
+        return _build_k8s_oomkill_vcr_cassette(scenario)
+    if scenario.get("id") == "pg_connection_pool_exhaustion":
+        return _build_pg_pool_exhaustion_vcr_cassette(scenario)
 
     cloudevents = emit_cloudevents(scenario)
     tnr_recover = simulate_tnr(scenario, mode="recover")

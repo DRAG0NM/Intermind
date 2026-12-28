@@ -61,11 +61,13 @@ EXPECTED_LOGHUB_SYSTEMS: frozenset[str] = frozenset(
         "bgl",
         "hadoop",
         "hdfs",
+        "hpc",
         "linux",
         "openssh",
         "openstack",
         "proxifier",
         "spark",
+        "thunderbird",
         "zookeeper",
     }
 )
@@ -204,24 +206,24 @@ async def test_v131_loghub_20k_benchmark_and_memtx_quarantine() -> None:
     assert set(corpus.keys()) == EXPECTED_LOGHUB_SYSTEMS
     for system, lines in corpus.items():
         assert len(lines) == 2000, f"Expected 2000 lines for {system}, got {len(lines)}"
-    assert sum(len(lines) for lines in corpus.values()) == 20000
+    assert sum(len(lines) for lines in corpus.values()) == 24000
 
     report = await run_dataset_benchmark(dataset="loghub")
     assert report["all_invariants_passed"] is True, report["invariant_failures"]
 
     lh = report["loghub"]
     assert set(lh["sources"].keys()) == EXPECTED_LOGHUB_SYSTEMS
-    assert lh["total_lines"] == 20000
+    assert lh["total_lines"] == 24000
     assert lh["fingerprint"]["compression_ratio"] > 0.50
-    assert lh["fingerprint"]["unique_clusters"] < 20000
+    assert lh["fingerprint"]["unique_clusters"] < 24000
     assert lh["fingerprint"]["elapsed_ms"] > 0.0
-    assert lh["guard_redaction"]["sampled_lines"] == 1250
+    assert lh["guard_redaction"]["sampled_lines"] == 1500
     assert lh["guard_redaction"]["canary_recall"] == 1.0
     assert lh["guard_redaction"]["lines_per_sec"] > 0.0
-    assert lh["memtx_asi06"]["tainted_total"] == 50
-    assert lh["memtx_asi06"]["tainted_quarantined"] == 50
-    assert lh["memtx_asi06"]["poison_total"] == 50
-    assert lh["memtx_asi06"]["poison_blocked"] == 50
+    assert lh["memtx_asi06"]["tainted_total"] == 60
+    assert lh["memtx_asi06"]["tainted_quarantined"] == 60
+    assert lh["memtx_asi06"]["poison_total"] == 60
+    assert lh["memtx_asi06"]["poison_blocked"] == 60
     assert lh["memtx_asi06"]["verified_zone_leaks"] == 0
     assert lh["memtx_asi06"]["memtx_poison_blocked"] == 1.0
 
@@ -604,18 +606,18 @@ async def test_v131_large_graph_retriever_scale_benchmark() -> None:
 @pytest.mark.asyncio
 async def test_v131_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.31.0"
-    assert PLATFORM_VERSION == "1.31.0"
+    assert pyproject["project"]["version"] == "1.32.0"
+    assert PLATFORM_VERSION == "1.32.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v131",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.31.0"
+    assert card.platform_version == "1.32.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.31.0"
+    assert test_app.version == "1.32.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -627,11 +629,11 @@ async def test_v131_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.31.0"
+        assert hz.json()["version"] == "1.32.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.31.0"
+        assert tnr_status.json()["version"] == "1.32.0"

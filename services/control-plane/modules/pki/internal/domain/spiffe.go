@@ -20,6 +20,14 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
 
+// Sentinel errors for SPIFFE SVID verification and revocation.
+var (
+	// ErrSVIDRevoked is returned when verifying an SVID whose serial number has been revoked.
+	ErrSVIDRevoked = errors.New("svid certificate is revoked")
+	// ErrCrossWorkspaceRevocation is returned when a workspace attempts to revoke another workspace's SVID.
+	ErrCrossWorkspaceRevocation = errors.New("cross-workspace svid revocation forbidden")
+)
+
 const (
 	// DefaultTrustDomain is the canonical Intermind SPIFFE trust domain.
 	DefaultTrustDomain = "intermind.local"

@@ -1,4 +1,4 @@
-"""Open-source AIOps/SRE dataset adapters for Intermind Harness (v1.29.0 / v1.31.0).
+"""Open-source AIOps/SRE dataset adapters for Intermind Harness (v1.29.0 / v1.31.0 / v1.32.0).
 
 Supports three authentic upstream benchmark schemas using pure Python stdlib
 plus existing Intermind harness public modules (ZERO new dependencies):
@@ -10,9 +10,10 @@ plus existing Intermind harness public modules (ZERO new dependencies):
    directory containing multiple systems such as ``Bank/``, ``Market/``, ``Telecom/``).
 3. ``logpai/loghub`` (``Loghub-2k``) — authentic 2,000-line system log corpora:
    ``Apache_2k.log``, ``BGL_2k.log``, ``Hadoop_2k.log``, ``HDFS_2k.log``,
-   ``Linux_2k.log``, ``OpenSSH_2k.log``, ``OpenStack_2k.log``,
-   ``Proxifier_2k.log``, ``Spark_2k.log``, ``Zookeeper_2k.log`` (20,000 lines)
-   plus optional ``*_templates.csv`` ground-truth template tables.
+   ``HPC_2k.log``, ``Linux_2k.log``, ``OpenSSH_2k.log``, ``OpenStack_2k.log``,
+   ``Proxifier_2k.log``, ``Spark_2k.log``, ``Thunderbird_2k.log``,
+   ``Zookeeper_2k.log`` (24,000 lines) plus optional ``*_templates.csv``
+   ground-truth template tables.
 
 Hardening guarantees (v1.31.0):
 - Tolerates UTF-8 BOM headers, invalid UTF-8 bytes, NUL bytes, empty CSV files,
@@ -51,11 +52,13 @@ _LOGHUB_FILES: dict[str, str] = {
     "bgl": "BGL_2k.log",
     "hadoop": "Hadoop_2k.log",
     "hdfs": "HDFS_2k.log",
+    "hpc": "HPC_2k.log",
     "linux": "Linux_2k.log",
     "openssh": "OpenSSH_2k.log",
     "openstack": "OpenStack_2k.log",
     "proxifier": "Proxifier_2k.log",
     "spark": "Spark_2k.log",
+    "thunderbird": "Thunderbird_2k.log",
     "zookeeper": "Zookeeper_2k.log",
 }
 
@@ -510,7 +513,7 @@ def load_loghub_corpus(
     *,
     max_lines_per_source: int = 2000,
 ) -> dict[str, list[str]]:
-    """Load authentic Loghub-2k log files (10 systems, up to 20,000 lines)."""
+    """Load authentic Loghub-2k log files (12 systems, up to 24,000 lines)."""
     if not loghub_dir.is_dir():
         raise FileNotFoundError(f"Loghub directory not found: {loghub_dir}")
     if max_lines_per_source <= 0:
