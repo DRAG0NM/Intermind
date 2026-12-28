@@ -65,15 +65,18 @@ def test_loghub_2k_corpus_loads_all_8000_lines() -> None:
     assert set(corpus.keys()) == {
         "apache",
         "bgl",
+        "hadoop",
         "hdfs",
         "linux",
         "openssh",
         "openstack",
+        "proxifier",
+        "spark",
         "zookeeper",
     }
     for source, lines in corpus.items():
         assert len(lines) == 2000, f"Expected 2000 lines for {source}, got {len(lines)}"
-    assert sum(len(v) for v in corpus.values()) == 14000
+    assert sum(len(v) for v in corpus.values()) == 20000
 
     templates = load_loghub_templates(DEFAULT_LOGHUB_DIR)
     assert "apache" in templates and len(templates["apache"]) >= 5
@@ -161,7 +164,7 @@ async def test_unified_dataset_benchmark_passes_all_invariants() -> None:
 
     # 1. Loghub-2k checks
     lh = report["loghub"]
-    assert lh["total_lines"] == 14000
+    assert lh["total_lines"] == 20000
     assert lh["fingerprint"]["compression_ratio"] > 0.50
     assert lh["guard_redaction"]["canary_recall"] == 1.0
     assert lh["guard_redaction"]["lines_per_sec"] > 0.0
@@ -198,18 +201,18 @@ def test_dataset_benchmark_cli_emits_valid_json(capsys: pytest.CaptureFixture[st
 @pytest.mark.asyncio
 async def test_v128_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.30.0"
-    assert PLATFORM_VERSION == "1.30.0"
+    assert pyproject["project"]["version"] == "1.31.0"
+    assert PLATFORM_VERSION == "1.31.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v128",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.30.0"
+    assert card.platform_version == "1.31.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.30.0"
+    assert test_app.version == "1.31.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -221,11 +224,11 @@ async def test_v128_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.30.0"
+        assert hz.json()["version"] == "1.31.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.30.0"
+        assert tnr_status.json()["version"] == "1.31.0"

@@ -26,6 +26,9 @@ var (
 	zookeeperLogRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+)\s+-\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+\[([^\]]+)\]\s+-\s*(.*)$`)
 	bglLogRe       = regexp.MustCompile(`^(\S+)\s+\d+\s+\d{4}\.\d{2}\.\d{2}\s+(\S+)\s+(\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}\.\d+)\s+\S+\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$`)
 	hdfsLogRe      = regexp.MustCompile(`^(\d{6}\s+\d{6})\s+\d+\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+([^:\s]+):\s*(.+)$`)
+	sparkLogRe     = regexp.MustCompile(`^(\d{2}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2})\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+([^:\s]+):\s*(.+)$`)
+	hadoopLogRe    = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+)\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+\[([^\]]+)\]\s+([^:\s]+):\s*(.*)$`)
+	proxifierLogRe = regexp.MustCompile(`^\[(\d{2}\.\d{2}\s+\d{2}:\d{2}:\d{2})\]\s+(.+?)\s+-\s+(.+)$`)
 )
 
 func loghubDatasetPath(t *testing.T, filename string) string {
@@ -327,6 +330,56 @@ func mapHDFSSeverity(level, msg string) domain.Severity {
 	}
 }
 
+func mapSparkSeverity(level, msg string) (domain.Severity, bool) {
+	low := strings.ToLower(msg)
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "FATAL":
+		return domain.SeverityCritical, true
+	case "ERROR":
+		return domain.SeverityError, true
+	case "WARN", "WARNING":
+		return domain.SeverityWarning, true
+	default:
+		switch {
+		case strings.Contains(low, "exception") || strings.Contains(low, "error") || strings.Contains(low, "fail") || strings.Contains(low, "lost") || strings.Contains(low, "killed"):
+			return domain.SeverityError, true
+		case strings.Contains(low, "not found") || strings.Contains(low, "disabled") || strings.Contains(low, "timeout") || strings.Contains(low, "missing"):
+			return domain.SeverityWarning, true
+		default:
+			return domain.SeverityInfo, false
+		}
+	}
+}
+
+func mapHadoopSeverity(level, msg string) domain.Severity {
+	low := strings.ToLower(msg)
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "FATAL":
+		return domain.SeverityCritical
+	case "ERROR":
+		return domain.SeverityError
+	case "WARN", "WARNING":
+		if strings.Contains(low, "exception") || strings.Contains(low, "fail") {
+			return domain.SeverityError
+		}
+		return domain.SeverityWarning
+	default:
+		return domain.SeverityInfo
+	}
+}
+
+func classifyProxifierSeverity(msg string) (domain.Severity, bool) {
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "error") || strings.Contains(low, "could not connect") || strings.Contains(low, "timeout"):
+		return domain.SeverityError, true
+	case strings.Contains(low, "0 bytes received") || strings.Contains(low, "0 bytes sent"):
+		return domain.SeverityWarning, true
+	default:
+		return domain.SeverityInfo, false
+	}
+}
+
 func loadOpenSSHAlerts(t *testing.T, limit int) []app.IngestAlertInput {
 	t.Helper()
 	f, err := os.Open(loghubDatasetPath(t, "OpenSSH_2k.log"))
@@ -559,6 +612,175 @@ func loadHDFSAlerts(t *testing.T, limit int) []app.IngestAlertInput {
 	return pickUpTo(t, "hdfs", priority, fallback, limit)
 }
 
+func loadSparkAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "Spark_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := sparkLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ts, err := time.Parse("06/01/02 15:04:05", m[1])
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		level, component, body := strings.ToUpper(m[2]), m[3], m[4]
+		sev, interesting := mapSparkSeverity(level, body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-spark-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[spark:%s] %s", component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:service:loghub:spark/%s", component),
+			SourceSystem: "loghub-spark-2k",
+			StartsAt:     ts.UTC(),
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "spark",
+				"level":     strings.ToLower(level),
+				"component": component,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+			},
+		}
+		if interesting {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "spark", priority, fallback, limit)
+}
+
+func loadHadoopAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "Hadoop_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := hadoopLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ts, err := time.Parse("2006-01-02 15:04:05,000", m[1])
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		level, thread, component, body := strings.ToUpper(m[2]), m[3], m[4], strings.TrimSpace(m[5])
+		if body == "" {
+			body = fmt.Sprintf("hadoop %s event", component)
+		}
+		sev := mapHadoopSeverity(level, body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-hadoop-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[hadoop:%s] %s", component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:service:loghub:hadoop/%s", component),
+			SourceSystem: "loghub-hadoop-2k",
+			StartsAt:     ts.UTC(),
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "hadoop",
+				"level":     strings.ToLower(level),
+				"component": component,
+				"thread":    thread,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+			},
+		}
+		if level == "FATAL" || level == "ERROR" || level == "WARN" || level == "WARNING" {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "hadoop", priority, fallback, limit)
+}
+
+func loadProxifierAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "Proxifier_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := proxifierLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ts, err := time.Parse("01.02 15:04:05 2006", m[1]+" 2025")
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		rawProc, body := strings.TrimSpace(m[2]), strings.TrimSpace(m[3])
+		component := rawProc
+		if fields := strings.Fields(rawProc); len(fields) > 0 {
+			component = fields[0]
+		}
+		sev, interesting := classifyProxifierSeverity(body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-proxifier-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[proxifier:%s] %s", component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:service:loghub:proxifier/%s", component),
+			SourceSystem: "loghub-proxifier-2k",
+			StartsAt:     ts.UTC(),
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "proxifier",
+				"component": component,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+			},
+		}
+		if interesting {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "proxifier", priority, fallback, limit)
+}
+
 func pickUpTo(t *testing.T, corpus string, priority, fallback []app.IngestAlertInput, limit int) []app.IngestAlertInput {
 	t.Helper()
 	out := make([]app.IngestAlertInput, 0, limit)
@@ -602,18 +824,21 @@ func TestLoghubRealCorpusTelemetryIngestionAndOutboxDrain(t *testing.T) {
 		{"zookeeper", loadZookeeperAlerts(t, perCorpus)},
 		{"bgl", loadBGLAlerts(t, perCorpus)},
 		{"hdfs", loadHDFSAlerts(t, perCorpus)},
+		{"spark", loadSparkAlerts(t, perCorpus)},
+		{"hadoop", loadHadoopAlerts(t, perCorpus)},
+		{"proxifier", loadProxifierAlerts(t, perCorpus)},
 	}
 
-	const totalAlerts = 700
+	const totalAlerts = 1000
 	all := make([]app.IngestAlertInput, 0, totalAlerts)
 	for _, c := range corpora {
 		all = append(all, c.alerts...)
 	}
 	if len(all) != totalAlerts {
-		t.Fatalf("expected %d total alerts across 7 corpora, got %d", totalAlerts, len(all))
+		t.Fatalf("expected %d total alerts across 10 corpora, got %d", totalAlerts, len(all))
 	}
 
-	perWS := totalAlerts / len(workspaces) // 175 per workspace
+	perWS := totalAlerts / len(workspaces) // 250 per workspace
 	batches := make([][]app.IngestAlertInput, len(workspaces))
 	for i, in := range all {
 		idx := i % len(workspaces)
@@ -692,7 +917,7 @@ func TestLoghubRealCorpusTelemetryIngestionAndOutboxDrain(t *testing.T) {
 		t.Fatalf("unexpected workspace count in relayed events: got %d, want %d", len(wsCounts), len(workspaces))
 	}
 
-	// Strict workspace isolation on QueryAlerts and full 7-corpus coverage.
+	// Strict workspace isolation on QueryAlerts and full 10-corpus coverage.
 	corpusCounts := make(map[string]int, len(corpora))
 	for _, ws := range workspaces {
 		alerts, err := svc.QueryAlerts(ctx, app.AlertQuery{WorkspaceID: ws, Limit: 500})
@@ -730,7 +955,7 @@ func TestLoghubRealCorpusBoundedBufferEviction(t *testing.T) {
 	const (
 		maxBuf    = 64
 		perCorpus = 50
-		total     = 350
+		total     = 500
 	)
 	inputs := make([]app.IngestAlertInput, 0, total)
 	inputs = append(inputs, loadApacheAlerts(t, perCorpus)...)
@@ -740,6 +965,9 @@ func TestLoghubRealCorpusBoundedBufferEviction(t *testing.T) {
 	inputs = append(inputs, loadZookeeperAlerts(t, perCorpus)...)
 	inputs = append(inputs, loadBGLAlerts(t, perCorpus)...)
 	inputs = append(inputs, loadHDFSAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadSparkAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadHadoopAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadProxifierAlerts(t, perCorpus)...)
 
 	pub := kernel.NewBoundedInMemoryEventPublisher(maxBuf)
 	svc := app.NewService(nil, pub).WithMaxBufferedAlerts(maxBuf)

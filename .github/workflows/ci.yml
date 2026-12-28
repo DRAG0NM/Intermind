@@ -191,6 +191,12 @@ jobs:
       - name: Verify vendored open-source dataset SHA-256 manifest
         run: python3 scripts/fetch_datasets.py --verify
 
+      - name: Run Dockerfile security & license-bundling gate unit tests
+        run: python3 -m unittest scripts/test_check_dockerfiles.py -v
+
+      - name: Verify production Dockerfiles (pinning, non-root USER, /licenses/, safe RUN)
+        run: python3 scripts/check_dockerfiles.py
+
   rust-workspace:
     name: Rust Workspace (1.85)
     runs-on: ubuntu-latest

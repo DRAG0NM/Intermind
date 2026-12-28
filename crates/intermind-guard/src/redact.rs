@@ -228,6 +228,11 @@ impl Redactor {
                     {
                         continue;
                     }
+                    if let Some(full) = caps.get(0) {
+                        if is_benign_struct_header_value(text, full.as_str(), m) {
+                            continue;
+                        }
+                    }
                     spans.push(MatchSpan {
                         start: m.start(),
                         end: m.end(),
@@ -430,9 +435,10 @@ impl Redactor {
             return false;
         }
         // Skip clearly benign multi-segment POSIX filesystem paths (e.g. HDFS/Nova paths)
+        // or structured non-random underscore identifiers (e.g. Hadoop client IDs)
         // while keeping `/` in `is_token_char` for raw base64 secret detection.
         // Structured secret regexes still run unconditionally on all text including paths.
-        if is_benign_unix_path(token) {
+        if is_benign_unix_path(token) || is_benign_segmented_identifier(token) {
             return false;
         }
         shannon_entropy(token) >= threshold
@@ -552,24 +558,109 @@ const SENSITIVE_PATH_MARKERS: &[&str] = &[
     ".pfx",
 ];
 
+fn is_benign_struct_header_value(
+    text: &str,
+    full_match: &str,
+    value_match: regex::Match<'_>,
+) -> bool {
+    let val = value_match.as_str();
+    if !val.eq_ignore_ascii_case("token") {
+        return false;
+    }
+    let after = text[value_match.end()..].trim_start();
+    if !after.starts_with('{') {
+        return false;
+    }
+    let before_val = &full_match[..full_match.len().saturating_sub(val.len())];
+    let key = before_val
+        .trim_end_matches(|c: char| c.is_whitespace() || c == ':' || c == '=' || c == '"' || c == '\'')
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
+    key.eq_ignore_ascii_case("token")
+}
+
+fn is_benign_segmented_identifier(token: &str) -> bool {
+    if !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    let parts: Vec<&str> = token.split('_').collect();
+    if parts.len() < 3 || parts.iter().any(|p| p.is_empty()) {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    const SENSITIVE_WORDS: &[&str] = &[
+        "secret",
+        "token",
+        "password",
+        "passwd",
+        "passphrase",
+        "apikey",
+        "credential",
+        "private",
+        "auth",
+        "bearer",
+    ];
+    if SENSITIVE_WORDS.iter().any(|w| lower.contains(w)) {
+        return false;
+    }
+    let mut has_long_alpha = false;
+    let mut has_digit_seg = false;
+    for part in parts {
+        if part.bytes().all(|b| b.is_ascii_digit()) {
+            has_digit_seg = true;
+            continue;
+        }
+        if !part.bytes().all(|b| b.is_ascii_alphabetic()) {
+            return false;
+        }
+        if part.len() >= 6 {
+            has_long_alpha = true;
+        }
+        let mut runs = 1u8;
+        let mut prev_upper = part.as_bytes()[0].is_ascii_uppercase();
+        for &b in &part.as_bytes()[1..] {
+            let cur_upper = b.is_ascii_uppercase();
+            if cur_upper != prev_upper {
+                runs = runs.saturating_add(1);
+                if runs > 2 {
+                    return false;
+                }
+                prev_upper = cur_upper;
+            }
+        }
+    }
+    has_long_alpha && has_digit_seg
+}
+
 fn is_benign_unix_path(token: &str) -> bool {
-    if !token.starts_with('/') {
+    let path = if token.starts_with('/') {
+        token
+    } else if let Some((prefix, _)) = token.split_once('/') {
+        // Handle URI `host:port/path` slices where `:` splits off `port/path` (e.g. `9000/tmp/...`).
+        if prefix.is_empty()
+            || prefix.len() > 5
+            || !prefix.bytes().all(|b| b.is_ascii_digit())
+            || prefix.parse::<u16>().ok().is_none_or(|p| p == 0)
+        {
+            return false;
+        }
+        &token[prefix.len()..]
+    } else {
+        return false;
+    };
+    if path.contains('=') || path.contains('+') {
         return false;
     }
-    if token.contains('=') || token.contains('+') {
-        return false;
-    }
-    let slash_count = token.bytes().filter(|&b| b == b'/').count();
+    let slash_count = path.bytes().filter(|&b| b == b'/').count();
     if slash_count < 2 {
         return false;
     }
     if !BENIGN_UNIX_ROOT_PREFIXES
         .iter()
-        .any(|prefix| token.starts_with(prefix))
+        .any(|prefix| path.starts_with(prefix))
     {
         return false;
     }
-    let lower = token.to_ascii_lowercase();
+    let lower = path.to_ascii_lowercase();
     !SENSITIVE_PATH_MARKERS.iter().any(|m| lower.contains(m))
 }
 
@@ -1142,5 +1233,46 @@ mod tests {
                 res.redacted_text
             );
         }
+    }
+
+    #[test]
+    fn benign_struct_headers_port_paths_and_segmented_ids_preserve_secret_recall() {
+        let policy = GuardPolicy::default().redaction;
+        let redactor = Redactor::new(b"session-key-hadoop-fp".to_vec(), policy);
+
+        // Benign log shapes must not false-positive.
+        for line in [
+            "Token: Token { kind: ContainerToken, service: 172.22.149.145:28345 }",
+            "remote FS is hdfs://msra-sa-41:9000/tmp/hadoop-yarn/staging/msrabi/.staging/job_1445144423722_0020/job.jar",
+            "Created client DFSClient_NONMAPREDUCE_1537864556_1",
+        ] {
+            let res = redactor.redact(line);
+            assert!(
+                !res.contains_secrets,
+                "unexpected false positive on benign line: {line} -> {:?}",
+                res.entries
+            );
+        }
+
+        // Real secrets sharing similar shapes MUST still be redacted.
+        for (line, must_hide) in [
+            ("Token: tok_live_9876543210abcdef { kind: Real }", "tok_live_9876543210abcdef"),
+            ("hdfs://host:9000/tmp/app/AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"),
+            ("hdfs://host:9000/etc/shadow/A1b2C3d4E5f6G7h8I9j0", "A1b2C3d4E5f6G7h8I9j0"),
+            ("id=MY_SECRET_QWXJKLPVBMNZ_0192837465_99", "MY_SECRET_QWXJKLPVBMNZ_0192837465_99"),
+            ("val=AbCd_EfGhIjKlMnOpQrSt_0192837465_1", "AbCd_EfGhIjKlMnOpQrSt_0192837465_1"),
+            ("val=Client_A1b2C3d4E5f6G7h8I9j0_99", "Client_A1b2C3d4E5f6G7h8I9j0_99"),
+        ] {
+            let res = redactor.redact(line);
+            assert!(res.contains_secrets, "expected secret detected in: {line}");
+            assert!(
+                !res.redacted_text.contains(must_hide),
+                "expected '{must_hide}' redacted in: {}",
+                res.redacted_text
+            );
+        }
+        let pw_res = redactor.redact("password: password { note: ok }");
+        assert!(pw_res.contains_secrets);
+        assert!(pw_res.redacted_text.contains("password: <SECRET:"));
     }
 }

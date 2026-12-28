@@ -184,6 +184,14 @@ INLINE_REDACTION_TEST_FILES: frozenset[str] = frozenset(
     }
 )
 
+# SHA-256-verified upstream public datasets containing historical third-party
+# runtime paths inside raw log entries (not maintainer local paths).
+VENDORED_WINDOWS_USERS_EXEMPT_FILES: frozenset[str] = frozenset(
+    {
+        "deploy/benchmarks/datasets/loghub/Hadoop_2k.log",
+    }
+)
+
 
 def _scan_text_lines(rel: str, text: str) -> Iterable[str]:
     is_test_fixture = _is_test_or_fixture_path(rel)
@@ -196,6 +204,8 @@ def _scan_text_lines(rel: str, text: str) -> Iterable[str]:
             in_rust_cfg_test = True
 
         for label, pattern in LOCAL_PATH_PATTERNS:
+            if label == "windows_users_path" and rel in VENDORED_WINDOWS_USERS_EXEMPT_FILES:
+                continue
             if pattern.search(line):
                 yield f"LOCAL_PATH[{label}]: {rel}:{lineno}: {line.strip()[:140]}"
 

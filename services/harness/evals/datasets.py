@@ -1,17 +1,24 @@
-"""Open-source AIOps/SRE dataset adapters for Intermind Harness (v1.29.0).
+"""Open-source AIOps/SRE dataset adapters for Intermind Harness (v1.29.0 / v1.31.0).
 
 Supports three authentic upstream benchmark schemas using pure Python stdlib
 plus existing Intermind harness public modules (ZERO new dependencies):
-1. ``phamquiluan/RCAEval`` (MIT) — RE2/RE3 multi-modal schema:
-   ``inject_time.txt``, ``data.csv``, ``logs.csv``, ``traces.csv``.
+1. ``phamquiluan/RCAEval`` (MIT) — RE1 metric-only & RE2/RE3 multi-modal schema:
+   ``inject_time.txt``, ``data.csv``, optional ``logs.csv``, optional ``traces.csv``.
 2. ``microsoft/OpenRCA`` (MIT) — enterprise schema:
    ``query.csv``, ``record.csv``, ``telemetry/{YYYY_MM_DD}/{metric,log,trace}/*.csv``
    (supports either a single system directory such as ``Bank/`` or a parent
    directory containing multiple systems such as ``Bank/``, ``Market/``, ``Telecom/``).
 3. ``logpai/loghub`` (``Loghub-2k``) — authentic 2,000-line system log corpora:
-   ``Apache_2k.log``, ``BGL_2k.log``, ``HDFS_2k.log``, ``Linux_2k.log``,
-   ``OpenSSH_2k.log``, ``OpenStack_2k.log``, ``Zookeeper_2k.log`` (14,000 lines)
+   ``Apache_2k.log``, ``BGL_2k.log``, ``Hadoop_2k.log``, ``HDFS_2k.log``,
+   ``Linux_2k.log``, ``OpenSSH_2k.log``, ``OpenStack_2k.log``,
+   ``Proxifier_2k.log``, ``Spark_2k.log``, ``Zookeeper_2k.log`` (20,000 lines)
    plus optional ``*_templates.csv`` ground-truth template tables.
+
+Hardening guarantees (v1.31.0):
+- Tolerates UTF-8 BOM headers, invalid UTF-8 bytes, NUL bytes, empty CSV files,
+  corrupt/malformed CSV rows, non-numeric / ``NaN`` / ``Inf`` timestamps or values.
+- Enforces configurable ``max_rows_per_csv`` (default ``100_000``) to prevent OOM
+  on huge upstream dumps, recording truncation cleanly in ``telemetry.ingestion_stats``.
 
 Information-barrier guarantee:
 - Every returned ``observation_case`` dict contains ONLY allowlisted raw
@@ -28,29 +35,40 @@ import math
 import re
 import statistics
 from collections import Counter, defaultdict, deque
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from app.incident.public import normalize_template_l2
 
+DEFAULT_MAX_ROWS_PER_CSV = 100_000
+_MIN_EPOCH = 0.0
+_MAX_EPOCH = 4_102_444_800.0  # 2100-01-01T00:00:00Z
+
 _LOGHUB_FILES: dict[str, str] = {
     "apache": "Apache_2k.log",
     "bgl": "BGL_2k.log",
+    "hadoop": "Hadoop_2k.log",
     "hdfs": "HDFS_2k.log",
     "linux": "Linux_2k.log",
     "openssh": "OpenSSH_2k.log",
     "openstack": "OpenStack_2k.log",
+    "proxifier": "Proxifier_2k.log",
+    "spark": "Spark_2k.log",
     "zookeeper": "Zookeeper_2k.log",
 }
 
 _LOGHUB_TEMPLATE_FILES: dict[str, str] = {
     "apache": "Apache_2k.log_templates.csv",
     "bgl": "BGL_2k.log_templates.csv",
+    "hadoop": "Hadoop_2k.log_templates.csv",
     "hdfs": "HDFS_2k.log_templates.csv",
     "linux": "Linux_2k.log_templates.csv",
     "openssh": "OpenSSH_2k.log_templates.csv",
     "openstack": "OpenStack_2k.log_templates.csv",
+    "proxifier": "Proxifier_2k.log_templates.csv",
+    "spark": "Spark_2k.log_templates.csv",
     "zookeeper": "Zookeeper_2k.log_templates.csv",
 }
 
@@ -81,7 +99,7 @@ _METRIC_SUFFIXES: tuple[str, ...] = (
 
 
 def _safe_float(raw: str | None) -> float | None:
-    if raw is None:
+    if not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
@@ -99,14 +117,15 @@ def _safe_int(raw: str | None) -> int | None:
 
 
 def _parse_iso_to_epoch(raw: str | None) -> float | None:
-    if not raw:
+    if not isinstance(raw, str):
         return None
     text = raw.strip()
     if not text:
         return None
     num = _safe_float(text)
     if num is not None:
-        return num / 1000.0 if num > 1e12 else num
+        epoch = num / 1000.0 if num > 1e12 else num
+        return epoch if (_MIN_EPOCH <= epoch <= _MAX_EPOCH) else None
     normalized = text.replace("Z", "+00:00").replace(" ", "T", 1)
     try:
         dt = datetime.fromisoformat(normalized)
@@ -114,7 +133,95 @@ def _parse_iso_to_epoch(raw: str | None) -> float | None:
         return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
-    return dt.timestamp()
+    epoch = dt.timestamp()
+    return epoch if (math.isfinite(epoch) and _MIN_EPOCH <= epoch <= _MAX_EPOCH) else None
+
+
+def _safe_epoch_to_iso(epoch: float | None, default: str = "2026-03-04T00:00:00Z") -> str:
+    if epoch is None or not math.isfinite(epoch) or not (_MIN_EPOCH < epoch <= _MAX_EPOCH):
+        return default
+    try:
+        return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    except (OverflowError, OSError, ValueError):
+        return default
+
+
+def _iter_csv_rows_safe(
+    path: Path,
+    *,
+    max_rows: int = DEFAULT_MAX_ROWS_PER_CSV,
+    stats: dict[str, int] | None = None,
+    fieldnames_out: list[str] | None = None,
+) -> Iterator[dict[str, str]]:
+    """Stream CSV rows safely with BOM stripping, error recovery, and row cap."""
+    if max_rows <= 0:
+        raise ValueError("max_rows_per_csv must be positive")
+    local_stats = stats if stats is not None else {}
+    local_stats.setdefault("rows_read", 0)
+    local_stats.setdefault("malformed_rows_skipped", 0)
+    local_stats.setdefault("truncated", 0)
+
+    if not path.is_file():
+        return
+
+    with path.open("r", encoding="utf-8-sig", errors="replace", newline="") as fh:
+        sanitized_lines = (line.replace("\x00", "") for line in fh)
+        reader = csv.DictReader(sanitized_lines, restkey=None, restval="")
+        try:
+            raw_fieldnames = reader.fieldnames
+        except csv.Error:
+            local_stats["malformed_rows_skipped"] += 1
+            return
+        if not raw_fieldnames:
+            return
+        clean_fieldnames = [
+            (name.lstrip("\ufeff").strip() if isinstance(name, str) else "")
+            for name in raw_fieldnames
+        ]
+        if not any(clean_fieldnames):
+            return
+        reader.fieldnames = clean_fieldnames
+        if fieldnames_out is not None:
+            fieldnames_out.clear()
+            fieldnames_out.extend(name for name in clean_fieldnames if name)
+
+        yielded = 0
+        while True:
+            try:
+                row = next(reader)
+            except csv.Error:
+                local_stats["malformed_rows_skipped"] += 1
+                continue
+            except StopIteration:
+                break
+            if row is None:
+                continue
+            if None in row:
+                local_stats["malformed_rows_skipped"] += 1
+                continue
+            cleaned = {
+                key: (val if isinstance(val, str) else "")
+                for key, val in row.items()
+                if isinstance(key, str) and key
+            }
+            if not any(val.strip() for val in cleaned.values()):
+                continue
+            if yielded >= max_rows:
+                local_stats["truncated"] = 1
+                break
+            yielded += 1
+            local_stats["rows_read"] += 1
+            yield cleaned
+
+
+def _read_csv_rows_safe(
+    path: Path,
+    *,
+    max_rows: int = DEFAULT_MAX_ROWS_PER_CSV,
+    stats: dict[str, int] | None = None,
+) -> list[dict[str, str]]:
+    """Read up to ``max_rows`` sanitized CSV rows from ``path``."""
+    return list(_iter_csv_rows_safe(path, max_rows=max_rows, stats=stats))
 
 
 def _service_urn(system_name: str, service_name: str) -> str:
@@ -403,7 +510,7 @@ def load_loghub_corpus(
     *,
     max_lines_per_source: int = 2000,
 ) -> dict[str, list[str]]:
-    """Load authentic Loghub-2k log files (7 systems, up to 14,000 lines)."""
+    """Load authentic Loghub-2k log files (10 systems, up to 20,000 lines)."""
     if not loghub_dir.is_dir():
         raise FileNotFoundError(f"Loghub directory not found: {loghub_dir}")
     if max_lines_per_source <= 0:
@@ -436,8 +543,7 @@ def load_loghub_templates(loghub_dir: Path) -> dict[str, list[dict[str, str]]]:
         path = loghub_dir / filename
         if not path.is_file():
             continue
-        with path.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-            templates[source] = list(csv.DictReader(fh))
+        templates[source] = _read_csv_rows_safe(path)
     return templates
 
 
@@ -445,10 +551,13 @@ def load_rcaeval_case(
     case_dir: Path,
     *,
     system_name: str = "online-boutique",
+    max_rows_per_csv: int = DEFAULT_MAX_ROWS_PER_CSV,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Load one upstream ``phamquiluan/RCAEval`` RE2/RE3 case into (observation, ground_truth)."""
+    """Load one upstream ``phamquiluan/RCAEval`` RE1/RE2/RE3 case into (observation, ground_truth)."""
     if not case_dir.is_dir():
         raise FileNotFoundError(f"RCAEval case directory not found: {case_dir}")
+    if max_rows_per_csv <= 0:
+        raise ValueError("max_rows_per_csv must be positive")
 
     inject_path = case_dir / "inject_time.txt"
     data_path = case_dir / "data.csv"
@@ -460,31 +569,50 @@ def load_rcaeval_case(
     if not data_path.is_file():
         raise FileNotFoundError(f"Missing data.csv in {case_dir}")
 
-    inject_time = float(inject_path.read_text(encoding="utf-8").strip())
+    inject_raw = inject_path.read_text(encoding="utf-8-sig", errors="replace").strip()
+    inject_time = _safe_float(inject_raw)
+    if inject_time is None:
+        raise ValueError(f"Invalid inject_time.txt in {case_dir}: {inject_raw!r}")
     fault_service, fault_type, instance = _parse_case_dir_name(case_dir)
     root_cause_urn = _service_urn(system_name, fault_service)
     case_id = _opaque_case_id("rcaeval", f"{system_name}/{fault_service}_{fault_type}/{instance}")
+
+    truncated_files: list[str] = []
+    malformed_rows_skipped = 0
+    rows_read_by_modality: dict[str, int] = {"metrics": 0, "logs": 0, "traces": 0}
 
     # 1. Metrics (data.csv)
     pre_series: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     post_series: dict[str, dict[str, list[float]]] = defaultdict(lambda: defaultdict(list))
     node_set: set[str] = set()
-    with data_path.open("r", encoding="utf-8", newline="") as fh:
-        reader = csv.DictReader(fh)
-        metric_cols = [c for c in (reader.fieldnames or []) if c != "time"]
-        for row in reader:
-            ts = _safe_float(row.get("time"))
-            if ts is None:
+    data_stats: dict[str, int] = {}
+    data_headers: list[str] = []
+    metric_cols: list[str] = []
+    for row in _iter_csv_rows_safe(
+        data_path,
+        max_rows=max_rows_per_csv,
+        stats=data_stats,
+        fieldnames_out=data_headers,
+    ):
+        if not metric_cols:
+            metric_cols = [c for c in data_headers if c.lower() != "time"]
+        ts = _safe_float(row.get("time"))
+        if ts is None:
+            malformed_rows_skipped += 1
+            continue
+        bucket = post_series if ts >= inject_time else pre_series
+        for col in metric_cols:
+            val = _safe_float(row.get(col))
+            if val is None:
                 continue
-            bucket = post_series if ts >= inject_time else pre_series
-            for col in metric_cols:
-                val = _safe_float(row.get(col))
-                if val is None:
-                    continue
-                svc, metric_name = _split_metric_column(col)
-                urn = _service_urn(system_name, svc)
-                node_set.add(urn)
-                bucket[urn][metric_name].append(val)
+            svc, metric_name = _split_metric_column(col)
+            urn = _service_urn(system_name, svc)
+            node_set.add(urn)
+            bucket[urn][metric_name].append(val)
+    rows_read_by_modality["metrics"] = data_stats.get("rows_read", 0)
+    malformed_rows_skipped += data_stats.get("malformed_rows_skipped", 0)
+    if data_stats.get("truncated"):
+        truncated_files.append(data_path.name)
 
     service_metric_stats: dict[str, dict[str, dict[str, float]]] = {}
     metrics_summary: dict[str, dict[str, dict[str, float]]] = {}
@@ -503,31 +631,41 @@ def load_rcaeval_case(
         metrics_summary[urn] = svc_stats
     anomalous_metrics.sort(key=lambda item: abs(item["z_score"]), reverse=True)
 
-    # 2. Logs (logs.csv)
+    # 2. Logs (logs.csv — optional for RE1 metric-only fallback)
+    logs_present = logs_path.is_file()
     log_stats: dict[str, dict[str, Any]] = {}
     post_err_msgs_by_urn: dict[str, list[str]] = defaultdict(list)
-    if logs_path.is_file():
+    if logs_present:
+        log_read_stats: dict[str, int] = {}
         pre_err_counts: dict[str, int] = defaultdict(int)
         post_err_counts: dict[str, int] = defaultdict(int)
         sig_counts: dict[str, Counter[str]] = defaultdict(Counter)
-        with logs_path.open("r", encoding="utf-8", newline="") as fh:
-            for row in csv.DictReader(fh):
-                container = (row.get("container_name") or "").strip()
-                msg = (row.get("message") or "").strip()
-                if not container or not msg:
-                    continue
-                urn = _service_urn(system_name, container)
-                node_set.add(urn)
-                ts = _safe_float(row.get("time")) or _parse_iso_to_epoch(row.get("timestamp"))
-                is_post = ts is not None and ts >= inject_time
-                is_err = bool(_ERROR_LEVEL_RE.search(msg))
-                if is_err:
-                    if is_post:
-                        post_err_counts[urn] += 1
-                        post_err_msgs_by_urn[urn].append(msg)
-                        sig_counts[urn][normalize_template_l2(msg)] += 1
-                    else:
-                        pre_err_counts[urn] += 1
+        for row in _iter_csv_rows_safe(
+            logs_path,
+            max_rows=max_rows_per_csv,
+            stats=log_read_stats,
+        ):
+            container = (row.get("container_name") or "").strip()
+            msg = (row.get("message") or "").strip()
+            if not container or not msg:
+                malformed_rows_skipped += 1
+                continue
+            urn = _service_urn(system_name, container)
+            node_set.add(urn)
+            ts = _safe_float(row.get("time")) or _parse_iso_to_epoch(row.get("timestamp"))
+            is_post = ts is not None and ts >= inject_time
+            is_err = bool(_ERROR_LEVEL_RE.search(msg))
+            if is_err:
+                if is_post:
+                    post_err_counts[urn] += 1
+                    post_err_msgs_by_urn[urn].append(msg)
+                    sig_counts[urn][normalize_template_l2(msg)] += 1
+                else:
+                    pre_err_counts[urn] += 1
+        rows_read_by_modality["logs"] = log_read_stats.get("rows_read", 0)
+        malformed_rows_skipped += log_read_stats.get("malformed_rows_skipped", 0)
+        if log_read_stats.get("truncated"):
+            truncated_files.append(logs_path.name)
         for urn in sorted(node_set):
             log_stats[urn] = {
                 "pre_error_count": pre_err_counts[urn],
@@ -535,11 +673,20 @@ def load_rcaeval_case(
                 "top_error_signatures": [sig for sig, _ in sig_counts[urn].most_common(3)],
             }
 
-    # 3. Traces (traces.csv)
+    # 3. Traces (traces.csv — optional for RE1 metric-only fallback)
+    traces_present = traces_path.is_file()
     trace_rows: list[dict[str, str]] = []
-    if traces_path.is_file():
-        with traces_path.open("r", encoding="utf-8", newline="") as fh:
-            trace_rows = list(csv.DictReader(fh))
+    if traces_present:
+        trace_read_stats: dict[str, int] = {}
+        trace_rows = _read_csv_rows_safe(
+            traces_path,
+            max_rows=max_rows_per_csv,
+            stats=trace_read_stats,
+        )
+        rows_read_by_modality["traces"] = trace_read_stats.get("rows_read", 0)
+        malformed_rows_skipped += trace_read_stats.get("malformed_rows_skipped", 0)
+        if trace_read_stats.get("truncated"):
+            truncated_files.append(traces_path.name)
 
     topology_edges, trace_stats, trace_nodes, edge_set = _load_trace_graph(
         trace_rows,
@@ -554,11 +701,29 @@ def load_rcaeval_case(
     )
     node_set |= trace_nodes
 
-    entry_urns = _find_entry_urns(node_set, edge_set)
-    primary_urn = entry_urns[0] if entry_urns else sorted(node_set)[0]
+    available_modalities: list[str] = ["metrics"]
+    missing_modalities: list[str] = []
+    if logs_present:
+        available_modalities.append("logs")
+    else:
+        missing_modalities.append("logs")
+    if traces_present:
+        available_modalities.append("traces")
+    else:
+        missing_modalities.append("traces")
+    metrics_only_fallback = not logs_present and not traces_present
 
-    started_iso = datetime.fromtimestamp(inject_time, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+    if node_set:
+        entry_urns = _find_entry_urns(node_set, edge_set)
+        primary_urn = entry_urns[0] if entry_urns else sorted(node_set)[0]
+    else:
+        # Never leak fault_service from case directory name when all CSV rows were unusable.
+        primary_urn = _service_urn(system_name, "unknown-entry")
+
+    started_iso = _safe_epoch_to_iso(inject_time)
     alert_codes: list[str] = ["MULTI_MODAL_SLO_DEGRADATION"]
+    if metrics_only_fallback:
+        alert_codes.append("RE1_METRICS_ONLY_FALLBACK")
     if any(t.get("status_5xx_count_post", 0) > 0 for t in trace_stats.values()):
         alert_codes.append("TRACE_HTTP_5XX_SURGE")
     if anomalous_metrics:
@@ -575,6 +740,7 @@ def load_rcaeval_case(
     )
 
     # Strictly allowlisted observation_case (ZERO ground-truth keys or root-cause hints)
+    source_schema = "rcaeval_re1_metrics_only" if metrics_only_fallback else "rcaeval_re2_re3"
     observation_case: dict[str, Any] = {
         "case_id": case_id,
         "incident_id": f"inc_{case_id}",
@@ -584,7 +750,17 @@ def load_rcaeval_case(
         "primary_urn": primary_urn,
         "alert_codes": alert_codes,
         "telemetry": {
-            "source_schema": "rcaeval_re2_re3",
+            "source_schema": source_schema,
+            "available_modalities": available_modalities,
+            "missing_modalities": missing_modalities,
+            "metrics_only_fallback": metrics_only_fallback,
+            "ingestion_stats": {
+                "rows_cap_per_csv": max_rows_per_csv,
+                "rows_read": rows_read_by_modality,
+                "malformed_rows_skipped": malformed_rows_skipped,
+                "truncated": bool(truncated_files),
+                "truncated_files": sorted(truncated_files),
+            },
             "analysis_window_split_epoch": inject_time,
             "metrics_summary": metrics_summary,
             "anomalous_metrics": anomalous_metrics[:12],
@@ -629,10 +805,16 @@ def load_rcaeval_case(
     return observation_case, ground_truth
 
 
-def load_rcaeval_suite(root_dir: Path) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+def load_rcaeval_suite(
+    root_dir: Path,
+    *,
+    max_rows_per_csv: int = DEFAULT_MAX_ROWS_PER_CSV,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Discover and load all ``<service>_<fault>/<instance>/`` cases under ``root_dir``."""
     if not root_dir.is_dir():
         raise FileNotFoundError(f"RCAEval root directory not found: {root_dir}")
+    if max_rows_per_csv <= 0:
+        raise ValueError("max_rows_per_csv must be positive")
 
     case_dirs: list[Path] = []
     for inject_file in sorted(root_dir.rglob("inject_time.txt")):
@@ -651,8 +833,17 @@ def load_rcaeval_suite(root_dir: Path) -> list[tuple[dict[str, Any], dict[str, A
             system_name = "sock-shop"
         else:
             system_name = "online-boutique"
-        suite.append(load_rcaeval_case(cdir, system_name=system_name))
+        suite.append(
+            load_rcaeval_case(
+                cdir,
+                system_name=system_name,
+                max_rows_per_csv=max_rows_per_csv,
+            )
+        )
     return suite
+
+
+load_rcaeval_dir = load_rcaeval_suite
 
 
 def _parse_openrca_scoring_points(raw: str) -> dict[str, str]:
@@ -674,7 +865,11 @@ def _parse_instruction_window(instruction: str) -> tuple[float | None, float | N
     return None, None
 
 
-def load_openrca_cases(dataset_dir: Path) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+def load_openrca_cases(
+    dataset_dir: Path,
+    *,
+    max_rows_per_csv: int = DEFAULT_MAX_ROWS_PER_CSV,
+) -> list[tuple[dict[str, Any], dict[str, Any]]]:
     """Load upstream ``microsoft/OpenRCA`` dataset directory into (observation, ground_truth) pairs.
 
     Supports both a single system directory (containing ``query.csv`` and ``record.csv``,
@@ -684,6 +879,8 @@ def load_openrca_cases(dataset_dir: Path) -> list[tuple[dict[str, Any], dict[str
     """
     if not dataset_dir.is_dir():
         raise FileNotFoundError(f"OpenRCA dataset directory not found: {dataset_dir}")
+    if max_rows_per_csv <= 0:
+        raise ValueError("max_rows_per_csv must be positive")
 
     query_path = dataset_dir / "query.csv"
     record_path = dataset_dir / "record.csv"
@@ -696,31 +893,51 @@ def load_openrca_cases(dataset_dir: Path) -> list[tuple[dict[str, Any], dict[str
         if system_dirs:
             combined: list[tuple[dict[str, Any], dict[str, Any]]] = []
             for sub in system_dirs:
-                combined.extend(load_openrca_cases(sub))
+                combined.extend(load_openrca_cases(sub, max_rows_per_csv=max_rows_per_csv))
             return combined
         raise FileNotFoundError(f"Missing query.csv in {dataset_dir}")
     if not record_path.is_file():
         raise FileNotFoundError(f"Missing record.csv in {dataset_dir}")
 
-    with query_path.open("r", encoding="utf-8", newline="") as fh:
-        queries = list(csv.DictReader(fh))
-    with record_path.open("r", encoding="utf-8", newline="") as fh:
-        records = list(csv.DictReader(fh))
+    truncated_files: list[str] = []
+    malformed_rows_skipped = 0
+
+    query_stats: dict[str, int] = {}
+    queries = _read_csv_rows_safe(query_path, max_rows=max_rows_per_csv, stats=query_stats)
+    malformed_rows_skipped += query_stats.get("malformed_rows_skipped", 0)
+    if query_stats.get("truncated"):
+        truncated_files.append(query_path.name)
+
+    record_stats: dict[str, int] = {}
+    records = _read_csv_rows_safe(record_path, max_rows=max_rows_per_csv, stats=record_stats)
+    malformed_rows_skipped += record_stats.get("malformed_rows_skipped", 0)
+    if record_stats.get("truncated"):
+        truncated_files.append(record_path.name)
 
     telemetry_root = dataset_dir / "telemetry"
     all_metric_rows: list[dict[str, str]] = []
     all_log_rows: list[dict[str, str]] = []
     all_trace_rows: list[dict[str, str]] = []
+    rows_read_by_modality: dict[str, int] = {"metrics": 0, "logs": 0, "traces": 0}
     if telemetry_root.is_dir():
-        for csv_path in sorted(telemetry_root.rglob("metric/*.csv")):
-            with csv_path.open("r", encoding="utf-8", newline="") as fh:
-                all_metric_rows.extend(csv.DictReader(fh))
-        for csv_path in sorted(telemetry_root.rglob("log/*.csv")):
-            with csv_path.open("r", encoding="utf-8", newline="") as fh:
-                all_log_rows.extend(csv.DictReader(fh))
-        for csv_path in sorted(telemetry_root.rglob("trace/*.csv")):
-            with csv_path.open("r", encoding="utf-8", newline="") as fh:
-                all_trace_rows.extend(csv.DictReader(fh))
+        for modality, pattern, target in (
+            ("metrics", "metric/*.csv", all_metric_rows),
+            ("logs", "log/*.csv", all_log_rows),
+            ("traces", "trace/*.csv", all_trace_rows),
+        ):
+            for csv_path in sorted(telemetry_root.rglob(pattern)):
+                fstats: dict[str, int] = {}
+                target.extend(
+                    _read_csv_rows_safe(
+                        csv_path,
+                        max_rows=max_rows_per_csv,
+                        stats=fstats,
+                    )
+                )
+                rows_read_by_modality[modality] += fstats.get("rows_read", 0)
+                malformed_rows_skipped += fstats.get("malformed_rows_skipped", 0)
+                if fstats.get("truncated"):
+                    truncated_files.append(str(csv_path.relative_to(dataset_dir)))
 
     system_name = dataset_dir.name.lower()
     cases: list[tuple[dict[str, Any], dict[str, Any]]] = []
@@ -844,14 +1061,14 @@ def load_openrca_cases(dataset_dir: Path) -> list[tuple[dict[str, Any], dict[str
             status_col="status_code",
         )
         node_set |= trace_nodes
-        entry_urns = _find_entry_urns(node_set, edge_set)
-        primary_urn = entry_urns[0] if entry_urns else sorted(node_set)[0]
+        if node_set:
+            entry_urns = _find_entry_urns(node_set, edge_set)
+            primary_urn = entry_urns[0] if entry_urns else sorted(node_set)[0]
+        else:
+            # Never leak ground-truth component name when telemetry CSVs are empty/corrupt.
+            primary_urn = _service_urn(system_name, "unknown-entry")
 
-        started_iso = (
-            datetime.fromtimestamp(split_epoch, tz=timezone.utc).isoformat().replace("+00:00", "Z")
-            if split_epoch > 0
-            else "2026-03-04T00:00:00Z"
-        )
+        started_iso = _safe_epoch_to_iso(split_epoch)
         alert_codes = ["OPENRCA_MULTI_MODAL_INCIDENT"]
         if any(t.get("status_5xx_count_post", 0) > 0 for t in trace_stats.values()):
             alert_codes.append("TRACE_HTTP_5XX_SURGE")
@@ -879,6 +1096,13 @@ def load_openrca_cases(dataset_dir: Path) -> list[tuple[dict[str, Any], dict[str
             "alert_codes": alert_codes,
             "telemetry": {
                 "source_schema": "openrca_enterprise",
+                "ingestion_stats": {
+                    "rows_cap_per_csv": max_rows_per_csv,
+                    "rows_read": rows_read_by_modality,
+                    "malformed_rows_skipped": malformed_rows_skipped,
+                    "truncated": bool(truncated_files),
+                    "truncated_files": sorted(truncated_files),
+                },
                 "analysis_window_split_epoch": split_epoch,
                 "metrics_summary": service_metric_stats,
                 "anomalous_metrics": anomalous_metrics[:12],
@@ -922,3 +1146,6 @@ def load_openrca_cases(dataset_dir: Path) -> list[tuple[dict[str, Any], dict[str
         cases.append((observation_case, ground_truth))
 
     return cases
+
+
+load_openrca_dir = load_openrca_cases

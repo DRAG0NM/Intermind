@@ -13,6 +13,9 @@ const LOGHUB_FILES: &[&str] = &[
     "OpenSSH_2k.log",
     "Zookeeper_2k.log",
     "BGL_2k.log",
+    "Spark_2k.log",
+    "Hadoop_2k.log",
+    "Proxifier_2k.log",
 ];
 
 const LINES_PER_BATCH: usize = 50;
@@ -41,17 +44,17 @@ fn load_batched_corpora() -> Vec<(&'static str, Vec<Vec<u8>>)> {
 fn loghub_real_logs_zstd_dict_roundtrip_and_compression_ratio() {
     let corpora = load_batched_corpora();
     let total_batches: usize = corpora.iter().map(|(_, b)| b.len()).sum();
-    assert_eq!(total_batches, 280, "expected 280 real Loghub batches");
+    assert_eq!(total_batches, 400, "expected 400 real Loghub batches");
 
-    // Train a shared 64KB zstd dictionary on the first 25% of batches from each corpus (70 batches).
-    let mut train_samples = Vec::with_capacity(70);
+    // Train a shared 64KB zstd dictionary on the first 25% of batches from each corpus (100 batches).
+    let mut train_samples = Vec::with_capacity(100);
     for (_, batches) in &corpora {
         let split = batches.len() / 4;
         for batch in &batches[..split] {
             train_samples.push(batch.clone());
         }
     }
-    assert_eq!(train_samples.len(), 70);
+    assert_eq!(train_samples.len(), 100);
 
     let trained = DictCodec::train_from_samples(
         &train_samples,
@@ -109,7 +112,7 @@ fn loghub_real_logs_zstd_dict_roundtrip_and_compression_ratio() {
         total_compressed += compressed_bytes;
     }
 
-    assert_eq!(total_tested_batches, 210);
+    assert_eq!(total_tested_batches, 300);
     let overall_ratio = total_raw as f64 / total_compressed as f64;
     println!(
         "[Loghub Zstd Dict] OVERALL: dict_bytes={} B, dict_id={:#010x}, eval_batches={total_tested_batches}, raw={total_raw} B, compressed={total_compressed} B, ratio={overall_ratio:.2}x",

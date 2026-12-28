@@ -439,7 +439,7 @@ pub(crate) fn read_proc_bounded(path: &str, max_bytes: usize) -> Option<String> 
     String::from_utf8(buf).ok()
 }
 
-pub(crate) fn compute_counter_delta(
+pub fn compute_counter_delta(
     prev: Option<(u64, u64)>,
     curr: Option<(u64, u64)>,
 ) -> ((u64, u64), Option<(u64, u64)>) {
@@ -455,7 +455,7 @@ pub(crate) fn compute_counter_delta(
 
 /// Parse `/proc/net/dev`, skipping the 2 header lines and loopback `lo`, summing
 /// `(rx_bytes, tx_bytes)` (fields 0 and 8 after `:`) with saturating addition.
-pub(crate) fn parse_proc_net_dev(content: &str) -> (u64, u64) {
+pub fn parse_proc_net_dev(content: &str) -> (u64, u64) {
     let mut rx_total = 0u64;
     let mut tx_total = 0u64;
     for line in content.lines().skip(2) {
@@ -531,7 +531,7 @@ fn is_whole_block_device(name: &str) -> bool {
 /// Parse `/proc/diskstats` across whole block devices (excluding virtual devices and
 /// partitions to avoid double-counting), summing `(sectors_read * 512, sectors_written * 512)`
 /// from fields 5 and 9 with saturating arithmetic.
-pub(crate) fn parse_proc_diskstats(content: &str) -> (u64, u64) {
+pub fn parse_proc_diskstats(content: &str) -> (u64, u64) {
     let mut read_bytes = 0u64;
     let mut write_bytes = 0u64;
     for line in content.lines() {
@@ -560,7 +560,7 @@ pub(crate) fn parse_proc_diskstats(content: &str) -> (u64, u64) {
 }
 
 /// Parse `/proc/sys/fs/file-nr` (`allocated - unused`), saturating at 0 and clamping to `u32::MAX`.
-pub(crate) fn parse_proc_file_nr(content: &str) -> u32 {
+pub fn parse_proc_file_nr(content: &str) -> u32 {
     let mut fields = content.split_whitespace();
     let Some(allocated) = fields.next().and_then(|v| v.parse::<u64>().ok()) else {
         return 0;

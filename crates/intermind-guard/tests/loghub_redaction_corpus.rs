@@ -13,6 +13,9 @@ const LOGHUB_FILES: &[&str] = &[
     "OpenSSH_2k.log",
     "Zookeeper_2k.log",
     "BGL_2k.log",
+    "Spark_2k.log",
+    "Hadoop_2k.log",
+    "Proxifier_2k.log",
 ];
 
 fn load_loghub_corpora() -> Vec<(&'static str, Vec<String>)> {
@@ -31,10 +34,10 @@ fn load_loghub_corpora() -> Vec<(&'static str, Vec<String>)> {
 }
 
 #[test]
-fn loghub_14000_real_lines_redact_safely_idempotently_and_with_low_false_positives() {
+fn loghub_20000_real_lines_redact_safely_idempotently_and_with_low_false_positives() {
     let corpora = load_loghub_corpora();
     let total_lines: usize = corpora.iter().map(|(_, lines)| lines.len()).sum();
-    assert_eq!(total_lines, 14_000, "expected exactly 14,000 Loghub-2k lines");
+    assert_eq!(total_lines, 20_000, "expected exactly 20,000 Loghub-2k lines");
 
     let policy = GuardPolicy::default().redaction;
     let redactor = Redactor::new(b"loghub-2k-corpus-session-key".to_vec(), policy);
@@ -97,7 +100,7 @@ fn loghub_14000_real_lines_redact_safely_idempotently_and_with_low_false_positiv
             "unexpected policy_pattern false positives on {name}: {policy_pattern_hits}"
         );
 
-        // Tight per-corpus high-entropy ceilings across all 7 real Loghub-2k systems.
+        // Tight per-corpus high-entropy ceilings across all 10 real Loghub-2k systems.
         // Note: BGL_2k.log contains custom BlueGene/L HPC mount paths (`/bgl/...`,
         // `/p/gb2/...`, `/g/g0/...`) intentionally NOT allowlisted as standard POSIX
         // FHS root prefixes so the redactor stays general without dataset overfitting.
@@ -109,6 +112,9 @@ fn loghub_14000_real_lines_redact_safely_idempotently_and_with_low_false_positiv
             "OpenSSH_2k.log" => 0.0,
             "Zookeeper_2k.log" => 0.0,
             "BGL_2k.log" => 1.5,
+            "Spark_2k.log" => 0.0,
+            "Hadoop_2k.log" => 0.1,
+            "Proxifier_2k.log" => 0.1,
             _ => 1.0,
         };
         assert!(
@@ -127,8 +133,8 @@ fn loghub_14000_real_lines_redact_safely_idempotently_and_with_low_false_positiv
     );
     assert_eq!(total_policy_pattern, 0);
     assert!(
-        total_pct < 1.0,
-        "overall false-positive rate must be < 1.0%: {total_redacted}/{total_lines} ({total_pct:.2}%)"
+        total_pct < 0.5,
+        "overall false-positive rate must be < 0.5%: {total_redacted}/{total_lines} ({total_pct:.2}%)"
     );
 }
 
@@ -201,7 +207,7 @@ fn loghub_corpus_with_injected_canaries_achieves_100pct_recall() {
     let mut detected_cases = 0usize;
     let mut cjk_cases = 0usize;
 
-    // Sample 20 evenly spaced real lines from each of the 7 corpora = 140 sampled lines.
+    // Sample 20 evenly spaced real lines from each of the 10 corpora = 200 sampled lines.
     for (name, lines) in &corpora {
         for sample_idx in 0..20usize {
             let line = &lines[sample_idx * 100];
@@ -242,8 +248,8 @@ fn loghub_corpus_with_injected_canaries_achieves_100pct_recall() {
         }
     }
 
-    assert_eq!(total_cases, 140);
-    assert_eq!(detected_cases, 140);
+    assert_eq!(total_cases, 200);
+    assert_eq!(detected_cases, 200);
     println!(
         "[Loghub Canary Recall] {detected_cases}/{total_cases} (100.00%) detected & redacted across 10 secret classes ({cjk_cases} CJK-prefixed variants)"
     );
@@ -261,8 +267,8 @@ fn multithreaded_guard_soak_redaction_shell_sql() {
         policy.redaction.clone(),
     ));
 
-    // Sample 70 real log lines (10 per corpus), plus a few with injected secrets.
-    let mut log_samples: Vec<String> = Vec::with_capacity(72);
+    // Sample 100 real log lines (10 per corpus), plus a few with injected secrets.
+    let mut log_samples: Vec<String> = Vec::with_capacity(102);
     for (_, lines) in &corpora {
         for i in 0..10usize {
             log_samples.push(lines[i * 200].clone());

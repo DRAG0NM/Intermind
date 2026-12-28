@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "manifest_version": "1.29.0",
+  "manifest_version": "1.31.0",
   "repository": "https://github.com/DRAG0NM/Intermind",
   "base_dir": "deploy/benchmarks/datasets",
   "datasets": [
@@ -33,7 +33,7 @@
       "upstream_url": "https://github.com/logpai/loghub",
       "allowed_fetch_prefix": "https://raw.githubusercontent.com/logpai/loghub/",
       "citation": "Jieming Zhu et al., 'Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics,' IEEE ISSRE 2023.",
-      "description": "Vendored 2,000-line system log samples (14,000 lines across 7 subsystems: Apache, BGL, HDFS, Linux, OpenSSH, OpenStack, Zookeeper) and 4 ground-truth template CSV files.",
+      "description": "Vendored 2,000-line system log samples (20,000 lines across 10 subsystems: Apache, BGL, HDFS, Hadoop, Linux, OpenSSH, OpenStack, Proxifier, Spark, Zookeeper) and 4 ground-truth template CSV files.",
       "files": [
         {
           "path": "loghub/Apache_2k.log",
@@ -70,6 +70,15 @@
           "lines": 2000,
           "sha256": "7c967000980c086ed55fa6544ba4f05fe66d44622795e890c68caf8bbb635035",
           "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/HDFS/HDFS_2k.log"
+        },
+        {
+          "path": "loghub/Hadoop_2k.log",
+          "subsystem": "Hadoop",
+          "kind": "logs",
+          "bytes": 384948,
+          "lines": 2000,
+          "sha256": "9ecaeb807d50d5fb5a20982ea66f1c8d32545259a51ce7456c1ab78db0509732",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Hadoop/Hadoop_2k.log"
         },
         {
           "path": "loghub/Linux_2k.log",
@@ -115,6 +124,24 @@
           "lines": 2000,
           "sha256": "025a1bc64ff5b2ef4a4bda6c4ad5c5c5f18478b71cd1ad2b0676e01625629f2f",
           "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/OpenStack/OpenStack_2k.log"
+        },
+        {
+          "path": "loghub/Proxifier_2k.log",
+          "subsystem": "Proxifier",
+          "kind": "logs",
+          "bytes": 236962,
+          "lines": 2000,
+          "sha256": "94b6a9d98d76e7ad7841ed10caa463cd4e638a229b92a220a2bf1707552adbb9",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Proxifier/Proxifier_2k.log"
+        },
+        {
+          "path": "loghub/Spark_2k.log",
+          "subsystem": "Spark",
+          "kind": "logs",
+          "bytes": 196268,
+          "lines": 2000,
+          "sha256": "2e8b9a37fc5c238253e0b8e18a8bd5e489671def91767ae1192d28c8e1f95901",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Spark/Spark_2k.log"
         },
         {
           "path": "loghub/Zookeeper_2k.log",

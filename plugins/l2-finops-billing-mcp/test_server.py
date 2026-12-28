@@ -79,7 +79,7 @@ class HandleRpcTests(unittest.TestCase):
         result = resp["result"]
         self.assertEqual(result["protocolVersion"], "2025-03-26")
         self.assertEqual(result["serverInfo"]["name"], server.PLUGIN_ID)
-        self.assertEqual(result["serverInfo"]["version"], "1.30.0")
+        self.assertEqual(result["serverInfo"]["version"], "1.31.0")
         self.assertTrue(result["simulated"])
 
     def test_tools_list(self) -> None:
@@ -248,7 +248,7 @@ class LiveServerHTTPTests(unittest.TestCase):
             resp = conn.getresponse()
             body = json.loads(resp.read().decode("utf-8"))
             self.assertEqual(resp.status, 200)
-            self.assertEqual(body["version"], "1.30.0")
+            self.assertEqual(body["version"], "1.31.0")
             self.assertEqual(body["status"], "ok")
             self.assertEqual(body["plugin"], server.PLUGIN_ID)
             self.assertEqual(resp.getheader("Cache-Control"), "no-store")
@@ -353,7 +353,7 @@ class LiveServerHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(headers.get("Cache-Control"), "no-store")
         self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
-        self.assertEqual(init_body["result"]["serverInfo"]["version"], "1.30.0")
+        self.assertEqual(init_body["result"]["serverInfo"]["version"], "1.31.0")
 
         status, _, list_body = self._post_json(
             "/mcp",

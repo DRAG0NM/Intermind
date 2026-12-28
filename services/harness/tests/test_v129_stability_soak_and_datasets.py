@@ -330,18 +330,21 @@ async def test_finops_circuit_breaker_concurrency_soak_never_untrips() -> None:
 
 @pytest.mark.asyncio
 async def test_v129_expanded_datasets_zero_leakage_and_benchmark() -> None:
-    # 1. Loghub-2k: 7 systems, 14,000 lines
+    # 1. Loghub-2k: 10 systems, 20,000 lines
     corpus = load_loghub_corpus(DEFAULT_LOGHUB_DIR)
     assert set(corpus.keys()) == {
         "apache",
         "bgl",
+        "hadoop",
         "hdfs",
         "linux",
         "openssh",
         "openstack",
+        "proxifier",
+        "spark",
         "zookeeper",
     }
-    assert sum(len(lines) for lines in corpus.values()) == 14000
+    assert sum(len(lines) for lines in corpus.values()) == 20000
     templates = load_loghub_templates(DEFAULT_LOGHUB_DIR)
     assert {"apache", "linux", "openssh", "zookeeper"} <= set(templates.keys())
 
@@ -369,7 +372,7 @@ async def test_v129_expanded_datasets_zero_leakage_and_benchmark() -> None:
     report = await run_dataset_benchmark(dataset="all")
     assert report["benchmark_version"] == "1.29.0"
     assert report["all_invariants_passed"] is True, report["invariant_failures"]
-    assert report["loghub"]["total_lines"] == 14000
+    assert report["loghub"]["total_lines"] == 20000
     assert report["loghub"]["guard_redaction"]["canary_recall"] == 1.0
     assert report["loghub"]["memtx_asi06"]["memtx_poison_blocked"] == 1.0
     assert report["rcaeval"]["case_count"] == 8
@@ -383,18 +386,18 @@ async def test_v129_expanded_datasets_zero_leakage_and_benchmark() -> None:
 @pytest.mark.asyncio
 async def test_v129_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.30.0"
-    assert PLATFORM_VERSION == "1.30.0"
+    assert pyproject["project"]["version"] == "1.31.0"
+    assert PLATFORM_VERSION == "1.31.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v129",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.30.0"
+    assert card.platform_version == "1.31.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.30.0"
+    assert test_app.version == "1.31.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -406,11 +409,11 @@ async def test_v129_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.30.0"
+        assert hz.json()["version"] == "1.31.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.30.0"
+        assert tnr_status.json()["version"] == "1.31.0"
