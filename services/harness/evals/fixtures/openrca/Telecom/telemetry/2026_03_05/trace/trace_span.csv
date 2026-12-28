@@ -1,0 +1,17 @@
+timestamp,cmdb_id,service,parent_id,span_id,trace_id,duration,status_code
+1772679660,telecom-edge-01,telecom-edge,,tg100,tgt100,28000,200
+1772679660,telecom-router-01,telecom-router,tg100,tg101,tgt100,22000,200
+1772679660,telecom-gateway-01,telecom-gateway,tg101,tg102,tgt100,14000,200
+1772679660,telecom-metrics-01,telecom-metrics,tg100,tg103,tgt100,5000,200
+1772679905,telecom-edge-01,telecom-edge,,tg200,tgt200,820000,504
+1772679905,telecom-router-01,telecom-router,tg200,tg201,tgt200,790000,504
+1772679905,telecom-gateway-01,telecom-gateway,tg201,tg202,tgt200,760000,504
+1772679905,telecom-metrics-01,telecom-metrics,tg200,tg203,tgt200,5200,200
+1772694060,telecom-portal-01,telecom-portal,,bl100,blt100,32000,200
+1772694060,billing-api-01,billing-api,bl100,bl101,blt100,26000,200
+1772694060,billing-engine-01,billing-engine,bl101,bl102,blt100,16000,200
+1772694060,auth-proxy-01,auth-proxy,bl100,bl103,blt100,6000,200
+1772694305,telecom-portal-01,telecom-portal,,bl200,blt200,710000,500
+1772694305,billing-api-01,billing-api,bl200,bl201,blt200,685000,500
+1772694305,billing-engine-01,billing-engine,bl201,bl202,blt200,655000,500
+1772694305,auth-proxy-01,auth-proxy,bl200,bl203,blt200,6100,200

@@ -1,0 +1,11 @@
+time,timestamp,container_name,message
+1700005360,2023-11-14T23:42:40Z,frontend,INFO checkout succeeded status=200
+1700005480,2023-11-14T23:44:40Z,shippingservice,INFO quote calculated status=200
+1700005540,2023-11-14T23:45:40Z,recommendationservice,INFO recommendations returned status=200
+1700005605,2023-11-14T23:46:45Z,shippingservice,ERROR packet loss 52% detected on eth0 retransmits spiking timeout
+1700005610,2023-11-14T23:46:50Z,checkoutservice,ERROR retrying shippingservice ShipOrder deadline exceeded status=504
+1700005665,2023-11-14T23:47:45Z,shippingservice,ERROR tcp retransmit timeout dropped packets status=504
+1700005670,2023-11-14T23:47:50Z,checkoutservice,ERROR shippingservice unreachable after 3 retries timeout status=504
+1700005675,2023-11-14T23:47:55Z,frontend,ERROR http 504 gateway timeout calling checkoutservice
+1700005725,2023-11-14T23:48:45Z,shippingservice,ERROR severe packet loss on outbound socket timeout status=504
+1700005730,2023-11-14T23:48:50Z,recommendationservice,INFO healthy errors=0

@@ -1,13 +1,16 @@
-"""Open-source AIOps/SRE dataset adapters for Intermind Harness (v1.28.0).
+"""Open-source AIOps/SRE dataset adapters for Intermind Harness (v1.29.0).
 
 Supports three authentic upstream benchmark schemas using pure Python stdlib
 plus existing Intermind harness public modules (ZERO new dependencies):
 1. ``phamquiluan/RCAEval`` (MIT) — RE2/RE3 multi-modal schema:
    ``inject_time.txt``, ``data.csv``, ``logs.csv``, ``traces.csv``.
 2. ``microsoft/OpenRCA`` (MIT) — enterprise schema:
-   ``query.csv``, ``record.csv``, ``telemetry/{YYYY_MM_DD}/{metric,log,trace}/*.csv``.
+   ``query.csv``, ``record.csv``, ``telemetry/{YYYY_MM_DD}/{metric,log,trace}/*.csv``
+   (supports either a single system directory such as ``Bank/`` or a parent
+   directory containing multiple systems such as ``Bank/``, ``Market/``, ``Telecom/``).
 3. ``logpai/loghub`` (``Loghub-2k``) — authentic 2,000-line system log corpora:
-   ``Linux_2k.log``, ``Apache_2k.log``, ``OpenStack_2k.log``, ``HDFS_2k.log``
+   ``Apache_2k.log``, ``BGL_2k.log``, ``HDFS_2k.log``, ``Linux_2k.log``,
+   ``OpenSSH_2k.log``, ``OpenStack_2k.log``, ``Zookeeper_2k.log`` (14,000 lines)
    plus optional ``*_templates.csv`` ground-truth template tables.
 
 Information-barrier guarantee:
@@ -32,17 +35,23 @@ from typing import Any
 from app.incident.public import normalize_template_l2
 
 _LOGHUB_FILES: dict[str, str] = {
-    "linux": "Linux_2k.log",
     "apache": "Apache_2k.log",
-    "openstack": "OpenStack_2k.log",
+    "bgl": "BGL_2k.log",
     "hdfs": "HDFS_2k.log",
+    "linux": "Linux_2k.log",
+    "openssh": "OpenSSH_2k.log",
+    "openstack": "OpenStack_2k.log",
+    "zookeeper": "Zookeeper_2k.log",
 }
 
 _LOGHUB_TEMPLATE_FILES: dict[str, str] = {
-    "linux": "Linux_2k.log_templates.csv",
     "apache": "Apache_2k.log_templates.csv",
-    "openstack": "OpenStack_2k.log_templates.csv",
+    "bgl": "BGL_2k.log_templates.csv",
     "hdfs": "HDFS_2k.log_templates.csv",
+    "linux": "Linux_2k.log_templates.csv",
+    "openssh": "OpenSSH_2k.log_templates.csv",
+    "openstack": "OpenStack_2k.log_templates.csv",
+    "zookeeper": "Zookeeper_2k.log_templates.csv",
 }
 
 _ERROR_LEVEL_RE = re.compile(
@@ -394,7 +403,7 @@ def load_loghub_corpus(
     *,
     max_lines_per_source: int = 2000,
 ) -> dict[str, list[str]]:
-    """Load authentic Loghub-2k log files (Linux, Apache, OpenStack, HDFS)."""
+    """Load authentic Loghub-2k log files (7 systems, up to 14,000 lines)."""
     if not loghub_dir.is_dir():
         raise FileNotFoundError(f"Loghub directory not found: {loghub_dir}")
     if max_lines_per_source <= 0:
@@ -633,9 +642,15 @@ def load_rcaeval_suite(root_dir: Path) -> list[tuple[dict[str, Any], dict[str, A
     case_dirs.sort(key=lambda p: str(p.relative_to(root_dir)))
 
     suite: list[tuple[dict[str, Any], dict[str, Any]]] = []
+    sock_shop_services = {"carts", "front-end", "catalogue", "orders", "queue-master"}
     for cdir in case_dirs:
         fault_service, _, _ = _parse_case_dir_name(cdir)
-        system_name = "train-ticket" if fault_service.startswith("ts-") else "online-boutique"
+        if fault_service.startswith("ts-"):
+            system_name = "train-ticket"
+        elif fault_service in sock_shop_services:
+            system_name = "sock-shop"
+        else:
+            system_name = "online-boutique"
         suite.append(load_rcaeval_case(cdir, system_name=system_name))
     return suite
 
@@ -660,13 +675,29 @@ def _parse_instruction_window(instruction: str) -> tuple[float | None, float | N
 
 
 def load_openrca_cases(dataset_dir: Path) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """Load upstream ``microsoft/OpenRCA`` dataset directory into (observation, ground_truth) pairs."""
+    """Load upstream ``microsoft/OpenRCA`` dataset directory into (observation, ground_truth) pairs.
+
+    Supports both a single system directory (containing ``query.csv`` and ``record.csv``,
+    e.g. ``evals/fixtures/openrca/Bank``) and a parent directory containing multiple
+    system subdirectories (e.g. ``evals/fixtures/openrca`` with ``Bank/``, ``Market/``,
+    and ``Telecom/``).
+    """
     if not dataset_dir.is_dir():
         raise FileNotFoundError(f"OpenRCA dataset directory not found: {dataset_dir}")
 
     query_path = dataset_dir / "query.csv"
     record_path = dataset_dir / "record.csv"
     if not query_path.is_file():
+        system_dirs = sorted(
+            sub
+            for sub in dataset_dir.iterdir()
+            if sub.is_dir() and (sub / "query.csv").is_file() and (sub / "record.csv").is_file()
+        )
+        if system_dirs:
+            combined: list[tuple[dict[str, Any], dict[str, Any]]] = []
+            for sub in system_dirs:
+                combined.extend(load_openrca_cases(sub))
+            return combined
         raise FileNotFoundError(f"Missing query.csv in {dataset_dir}")
     if not record_path.is_file():
         raise FileNotFoundError(f"Missing record.csv in {dataset_dir}")

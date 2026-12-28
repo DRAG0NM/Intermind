@@ -1,0 +1,3 @@
+datetime,service,instance,message,level,component,reason
+2026-03-05 03:05:00,telecom-router,telecom-gateway-01,NIC ring buffer drops reached 48% causing HTTP 504 timeout cascade,ERROR,telecom-gateway,packet_drop_saturation
+2026-03-05 07:05:00,billing-api,billing-engine-01,PostgreSQL row lock deadlock detected aborting billing batch with HTTP 500,ERROR,billing-engine,db_row_lock_deadlock

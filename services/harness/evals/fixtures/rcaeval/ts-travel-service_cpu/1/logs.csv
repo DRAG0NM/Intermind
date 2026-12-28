@@ -1,0 +1,10 @@
+time,timestamp,container_name,message
+1700007360,2023-11-15T00:16:00Z,ts-ui-dashboard,INFO trip search rendered status=200
+1700007480,2023-11-15T00:18:00Z,ts-travel-service,INFO query left trips ok status=200
+1700007540,2023-11-15T00:19:00Z,ts-basic-service,INFO basic lookup ok status=200
+1700007605,2023-11-15T00:20:05Z,ts-travel-service,ERROR cpu quota throttled 99% thread pool saturated status=500
+1700007610,2023-11-15T00:20:10Z,ts-preserve-service,ERROR upstream ts-travel-service error status=500
+1700007615,2023-11-15T00:20:15Z,ts-ui-dashboard,ERROR http 500 calling ts-preserve-service
+1700007665,2023-11-15T00:21:05Z,ts-travel-service,ERROR cpu saturation query timeout rejected status=500
+1700007670,2023-11-15T00:21:10Z,ts-preserve-service,ERROR failed fetching trip details from ts-travel-service status=500
+1700007725,2023-11-15T00:22:05Z,ts-basic-service,INFO healthy errors=0

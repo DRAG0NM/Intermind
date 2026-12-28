@@ -1,0 +1,9 @@
+timestamp,cmdb_id,service,parent_id,span_id,trace_id,duration,status_code
+1772769660,market-gateway-01,market-gateway,,mk100,mkt100,15000,200
+1772769660,order-execution-01,order-execution,mk100,mk101,mkt100,12000,200
+1772769660,order-matching-engine-01,order-matching-engine,mk101,mk102,mkt100,8000,200
+1772769660,quote-broadcaster-01,quote-broadcaster,mk100,mk103,mkt100,4000,200
+1772769905,market-gateway-01,market-gateway,,mk200,mkt200,620000,503
+1772769905,order-execution-01,order-execution,mk200,mk201,mkt200,595000,503
+1772769905,order-matching-engine-01,order-matching-engine,mk201,mk202,mkt200,570000,503
+1772769905,quote-broadcaster-01,quote-broadcaster,mk200,mk203,mkt200,4100,200

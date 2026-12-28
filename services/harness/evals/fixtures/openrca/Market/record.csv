@@ -1,0 +1,2 @@
+datetime,service,instance,message,level,component,reason
+2026-03-06 04:05:00,order-execution,order-matching-engine-01,Downstream cache eviction storm dropped hit ratio to 12% causing HTTP 503 latency spike,ERROR,order-matching-engine,cache_eviction_latency_spike

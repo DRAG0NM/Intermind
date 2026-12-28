@@ -1,0 +1,17 @@
+timestamp,service,cmdb_id,kpi_name,value
+1772769600,market-gateway,market-gateway-01,latency_p95_ms,15.0
+1772769600,order-execution,order-execution-01,latency_p95_ms,12.0
+1772769600,order-matching-engine,order-matching-engine-01,mem_util,0.34
+1772769600,quote-broadcaster,quote-broadcaster-01,cpu_util,0.16
+1772769720,market-gateway,market-gateway-01,latency_p95_ms,16.0
+1772769720,order-execution,order-execution-01,latency_p95_ms,13.0
+1772769720,order-matching-engine,order-matching-engine-01,mem_util,0.36
+1772769720,quote-broadcaster,quote-broadcaster-01,cpu_util,0.17
+1772769900,market-gateway,market-gateway-01,latency_p95_ms,410.0
+1772769900,order-execution,order-execution-01,latency_p95_ms,560.0
+1772769900,order-matching-engine,order-matching-engine-01,mem_util,0.96
+1772769900,quote-broadcaster,quote-broadcaster-01,cpu_util,0.17
+1772770020,market-gateway,market-gateway-01,latency_p95_ms,445.0
+1772770020,order-execution,order-execution-01,latency_p95_ms,610.0
+1772770020,order-matching-engine,order-matching-engine-01,mem_util,0.98
+1772770020,quote-broadcaster,quote-broadcaster-01,cpu_util,0.16

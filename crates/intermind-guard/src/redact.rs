@@ -429,6 +429,12 @@ impl Redactor {
         if class_count < 2 {
             return false;
         }
+        // Skip clearly benign multi-segment POSIX filesystem paths (e.g. HDFS/Nova paths)
+        // while keeping `/` in `is_token_char` for raw base64 secret detection.
+        // Structured secret regexes still run unconditionally on all text including paths.
+        if is_benign_unix_path(token) {
+            return false;
+        }
         shannon_entropy(token) >= threshold
     }
 
@@ -511,6 +517,60 @@ impl Redactor {
 /// Convenience helper for one-shot redaction with a session HMAC key.
 pub fn redact_text(text: &str, session_key: &[u8], policy: &RedactionPolicy) -> RedactionResult {
     Redactor::new(session_key.to_vec(), policy.clone()).redact(text)
+}
+
+/// Standard non-secret Unix root directory prefixes used to recognize benign
+/// filesystem paths during high-entropy scanning (excludes `/etc/` and `/root/`).
+const BENIGN_UNIX_ROOT_PREFIXES: &[&str] = &[
+    "/bin/", "/boot/", "/data/", "/dev/", "/home/", "/lib/", "/lib64/", "/media/", "/mnt/",
+    "/opt/", "/proc/", "/run/", "/sbin/", "/srv/", "/sys/", "/tmp/", "/usr/", "/var/",
+];
+
+const SENSITIVE_PATH_MARKERS: &[&str] = &[
+    "/.ssh/",
+    "/.aws/",
+    "/.gnupg/",
+    "/.kube/",
+    "/.env",
+    "id_rsa",
+    "id_ed25519",
+    "id_ecdsa",
+    "id_dsa",
+    "shadow",
+    "passwd",
+    "password",
+    "secret",
+    "token",
+    "credential",
+    "private",
+    "api_key",
+    "apikey",
+    "keystore",
+    ".pem",
+    ".key",
+    ".p12",
+    ".pfx",
+];
+
+fn is_benign_unix_path(token: &str) -> bool {
+    if !token.starts_with('/') {
+        return false;
+    }
+    if token.contains('=') || token.contains('+') {
+        return false;
+    }
+    let slash_count = token.bytes().filter(|&b| b == b'/').count();
+    if slash_count < 2 {
+        return false;
+    }
+    if !BENIGN_UNIX_ROOT_PREFIXES
+        .iter()
+        .any(|prefix| token.starts_with(prefix))
+    {
+        return false;
+    }
+    let lower = token.to_ascii_lowercase();
+    !SENSITIVE_PATH_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 /// Calculate Shannon entropy (bits per symbol) of a string.
@@ -994,5 +1054,93 @@ mod tests {
         let idempotent = redactor.redact(&first.redacted_text);
         assert_eq!(idempotent.redacted_text, first.redacted_text);
         assert!(!idempotent.contains_secrets);
+    }
+
+    #[test]
+    fn benign_unix_paths_are_not_high_entropy_flagged_while_base64_and_sensitive_paths_are() {
+        let policy = GuardPolicy::default().redaction;
+        let redactor = Redactor::new(b"session-key-unix-paths".to_vec(), policy);
+
+        // Benign POSIX filesystem paths from production logs must NOT trigger high-entropy FP.
+        for path in [
+            "/mnt/hadoop/dfs/data/current/subdir5/blk_1781953582842324563",
+            "/mnt/hadoop/dfs/data/current/subdir18/blk_-8898274302731129139",
+            "/var/lib/nova/instances/0673dd71-34c5-4fbb-86c4-40623fbe45b4_del",
+            "/var/lib/nova/instances/_base/a489c868f0c37da93b76227c91bb03908ac0e742",
+            "/usr/local/lib/python3.11/site-packages/pkg_98a7b6c5d4e3f2a1",
+            "/opt/intermind/releases/20261228T074135Z/bin/agent-x86_64",
+            "/tmp/build-cache/artifact-9a8b7c6d-5e4f-3a2b-1c0d",
+            "/home/deploy/apps/service-v12/logs/worker-04a9f2",
+            "/srv/data/cluster-01/shard-29/segment_00019482736",
+            "/data/warehouse/events/2026/12/28/part-00019-f4a2c9e1",
+            "/lib/x86_64-linux-gnu/libc-2.36.so.64bit.rev9a",
+            "/run/systemd/units/invocation:svc-4f8a2b1c9d0e3f7a",
+        ] {
+            let line = format!("opened file {path} ok");
+            let res = redactor.redact(&line);
+            assert!(
+                !res.contains_secrets,
+                "benign POSIX path falsely flagged: {line} -> {:?}",
+                res.entries
+            );
+            assert_eq!(res.redacted_text, line);
+        }
+
+        // Raw base64 / high-entropy secrets containing `/`, `+`, `=`, or random prefixes MUST still be redacted.
+        for (label, secret) in [
+            ("base64_with_slash_plus_eq", "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY=="),
+            ("base64_with_slash_no_eq", "wJalrXUtnFEMI/K7MDENG/bPxRfiCY9876543210"),
+            ("base64_starting_with_slash", "/A1b2C3d4E5f6G7h8I9j0K1l2/M3n4O5p6Q7r8"),
+            ("base64_tmp_prefix_with_eq", "/tmp/AbCdEf1234567890+/GhIjKl=="),
+            ("base64_var_prefix_with_plus", "/var/AbCdEf1234567890+GhIjKlMnOpQr"),
+        ] {
+            let line = format!("blob {secret} end");
+            let res = redactor.redact(&line);
+            assert!(
+                res.contains_secrets,
+                "missed high-entropy base64 secret {label}: {line}"
+            );
+            assert!(
+                !res.redacted_text.contains(secret),
+                "raw secret leaked for {label}: {}",
+                res.redacted_text
+            );
+        }
+
+        // Structured secrets inside Unix paths AND sensitive secret paths MUST still be caught.
+        let sensitive_cases = [
+            (
+                "aws_key_in_var_path",
+                "/var/lib/app/AKIAIOSFODNN7EXAMPLE",
+                "AKIAIOSFODNN7EXAMPLE",
+            ),
+            (
+                "sk_proj_in_tmp_path",
+                "/tmp/cache/sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+                "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz012345",
+            ),
+            (
+                "ssh_key_path",
+                "/home/alice/.ssh/id_rsa_A1b2C3d4E5f6G7h8I9j0",
+                "/home/alice/.ssh/id_rsa_A1b2C3d4E5f6G7h8I9j0",
+            ),
+            (
+                "secret_filename_in_tmp",
+                "/tmp/runtime/my_secret_A1b2C3d4E5f6G7h8I9j0",
+                "/tmp/runtime/my_secret_A1b2C3d4E5f6G7h8I9j0",
+            ),
+        ];
+        for (label, line, must_hide) in sensitive_cases {
+            let res = redactor.redact(line);
+            assert!(
+                res.contains_secrets,
+                "expected sensitive path/secret {label} to be flagged: {line}"
+            );
+            assert!(
+                !res.redacted_text.contains(must_hide),
+                "expected {label} to redact '{must_hide}', got: {}",
+                res.redacted_text
+            );
+        }
     }
 }

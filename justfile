@@ -7,12 +7,16 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-Command"]
 default:
     @just --list
 
-# Validate contracts and run all architecture lints, naming purity & test suites
-check: gen check-naming lint-arch test-rust test-go test-py test-web
+# Validate contracts and run all architecture lints, naming purity, hygiene & test suites
+check: gen check-naming check-public-hygiene lint-arch test-rust test-go test-py test-web
 
 # Enforce strict `intermind` naming purity across repository artifacts
 check-naming:
     python3 scripts/check_naming.py
+
+# Enforce public-release leak and hygiene checks across tracked repository files
+check-public-hygiene:
+    python3 scripts/check_public_hygiene.py
 
 # Lint and generate cross-language protobuf stubs from contracts/
 gen:

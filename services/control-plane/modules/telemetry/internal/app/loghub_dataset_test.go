@@ -22,6 +22,10 @@ var (
 	apacheLogRe    = regexp.MustCompile(`^\[([^\]]+)\]\s+\[([^\]]+)\]\s+(.+)$`)
 	linuxLogRe     = regexp.MustCompile(`^([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^:\s\[]+)(?:\([^)]*\))?(?:\[\d+\])?:\s*(.+)$`)
 	openStackLogRe = regexp.MustCompile(`^\S+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\.\d+)\s+\d+\s+(INFO|WARNING|WARN|ERROR|CRITICAL|DEBUG)\s+(\S+)\s+(?:\[[^\]]*\]\s*)?(.+)$`)
+	openSSHLogRe   = regexp.MustCompile(`^([A-Z][a-z]{2}\s+\d+\s+\d{2}:\d{2}:\d{2})\s+(\S+)\s+([^:\s\[]+)(?:\([^)]*\))?(?:\[\d+\])?:\s*(.+)$`)
+	zookeeperLogRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2},\d+)\s+-\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+\[([^\]]+)\]\s+-\s*(.*)$`)
+	bglLogRe       = regexp.MustCompile(`^(\S+)\s+\d+\s+\d{4}\.\d{2}\.\d{2}\s+(\S+)\s+(\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}\.\d+)\s+\S+\s+(\S+)\s+(\S+)\s+(\S+)\s+(.+)$`)
+	hdfsLogRe      = regexp.MustCompile(`^(\d{6}\s+\d{6})\s+\d+\s+(INFO|WARN|WARNING|ERROR|FATAL|DEBUG)\s+([^:\s]+):\s*(.+)$`)
 )
 
 func loghubDatasetPath(t *testing.T, filename string) string {
@@ -254,6 +258,307 @@ func loadOpenStackAlerts(t *testing.T, limit int) []app.IngestAlertInput {
 	return pickUpTo(t, "openstack", priority, fallback, limit)
 }
 
+func classifyOpenSSHSeverity(msg string) (domain.Severity, bool) {
+	low := strings.ToLower(msg)
+	switch {
+	case strings.Contains(low, "break-in") || strings.Contains(low, "fatal:") || strings.Contains(low, "too many authentication failures"):
+		return domain.SeverityCritical, true
+	case strings.Contains(low, "failed password") || strings.Contains(low, "authentication failure") || strings.Contains(low, "error:") || strings.Contains(low, "auth fail") || strings.Contains(low, "failed none"):
+		return domain.SeverityError, true
+	case strings.Contains(low, "invalid user") || strings.Contains(low, "user unknown") || strings.Contains(low, "ignoring max retries") || strings.Contains(low, "did not receive identification"):
+		return domain.SeverityWarning, true
+	case strings.Contains(low, "accepted password") || strings.Contains(low, "session opened") || strings.Contains(low, "session closed") || strings.Contains(low, "connection closed"):
+		return domain.SeverityInfo, true
+	default:
+		return domain.SeverityInfo, false
+	}
+}
+
+func mapZookeeperSeverity(level, msg string) domain.Severity {
+	low := strings.ToLower(msg)
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "FATAL":
+		return domain.SeverityCritical
+	case "ERROR":
+		return domain.SeverityError
+	case "WARN", "WARNING":
+		if strings.Contains(low, "exception") || strings.Contains(low, "connection broken") || strings.Contains(low, "expiring session") {
+			return domain.SeverityError
+		}
+		return domain.SeverityWarning
+	default:
+		return domain.SeverityInfo
+	}
+}
+
+func mapBGLSeverity(label, level string) domain.Severity {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "FATAL", "FAILURE", "SEVERE":
+		return domain.SeverityCritical
+	case "ERROR":
+		return domain.SeverityError
+	case "WARN", "WARNING":
+		return domain.SeverityWarning
+	default:
+		if strings.TrimSpace(label) != "-" && strings.TrimSpace(label) != "" {
+			return domain.SeverityError
+		}
+		return domain.SeverityInfo
+	}
+}
+
+func mapHDFSSeverity(level, msg string) domain.Severity {
+	low := strings.ToLower(msg)
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "FATAL":
+		return domain.SeverityCritical
+	case "ERROR":
+		return domain.SeverityError
+	case "WARN", "WARNING":
+		if strings.Contains(low, "exception") || strings.Contains(low, "fail") {
+			return domain.SeverityError
+		}
+		return domain.SeverityWarning
+	default:
+		if strings.Contains(low, "exception") {
+			return domain.SeverityWarning
+		}
+		return domain.SeverityInfo
+	}
+}
+
+func loadOpenSSHAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "OpenSSH_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := openSSHLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ts, err := time.Parse("Jan _2 15:04:05 2006", m[1]+" 2025")
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		host, component, body := m[2], m[3], m[4]
+		sev, interesting := classifyOpenSSHSeverity(body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-openssh-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[openssh:%s] %s", component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:host:loghub:openssh/%s/%s", host, component),
+			SourceSystem: "loghub-openssh-2k",
+			StartsAt:     ts.UTC(),
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "openssh",
+				"host":      host,
+				"component": component,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+			},
+		}
+		if interesting && sev != domain.SeverityInfo {
+			priority = append(priority, in)
+		} else if interesting {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "openssh", priority, fallback, limit)
+}
+
+func loadZookeeperAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "Zookeeper_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := zookeeperLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ts, err := time.Parse("2006-01-02 15:04:05,000", m[1])
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		level, rawSource, body := strings.ToUpper(m[2]), m[3], strings.TrimSpace(m[4])
+		component := rawSource
+		if idx := strings.LastIndex(rawSource, ":"); idx >= 0 && idx+1 < len(rawSource) {
+			component = rawSource[idx+1:]
+		}
+		if idx := strings.Index(component, "@"); idx > 0 {
+			component = component[:idx]
+		}
+		if component == "" {
+			component = "quorum"
+		}
+		if body == "" {
+			body = fmt.Sprintf("zookeeper %s event", component)
+		}
+		sev := mapZookeeperSeverity(level, body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-zookeeper-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[zookeeper:%s] %s", component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:service:loghub:zookeeper/%s", component),
+			SourceSystem: "loghub-zookeeper-2k",
+			StartsAt:     ts.UTC(),
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "zookeeper",
+				"level":     strings.ToLower(level),
+				"component": component,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+			},
+		}
+		if level == "WARN" || level == "WARNING" || level == "ERROR" || level == "FATAL" {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "zookeeper", priority, fallback, limit)
+}
+
+func loadBGLAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "BGL_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := bglLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		label, node, rawTS, subsystem, component, level, body := m[1], m[2], m[3], m[4], m[5], strings.ToUpper(m[6]), m[7]
+		ts, err := time.Parse("2006-01-02-15.04.05.000000", rawTS)
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		sev := mapBGLSeverity(label, level)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-bgl-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[bgl:%s/%s] %s", subsystem, component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:host:loghub:bgl/%s/%s", node, component),
+			SourceSystem: "loghub-bgl-2k",
+			StartsAt:     ts.UTC(),
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "bgl",
+				"level":     strings.ToLower(level),
+				"subsystem": subsystem,
+				"component": component,
+				"node":      node,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+				"bgl_label":   label,
+			},
+		}
+		if label != "-" || level == "FATAL" || level == "ERROR" || level == "SEVERE" || level == "FAILURE" || level == "WARN" || level == "WARNING" {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "bgl", priority, fallback, limit)
+}
+
+func loadHDFSAlerts(t *testing.T, limit int) []app.IngestAlertInput {
+	t.Helper()
+	f, err := os.Open(loghubDatasetPath(t, "HDFS_2k.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	var priority, fallback []app.IngestAlertInput
+	scanner := bufio.NewScanner(f)
+	lineNo := 0
+	for scanner.Scan() {
+		lineNo++
+		line := strings.TrimSpace(scanner.Text())
+		m := hdfsLogRe.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ts, err := time.Parse("060102 150405", m[1])
+		if err != nil {
+			ts = time.Now().UTC()
+		}
+		level, component, body := strings.ToUpper(m[2]), m[3], m[4]
+		sev := mapHDFSSeverity(level, body)
+		in := app.IngestAlertInput{
+			AlertID:      fmt.Sprintf("loghub-hdfs-%04d", lineNo),
+			Severity:     sev,
+			Title:        truncateUTF8(fmt.Sprintf("[hdfs:%s] %s", component, body), domain.MaxAlertTitleBytes),
+			Summary:      truncateUTF8(line, domain.MaxAlertSummaryBytes),
+			TargetURN:    fmt.Sprintf("urn:service:loghub:hdfs/%s", component),
+			SourceSystem: "loghub-hdfs-2k",
+			StartsAt:     ts.UTC(),
+			Labels: map[string]string{
+				"dataset":   "loghub-2k",
+				"corpus":    "hdfs",
+				"level":     strings.ToLower(level),
+				"component": component,
+			},
+			Annotations: map[string]string{
+				"source_line": fmt.Sprintf("%d", lineNo),
+			},
+		}
+		if level == "WARN" || level == "WARNING" || level == "ERROR" || level == "FATAL" || strings.Contains(strings.ToLower(body), "exception") {
+			priority = append(priority, in)
+		} else {
+			fallback = append(fallback, in)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return pickUpTo(t, "hdfs", priority, fallback, limit)
+}
+
 func pickUpTo(t *testing.T, corpus string, priority, fallback []app.IngestAlertInput, limit int) []app.IngestAlertInput {
 	t.Helper()
 	out := make([]app.IngestAlertInput, 0, limit)
@@ -277,29 +582,43 @@ func pickUpTo(t *testing.T, corpus string, priority, fallback []app.IngestAlertI
 
 func TestLoghubRealCorpusTelemetryIngestionAndOutboxDrain(t *testing.T) {
 	ctx := context.Background()
-	wsAlpha := contracts.WorkspaceID("ws_loghub_alpha")
-	wsBeta := contracts.WorkspaceID("ws_loghub_beta")
-	wsGamma := contracts.WorkspaceID("ws_loghub_gamma")
+	workspaces := []contracts.WorkspaceID{
+		"ws_loghub_alpha",
+		"ws_loghub_beta",
+		"ws_loghub_gamma",
+		"ws_loghub_delta",
+	}
+	wsEmpty := contracts.WorkspaceID("ws_loghub_empty")
 
-	apache := loadApacheAlerts(t, 100)
-	linux := loadLinuxAlerts(t, 100)
-	openstack := loadOpenStackAlerts(t, 100)
+	const perCorpus = 100
+	corpora := []struct {
+		name   string
+		alerts []app.IngestAlertInput
+	}{
+		{"apache", loadApacheAlerts(t, perCorpus)},
+		{"linux", loadLinuxAlerts(t, perCorpus)},
+		{"openstack", loadOpenStackAlerts(t, perCorpus)},
+		{"openssh", loadOpenSSHAlerts(t, perCorpus)},
+		{"zookeeper", loadZookeeperAlerts(t, perCorpus)},
+		{"bgl", loadBGLAlerts(t, perCorpus)},
+		{"hdfs", loadHDFSAlerts(t, perCorpus)},
+	}
 
-	all := make([]app.IngestAlertInput, 0, 300)
-	all = append(all, apache...)
-	all = append(all, linux...)
-	all = append(all, openstack...)
+	const totalAlerts = 700
+	all := make([]app.IngestAlertInput, 0, totalAlerts)
+	for _, c := range corpora {
+		all = append(all, c.alerts...)
+	}
+	if len(all) != totalAlerts {
+		t.Fatalf("expected %d total alerts across 7 corpora, got %d", totalAlerts, len(all))
+	}
 
-	alphaBatch := make([]app.IngestAlertInput, 0, 150)
-	betaBatch := make([]app.IngestAlertInput, 0, 150)
+	perWS := totalAlerts / len(workspaces) // 175 per workspace
+	batches := make([][]app.IngestAlertInput, len(workspaces))
 	for i, in := range all {
-		if i%2 == 0 {
-			in.WorkspaceID = wsAlpha
-			alphaBatch = append(alphaBatch, in)
-		} else {
-			in.WorkspaceID = wsBeta
-			betaBatch = append(betaBatch, in)
-		}
+		idx := i % len(workspaces)
+		in.WorkspaceID = workspaces[idx]
+		batches[idx] = append(batches[idx], in)
 	}
 
 	secret := []byte("loghub-2k-test-hmac-signing-secret-32b")
@@ -310,8 +629,8 @@ func TestLoghubRealCorpusTelemetryIngestionAndOutboxDrain(t *testing.T) {
 	relay := kernel.NewOutboxRelay(outbox, pub, 100, 50*time.Millisecond, time.Second).WithSigningSecret(secret)
 
 	var wg sync.WaitGroup
-	errCh := make(chan error, 2)
-	for _, batch := range [][]app.IngestAlertInput{alphaBatch, betaBatch} {
+	errCh := make(chan error, len(batches))
+	for _, batch := range batches {
 		wg.Add(1)
 		go func(items []app.IngestAlertInput) {
 			defer wg.Done()
@@ -338,62 +657,68 @@ func TestLoghubRealCorpusTelemetryIngestionAndOutboxDrain(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DrainTick failed: %v", err)
 	}
-	if stats.Published != 300 || stats.Failed != 0 || stats.ClaimLost != 0 {
+	if stats.Published != totalAlerts || stats.Failed != 0 || stats.ClaimLost != 0 {
 		t.Fatalf("unexpected DrainTick stats: %+v", stats)
 	}
 
 	events := pub.Events()
-	if len(events) != 300 {
-		t.Fatalf("expected 300 relayed CloudEvents, got %d", len(events))
+	if len(events) != totalAlerts {
+		t.Fatalf("expected %d relayed CloudEvents, got %d", totalAlerts, len(events))
 	}
-	alphaEvents, betaEvents := 0, 0
+	wsCounts := make(map[contracts.WorkspaceID]int, len(workspaces))
+	seenEventIDs := make(map[string]struct{}, totalAlerts)
 	for i, evt := range events {
 		if evt.Type != app.EventTypeAlertObserved {
 			t.Fatalf("event %d has unexpected type %q", i, evt.Type)
 		}
+		if _, dup := seenEventIDs[evt.ID]; dup {
+			t.Fatalf("duplicate relayed event ID %q", evt.ID)
+		}
+		seenEventIDs[evt.ID] = struct{}{}
 		if !kernel.VerifyCloudEventSignature(evt, secret) {
 			t.Fatalf("event %d (%s) failed HMAC-SHA256 signature verification", i, evt.ID)
 		}
 		if kernel.VerifyCloudEventSignature(evt, wrongSecret) {
 			t.Fatalf("event %d (%s) unexpectedly verified with wrong secret", i, evt.ID)
 		}
-		switch evt.WorkspaceID {
-		case wsAlpha:
-			alphaEvents++
-		case wsBeta:
-			betaEvents++
-		default:
-			t.Fatalf("event %d leaked unexpected workspace_id %q", i, evt.WorkspaceID)
+		wsCounts[evt.WorkspaceID]++
+	}
+	for _, ws := range workspaces {
+		if wsCounts[ws] != perWS {
+			t.Fatalf("workspace %s event count mismatch: got %d, want %d", ws, wsCounts[ws], perWS)
 		}
 	}
-	if alphaEvents != 150 || betaEvents != 150 {
-		t.Fatalf("expected 150 events per workspace, got alpha=%d beta=%d", alphaEvents, betaEvents)
+	if len(wsCounts) != len(workspaces) {
+		t.Fatalf("unexpected workspace count in relayed events: got %d, want %d", len(wsCounts), len(workspaces))
 	}
 
-	// Strict workspace isolation on QueryAlerts.
-	alphaAlerts, err := svc.QueryAlerts(ctx, app.AlertQuery{WorkspaceID: wsAlpha, Limit: 500})
-	if err != nil {
-		t.Fatalf("QueryAlerts alpha failed: %v", err)
-	}
-	betaAlerts, err := svc.QueryAlerts(ctx, app.AlertQuery{WorkspaceID: wsBeta, Limit: 500})
-	if err != nil {
-		t.Fatalf("QueryAlerts beta failed: %v", err)
-	}
-	gammaAlerts, err := svc.QueryAlerts(ctx, app.AlertQuery{WorkspaceID: wsGamma, Limit: 500})
-	if err != nil {
-		t.Fatalf("QueryAlerts gamma failed: %v", err)
-	}
-	if len(alphaAlerts) != 150 || len(betaAlerts) != 150 || len(gammaAlerts) != 0 {
-		t.Fatalf("workspace isolation mismatch: alpha=%d beta=%d gamma=%d", len(alphaAlerts), len(betaAlerts), len(gammaAlerts))
-	}
-	for _, a := range alphaAlerts {
-		if a.WorkspaceID != wsAlpha {
-			t.Fatalf("alpha query returned alert from workspace %q", a.WorkspaceID)
+	// Strict workspace isolation on QueryAlerts and full 7-corpus coverage.
+	corpusCounts := make(map[string]int, len(corpora))
+	for _, ws := range workspaces {
+		alerts, err := svc.QueryAlerts(ctx, app.AlertQuery{WorkspaceID: ws, Limit: 500})
+		if err != nil {
+			t.Fatalf("QueryAlerts %s failed: %v", ws, err)
+		}
+		if len(alerts) != perWS {
+			t.Fatalf("workspace %s isolation mismatch: got %d alerts, want %d", ws, len(alerts), perWS)
+		}
+		for _, a := range alerts {
+			if a.WorkspaceID != ws {
+				t.Fatalf("query for %s returned alert from workspace %q", ws, a.WorkspaceID)
+			}
+			corpusCounts[a.Labels["corpus"]]++
 		}
 	}
-	for _, a := range betaAlerts {
-		if a.WorkspaceID != wsBeta {
-			t.Fatalf("beta query returned alert from workspace %q", a.WorkspaceID)
+	emptyAlerts, err := svc.QueryAlerts(ctx, app.AlertQuery{WorkspaceID: wsEmpty, Limit: 500})
+	if err != nil {
+		t.Fatalf("QueryAlerts %s failed: %v", wsEmpty, err)
+	}
+	if len(emptyAlerts) != 0 {
+		t.Fatalf("empty sentinel workspace %s leaked %d alerts", wsEmpty, len(emptyAlerts))
+	}
+	for _, c := range corpora {
+		if corpusCounts[c.name] != perCorpus {
+			t.Fatalf("corpus %s alert count mismatch: got %d, want %d", c.name, corpusCounts[c.name], perCorpus)
 		}
 	}
 }
@@ -403,17 +728,18 @@ func TestLoghubRealCorpusBoundedBufferEviction(t *testing.T) {
 	ws := contracts.WorkspaceID("ws_loghub_bounded")
 
 	const (
-		maxBuf = 64
-		total  = 250
+		maxBuf    = 64
+		perCorpus = 50
+		total     = 350
 	)
-	apache := loadApacheAlerts(t, 90)
-	linux := loadLinuxAlerts(t, 90)
-	openstack := loadOpenStackAlerts(t, 70)
-
 	inputs := make([]app.IngestAlertInput, 0, total)
-	inputs = append(inputs, apache...)
-	inputs = append(inputs, linux...)
-	inputs = append(inputs, openstack...)
+	inputs = append(inputs, loadApacheAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadLinuxAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadOpenStackAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadOpenSSHAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadZookeeperAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadBGLAlerts(t, perCorpus)...)
+	inputs = append(inputs, loadHDFSAlerts(t, perCorpus)...)
 
 	pub := kernel.NewBoundedInMemoryEventPublisher(maxBuf)
 	svc := app.NewService(nil, pub).WithMaxBufferedAlerts(maxBuf)

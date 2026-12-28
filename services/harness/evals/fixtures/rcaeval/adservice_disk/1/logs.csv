@@ -1,0 +1,10 @@
+time,timestamp,container_name,message
+1700004360,2023-11-14T23:26:00Z,frontend,INFO page rendered status=200 latency=33ms
+1700004480,2023-11-14T23:28:00Z,adservice,INFO ad lookup completed status=200
+1700004540,2023-11-14T23:29:00Z,currencyservice,INFO rates loaded status=200
+1700004605,2023-11-14T23:30:05Z,adservice,ERROR disk IO queue saturated iowait=96% await=420ms status=500
+1700004610,2023-11-14T23:30:10Z,frontend,ERROR upstream adservice timeout waiting for ads status=504
+1700004665,2023-11-14T23:31:05Z,adservice,ERROR disk write stalled nvme0n1 util=100% status=500
+1700004670,2023-11-14T23:31:10Z,frontend,ERROR http 504 deadline exceeded calling adservice GetAds
+1700004725,2023-11-14T23:32:05Z,adservice,ERROR local cache flush blocked on disk io status=500
+1700004730,2023-11-14T23:32:10Z,currencyservice,INFO healthy cache_hit_ratio=0.98

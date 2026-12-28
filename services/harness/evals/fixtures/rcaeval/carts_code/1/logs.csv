@@ -1,0 +1,10 @@
+time,timestamp,container_name,message
+1700006360,2023-11-14T23:59:20Z,front-end,INFO GET /cart status=200
+1700006480,2023-11-15T00:01:20Z,carts,INFO item added to cart status=200
+1700006540,2023-11-15T00:02:20Z,catalogue,INFO catalogue query ok status=200
+1700006605,2023-11-15T00:03:25Z,carts,ERROR java.lang.NullPointerException at CartResource.mergeCarts status=500
+1700006610,2023-11-15T00:03:30Z,front-end,ERROR http 500 calling carts /carts/items
+1700006665,2023-11-15T00:04:25Z,carts,ERROR unhandled NullPointerException in item merge handler status=500
+1700006670,2023-11-15T00:04:30Z,front-end,ERROR upstream carts returned status=500
+1700006725,2023-11-15T00:05:25Z,carts,ERROR NullPointerException exception thrown during cart checkout status=500
+1700006730,2023-11-15T00:05:30Z,catalogue,INFO healthy cache_hit=0.97

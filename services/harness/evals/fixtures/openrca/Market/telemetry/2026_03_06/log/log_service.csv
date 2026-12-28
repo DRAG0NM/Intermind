@@ -1,0 +1,7 @@
+timestamp,cmdb_id,service,level,message
+1772769660,market-gateway-01,market-gateway,INFO,order submit ok status=200
+1772769905,order-matching-engine-01,order-matching-engine,ERROR,cache eviction storm mem=98% hit_ratio=0.12 status=503
+1772769910,order-execution-01,order-execution,ERROR,upstream order-matching-engine latency spike status=503
+1772769915,market-gateway-01,market-gateway,ERROR,HTTP 503 service unavailable from order-execution
+1772769965,order-matching-engine-01,order-matching-engine,ERROR,repeated cache evictions blocking match loop status=503
+1772769970,quote-broadcaster-01,quote-broadcaster,INFO,quotes streaming ok drops=0

@@ -1235,7 +1235,7 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.28.0",
+        version="1.29.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
@@ -1297,7 +1297,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.28.0",
+            "version": "1.29.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1952,7 +1952,7 @@ def create_app(
             allow_demo_readonly=True,
         )
         return {
-            "version": "1.28.0",
+            "version": "1.29.0",
             "tnr_executor_mode": fastapi_app.state.tnr_executor_mode,
             "tnrExecutorMode": fastapi_app.state.tnr_executor_mode,
             "control_plane_configured": fastapi_app.state.tnr_executor is not None

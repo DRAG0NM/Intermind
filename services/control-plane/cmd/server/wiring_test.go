@@ -550,7 +550,7 @@ func TestLivezUnauthenticatedAndAPIRequiresAuth(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &livezResp); err != nil {
 		t.Fatalf("decode /livez response: %v", err)
 	}
-	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.28.0" {
+	if livezResp.Status != "ok" || livezResp.Service != "intermind-control-plane" || livezResp.Version != "1.29.0" {
 		t.Fatalf("unexpected /livez payload: %+v", livezResp)
 	}
 

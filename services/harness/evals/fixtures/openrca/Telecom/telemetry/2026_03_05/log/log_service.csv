@@ -1,0 +1,13 @@
+timestamp,cmdb_id,service,level,message
+1772679660,telecom-edge-01,telecom-edge,INFO,signaling frame ok status=200
+1772679905,telecom-gateway-01,telecom-gateway,ERROR,packet drop 48% rx ring overflow deadline exceeded status=504
+1772679910,telecom-router-01,telecom-router,ERROR,rpc timeout calling telecom-gateway status=504
+1772679915,telecom-edge-01,telecom-edge,ERROR,HTTP 504 gateway timeout from telecom-router
+1772679965,telecom-gateway-01,telecom-gateway,ERROR,packet loss sustained dropping signaling traffic status=504
+1772679970,telecom-metrics-01,telecom-metrics,INFO,metrics export ok errors=0
+1772694060,telecom-portal-01,telecom-portal,INFO,invoice view ok status=200
+1772694305,billing-engine-01,billing-engine,ERROR,deadlock detected on table ledger_entries pool exhausted status=500
+1772694310,billing-api-01,billing-api,ERROR,failed executing transaction in billing-engine status=500
+1772694315,telecom-portal-01,telecom-portal,ERROR,HTTP 500 internal server error from billing-api
+1772694365,billing-engine-01,billing-engine,ERROR,row lock deadlock aborted batch retry failed status=500
+1772694370,auth-proxy-01,auth-proxy,INFO,token validation healthy errors=0

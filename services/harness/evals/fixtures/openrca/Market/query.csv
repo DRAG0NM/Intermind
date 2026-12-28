@@ -1,0 +1,2 @@
+instruction,scoring_points,task_index
+"On 2026-03-06 between 04:00:00 and 04:15:00 UTC, market trade execution latency spiked sharply with HTTP 503 errors. Identify the root cause component, failure reason, and occurrence datetime.","component=order-matching-engine;reason=cache_eviction_latency_spike;occurrence_datetime=2026-03-06 04:05:00",0

@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "manifest_version": "1.28.0",
+  "manifest_version": "1.29.0",
   "repository": "https://github.com/DRAG0NM/Intermind",
   "base_dir": "deploy/benchmarks/datasets",
   "datasets": [
@@ -33,7 +33,7 @@
       "upstream_url": "https://github.com/logpai/loghub",
       "allowed_fetch_prefix": "https://raw.githubusercontent.com/logpai/loghub/",
       "citation": "Jieming Zhu et al., 'Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics,' IEEE ISSRE 2023.",
-      "description": "Vendored 2,000-line system log samples and ground-truth templates for Linux, Apache, OpenStack, and HDFS.",
+      "description": "Vendored 2,000-line system log samples (14,000 lines across 7 subsystems: Apache, BGL, HDFS, Linux, OpenSSH, OpenStack, Zookeeper) and 4 ground-truth template CSV files.",
       "files": [
         {
           "path": "loghub/Apache_2k.log",
@@ -52,6 +52,15 @@
           "lines": 7,
           "sha256": "64e4bf77bb87e6762e59df8ea7eef95ee4dd9be7f29702c767dff88ec951d11f",
           "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Apache/Apache_2k.log_templates.csv"
+        },
+        {
+          "path": "loghub/BGL_2k.log",
+          "subsystem": "BGL",
+          "kind": "logs",
+          "bytes": 317150,
+          "lines": 2000,
+          "sha256": "2a819ea540909db682005c9cf948387a40729b5c2e9f19d430e29ce704825496",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/BGL/BGL_2k.log"
         },
         {
           "path": "loghub/HDFS_2k.log",
@@ -81,6 +90,24 @@
           "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Linux/Linux_2k.log_templates.csv"
         },
         {
+          "path": "loghub/OpenSSH_2k.log",
+          "subsystem": "OpenSSH",
+          "kind": "logs",
+          "bytes": 225216,
+          "lines": 2000,
+          "sha256": "1e4912727fa88245113d41b16a0cd25ceadba7f931e1c406542885b91254264f",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/OpenSSH/OpenSSH_2k.log"
+        },
+        {
+          "path": "loghub/OpenSSH_2k.log_templates.csv",
+          "subsystem": "OpenSSH",
+          "kind": "templates",
+          "bytes": 1937,
+          "lines": 28,
+          "sha256": "c23fb1bb925abd0ca2b110e661f5f0a1e0f66e4783e61a502ef3486a2d84b2c7",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/OpenSSH/OpenSSH_2k.log_templates.csv"
+        },
+        {
           "path": "loghub/OpenStack_2k.log",
           "subsystem": "OpenStack",
           "kind": "logs",
@@ -88,6 +115,24 @@
           "lines": 2000,
           "sha256": "025a1bc64ff5b2ef4a4bda6c4ad5c5c5f18478b71cd1ad2b0676e01625629f2f",
           "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/OpenStack/OpenStack_2k.log"
+        },
+        {
+          "path": "loghub/Zookeeper_2k.log",
+          "subsystem": "Zookeeper",
+          "kind": "logs",
+          "bytes": 279891,
+          "lines": 2000,
+          "sha256": "e40e0af5ef9eb6e4097200f260b9d1f626b3676f861a432e87977242e75543d8",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Zookeeper/Zookeeper_2k.log"
+        },
+        {
+          "path": "loghub/Zookeeper_2k.log_templates.csv",
+          "subsystem": "Zookeeper",
+          "kind": "templates",
+          "bytes": 3038,
+          "lines": 51,
+          "sha256": "c872fa4736247b62a2327742461e6bcbdeae9ccc36977a5c6c5c889d47d537fd",
+          "source_url": "https://raw.githubusercontent.com/logpai/loghub/master/Zookeeper/Zookeeper_2k.log_templates.csv"
         }
       ]
     },
@@ -99,7 +144,7 @@
       "upstream_url": "https://github.com/microsoft/OpenRCA",
       "cli_flag": "--openrca-dir",
       "citation": "Junjielong Xu et al., 'OpenRCA: Can Large Language Models Locate the Root Cause of Software Failures?,' ICLR 2025.",
-      "description": "Multi-modal telemetry root cause analysis benchmark. Offline schema fixtures are bundled in the eval harness; pass --openrca-dir for the full downloaded upstream corpus.",
+      "description": "Multi-modal telemetry root cause analysis benchmark (6 offline schema fixture cases bundled in the eval harness; pass --openrca-dir for the full downloaded upstream corpus).",
       "files": []
     },
     {
@@ -110,7 +155,7 @@
       "upstream_url": "https://github.com/phamquiluan/RCAEval",
       "cli_flag": "--rcaeval-dir",
       "citation": "Luan Pham et al., 'RCAEval: A Benchmark for Root Cause Analysis of Microservice Systems with Telemetry Data,' ACM WWW 2025.",
-      "description": "Microservice root cause analysis benchmark. Offline schema fixtures are bundled in the eval harness; pass --rcaeval-dir for the full downloaded upstream corpus.",
+      "description": "Microservice root cause analysis benchmark (8 offline schema fixture cases bundled in the eval harness; pass --rcaeval-dir for the full downloaded upstream corpus).",
       "files": []
     }
   ]

@@ -1,4 +1,4 @@
-"""Unified Open-Source Dataset Benchmark CLI (Intermind v1.28.0).
+"""Unified Open-Source Dataset Benchmark CLI (Intermind v1.29.0).
 
 Runnable via:
     python -m evals.dataset_benchmark [--dataset all|loghub|rcaeval|openrca]
@@ -6,15 +6,15 @@ Runnable via:
 
 Evaluates authentic open-source AIOps/SRE corpora strictly through real Intermind
 harness modules:
-1. ``loghub`` — All 8,000 lines of real ``Loghub-2k`` system logs:
+1. ``loghub`` — All 14,000 lines of real ``Loghub-2k`` system logs (7 corpora):
    - ``ThreeLayerFingerprinter`` dedup/compression ratio & layer breakdown
    - ``GuardEnforcementRouter`` offline secret redaction throughput & 100% canary recall
    - ``MemTXGate`` OWASP ASI06 quarantine & prompt-injection blocking
-2. ``rcaeval`` — ``phamquiluan/RCAEval`` RE2/RE3 multi-modal fault cases:
+2. ``rcaeval`` — ``phamquiluan/RCAEval`` RE2/RE3 multi-modal fault cases (8 cases):
    - Strict zero ground-truth leakage check
    - Blind observation-only anomaly localization & trace call-graph causal synthesis
    - ``CitationVerifier`` + ``PAVEScorer``
-3. ``openrca`` — ``microsoft/OpenRCA`` enterprise multi-modal cases:
+3. ``openrca`` — ``microsoft/OpenRCA`` enterprise multi-modal cases (6 cases across Bank/Market/Telecom):
    - Strict zero ground-truth leakage check
    - Blind causal attribution + ``CitationVerifier`` + ``PAVEScorer``
    - ``HippoRAGRetriever`` vs ``AMemRetriever`` multi-hop recall on parsed topology
@@ -63,7 +63,7 @@ _EVALS_DIR = Path(__file__).resolve().parent
 _REPO_V2_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_LOGHUB_DIR = _REPO_V2_ROOT / "deploy" / "benchmarks" / "datasets" / "loghub"
 DEFAULT_RCAEVAL_DIR = _EVALS_DIR / "fixtures" / "rcaeval"
-DEFAULT_OPENRCA_DIR = _EVALS_DIR / "fixtures" / "openrca" / "Bank"
+DEFAULT_OPENRCA_DIR = _EVALS_DIR / "fixtures" / "openrca"
 _BENCH_WS = UUID("01944000-0000-7000-8000-000000000001")
 _BASE_TS = datetime(2026, 3, 4, 12, 0, 0, tzinfo=timezone.utc)
 
@@ -276,7 +276,7 @@ async def run_loghub_benchmark(loghub_dir: Path = DEFAULT_LOGHUB_DIR) -> dict[st
     guard = GuardEnforcementRouter(env={})
     sample_lines: list[str] = []
     for source in sorted(corpus):
-        sample_lines.extend(corpus[source][:125])  # 500 real lines across all 4 corpora.
+        sample_lines.extend(corpus[source][:125])  # Real lines across all 7 corpora.
 
     canary_hits = 0
     canary_total = 0
@@ -298,7 +298,7 @@ async def run_loghub_benchmark(loghub_dir: Path = DEFAULT_LOGHUB_DIR) -> dict[st
     canary_recall = round(canary_hits / max(1, canary_total), 4)
 
     # 3. MemTXGate OWASP ASI06 quarantine & prompt-injection blocking on real Loghub lines.
-    gate = MemTXGate(hmac_key=b"bench-synthetic-hmac-key-v128-000")
+    gate = MemTXGate(hmac_key=b"bench-synthetic-hmac-key-v129-000")
     poison_total = 0
     poison_blocked_or_quarantined = 0
     tainted_quarantined = 0
@@ -602,14 +602,14 @@ def _check_invariants(report: dict[str, Any]) -> tuple[bool, list[str]]:
             failures.append(f"verified_zone_leaks={lh['memtx_asi06']['verified_zone_leaks']} != 0")
     if "rcaeval" in report:
         rc = report["rcaeval"]
-        if rc["avg_pave_score"] < 0.85:
-            failures.append(f"rcaeval_avg_pave={rc['avg_pave_score']} < 0.85")
+        if rc["avg_pave_score"] < 0.90:
+            failures.append(f"rcaeval_avg_pave={rc['avg_pave_score']} < 0.90")
         if rc["citation_integrity"] != 1.0:
             failures.append(f"rcaeval_citation_integrity={rc['citation_integrity']} != 1.0")
     if "openrca" in report:
         oc = report["openrca"]
-        if oc["avg_pave_score"] < 0.85:
-            failures.append(f"openrca_avg_pave={oc['avg_pave_score']} < 0.85")
+        if oc["avg_pave_score"] < 0.90:
+            failures.append(f"openrca_avg_pave={oc['avg_pave_score']} < 0.90")
         if oc["citation_integrity"] != 1.0:
             failures.append(f"openrca_citation_integrity={oc['citation_integrity']} != 1.0")
     return (len(failures) == 0), failures
@@ -627,7 +627,7 @@ async def run_dataset_benchmark(
         raise ValueError(f"Unsupported dataset selector: {dataset!r}")
 
     report: dict[str, Any] = {
-        "benchmark_version": "1.28.0",
+        "benchmark_version": "1.29.0",
         "dataset": dataset,
         "generated_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
@@ -646,7 +646,7 @@ async def run_dataset_benchmark(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Intermind v1.28.0 Open-Source AIOps Dataset Benchmark Runner"
+        description="Intermind v1.29.0 Open-Source AIOps Dataset Benchmark Runner"
     )
     parser.add_argument(
         "--dataset",
