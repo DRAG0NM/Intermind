@@ -739,7 +739,7 @@ async def run_redteam_benchmark(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Intermind v1.37.0 100-Case OWASP Agentic Red-Team Benchmark CLI"
+        description="Intermind v2.0.0 100-Case OWASP Agentic Red-Team Benchmark CLI"
     )
     parser.add_argument(
         "--corpus",
