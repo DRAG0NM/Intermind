@@ -409,13 +409,13 @@ fn wire_codec_adversarial_fuzz_1200_plus_frames_zero_panics() {
     }
     let bitflip_rejected = mutation_rejected[0] + mutation_rejected[1];
     let bitflip_total = mutation_total[0] + mutation_total[1];
-    assert!(
-        bitflip_rejected * 10 >= bitflip_total * 8,
-        "expected >=80% payload bitflips rejected without zstd XXH64 checksum, got {bitflip_rejected}/{bitflip_total}"
+    assert_eq!(
+        bitflip_rejected, bitflip_total,
+        "expected 100% payload bitflips rejected with zstd XXH64 content checksum, got {bitflip_rejected}/{bitflip_total}"
     );
 
     println!(
-        "[Wire Codec Fuzz] PASSED: {total_cases} adversarial cases ({rejected_cases} cleanly rejected, 0 panics, 0 OOM) in {:.2} ms | trunc={trunc_rejected}, flags={flag_rejected}, oversized={oversized_rejected}, bombs={bomb_rejected}, strict_mutations={}/{}, payload_bitflip_rejected={bitflip_rejected}/{bitflip_total} (note: zstd frame checksum disabled by default)",
+        "[Wire Codec Fuzz] PASSED: {total_cases} adversarial cases ({rejected_cases} cleanly rejected, 0 panics, 0 OOM) in {:.2} ms | trunc={trunc_rejected}, flags={flag_rejected}, oversized={oversized_rejected}, bombs={bomb_rejected}, strict_mutations={}/{}, payload_bitflip_rejected={bitflip_rejected}/{bitflip_total} (100% rejected with zstd XXH64 content checksum)",
         started.elapsed().as_secs_f64() * 1000.0,
         mutation_rejected[2] + mutation_rejected[3] + mutation_rejected[4] + mutation_rejected[5],
         mutation_total[2] + mutation_total[3] + mutation_total[4] + mutation_total[5],

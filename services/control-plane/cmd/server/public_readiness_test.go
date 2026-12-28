@@ -199,7 +199,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 		}
 	})
 
-	// 4. /livez returns 200 with version 1.33.0 and /metrics returns valid Prometheus 0.0.4 exposition.
+	// 4. /livez returns 200 with version 1.34.0 and /metrics returns valid Prometheus 0.0.4 exposition.
 	t.Run("livez_version_and_metrics_exposition", func(t *testing.T) {
 		w := call("", http.MethodGet, "/livez", "")
 		if w.Code != http.StatusOK {
@@ -213,7 +213,7 @@ func TestPublicReadinessSecurityMatrix(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &livez); err != nil {
 			t.Fatalf("decode /livez JSON: %v", err)
 		}
-		if livez.Status != "ok" || livez.Service != "intermind-control-plane" || livez.Version != "1.33.0" {
+		if livez.Status != "ok" || livez.Service != "intermind-control-plane" || livez.Version != "1.34.0" {
 			t.Fatalf("unexpected /livez payload: %+v", livez)
 		}
 

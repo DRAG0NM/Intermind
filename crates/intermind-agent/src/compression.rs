@@ -127,9 +127,13 @@ impl DictCodec {
         self.level
     }
 
-    /// Compress a single frame using the prepared static dictionary and record metrics.
+    /// Compress a single frame using the prepared static dictionary with a
+    /// 4-byte XXH64 content checksum and record metrics.
     pub fn compress(&self, input: &[u8]) -> Result<Vec<u8>, CompressionError> {
         let mut compressor = zstd::bulk::Compressor::with_prepared_dictionary(&self.encoder_dict)
+            .map_err(CompressionError::Compress)?;
+        compressor
+            .include_checksum(true)
             .map_err(CompressionError::Compress)?;
         let out = compressor
             .compress(input)
@@ -610,5 +614,79 @@ mod tests {
             matches!(err, CompressionError::Decompress(_)),
             "unexpected error for window bomb: {err:?}"
         );
+    }
+
+    #[test]
+    fn single_bitflip_anywhere_in_compressed_frame_is_rejected() {
+        let codec = DictCodec::train_default().expect("train default 64KB dict");
+        let sample = build_default_training_corpus().remove(0);
+        let compressed = codec.compress(&sample).expect("compress sample");
+
+        // Verify the uncompressed sample round-trips cleanly first.
+        let ok = codec
+            .decompress(&compressed, sample.len() + 64)
+            .expect("valid frame must decompress");
+        assert_eq!(ok, sample);
+
+        // Verify the XXH64 Content_Checksum_flag (bit 2 of Frame_Header_Descriptor at byte 4).
+        assert!(
+            compressed.len() > 8,
+            "expected valid zstd frame with header + 4-byte checksum"
+        );
+        assert_ne!(
+            compressed[4] & 0b0000_0100,
+            0,
+            "zstd Frame_Header_Descriptor must have Content_Checksum_flag enabled"
+        );
+
+        let mut total_flips = 0usize;
+        let mut rejected_flips = 0usize;
+        let mut lossless_flips = Vec::new();
+        for byte_idx in 0..compressed.len() {
+            for bit in 0..8u8 {
+                let mut corrupted = compressed.clone();
+                corrupted[byte_idx] ^= 1u8 << bit;
+                total_flips += 1;
+                match codec.decompress(&corrupted, sample.len() + 64) {
+                    Err(CompressionError::Decompress(_)) => {
+                        rejected_flips += 1;
+                    }
+                    Err(other) => {
+                        panic!("unexpected error at byte {byte_idx} bit {bit}: {other:?}");
+                    }
+                    Ok(decoded) => {
+                        // RFC 8878 unused header bit or ignored entropy-stream bits may still
+                        // decode cleanly, but the XXH64 content checksum MUST prevent ANY
+                        // silent payload corruption.
+                        assert_eq!(
+                            decoded, sample,
+                            "SILENT CORRUPTION detected at byte {byte_idx} bit {bit} despite XXH64 checksum!"
+                        );
+                        lossless_flips.push((byte_idx, bit));
+                    }
+                }
+            }
+        }
+        assert_eq!(total_flips, compressed.len() * 8);
+        eprintln!(
+            "[compression bitflip audit] frame_len={}B, total_flips={total_flips}, rejected={rejected_flips}, lossless_ignored_bits={:?}, silent_corruptions=0",
+            compressed.len(),
+            lossless_flips
+        );
+        // Every single bit in the 4-byte XXH64 trailer MUST reject when flipped.
+        let checksum_start = compressed.len() - 4;
+        for byte_idx in checksum_start..compressed.len() {
+            for bit in 0..8u8 {
+                let mut corrupted = compressed.clone();
+                corrupted[byte_idx] ^= 1u8 << bit;
+                assert!(
+                    matches!(
+                        codec.decompress(&corrupted, sample.len() + 64),
+                        Err(CompressionError::Decompress(_))
+                    ),
+                    "XXH64 checksum bitflip at byte {byte_idx} bit {bit} must be rejected"
+                );
+            }
+        }
     }
 }

@@ -48,7 +48,7 @@ func (h *Handler) ListAuditLogs(c *gin.Context) {
 	}
 	out := make([]map[string]any, 0, len(items))
 	for _, e := range items {
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"id":           e.ID,
 			"workspace_id": e.WorkspaceID.String(),
 			"actor_id":     e.ActorID,
@@ -57,7 +57,14 @@ func (h *Handler) ListAuditLogs(c *gin.Context) {
 			"decision":     e.Decision,
 			"details":      e.Details,
 			"recorded_at":  e.RecordedAt.Format(time.RFC3339Nano),
-		})
+		}
+		if e.PrevHash != "" {
+			row["prev_hash"] = e.PrevHash
+		}
+		if e.ChainHash != "" {
+			row["chain_hash"] = e.ChainHash
+		}
+		out = append(out, row)
 	}
 	writeJSON(c, http.StatusOK, gin.H{"audit_logs": out, "count": len(out)})
 }

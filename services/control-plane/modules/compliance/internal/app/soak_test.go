@@ -1,135 +1,15 @@
-package app_test
+package app
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
 	"testing"
-	"time"
 
-	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/app"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/compliance/internal/domain"
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
-
-type chainedAuditRecord struct {
-	entry     domain.AuditEntry
-	seq       int64
-	prevHash  string
-	entryHash string
-}
-
-// hashChainedComplianceRepo implements app.ComplianceRepository with atomic
-// per-workspace SHA-256 hash chaining to exercise tamper-evident audit logging,
-// legal holds, and workspace isolation under heavy concurrent load.
-type hashChainedComplianceRepo struct {
-	mu     sync.RWMutex
-	chains map[contracts.WorkspaceID][]chainedAuditRecord
-	holds  map[contracts.WorkspaceID][]domain.LegalHold
-}
-
-func newHashChainedComplianceRepo() *hashChainedComplianceRepo {
-	return &hashChainedComplianceRepo{
-		chains: make(map[contracts.WorkspaceID][]chainedAuditRecord),
-		holds:  make(map[contracts.WorkspaceID][]domain.LegalHold),
-	}
-}
-
-func auditGenesisHash(ws contracts.WorkspaceID) string {
-	sum := sha256.Sum256([]byte("intermind-compliance-audit-genesis-v1|" + ws.String()))
-	return hex.EncodeToString(sum[:])
-}
-
-func computeChainedAuditHash(prevHash string, seq int64, entry domain.AuditEntry) string {
-	payload := fmt.Sprintf(
-		"%s|%d|%s|%s|%s|%s|%s|%s|%s",
-		prevHash,
-		seq,
-		entry.WorkspaceID.String(),
-		entry.ID,
-		entry.ActorID,
-		entry.Action,
-		entry.ResourceURN,
-		entry.Decision,
-		entry.RecordedAt.UTC().Format(time.RFC3339Nano),
-	)
-	sum := sha256.Sum256([]byte(payload))
-	return hex.EncodeToString(sum[:])
-}
-
-func (r *hashChainedComplianceRepo) AppendAudit(_ context.Context, entry domain.AuditEntry) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	chain := r.chains[entry.WorkspaceID]
-	prev := auditGenesisHash(entry.WorkspaceID)
-	if len(chain) > 0 {
-		prev = chain[len(chain)-1].entryHash
-	}
-	seq := int64(len(chain) + 1)
-	entryHash := computeChainedAuditHash(prev, seq, entry)
-	r.chains[entry.WorkspaceID] = append(chain, chainedAuditRecord{
-		entry:     entry,
-		seq:       seq,
-		prevHash:  prev,
-		entryHash: entryHash,
-	})
-	return nil
-}
-
-func (r *hashChainedComplianceRepo) ListAudit(_ context.Context, ws contracts.WorkspaceID, limit int) ([]domain.AuditEntry, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	chain := r.chains[ws]
-	out := make([]domain.AuditEntry, 0, min(len(chain), limit))
-	for i := len(chain) - 1; i >= 0 && len(out) < limit; i-- {
-		out = append(out, chain[i].entry)
-	}
-	return out, nil
-}
-
-func (r *hashChainedComplianceRepo) SaveLegalHold(_ context.Context, hold domain.LegalHold) error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.holds[hold.WorkspaceID] = append(r.holds[hold.WorkspaceID], hold)
-	return nil
-}
-
-func (r *hashChainedComplianceRepo) ListLegalHolds(_ context.Context, ws contracts.WorkspaceID) ([]domain.LegalHold, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	src := r.holds[ws]
-	out := make([]domain.LegalHold, len(src))
-	copy(out, src)
-	return out, nil
-}
-
-func (r *hashChainedComplianceRepo) verifyChain(ws contracts.WorkspaceID) (int, error) {
-	r.mu.RLock()
-	defer r.mu.RUnlock()
-	chain := r.chains[ws]
-	expectedPrev := auditGenesisHash(ws)
-	for i, rec := range chain {
-		if rec.entry.WorkspaceID != ws {
-			return 0, fmt.Errorf("cross-workspace leakage in chain %s at seq %d: got %s", ws, rec.seq, rec.entry.WorkspaceID)
-		}
-		wantSeq := int64(i + 1)
-		if rec.seq != wantSeq {
-			return 0, fmt.Errorf("non-contiguous seq in %s: got %d, want %d", ws, rec.seq, wantSeq)
-		}
-		if rec.prevHash != expectedPrev {
-			return 0, fmt.Errorf("broken prev_hash link in %s at seq %d", ws, rec.seq)
-		}
-		recomputed := computeChainedAuditHash(rec.prevHash, rec.seq, rec.entry)
-		if rec.entryHash != recomputed {
-			return 0, fmt.Errorf("entry_hash mismatch in %s at seq %d", ws, rec.seq)
-		}
-		expectedPrev = rec.entryHash
-	}
-	return len(chain), nil
-}
 
 func TestComplianceConcurrentSoak(t *testing.T) {
 	ctx := context.Background()
@@ -151,12 +31,13 @@ func TestComplianceConcurrentSoak(t *testing.T) {
 	expectedAuditsPerWS := workersPerWS * (auditsPerWorker + bundlesPerWkr)
 	expectedHoldsPerWS := workersPerWS * holdsPerWorker
 
-	repo := newHashChainedComplianceRepo()
-	svc, err := app.NewServiceWithEnv(repo, func(k string) string {
+	// Exercise the REAL production MemoryComplianceRepository hash chaining under heavy concurrency.
+	repo := NewMemoryComplianceRepository()
+	svc, err := NewServiceWithEnv(repo, func(k string) string {
 		switch k {
-		case app.IntermindEnvVar:
+		case IntermindEnvVar:
 			return "production"
-		case app.ComplianceHMACKeyEnvVar:
+		case ComplianceHMACKeyEnvVar:
 			return "compliance-soak-persistent-secret-key-32b"
 		default:
 			return ""
@@ -177,18 +58,30 @@ func TestComplianceConcurrentSoak(t *testing.T) {
 			actor := fmt.Sprintf("auditor-%02d", workerID)
 
 			for i := 0; i < auditsPerWorker; i++ {
-				if _, err := svc.AppendAudit(
+				details := map[string]any{"worker": workerID, "iter": i}
+				entry, err := svc.AppendAudit(
 					ctx,
 					ws,
 					actor,
 					"compliance.policy_check",
 					fmt.Sprintf("urn:asset:%s:node-%d-%d", ws, workerID, i),
 					"allow",
-					map[string]any{"worker": workerID, "iter": i},
-				); err != nil {
+					details,
+				)
+				if err != nil {
 					errCh <- fmt.Errorf("worker %d AppendAudit %d: %w", workerID, i, err)
 					return
 				}
+				if entry.PrevHash == "" || entry.ChainHash == "" {
+					errCh <- fmt.Errorf("worker %d AppendAudit %d missing chain hashes: prev=%q chain=%q", workerID, i, entry.PrevHash, entry.ChainHash)
+					return
+				}
+				if got := domain.ComputeChainedAuditHash(entry.PrevHash, entry); got != entry.ChainHash {
+					errCh <- fmt.Errorf("worker %d AppendAudit %d returned inconsistent chain hash", workerID, i)
+					return
+				}
+				// Mutating caller's details map after AppendAudit must not corrupt stored chain state.
+				details["worker"] = -1
 			}
 
 			for i := 0; i < holdsPerWorker; i++ {
@@ -250,12 +143,12 @@ func TestComplianceConcurrentSoak(t *testing.T) {
 	}
 
 	for _, ws := range workspaces {
-		count, err := repo.verifyChain(ws)
+		count, err := svc.VerifyAuditChain(ctx, ws)
 		if err != nil {
-			t.Fatalf("hash chain verification failed for %s: %v", ws, err)
+			t.Fatalf("VerifyAuditChain failed for %s: %v", ws, err)
 		}
 		if count != expectedAuditsPerWS {
-			t.Fatalf("workspace %s audit count mismatch: got %d, want %d", ws, count, expectedAuditsPerWS)
+			t.Fatalf("workspace %s audit chain count mismatch: got %d, want %d", ws, count, expectedAuditsPerWS)
 		}
 
 		audits, err := svc.ListAudit(ctx, ws, 500)
@@ -265,9 +158,16 @@ func TestComplianceConcurrentSoak(t *testing.T) {
 		if len(audits) != expectedAuditsPerWS {
 			t.Fatalf("workspace %s ListAudit count mismatch: got %d, want %d", ws, len(audits), expectedAuditsPerWS)
 		}
+		// Oldest entry (last in DESC list) must link from GENESIS.
+		if audits[len(audits)-1].PrevHash != AuditGenesisPrevHash {
+			t.Fatalf("workspace %s genesis prev_hash mismatch: got %q, want %q", ws, audits[len(audits)-1].PrevHash, AuditGenesisPrevHash)
+		}
 		for _, a := range audits {
 			if a.WorkspaceID != ws {
 				t.Fatalf("ListAudit %s leaked entry from %s", ws, a.WorkspaceID)
+			}
+			if a.ChainHash == "" || a.PrevHash == "" {
+				t.Fatalf("ListAudit %s returned unchained entry id=%s", ws, a.ID)
 			}
 		}
 
@@ -285,22 +185,81 @@ func TestComplianceConcurrentSoak(t *testing.T) {
 		}
 	}
 
-	// Empty sentinel workspace must have zero leaked records.
+	// Empty sentinel workspace must have zero leaked records and clean empty chain verification.
 	emptyAudits, err := svc.ListAudit(ctx, wsSentinel, 50)
 	if err != nil || len(emptyAudits) != 0 {
 		t.Fatalf("sentinel workspace %s leaked %d audits (err=%v)", wsSentinel, len(emptyAudits), err)
+	}
+	if n, err := svc.VerifyAuditChain(ctx, wsSentinel); err != nil || n != 0 {
+		t.Fatalf("sentinel workspace %s VerifyAuditChain expected (0, nil), got (%d, %v)", wsSentinel, n, err)
 	}
 	emptyHolds, err := svc.ListLegalHolds(ctx, wsSentinel)
 	if err != nil || len(emptyHolds) != 0 {
 		t.Fatalf("sentinel workspace %s leaked %d legal holds (err=%v)", wsSentinel, len(emptyHolds), err)
 	}
 
-	// Tampering a single persisted record must break chain verification.
+	// Positive tamper-detection tests against the real MemoryComplianceRepository storage.
 	targetWS := workspaces[0]
+	var targetIdx, middleIdx int
+	seen := 0
+	repo.mu.RLock()
+	for i := range repo.audits {
+		if repo.audits[i].WorkspaceID == targetWS {
+			if seen == 0 {
+				targetIdx = i
+			} else if seen == 5 {
+				middleIdx = i
+				break
+			}
+			seen++
+		}
+	}
+	repo.mu.RUnlock()
+
+	// 1. Mutating an entry's Action must fail VerifyAuditChain with ErrAuditChainTampered.
 	repo.mu.Lock()
-	repo.chains[targetWS][0].entry.Action = "tampered.action"
+	origAction := repo.audits[targetIdx].Action
+	repo.audits[targetIdx].Action = "tampered.action"
 	repo.mu.Unlock()
-	if _, err := repo.verifyChain(targetWS); err == nil {
-		t.Fatalf("expected verifyChain to detect tampered record in %s", targetWS)
+	if _, err := svc.VerifyAuditChain(ctx, targetWS); !errors.Is(err, ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on mutated Action in %s, got %v", targetWS, err)
+	}
+	repo.mu.Lock()
+	repo.audits[targetIdx].Action = origAction
+	repo.mu.Unlock()
+	if n, err := svc.VerifyAuditChain(ctx, targetWS); err != nil || n != expectedAuditsPerWS {
+		t.Fatalf("expected chain recovery after restoring Action, got n=%d err=%v", n, err)
+	}
+
+	// 2. Mutating an entry's PrevHash link must fail VerifyAuditChain with ErrAuditChainTampered.
+	repo.mu.Lock()
+	origPrev := repo.audits[middleIdx].PrevHash
+	repo.audits[middleIdx].PrevHash = "0000000000000000000000000000000000000000000000000000000000000000"
+	repo.mu.Unlock()
+	if _, err := svc.VerifyAuditChain(ctx, targetWS); !errors.Is(err, ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on broken PrevHash in %s, got %v", targetWS, err)
+	}
+	repo.mu.Lock()
+	repo.audits[middleIdx].PrevHash = origPrev
+	repo.mu.Unlock()
+
+	// 3. Mutating an entry's Details payload must fail VerifyAuditChain with ErrAuditChainTampered.
+	repo.mu.Lock()
+	origDetails := repo.audits[targetIdx].Details
+	repo.audits[targetIdx].Details = map[string]any{"tampered": true}
+	repo.mu.Unlock()
+	if _, err := svc.VerifyAuditChain(ctx, targetWS); !errors.Is(err, ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on mutated Details in %s, got %v", targetWS, err)
+	}
+	repo.mu.Lock()
+	repo.audits[targetIdx].Details = origDetails
+	repo.mu.Unlock()
+
+	// 4. Deleting a middle entry must break chain continuity and return ErrAuditChainTampered.
+	repo.mu.Lock()
+	repo.audits = append(repo.audits[:middleIdx], repo.audits[middleIdx+1:]...)
+	repo.mu.Unlock()
+	if _, err := svc.VerifyAuditChain(ctx, targetWS); !errors.Is(err, ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on deleted entry in %s, got %v", targetWS, err)
 	}
 }

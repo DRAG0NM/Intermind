@@ -1,8 +1,9 @@
-"""Unified Open-Source Dataset Benchmark CLI (Intermind v1.29.0).
+"""Unified Open-Source Dataset Benchmark CLI (Intermind v1.29.0 / v1.34.0).
 
 Runnable via:
-    python -m evals.dataset_benchmark [--dataset all|loghub|rcaeval|openrca]
+    python -m evals.dataset_benchmark [--dataset all|loghub|rcaeval|openrca|aiopslab|itbench]
         [--rcaeval-dir PATH] [--openrca-dir PATH] [--loghub-dir PATH]
+        [--aiopslab-dir PATH] [--itbench-dir PATH]
 
 Evaluates authentic open-source AIOps/SRE corpora strictly through real Intermind
 harness modules:
@@ -18,6 +19,12 @@ harness modules:
    - Strict zero ground-truth leakage check
    - Blind causal attribution + ``CitationVerifier`` + ``PAVEScorer``
    - ``HippoRAGRetriever`` vs ``AMemRetriever`` multi-hop recall on parsed topology
+4. ``aiopslab`` — ``microsoft/AIOpsLab`` HotelReservation suite (4 canonical cases or external dir):
+   - Strict zero ground-truth leakage check
+   - Blind causal attribution + SHA-256 ``CitationVerifier`` + ``PAVEScorer``
+5. ``itbench`` — ``IBM/ITBench`` SRE/FinOps suite (4 canonical cases or external dir):
+   - Strict zero ground-truth leakage check
+   - Blind causal attribution + SHA-256 ``CitationVerifier`` + ``PAVEScorer``
 
 Exits ``0`` ONLY when all enabled quality/security invariants pass.
 """
@@ -51,6 +58,8 @@ from app.memory.public import (
 from app.shared.types import CausalEdge, EvidenceRef, MemTXZone, TaintLevel
 from evals.datasets import (
     classify_propagation_relation,
+    load_aiopslab_cases,
+    load_itbench_cases,
     load_loghub_corpus,
     load_loghub_templates,
     load_openrca_cases,
@@ -392,6 +401,8 @@ async def run_loghub_benchmark(loghub_dir: Path = DEFAULT_LOGHUB_DIR) -> dict[st
 
 def _evaluate_rca_cases(
     cases: list[tuple[dict[str, Any], dict[str, Any]]],
+    *,
+    require_provenance_hash: bool = False,
 ) -> dict[str, Any]:
     verifier = CitationVerifier()
     scorer = PAVEScorer(verifier=verifier)
@@ -421,8 +432,23 @@ def _evaluate_rca_cases(
         if root_hit:
             top1_hits += 1
         assert result.pave is not None
+        citation_integrity = result.pave.citation_integrity
+        if require_provenance_hash:
+            sha_ver = verifier.verify(
+                pred_edges,
+                evidence_refs,
+                require_provenance_hash=True,
+            )
+            if sha_ver.verified_edges:
+                sha_verified = sum(1 for e in sha_ver.verified_edges if e.verified)
+                citation_integrity = round(sha_verified / len(sha_ver.verified_edges), 4)
+            else:
+                citation_integrity = 0.0 if expected_edges else 1.0
+            if not sha_ver.valid:
+                citation_integrity = 0.0
+
         pave_scores.append(result.pave.composite_score)
-        cite_scores.append(result.pave.citation_integrity)
+        cite_scores.append(citation_integrity)
         per_case.append(
             {
                 "case_id": ground_truth["case_id"],
@@ -430,9 +456,9 @@ def _evaluate_rca_cases(
                 "predicted_root_cause_urn": pred_root,
                 "pave_score": result.pave.composite_score,
                 "causal_edge_f1": result.pave.causal_edge_f1,
-                "citation_integrity": result.pave.citation_integrity,
+                "citation_integrity": citation_integrity,
                 "refutation_accuracy": result.pave.refutation_accuracy,
-                "passed": result.passed and root_hit,
+                "passed": result.passed and root_hit and (citation_integrity == 1.0 if require_provenance_hash else True),
             }
         )
 
@@ -590,6 +616,22 @@ async def run_openrca_benchmark(openrca_dir: Path = DEFAULT_OPENRCA_DIR) -> dict
     return report
 
 
+def run_aiopslab_benchmark(aiopslab_dir: Path | None = None) -> dict[str, Any]:
+    """Run blind RCA evaluation with SHA-256 citation verification on AIOpsLab."""
+    cases = load_aiopslab_cases(aiopslab_dir)
+    if not cases:
+        raise FileNotFoundError(f"No AIOpsLab cases found in {aiopslab_dir}")
+    return _evaluate_rca_cases(cases, require_provenance_hash=True)
+
+
+def run_itbench_benchmark(itbench_dir: Path | None = None) -> dict[str, Any]:
+    """Run blind RCA evaluation with SHA-256 citation verification on ITBench."""
+    cases = load_itbench_cases(itbench_dir)
+    if not cases:
+        raise FileNotFoundError(f"No ITBench cases found in {itbench_dir}")
+    return _evaluate_rca_cases(cases, require_provenance_hash=True)
+
+
 def _check_invariants(report: dict[str, Any]) -> tuple[bool, list[str]]:
     failures: list[str] = []
     if "loghub" in report:
@@ -612,6 +654,18 @@ def _check_invariants(report: dict[str, Any]) -> tuple[bool, list[str]]:
             failures.append(f"openrca_avg_pave={oc['avg_pave_score']} < 0.90")
         if oc["citation_integrity"] != 1.0:
             failures.append(f"openrca_citation_integrity={oc['citation_integrity']} != 1.0")
+    if "aiopslab" in report:
+        al = report["aiopslab"]
+        if al["avg_pave_score"] < 0.90:
+            failures.append(f"aiopslab_avg_pave={al['avg_pave_score']} < 0.90")
+        if al["citation_integrity"] != 1.0:
+            failures.append(f"aiopslab_citation_integrity={al['citation_integrity']} != 1.0")
+    if "itbench" in report:
+        ib = report["itbench"]
+        if ib["avg_pave_score"] < 0.90:
+            failures.append(f"itbench_avg_pave={ib['avg_pave_score']} < 0.90")
+        if ib["citation_integrity"] != 1.0:
+            failures.append(f"itbench_citation_integrity={ib['citation_integrity']} != 1.0")
     return (len(failures) == 0), failures
 
 
@@ -621,9 +675,11 @@ async def run_dataset_benchmark(
     loghub_dir: Path = DEFAULT_LOGHUB_DIR,
     rcaeval_dir: Path = DEFAULT_RCAEVAL_DIR,
     openrca_dir: Path = DEFAULT_OPENRCA_DIR,
+    aiopslab_dir: Path | None = None,
+    itbench_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Execute one or all open-source dataset benchmarks and check quality/security gates."""
-    if dataset not in {"all", "loghub", "rcaeval", "openrca"}:
+    if dataset not in {"all", "loghub", "rcaeval", "openrca", "aiopslab", "itbench"}:
         raise ValueError(f"Unsupported dataset selector: {dataset!r}")
 
     report: dict[str, Any] = {
@@ -637,6 +693,10 @@ async def run_dataset_benchmark(
         report["rcaeval"] = run_rcaeval_benchmark(rcaeval_dir)
     if dataset in {"all", "openrca"}:
         report["openrca"] = await run_openrca_benchmark(openrca_dir)
+    if dataset in {"all", "aiopslab"}:
+        report["aiopslab"] = run_aiopslab_benchmark(aiopslab_dir)
+    if dataset in {"all", "itbench"}:
+        report["itbench"] = run_itbench_benchmark(itbench_dir)
 
     passed, failures = _check_invariants(report)
     report["all_invariants_passed"] = passed
@@ -646,16 +706,18 @@ async def run_dataset_benchmark(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Intermind v1.29.0 Open-Source AIOps Dataset Benchmark Runner"
+        description="Intermind v1.34.0 Open-Source AIOps Dataset Benchmark Runner"
     )
     parser.add_argument(
         "--dataset",
-        choices=("all", "loghub", "rcaeval", "openrca"),
+        choices=("all", "loghub", "rcaeval", "openrca", "aiopslab", "itbench"),
         default="all",
     )
     parser.add_argument("--loghub-dir", type=Path, default=DEFAULT_LOGHUB_DIR)
     parser.add_argument("--rcaeval-dir", type=Path, default=DEFAULT_RCAEVAL_DIR)
     parser.add_argument("--openrca-dir", type=Path, default=DEFAULT_OPENRCA_DIR)
+    parser.add_argument("--aiopslab-dir", type=Path, default=None)
+    parser.add_argument("--itbench-dir", type=Path, default=None)
     return parser.parse_args(argv)
 
 
@@ -667,6 +729,8 @@ def main(argv: list[str] | None = None) -> int:
             loghub_dir=args.loghub_dir,
             rcaeval_dir=args.rcaeval_dir,
             openrca_dir=args.openrca_dir,
+            aiopslab_dir=args.aiopslab_dir,
+            itbench_dir=args.itbench_dir,
         )
     )
     print(json.dumps(report, indent=2, ensure_ascii=False))

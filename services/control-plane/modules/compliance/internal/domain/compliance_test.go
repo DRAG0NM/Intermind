@@ -80,3 +80,71 @@ func TestEvidenceBundleEd25519SignAndTamperDetection(t *testing.T) {
 		t.Fatalf("expected ErrEvidenceTampered for tampered file content, got %v", err)
 	}
 }
+
+func TestAuditHashChainingAndTamperDetection(t *testing.T) {
+	ws := contracts.WorkspaceID("ws_chain_01")
+	base := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+
+	e1, err := domain.NewAuditEntry("a1", ws, "alice", "k8s.scale", "urn:k8s:prod/dep/web", "allow", map[string]any{"b": 2, "a": 1}, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e1.PrevHash = domain.AuditGenesisPrevHash
+	e1.ChainHash = domain.ComputeChainedAuditHash(e1.PrevHash, e1)
+
+	e2, err := domain.NewAuditEntry("a2", ws, "bob", "nginx.reload", "urn:nginx:prod/api", "allow", map[string]any{"ver": "v2"}, base.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2.PrevHash = e1.ChainHash
+	e2.ChainHash = domain.ComputeChainedAuditHash(e2.PrevHash, e2)
+
+	e3, err := domain.NewAuditEntry("a3", ws, "carol", "db.query", "urn:db:prod/pg/main", "deny", nil, base.Add(2*time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e3.PrevHash = e2.ChainHash
+	e3.ChainHash = domain.ComputeChainedAuditHash(e3.PrevHash, e3)
+
+	// Determinism: map insertion order / nil vs empty Details hash identically.
+	e1Alt := e1
+	e1Alt.Details = map[string]any{"a": 1, "b": 2}
+	if got := domain.ComputeChainedAuditHash(e1.PrevHash, e1Alt); got != e1.ChainHash {
+		t.Fatalf("expected deterministic hash regardless of map order, got %s vs %s", got, e1.ChainHash)
+	}
+	e3Alt := e3
+	e3Alt.Details = map[string]any{}
+	if got := domain.ComputeChainedAuditHash(e3.PrevHash, e3Alt); got != e3.ChainHash {
+		t.Fatalf("expected nil and empty Details to hash identically, got %s vs %s", got, e3.ChainHash)
+	}
+
+	chain := []domain.AuditEntry{e1, e2, e3}
+	if n, err := domain.VerifyAuditChain(ws, chain); err != nil || n != 3 {
+		t.Fatalf("expected valid chain length 3, got n=%d err=%v", n, err)
+	}
+
+	// Modified payload.
+	mod := append([]domain.AuditEntry(nil), chain...)
+	mod[1].Action = "nginx.tampered"
+	if _, err := domain.VerifyAuditChain(ws, mod); !errors.Is(err, domain.ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on modified action, got %v", err)
+	}
+
+	// Deleted middle entry.
+	deleted := []domain.AuditEntry{e1, e3}
+	if _, err := domain.VerifyAuditChain(ws, deleted); !errors.Is(err, domain.ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on deleted entry, got %v", err)
+	}
+
+	// Broken prev_hash link.
+	broken := append([]domain.AuditEntry(nil), chain...)
+	broken[0].PrevHash = "NOT_GENESIS"
+	if _, err := domain.VerifyAuditChain(ws, broken); !errors.Is(err, domain.ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on broken genesis link, got %v", err)
+	}
+
+	// Wrong workspace.
+	if _, err := domain.VerifyAuditChain("ws_other", chain); !errors.Is(err, domain.ErrAuditChainTampered) {
+		t.Fatalf("expected ErrAuditChainTampered on cross-workspace chain, got %v", err)
+	}
+}

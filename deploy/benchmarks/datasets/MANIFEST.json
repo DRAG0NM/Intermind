@@ -1,27 +1,29 @@
 {
   "schema_version": "1.0",
-  "manifest_version": "1.32.0",
+  "manifest_version": "1.34.0",
   "repository": "https://github.com/DRAG0NM/Intermind",
   "base_dir": "deploy/benchmarks/datasets",
   "datasets": [
     {
       "id": "aiopslab",
       "name": "AIOpsLab",
-      "status": "optional-live-k8s",
+      "status": "schema-fixtures+external",
       "license": "MIT",
       "upstream_url": "https://github.com/microsoft/AIOpsLab",
+      "cli_flag": "--aiopslab-dir",
       "citation": "Microsoft Research, 'AIOpsLab: A Holistic Framework to Evaluate AI Agents for Enabling Autonomous Clouds,' https://github.com/microsoft/AIOpsLab.",
-      "description": "Optional live Kubernetes fault-injection and autonomous cloud agent evaluation target (not vendored).",
+      "description": "Autonomous cloud and live Kubernetes fault-injection benchmark (4 offline canonical schema fixture cases bundled in the eval harness; pass --aiopslab-dir for the external upstream corpus).",
       "files": []
     },
     {
       "id": "itbench",
       "name": "ITBench",
-      "status": "optional-live-k8s",
+      "status": "schema-fixtures+external",
       "license": "Apache-2.0",
       "upstream_url": "https://github.com/ibm-research/ITBench",
+      "cli_flag": "--itbench-dir",
       "citation": "IBM Research, 'ITBench: Evaluating AI Agents across Diverse Real-World IT Automation Tasks,' https://github.com/ibm-research/ITBench.",
-      "description": "Optional live Kubernetes SRE and IT automation evaluation target (not vendored).",
+      "description": "IT automation and Kubernetes SRE benchmark (4 offline canonical schema fixture cases bundled in the eval harness; pass --itbench-dir for the external upstream corpus).",
       "files": []
     },
     {

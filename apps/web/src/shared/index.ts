@@ -48,6 +48,7 @@ export {
   DEFAULT_CHAOS_BENCHMARK,
   DEFAULT_GUARD_STATUS,
   DEFAULT_REGION_LEASES,
+  MAX_REQUEST_ID_LENGTH,
   approveTnrProposal,
   buildOfflineTnrResponse,
   checkHarnessHealth,
@@ -77,6 +78,7 @@ export {
   postMemoryRollback,
   postSleepConsolidation,
   reconcileTNRExecution,
+  sanitizeRequestId,
   triggerRegionFailover,
 } from './api';
 export type {

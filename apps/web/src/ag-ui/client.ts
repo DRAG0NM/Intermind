@@ -1,3 +1,4 @@
+import { clearAuthSession, isAuthenticated } from '../shared/auth';
 import { StateDeltaBatcher } from './batcher';
 import {
   EventType,
@@ -257,7 +258,10 @@ export class IntermindAgUiClient {
   }
 
   private handleSseFrame(data: string, rawId?: string): void {
-    const parsed = JSON.parse(data) as AgUiEnvelope['event'];
+    const parsed = JSON.parse(data) as AgUiEnvelope['event'] | null;
+    if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+      throw new Error('Malformed AG-UI SSE event payload');
+    }
     const parsedId = rawId ? Number(rawId) : NaN;
     const seq = Number.isFinite(parsedId) ? parsedId : this.eventCount + 1;
     this.processEnvelope({ seq, event: parsed }, rawId);
@@ -289,6 +293,9 @@ export class IntermindAgUiClient {
         signal,
       });
 
+      if (response.status === 401 && isAuthenticated()) {
+        clearAuthSession();
+      }
       if (!response.ok || !response.body) {
         throw new Error(`AG-UI SSE stream failed with HTTP ${response.status}`);
       }
@@ -322,7 +329,14 @@ export class IntermindAgUiClient {
           }
 
           for (const frame of parseSseChunk(complete)) {
-            this.handleSseFrame(frame.data, frame.id);
+            try {
+              this.handleSseFrame(frame.data, frame.id);
+            } catch (frameErr) {
+              this.callbacks.onError?.(
+                frameErr instanceof Error ? frameErr : new Error(String(frameErr)),
+              );
+              continue;
+            }
             if (this.streamFailed || signal.aborted) {
               return false;
             }
@@ -346,7 +360,14 @@ export class IntermindAgUiClient {
       buffer += decoder.decode();
       if (buffer.trim()) {
         for (const frame of parseSseChunk(buffer)) {
-          this.handleSseFrame(frame.data, frame.id);
+          try {
+            this.handleSseFrame(frame.data, frame.id);
+          } catch (frameErr) {
+            this.callbacks.onError?.(
+              frameErr instanceof Error ? frameErr : new Error(String(frameErr)),
+            );
+            continue;
+          }
           if (this.streamFailed || signal.aborted) {
             return false;
           }

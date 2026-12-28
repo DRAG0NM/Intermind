@@ -9,10 +9,20 @@ import type {
 import { clearAuthSession, getAuthHeaders, sanitizeBearerToken } from './auth';
 
 export const MAX_API_JSON_BYTES = 4 * 1024 * 1024;
+export const MAX_REQUEST_ID_LENGTH = 128;
 export const DEFAULT_TNR_WRITE_TIMEOUT_MS = 20_000;
 const DEFAULT_HARNESS_BASE_URL = 'http://localhost:8000';
 const DEFAULT_CONTROL_PLANE_BASE_URL = 'http://localhost:8080';
 const URL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+const VALID_REQUEST_ID_RE = /^[\x21-\x7e]+$/;
+
+export function sanitizeRequestId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_REQUEST_ID_LENGTH) return undefined;
+  if (!VALID_REQUEST_ID_RE.test(trimmed)) return undefined;
+  return trimmed;
+}
 
 export function sanitizeBaseUrl(raw: string, fallback: string): string {
   const trimmed = raw.trim();
@@ -85,6 +95,8 @@ export interface ApiRequestOptions {
   signal?: AbortSignal;
   /** Optional per-request Bearer token override (e.g. independent TNR approver). Never persisted. */
   authToken?: string;
+  /** Optional outbound X-Request-ID header (sanitized to RFC 7230 VCHAR, max 128 chars). */
+  requestId?: string;
 }
 
 export interface HarnessHealthDto {
@@ -939,18 +951,60 @@ async function fetchJsonWithTimeout<T>(
     }
     const sessionAuthHeaders = customToken ? {} : getAuthHeaders();
     const usedSessionToken = !customToken && Boolean(sessionAuthHeaders.Authorization);
+    const activeToken =
+      customToken ??
+      (sessionAuthHeaders.Authorization
+        ? sanitizeBearerToken(sessionAuthHeaders.Authorization.replace(/^Bearer\s+/i, ''))
+        : null);
     const overrideAuthHeaders: Record<string, string> = customToken
       ? { Authorization: `Bearer ${customToken}` }
       : {};
+    const mergedHeaders: Record<string, string> = {
+      Accept: 'application/json',
+      ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+      ...sessionAuthHeaders,
+      ...overrideAuthHeaders,
+    };
+    if (init.headers) {
+      if (init.headers instanceof Headers) {
+        init.headers.forEach((value, key) => {
+          if (key.toLowerCase() === 'x-request-id') {
+            const safe = sanitizeRequestId(value);
+            if (safe) mergedHeaders['X-Request-ID'] = safe;
+          } else {
+            mergedHeaders[key] = value;
+          }
+        });
+      } else if (Array.isArray(init.headers)) {
+        for (const [key, value] of init.headers) {
+          if (key.toLowerCase() === 'x-request-id') {
+            const safe = sanitizeRequestId(value);
+            if (safe) mergedHeaders['X-Request-ID'] = safe;
+          } else {
+            mergedHeaders[key] = value;
+          }
+        }
+      } else {
+        for (const [key, value] of Object.entries(init.headers)) {
+          if (key.toLowerCase() === 'x-request-id') {
+            const safe = sanitizeRequestId(value);
+            if (safe) mergedHeaders['X-Request-ID'] = safe;
+          } else if (value !== undefined) {
+            mergedHeaders[key] = value;
+          }
+        }
+      }
+    }
+    if (options.requestId !== undefined) {
+      delete mergedHeaders['X-Request-ID'];
+      const safeRequestId = sanitizeRequestId(options.requestId);
+      if (safeRequestId) {
+        mergedHeaders['X-Request-ID'] = safeRequestId;
+      }
+    }
     const response = await fetchImpl(url, {
       ...init,
-      headers: {
-        Accept: 'application/json',
-        ...(init.body ? { 'Content-Type': 'application/json' } : {}),
-        ...sessionAuthHeaders,
-        ...overrideAuthHeaders,
-        ...(init.headers ?? {}),
-      },
+      headers: mergedHeaders,
       signal: controller.signal,
     });
     if (!response.ok) {
@@ -973,7 +1027,8 @@ async function fetchJsonWithTimeout<T>(
                   ? errBody.detail.message
                   : '';
           if (msg) {
-            detail = `HTTP ${response.status}: ${msg}`;
+            const safeMsg = activeToken ? msg.split(activeToken).join('[REDACTED]') : msg;
+            detail = `HTTP ${response.status}: ${safeMsg}`;
           }
         } catch {
           // Ignore non-JSON or oversized error bodies.

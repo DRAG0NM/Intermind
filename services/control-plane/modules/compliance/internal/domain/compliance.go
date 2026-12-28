@@ -8,14 +8,20 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 )
+
+// AuditGenesisPrevHash is the canonical prev_hash assigned to the first entry of a workspace audit chain.
+const AuditGenesisPrevHash = "GENESIS"
 
 // ErrLegalHoldProtected is returned whenever a retention purge attempts to delete
 // a partition or entity protected by an active LegalHold.
@@ -23,6 +29,9 @@ var ErrLegalHoldProtected = errors.New("target is protected by an active legal h
 
 // ErrEvidenceTampered is returned when an EvidenceBundle hash or signature check fails.
 var ErrEvidenceTampered = errors.New("evidence bundle integrity verification failed")
+
+// ErrAuditChainTampered is returned when a per-workspace audit hash chain fails integrity verification.
+var ErrAuditChainTampered = errors.New("audit hash chain integrity verification failed")
 
 // AuditEntry is an immutable audit record.
 type AuditEntry struct {
@@ -34,6 +43,65 @@ type AuditEntry struct {
 	Decision    string
 	Details     map[string]any
 	RecordedAt  time.Time
+	PrevHash    string `json:"prev_hash,omitempty"`
+	ChainHash   string `json:"chain_hash,omitempty"`
+}
+
+func writeAuditHashField(h hash.Hash, v string) {
+	_, _ = h.Write([]byte(strconv.Itoa(len(v))))
+	_, _ = h.Write([]byte{':'})
+	_, _ = h.Write([]byte(v))
+	_, _ = h.Write([]byte{'\n'})
+}
+
+// ComputeChainedAuditHash computes a deterministic SHA-256 chain hash over prevHash
+// and every immutable field of entry (excluding ChainHash itself).
+func ComputeChainedAuditHash(prevHash string, entry AuditEntry) string {
+	detailsJSON := "{}"
+	if len(entry.Details) > 0 {
+		if b, err := json.Marshal(entry.Details); err == nil {
+			detailsJSON = string(b)
+		}
+	}
+	h := sha256.New()
+	writeAuditHashField(h, "intermind-compliance-audit-chain-v1")
+	writeAuditHashField(h, prevHash)
+	writeAuditHashField(h, entry.WorkspaceID.String())
+	writeAuditHashField(h, entry.ID)
+	writeAuditHashField(h, entry.ActorID)
+	writeAuditHashField(h, entry.Action)
+	writeAuditHashField(h, entry.ResourceURN)
+	writeAuditHashField(h, entry.Decision)
+	writeAuditHashField(h, detailsJSON)
+	writeAuditHashField(h, entry.RecordedAt.UTC().Format(time.RFC3339Nano))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// VerifyAuditChain verifies that entries (in chronological oldest-to-newest order) belong
+// exclusively to ws, link cleanly from AuditGenesisPrevHash via PrevHash/ChainHash, and
+// match recomputed SHA-256 digests. Returns the verified entry count or ErrAuditChainTampered.
+func VerifyAuditChain(ws contracts.WorkspaceID, entries []AuditEntry) (int, error) {
+	if err := ws.Validate(); err != nil {
+		return 0, err
+	}
+	expectedPrev := AuditGenesisPrevHash
+	for i, entry := range entries {
+		if entry.WorkspaceID != ws {
+			return 0, fmt.Errorf("%w: cross-workspace entry at index %d (got %s, want %s)", ErrAuditChainTampered, i, entry.WorkspaceID, ws)
+		}
+		if entry.PrevHash != expectedPrev {
+			return 0, fmt.Errorf("%w: broken prev_hash link in workspace %s at index %d (got %q, want %q)", ErrAuditChainTampered, ws, i, entry.PrevHash, expectedPrev)
+		}
+		if entry.ChainHash == "" {
+			return 0, fmt.Errorf("%w: missing chain_hash in workspace %s at index %d", ErrAuditChainTampered, ws, i)
+		}
+		recomputed := ComputeChainedAuditHash(entry.PrevHash, entry)
+		if entry.ChainHash != recomputed {
+			return 0, fmt.Errorf("%w: chain_hash mismatch in workspace %s at index %d (id=%s)", ErrAuditChainTampered, ws, i, entry.ID)
+		}
+		expectedPrev = entry.ChainHash
+	}
+	return len(entries), nil
 }
 
 func NewAuditEntry(
