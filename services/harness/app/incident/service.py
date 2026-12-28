@@ -35,6 +35,17 @@ def normalize_incident_severity(raw_severity: str) -> str:
 DEFAULT_MAX_INCIDENTS = 4096
 
 
+def _normalize_workspace_key(workspace_id: UUID | str) -> str:
+    """Return canonical string key for workspace-scoped incident indexing."""
+    raw = str(workspace_id).strip()
+    if not raw:
+        raise ValueError("IM_AUTH_WORKSPACE_REQUIRED: workspace_id is required")
+    try:
+        return str(UUID(raw))
+    except ValueError:
+        return raw
+
+
 class IncidentService:
     """Creates and correlates incident episodes with Singleflight alert deduplication."""
 
@@ -51,7 +62,8 @@ class IncidentService:
         self._pg_repo = pg_repo
         self._max_incidents = max_incidents
         self._lock = asyncio.Lock()
-        self._incidents_by_id: OrderedDict[str, IncidentDTO] = OrderedDict()
+        # H-01/H-02: Scope incident index by (str(workspace_id), incident_id).
+        self._incidents_by_id: OrderedDict[tuple[str, str], IncidentDTO] = OrderedDict()
         self._active_by_fingerprint: dict[str, tuple[str, datetime]] = {}
         self._inflight: dict[str, asyncio.Future[IncidentDTO]] = {}
 
@@ -61,16 +73,18 @@ class IncidentService:
         last_seen: datetime,
     ) -> None:
         """Insert or update an incident while enforcing max_incidents FIFO/LRU cap."""
+        ws_key = _normalize_workspace_key(incident.workspace_id)
         incident_id = incident.incident_id
-        if incident_id in self._incidents_by_id:
-            self._incidents_by_id.move_to_end(incident_id)
+        composite_key = (ws_key, incident_id)
+        if composite_key in self._incidents_by_id:
+            self._incidents_by_id.move_to_end(composite_key)
         else:
             while len(self._incidents_by_id) >= self._max_incidents:
-                evicted_id, evicted = self._incidents_by_id.popitem(last=False)
+                (_, evicted_id), evicted = self._incidents_by_id.popitem(last=False)
                 active = self._active_by_fingerprint.get(evicted.fingerprint)
                 if active is not None and active[0] == evicted_id:
                     del self._active_by_fingerprint[evicted.fingerprint]
-        self._incidents_by_id[incident_id] = incident
+        self._incidents_by_id[composite_key] = incident
         self._active_by_fingerprint[incident.fingerprint] = (incident_id, last_seen)
 
     @property
@@ -168,11 +182,12 @@ class IncidentService:
         )
 
         # Acquire lock to check active correlation window or join an in-flight leader.
+        ws_key = _normalize_workspace_key(workspace_id)
         async with self._lock:
             active_entry = self._active_by_fingerprint.get(fingerprint)
             if active_entry is not None:
                 existing_id, last_seen = active_entry
-                existing = self._incidents_by_id.get(existing_id)
+                existing = self._incidents_by_id.get((ws_key, existing_id))
                 if (
                     existing is not None
                     and existing.status in {"open", "investigating", "mitigated"}
@@ -248,39 +263,85 @@ class IncidentService:
                 if self._inflight.get(fingerprint) is leader_future:
                     del self._inflight[fingerprint]
 
-    def get_incident(self, incident_id: str) -> IncidentDTO | None:
-        """Return an ingested incident by ID, if present."""
-        return self._incidents_by_id.get(incident_id)
+    def _resolve_incident_key(
+        self,
+        incident_id: str,
+        workspace_id: str | UUID | None = None,
+    ) -> tuple[str, str] | None:
+        """Resolve an incident key strictly within workspace_id when given, else only if unambiguous."""
+        if workspace_id is not None:
+            ws_key = _normalize_workspace_key(workspace_id)
+            key = (ws_key, incident_id)
+            return key if key in self._incidents_by_id else None
+        matches = [key for key in self._incidents_by_id if key[1] == incident_id]
+        if len(matches) == 1:
+            return matches[0]
+        return None
+
+    def get_incident(
+        self,
+        incident_id: str,
+        workspace_id: str | UUID | None = None,
+    ) -> IncidentDTO | None:
+        """Return an ingested incident by ID, strictly scoped to workspace_id when provided."""
+        key = self._resolve_incident_key(incident_id, workspace_id=workspace_id)
+        if key is None:
+            return None
+        return self._incidents_by_id.get(key)
+
+    def has_incident_in_other_workspace(
+        self,
+        incident_id: str,
+        workspace_id: str | UUID,
+    ) -> bool:
+        """Return True if ``incident_id`` exists in any workspace other than ``workspace_id``."""
+        ws_key = _normalize_workspace_key(workspace_id)
+        return any(
+            k_id == incident_id and k_ws != ws_key
+            for (k_ws, k_id) in self._incidents_by_id
+        )
 
     def register_incident(self, incident: IncidentDTO) -> IncidentDTO:
         """Store or replace an incident episode in the in-memory index."""
         self._store_incident_locked(incident, incident.started_at)
         return incident
 
-    def update_status(self, incident_id: str, status: str) -> IncidentDTO | None:
+    def update_status(
+        self,
+        incident_id: str,
+        status: str,
+        workspace_id: str | UUID | None = None,
+    ) -> IncidentDTO | None:
         """Update an existing incident's lifecycle status while validating invariants."""
-        existing = self._incidents_by_id.get(incident_id)
+        key = self._resolve_incident_key(incident_id, workspace_id=workspace_id)
+        if key is None:
+            return None
+        existing = self._incidents_by_id.get(key)
         if existing is None:
             return None
         updated = IncidentDTO.model_validate(
             {**existing.model_dump(), "status": status}
         )
-        self._incidents_by_id[incident_id] = updated
+        self._incidents_by_id[key] = updated
         return updated
 
     def record_simulated_remediation(
         self,
         incident_id: str,
         metadata: Mapping[str, Any],
+        workspace_id: str | UUID | None = None,
     ) -> IncidentDTO | None:
         """Attach simulated remediation metadata without mutating incident lifecycle status."""
-        existing = self._incidents_by_id.get(incident_id)
+        key = self._resolve_incident_key(incident_id, workspace_id=workspace_id)
+        if key is None:
+            return None
+        existing = self._incidents_by_id.get(key)
         if existing is None:
             return None
         updated = existing.model_copy(
             update={"last_simulated_remediation": dict(metadata)}
         )
-        self._incidents_by_id[incident_id] = updated
+        self._incidents_by_id[key] = updated
         return updated
 
     def list_incidents(

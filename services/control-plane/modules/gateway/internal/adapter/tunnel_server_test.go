@@ -8,6 +8,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"errors"
 	"io"
 	"math/big"
 	"net"
@@ -263,5 +264,108 @@ func TestZstdDictCodecRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(restored, orig) {
 		t.Fatalf("zstd round-trip mismatch")
+	}
+}
+
+func TestRevokedSVIDRejectedByTLSHandshakeAndAcceptOne(t *testing.T) {
+	const trustDomain = "intermind.local"
+	serverCert, clientCert, rootPool := generateTestSPIFFECAAndCerts(t, trustDomain, "ws_prod_01", "agent-revoked")
+	revokedSerial := clientCert.Leaf.SerialNumber.String()
+
+	verifier := func(cert *x509.Certificate) error {
+		if cert != nil && cert.SerialNumber != nil && cert.SerialNumber.String() == revokedSerial {
+			return errors.New("svid certificate is revoked")
+		}
+		return nil
+	}
+
+	// 1. Yamux mTLS handshake rejects revoked SVID immediately.
+	ySrv, err := adapter.ListenYamuxWithVerifier("127.0.0.1:0", serverCert, rootPool, trustDomain, nil, verifier)
+	if err != nil {
+		t.Fatalf("ListenYamuxWithVerifier failed: %v", err)
+	}
+	defer func() { _ = ySrv.Close() }()
+
+	yErrCh := make(chan error, 1)
+	go func() {
+		_, _, err := ySrv.AcceptOne()
+		yErrCh <- err
+	}()
+
+	clientTLS, err := adapter.BuildClientTLSConfig(clientCert, rootPool, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn, err := tls.Dial("tcp", ySrv.Addr().String(), clientTLS); err == nil {
+		_ = conn.Close()
+		// TLS 1.3 server rejects after receiving client Certificate/Finished; verify server rejected it.
+	}
+	if err := <-yErrCh; err == nil {
+		t.Fatal("expected Yamux AcceptOne to reject revoked SVID")
+	}
+
+	// 2. QUIC mTLS handshake rejects revoked SVID immediately.
+	qSrv, err := adapter.ListenQUICWithVerifier("127.0.0.1:0", serverCert, rootPool, trustDomain, nil, verifier)
+	if err != nil {
+		t.Fatalf("ListenQUICWithVerifier failed: %v", err)
+	}
+	defer func() { _ = qSrv.Close() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	qErrCh := make(chan error, 1)
+	go func() {
+		conn, _, err := qSrv.AcceptOne(ctx)
+		if err == nil {
+			_ = conn.CloseWithError(0, "unexpected")
+		}
+		qErrCh <- err
+	}()
+
+	qConn, qDialErr := quic.DialAddr(ctx, qSrv.Addr().String(), clientTLS, adapter.DefaultQUICConfig())
+	if qDialErr == nil {
+		// Wait briefly for server's handshake rejection CONNECTION_CLOSE / stream error.
+		select {
+		case <-qConn.Context().Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+		_ = qConn.CloseWithError(0, "done")
+	}
+	serverErr := <-qErrCh
+	if serverErr == nil {
+		t.Fatalf("expected QUIC server AcceptOne to reject revoked SVID (dialErr=%v)", qDialErr)
+	}
+	if qDialErr == nil && qConn.Context().Err() == nil {
+		t.Fatalf("expected QUIC client connection to be rejected/closed by server, serverErr=%v", serverErr)
+	}
+}
+
+func TestYamuxAcceptOneHandshakeTimeout(t *testing.T) {
+	const trustDomain = "intermind.local"
+	serverCert, _, rootPool := generateTestSPIFFECAAndCerts(t, trustDomain, "ws_prod_01", "agent-slow")
+
+	ySrv, err := adapter.ListenYamux("127.0.0.1:0", serverCert, rootPool, trustDomain, nil)
+	if err != nil {
+		t.Fatalf("ListenYamux failed: %v", err)
+	}
+	ySrv.WithHandshakeTimeout(150 * time.Millisecond)
+	defer func() { _ = ySrv.Close() }()
+
+	// Connect raw TCP and never send TLS ClientHello.
+	stalled, err := net.Dial("tcp", ySrv.Addr().String())
+	if err != nil {
+		t.Fatalf("net.Dial stalled client failed: %v", err)
+	}
+	defer func() { _ = stalled.Close() }()
+
+	start := time.Now()
+	_, _, err = ySrv.AcceptOne()
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected stalled TLS handshake to fail with timeout")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("expected handshake deadline to abort quickly, took %s", elapsed)
 	}
 }

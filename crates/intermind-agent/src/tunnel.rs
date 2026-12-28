@@ -227,6 +227,7 @@ enum TransportInner {
 
 /// Dual-stack mTLS reverse tunnel supporting QUIC primary and TCP+TLS+Yamux fallback.
 pub struct TunnelTransport {
+    control_timeout: Duration,
     active: ActiveTransport,
     inner: TransportInner,
 }
@@ -292,6 +293,7 @@ impl TunnelTransport {
         let (ctrl_send, ctrl_recv) = connection.open_bi().await?;
 
         Ok(Self {
+            control_timeout: cfg.max_idle_timeout,
             active: ActiveTransport::Quic,
             inner: TransportInner::Quic {
                 endpoint,
@@ -311,8 +313,27 @@ impl TunnelTransport {
             .map_err(|_| TunnelError::InvalidServerName(cfg.server_name.clone()))?;
 
         let tcp_addr = cfg.effective_tcp_addr();
-        let tcp_stream = tokio::net::TcpStream::connect(tcp_addr).await?;
-        let tls_stream = connector.connect(server_name, tcp_stream).await?;
+        let connect_timeout = cfg.quic_connect_timeout;
+        let tcp_stream =
+            tokio::time::timeout(connect_timeout, tokio::net::TcpStream::connect(tcp_addr))
+                .await
+                .map_err(|_| {
+                    TunnelError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("TCP connect to {tcp_addr} timed out after {connect_timeout:?}"),
+                    ))
+                })??;
+        let tls_stream =
+            tokio::time::timeout(connect_timeout, connector.connect(server_name, tcp_stream))
+                .await
+                .map_err(|_| {
+                    TunnelError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "TLS handshake with {tcp_addr} timed out after {connect_timeout:?}"
+                        ),
+                    ))
+                })??;
 
         let yamux_conn: yamux::Connection<Compat<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>> =
             yamux::Connection::new(tls_stream.compat(), yamux::Config::default(), yamux::Mode::Client);
@@ -323,10 +344,29 @@ impl TunnelTransport {
         let driver = tokio::spawn(drive_yamux_client(yamux_conn, open_rx));
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        open_tx.send(reply_tx).await.map_err(|_| TunnelError::Closed)?;
-        let ctrl_stream = reply_rx.await.map_err(|_| TunnelError::Closed)??;
+        let ctrl_res = tokio::time::timeout(connect_timeout, async {
+            open_tx.send(reply_tx).await.map_err(|_| TunnelError::Closed)?;
+            let stream = reply_rx.await.map_err(|_| TunnelError::Closed)??;
+            Ok::<_, TunnelError>(stream)
+        })
+        .await;
+        let ctrl_stream = match ctrl_res {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(err)) => {
+                driver.abort();
+                return Err(err);
+            }
+            Err(_) => {
+                driver.abort();
+                return Err(TunnelError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("Yamux control stream open timed out after {connect_timeout:?}"),
+                )));
+            }
+        };
 
         Ok(Self {
+            control_timeout: cfg.max_idle_timeout,
             active: ActiveTransport::TcpYamux,
             inner: TransportInner::TcpYamux {
                 open_tx,
@@ -342,32 +382,52 @@ impl TunnelTransport {
 
     /// Send a control message on dedicated Stream 0.
     pub async fn send_control(&self, envelope: &WireEnvelope) -> Result<(), TunnelError> {
-        match &self.inner {
-            TransportInner::Quic { ctrl_send, .. } => {
-                let mut stream = ctrl_send.lock().await;
-                write_envelope_tokio(&mut *stream, envelope, None).await?;
-                Ok(())
+        let timeout = self.control_timeout;
+        tokio::time::timeout(timeout, async {
+            match &self.inner {
+                TransportInner::Quic { ctrl_send, .. } => {
+                    let mut stream = ctrl_send.lock().await;
+                    write_envelope_tokio(&mut *stream, envelope, None).await?;
+                    Ok(())
+                }
+                TransportInner::TcpYamux { ctrl_stream, .. } => {
+                    let mut stream = ctrl_stream.lock().await;
+                    write_envelope_futures(&mut *stream, envelope, None).await?;
+                    Ok(())
+                }
             }
-            TransportInner::TcpYamux { ctrl_stream, .. } => {
-                let mut stream = ctrl_stream.lock().await;
-                write_envelope_futures(&mut *stream, envelope, None).await?;
-                Ok(())
-            }
-        }
+        })
+        .await
+        .map_err(|_| {
+            TunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("send_control timed out after {timeout:?}"),
+            ))
+        })?
     }
 
     /// Receive the next control message on dedicated Stream 0.
     pub async fn recv_control(&self) -> Result<WireEnvelope, TunnelError> {
-        match &self.inner {
-            TransportInner::Quic { ctrl_recv, .. } => {
-                let mut stream = ctrl_recv.lock().await;
-                Ok(read_envelope_tokio(&mut *stream, None).await?)
+        let timeout = self.control_timeout;
+        tokio::time::timeout(timeout, async {
+            match &self.inner {
+                TransportInner::Quic { ctrl_recv, .. } => {
+                    let mut stream = ctrl_recv.lock().await;
+                    Ok(read_envelope_tokio(&mut *stream, None).await?)
+                }
+                TransportInner::TcpYamux { ctrl_stream, .. } => {
+                    let mut stream = ctrl_stream.lock().await;
+                    Ok(read_envelope_futures(&mut *stream, None).await?)
+                }
             }
-            TransportInner::TcpYamux { ctrl_stream, .. } => {
-                let mut stream = ctrl_stream.lock().await;
-                Ok(read_envelope_futures(&mut *stream, None).await?)
-            }
-        }
+        })
+        .await
+        .map_err(|_| {
+            TunnelError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("recv_control timed out after {timeout:?}"),
+            ))
+        })?
     }
 
     /// Open a dedicated per-batch bidirectional stream to send inventory or telemetry frames
@@ -427,30 +487,68 @@ impl TunnelTransport {
     }
 }
 
+enum YamuxPollEvent {
+    Inbound(Option<Result<yamux::Stream, yamux::ConnectionError>>),
+    Outbound(Result<yamux::Stream, yamux::ConnectionError>),
+}
+
 async fn drive_yamux_client<T>(
     mut conn: yamux::Connection<T>,
     mut open_rx: mpsc::Receiver<oneshot::Sender<Result<yamux::Stream, yamux::ConnectionError>>>,
 ) where
     T: futures_util::AsyncRead + futures_util::AsyncWrite + Unpin + Send + 'static,
 {
+    let mut pending_outbound: std::collections::VecDeque<
+        oneshot::Sender<Result<yamux::Stream, yamux::ConnectionError>>,
+    > = std::collections::VecDeque::new();
+    let mut open_closed = false;
+
     loop {
+        let has_pending = !pending_outbound.is_empty();
         tokio::select! {
-            inbound = poll_fn(|cx| conn.poll_next_inbound(cx)) => {
-                match inbound {
-                    Some(Ok(_stream)) => {
+            // Single poll_fn borrows `conn` once and keeps polling inbound frames
+            // continuously even while outbound stream opens wait on flow control.
+            event = poll_fn(|cx| {
+                if let std::task::Poll::Ready(inbound) = conn.poll_next_inbound(cx) {
+                    return std::task::Poll::Ready(YamuxPollEvent::Inbound(inbound));
+                }
+                if has_pending {
+                    if let std::task::Poll::Ready(outbound) = conn.poll_new_outbound(cx) {
+                        return std::task::Poll::Ready(YamuxPollEvent::Outbound(outbound));
+                    }
+                }
+                std::task::Poll::Pending
+            }) => {
+                match event {
+                    YamuxPollEvent::Inbound(Some(Ok(_stream))) => {
                         // Inbound server-initiated streams are not expected on the agent client.
                     }
-                    Some(Err(err)) => {
+                    YamuxPollEvent::Inbound(Some(Err(err))) => {
                         warn!(error = %err, "yamux inbound poll error");
                         break;
                     }
-                    None => break,
+                    YamuxPollEvent::Inbound(None) => break,
+                    YamuxPollEvent::Outbound(outbound) => {
+                        let is_err = outbound.is_err();
+                        if let Some(reply_tx) = pending_outbound.pop_front() {
+                            let _ = reply_tx.send(outbound);
+                        }
+                        if is_err {
+                            break;
+                        }
+                    }
                 }
             }
-            req = open_rx.recv() => {
-                let Some(reply_tx) = req else { break; };
-                let result = poll_fn(|cx| conn.poll_new_outbound(cx)).await;
-                let _ = reply_tx.send(result);
+            req = open_rx.recv(), if !open_closed && pending_outbound.len() < 32 => {
+                match req {
+                    Some(reply_tx) => pending_outbound.push_back(reply_tx),
+                    None => {
+                        open_closed = true;
+                        if pending_outbound.is_empty() {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }

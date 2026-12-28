@@ -132,3 +132,75 @@ func TestPgxAuditRepoLivePersistenceAndRLSIsolation(t *testing.T) {
 		t.Fatalf("RLS leak or persistence mismatch in wsB: %+v", listB)
 	}
 }
+
+func TestPgxAuditRepoLiveAuditChainVerification(t *testing.T) {
+	pool := openLiveCPPool(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	ws := contracts.WorkspaceID(liveTestUUID(t))
+	t.Cleanup(func() {
+		cleanupComplianceWorkspaceRows(t, pool, ws)
+	})
+
+	repo := NewPgxAuditRepo(pool)
+	now := time.Now().UTC()
+	for i := 0; i < 4; i++ {
+		entry, err := domain.NewAuditEntry(
+			fmt.Sprintf("chain-%d-%s", i, liveTestUUID(t)),
+			ws,
+			"auditor-chain",
+			"compliance.chain_check",
+			fmt.Sprintf("urn:evidence:chain-%d", i),
+			"allow",
+			map[string]any{"seq": i, "ok": true},
+			now.Add(time.Duration(i)*time.Millisecond),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chained, err := repo.AppendAuditChained(ctx, entry)
+		if err != nil {
+			t.Fatalf("AppendAuditChained(%d) failed: %v", i, err)
+		}
+		if i == 0 && chained.PrevHash != domain.AuditGenesisPrevHash {
+			t.Fatalf("expected GENESIS prev_hash on first entry, got %q", chained.PrevHash)
+		}
+	}
+
+	chrono, err := repo.ListAuditChronological(ctx, ws)
+	if err != nil {
+		t.Fatalf("ListAuditChronological failed: %v", err)
+	}
+	if len(chrono) != 4 {
+		t.Fatalf("expected 4 chronological entries, got %d", len(chrono))
+	}
+	if n, err := domain.VerifyAuditChain(ws, chrono); err != nil || n != 4 {
+		t.Fatalf("VerifyAuditChain failed on live PG17: n=%d err=%v", n, err)
+	}
+
+	// Tamper one row directly in Postgres and confirm VerifyAuditChain detects it.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, sqlSetLocalWorkspace, ws.String()); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `UPDATE cp.compliance_audits SET action = 'tampered.action' WHERE workspace_id = $1::uuid AND audit_id = $2`, ws.String(), chrono[1].ID); err != nil {
+		_ = tx.Rollback(ctx)
+		t.Fatal(err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	tampered, err := repo.ListAuditChronological(ctx, ws)
+	if err != nil {
+		t.Fatalf("ListAuditChronological after tamper failed: %v", err)
+	}
+	if _, err := domain.VerifyAuditChain(ws, tampered); err == nil {
+		t.Fatal("expected VerifyAuditChain to reject tampered PostgreSQL row")
+	}
+}

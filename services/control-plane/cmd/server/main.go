@@ -31,6 +31,7 @@ import (
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/plugin"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/telemetry"
 	"github.com/DRAG0NM/Intermind/services/control-plane/modules/topology"
+	"github.com/DRAG0NM/Intermind/services/control-plane/pkg/contracts"
 	"github.com/gin-gonic/gin"
 )
 
@@ -46,7 +47,7 @@ const (
 	envGinMode              = "GIN_MODE"
 
 	serviceName    = "intermind-control-plane"
-	serviceVersion = "1.36.0"
+	serviceVersion = "1.37.0"
 
 	minProductionSecretBytes       = 32
 	minProductionSecretUniqueBytes = 8
@@ -432,7 +433,7 @@ func main() {
 			log.Fatalf("ensure JetStream stream: %v", err)
 		}
 		publisher = jsPub
-		log.Printf("NATS JetStream publisher connected: %s", natsURL)
+		log.Printf("NATS JetStream publisher connected: %s", kernel.RedactDSN(natsURL))
 	} else {
 		memPub := kernel.NewInMemoryEventPublisher()
 		if len(eventSigningSecret) > 0 {
@@ -449,6 +450,10 @@ func main() {
 	)
 	trustDomain := os.Getenv("INTERMIND_TRUST_DOMAIN")
 	registry := kernel.NewCapabilityRegistry(kernel.NewRoleWorkspaceAuthorizer())
+	pkiMod, err := pki.New(trustDomain, registry)
+	if err != nil {
+		log.Fatalf("init pki module: %v", err)
+	}
 	assetMod := asset.New(nil, registry)
 	topologyMod := topology.New(nil, publisher, registry)
 	telemetryMod := telemetry.New(nil, publisher, registry)
@@ -479,8 +484,9 @@ func main() {
 		compMod.WithPGPool(pgPool)
 		consoleMod.WithPGPool(pgPool)
 		k8sMod.WithPGPool(pgPool)
+		pkiMod.WithPGPool(pgPool)
 		// Never wire control-plane's own cp.* primary pool into dbMod as a fake target inspector (C2-01).
-		log.Printf("postgresql pool connected via %s (persistent outbox with RLS claim lease, asset/topology/compliance/console/k8s-snapshot pgx repos enabled)", kernel.DatabaseURLEnvVar)
+		log.Printf("postgresql pool connected via %s (persistent outbox with RLS claim lease, asset/topology/compliance/console/k8s-snapshot/pki-revocation pgx repos enabled)", kernel.DatabaseURLEnvVar)
 	} else {
 		topologyMod.WithOutboxStore(outboxStore)
 		log.Printf("%s unset; running with in-memory repositories, outbox, and db simulator", kernel.DatabaseURLEnvVar)
@@ -527,11 +533,13 @@ func main() {
 	if dbPinger != nil {
 		healthMod.WithDBPinger(dbPinger)
 	}
-	pkiMod, err := pki.New(trustDomain, registry)
-	if err != nil {
-		log.Fatalf("init pki module: %v", err)
-	}
-	gwMod := gateway.New(nil, registry, pkiMod.RootPool(), pkiMod.TrustDomain())
+	gwMod := gateway.New(nil, registry, pkiMod.RootPool(), pkiMod.TrustDomain()).
+		WithPeerCertVerifier(pkiMod.VerifyPeerCert)
+	pkiMod.SetOnRevoked(func(ws contracts.WorkspaceID, _ string, agentID string) {
+		if agentID != "" {
+			_, _ = gwMod.RevokeAgent(context.Background(), ws, agentID)
+		}
+	})
 	if guardClient != nil {
 		dbMod.WithGuard(guardClient)
 		consoleMod.WithGuard(guardClient)

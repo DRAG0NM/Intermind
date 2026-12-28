@@ -45,10 +45,23 @@ type IssuedSVID struct {
 	Leaf      *x509.Certificate
 }
 
+// RevocationHook is invoked after an SVID serial is successfully revoked.
+type RevocationHook func(ws contracts.WorkspaceID, serial string, agentID string)
+
+type workspaceRevocationChecker interface {
+	IsRevokedInWorkspace(ctx context.Context, ws contracts.WorkspaceID, serial string) (bool, error)
+}
+
 // Service manages SPIFFE trust bundle exposure, short-lived SVID issuance, and revocation.
 type Service struct {
 	ca          *domain.CertificateAuthority
 	revocations RevocationStore
+
+	metaMu      sync.RWMutex
+	serialAgent map[string]string
+	agentOrder  []string
+	maxMeta     int
+	onRevoked   RevocationHook
 }
 
 // NewService constructs a PKI Service backed by an Ed25519 SPIFFE root CA.
@@ -60,6 +73,8 @@ func NewService(trustDomain string) (*Service, error) {
 	return &Service{
 		ca:          ca,
 		revocations: newMemoryRevocationStore(DefaultMaxRevocationEntries),
+		serialAgent: make(map[string]string),
+		maxMeta:     DefaultMaxRevocationEntries,
 	}, nil
 }
 
@@ -69,6 +84,73 @@ func (s *Service) WithRevocationStore(store RevocationStore) *Service {
 		s.revocations = store
 	}
 	return s
+}
+
+// WithMaxRevocationEntries overrides the in-memory revocation store FIFO cap.
+func (s *Service) WithMaxRevocationEntries(maxEntries int) *Service {
+	if maxEntries <= 0 {
+		return s
+	}
+	if ms, ok := s.revocations.(*memoryRevocationStore); ok {
+		ms.setMaxEntries(maxEntries)
+	}
+	s.metaMu.Lock()
+	s.maxMeta = maxEntries
+	s.capSerialAgentLocked()
+	s.metaMu.Unlock()
+	return s
+}
+
+// SetOnRevoked registers a callback invoked whenever an SVID is revoked.
+func (s *Service) SetOnRevoked(fn RevocationHook) *Service {
+	s.metaMu.Lock()
+	s.onRevoked = fn
+	s.metaMu.Unlock()
+	return s
+}
+
+func (s *Service) capSerialAgentLocked() {
+	limit := s.maxMeta
+	if limit <= 0 {
+		limit = DefaultMaxRevocationEntries
+	}
+	for len(s.serialAgent) > limit && len(s.agentOrder) > 0 {
+		oldest := s.agentOrder[0]
+		s.agentOrder[0] = ""
+		s.agentOrder = s.agentOrder[1:]
+		delete(s.serialAgent, oldest)
+	}
+}
+
+func (s *Service) recordSerialAgent(serial, agentID string) {
+	if serial == "" || agentID == "" {
+		return
+	}
+	s.metaMu.Lock()
+	defer s.metaMu.Unlock()
+	if s.serialAgent == nil {
+		s.serialAgent = make(map[string]string)
+	}
+	if _, exists := s.serialAgent[serial]; !exists {
+		limit := s.maxMeta
+		if limit <= 0 {
+			limit = DefaultMaxRevocationEntries
+		}
+		for len(s.serialAgent) >= limit && len(s.agentOrder) > 0 {
+			oldest := s.agentOrder[0]
+			s.agentOrder[0] = ""
+			s.agentOrder = s.agentOrder[1:]
+			delete(s.serialAgent, oldest)
+		}
+		s.agentOrder = append(s.agentOrder, serial)
+	}
+	s.serialAgent[serial] = agentID
+}
+
+func (s *Service) lookupSerialAgentAndHook(serial string) (string, RevocationHook) {
+	s.metaMu.RLock()
+	defer s.metaMu.RUnlock()
+	return s.serialAgent[serial], s.onRevoked
 }
 
 func (s *Service) TrustDomain() string      { return s.ca.TrustDomain() }
@@ -82,9 +164,11 @@ func (s *Service) IssueSVID(ws contracts.WorkspaceID, agentID string, ttl time.D
 		return IssuedSVID{}, err
 	}
 	if s.revocations != nil && leaf != nil && leaf.SerialNumber != nil {
-		if err := s.revocations.TrackIssued(context.Background(), ws, leaf.SerialNumber.String(), leaf.NotAfter.UTC()); err != nil {
+		serial := leaf.SerialNumber.String()
+		if err := s.revocations.TrackIssued(context.Background(), ws, serial, leaf.NotAfter.UTC()); err != nil {
 			return IssuedSVID{}, err
 		}
+		s.recordSerialAgent(serial, agentID)
 	}
 	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
 	spiffeID := domain.SPIFFEID{
@@ -115,7 +199,13 @@ func (s *Service) RevokeSVID(ctx context.Context, workspaceID, serial string) er
 	if s.revocations == nil {
 		return errors.New("revocation store is not configured")
 	}
-	return s.revocations.Revoke(ctx, contracts.WorkspaceID(workspaceID), serial)
+	if err := s.revocations.Revoke(ctx, contracts.WorkspaceID(workspaceID), serial); err != nil {
+		return err
+	}
+	if agentID, hook := s.lookupSerialAgentAndHook(serial); hook != nil {
+		hook(contracts.WorkspaceID(workspaceID), serial, agentID)
+	}
+	return nil
 }
 
 // VerifySVID validates a peer certificate against this CA's trust bundle and revocation store.
@@ -125,7 +215,13 @@ func (s *Service) VerifySVID(cert *x509.Certificate) (domain.SPIFFEID, error) {
 		return domain.SPIFFEID{}, err
 	}
 	if s.revocations != nil && cert.SerialNumber != nil {
-		revoked, err := s.revocations.IsRevoked(context.Background(), cert.SerialNumber.String())
+		serial := cert.SerialNumber.String()
+		var revoked bool
+		if wsChecker, ok := s.revocations.(workspaceRevocationChecker); ok {
+			revoked, err = wsChecker.IsRevokedInWorkspace(context.Background(), id.WorkspaceID, serial)
+		} else {
+			revoked, err = s.revocations.IsRevoked(context.Background(), serial)
+		}
 		if err != nil {
 			return domain.SPIFFEID{}, fmt.Errorf("check svid revocation: %w", err)
 		}
@@ -166,10 +262,12 @@ type revokedRecord struct {
 }
 
 type memoryRevocationStore struct {
-	mu         sync.RWMutex
-	maxEntries int
-	issued     map[string]issuedRecord
-	revoked    map[string]revokedRecord
+	mu           sync.RWMutex
+	maxEntries   int
+	issued       map[string]issuedRecord
+	issuedOrder  []string
+	revoked      map[string]revokedRecord
+	revokedOrder []string
 }
 
 func newMemoryRevocationStore(maxEntries int) *memoryRevocationStore {
@@ -183,24 +281,78 @@ func newMemoryRevocationStore(maxEntries int) *memoryRevocationStore {
 	}
 }
 
+func (m *memoryRevocationStore) setMaxEntries(maxEntries int) {
+	if maxEntries <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxEntries = maxEntries
+	now := time.Now().UTC()
+	m.pruneExpiredLocked(now)
+	m.evictIssuedToCapLocked(m.maxEntries)
+	m.evictRevokedToCapLocked(m.maxEntries)
+}
+
 func (m *memoryRevocationStore) pruneExpiredLocked(now time.Time) {
-	for serial, rec := range m.issued {
+	keptIssued := m.issuedOrder[:0]
+	for _, serial := range m.issuedOrder {
+		rec, ok := m.issued[serial]
+		if !ok {
+			continue
+		}
 		if !rec.expiresAt.IsZero() && now.After(rec.expiresAt) {
 			delete(m.issued, serial)
+			continue
 		}
+		keptIssued = append(keptIssued, serial)
 	}
-	for serial, rec := range m.revoked {
+	m.issuedOrder = keptIssued
+
+	keptRevoked := m.revokedOrder[:0]
+	for _, serial := range m.revokedOrder {
+		rec, ok := m.revoked[serial]
+		if !ok {
+			continue
+		}
 		if !rec.expiresAt.IsZero() && now.After(rec.expiresAt) {
 			delete(m.revoked, serial)
+			continue
 		}
+		keptRevoked = append(keptRevoked, serial)
+	}
+	m.revokedOrder = keptRevoked
+}
+
+func (m *memoryRevocationStore) evictIssuedToCapLocked(capLimit int) {
+	for len(m.issued) > capLimit && len(m.issuedOrder) > 0 {
+		oldest := m.issuedOrder[0]
+		m.issuedOrder[0] = ""
+		m.issuedOrder = m.issuedOrder[1:]
+		delete(m.issued, oldest)
+	}
+}
+
+func (m *memoryRevocationStore) evictRevokedToCapLocked(capLimit int) {
+	for len(m.revoked) > capLimit && len(m.revokedOrder) > 0 {
+		oldest := m.revokedOrder[0]
+		m.revokedOrder[0] = ""
+		m.revokedOrder = m.revokedOrder[1:]
+		delete(m.revoked, oldest)
 	}
 }
 
 func (m *memoryRevocationStore) TrackIssued(_ context.Context, ws contracts.WorkspaceID, serial string, expiresAt time.Time) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if len(m.issued) >= m.maxEntries {
-		m.pruneExpiredLocked(time.Now().UTC())
+	if _, exists := m.issued[serial]; !exists {
+		if len(m.issued) >= m.maxEntries {
+			m.pruneExpiredLocked(time.Now().UTC())
+			if len(m.issued) >= m.maxEntries {
+				m.evictIssuedToCapLocked(m.maxEntries - 1)
+			}
+		}
+		m.issuedOrder = append(m.issuedOrder, serial)
 	}
 	m.issued[serial] = issuedRecord{ws: ws, expiresAt: expiresAt}
 	return nil
@@ -224,7 +376,11 @@ func (m *memoryRevocationStore) Revoke(_ context.Context, ws contracts.Workspace
 	}
 	if len(m.revoked) >= m.maxEntries {
 		m.pruneExpiredLocked(time.Now().UTC())
+		if len(m.revoked) >= m.maxEntries {
+			m.evictRevokedToCapLocked(m.maxEntries - 1)
+		}
 	}
+	m.revokedOrder = append(m.revokedOrder, serial)
 	m.revoked[serial] = revokedRecord{ws: ws, expiresAt: expiresAt}
 	return nil
 }
@@ -232,6 +388,12 @@ func (m *memoryRevocationStore) Revoke(_ context.Context, ws contracts.Workspace
 func (m *memoryRevocationStore) IsRevoked(_ context.Context, serial string) (bool, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	_, ok := m.revoked[serial]
-	return ok, nil
+	rec, ok := m.revoked[serial]
+	if !ok {
+		return false, nil
+	}
+	if !rec.expiresAt.IsZero() && time.Now().UTC().After(rec.expiresAt) {
+		return false, nil
+	}
+	return true, nil
 }

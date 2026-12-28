@@ -231,6 +231,14 @@ pub fn attenuate_token(
         .map_err(|e| GuardError::Biscuit(format!("failed to encode attenuated biscuit: {e}")))
 }
 
+fn system_time_to_utc(now: std::time::SystemTime) -> Result<DateTime<Utc>, String> {
+    let d = now
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| format!("system clock is before Unix epoch: {e}"))?;
+    DateTime::<Utc>::from_timestamp(d.as_secs() as i64, d.subsec_nanos())
+        .ok_or_else(|| "system clock timestamp out of UTC range".to_string())
+}
+
 /// Verify a Biscuit token offline against the Ed25519 root public key using the
 /// server wall-clock (`SystemTime::now()`). Preferred for server/RPC endpoints so
 /// callers cannot roll back expiration checks.
@@ -241,10 +249,16 @@ pub fn verify_biscuit_now(
     resource_urn: &str,
     operation: &str,
 ) -> BiscuitVerificationResult {
-    let now_utc = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => DateTime::<Utc>::from_timestamp(d.as_secs() as i64, d.subsec_nanos())
-            .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch")),
-        Err(_) => DateTime::<Utc>::from_timestamp(0, 0).expect("unix epoch"),
+    let now_utc = match system_time_to_utc(std::time::SystemTime::now()) {
+        Ok(dt) => dt,
+        Err(reason) => {
+            return BiscuitVerificationResult {
+                valid: false,
+                reason,
+                error_code: ERROR_CODE_BISCUIT_INVALID.to_string(),
+                attenuation_depth: 0,
+            };
+        }
     };
     verify_biscuit_at(
         token_b64,
@@ -732,5 +746,12 @@ mod tests {
             assert_eq!(r_op.error_code, ERROR_CODE_BISCUIT_INVALID);
             assert_eq!(r_op.attenuation_depth, 0);
         }
+    }
+
+    #[test]
+    fn system_time_before_unix_epoch_fails_closed() {
+        let pre_epoch = std::time::UNIX_EPOCH - std::time::Duration::from_secs(60);
+        let err = system_time_to_utc(pre_epoch).expect_err("pre-epoch time must fail closed");
+        assert!(err.contains("before Unix epoch"), "unexpected error: {err}");
     }
 }

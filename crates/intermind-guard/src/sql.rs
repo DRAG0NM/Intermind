@@ -217,7 +217,12 @@ pub fn validate_sql(
         };
     }
 
-    if contains_mysql_executable_comment(trimmed) {
+    let is_mysql = matches!(
+        dialect_name.trim().to_ascii_lowercase().as_str(),
+        "mysql" | "mariadb"
+    );
+
+    if contains_mysql_executable_comment(trimmed, is_mysql) {
         return SqlValidationResult {
             allowed: false,
             normalized_sql: String::new(),
@@ -249,7 +254,7 @@ pub fn validate_sql(
         }
     };
 
-    if exceeds_lexical_sql_depth(trimmed) {
+    if exceeds_lexical_sql_depth(trimmed, is_mysql) {
         return SqlValidationResult {
             allowed: false,
             normalized_sql: String::new(),
@@ -373,7 +378,7 @@ pub fn validate_sql(
 ///
 /// Note: in MySQL, `--0` (double negation without trailing whitespace) is NOT a comment,
 /// so we only skip `--` when followed by ASCII whitespace or EOF.
-fn contains_mysql_executable_comment(sql: &str) -> bool {
+fn contains_mysql_executable_comment(sql: &str, is_mysql: bool) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
@@ -432,6 +437,14 @@ fn contains_mysql_executable_comment(sql: &str) -> bool {
             }
             continue;
         }
+        // MySQL/MariaDB `#` line comment (prevents `# '\n /*!50000 ...*/` blind spot).
+        if is_mysql && b == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
         // MySQL executable comment `/*! ... */`
         if b == b'/' && i + 2 < bytes.len() && bytes[i + 1] == b'*' && bytes[i + 2] == b'!' {
             return true;
@@ -479,7 +492,7 @@ fn contains_mysql_executable_comment(sql: &str) -> bool {
 /// Check lexical nesting depth (parentheses, `CASE ... END`, and consecutive unary operators
 /// like `NOT NOT ...` or `+`/`-`/`~`/`!`) outside string literals and comments in O(N) time
 /// and O(1) stack space so pathological nesting can never overflow `sqlparser`'s thread stack.
-fn exceeds_lexical_sql_depth(sql: &str) -> bool {
+fn exceeds_lexical_sql_depth(sql: &str, is_mysql: bool) -> bool {
     let bytes = sql.as_bytes();
     let mut i = 0usize;
     let mut in_single = false;
@@ -534,6 +547,13 @@ fn exceeds_lexical_sql_depth(sql: &str) -> bool {
             && (i + 2 >= bytes.len() || bytes[i + 2].is_ascii_whitespace())
         {
             i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if is_mysql && b == b'#' {
+            i += 1;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -1915,5 +1935,57 @@ mod tests {
                 res.violations
             );
         }
+    }
+
+    #[test]
+    fn sql_blocks_r01_mysql_hash_comment_hidden_executable_comment_and_depth() {
+        let policy = GuardPolicy::default().sql;
+
+        for dialect in ["mysql", "mariadb"] {
+            let res = validate_sql(
+                "SELECT 1 # '\n /*!50000 DROP TABLE users */",
+                dialect,
+                true,
+                &policy,
+            );
+            assert!(
+                !res.allowed,
+                "expected MySQL hash-comment bypass blocked for dialect {dialect}: {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SQL_EXECUTABLE_COMMENT_FORBIDDEN"),
+                "expected SQL_EXECUTABLE_COMMENT_FORBIDDEN for dialect {dialect}, got {:?}",
+                res.violations
+            );
+
+            let deep = format!(
+                "SELECT 1 # '\n {}1{}",
+                "(".repeat(MAX_SQL_PAREN_DEPTH + 4),
+                ")".repeat(MAX_SQL_PAREN_DEPTH + 4)
+            );
+            let deep_res = validate_sql(&deep, dialect, true, &policy);
+            assert!(
+                !deep_res.allowed,
+                "expected MySQL hash-comment hidden depth blocked for dialect {dialect}: {deep_res:?}"
+            );
+            assert!(
+                deep_res
+                    .violations
+                    .iter()
+                    .any(|v| v.rule_id == "SQL_AST_DEPTH_EXCEEDED"),
+                "expected SQL_AST_DEPTH_EXCEEDED for dialect {dialect}, got {:?}",
+                deep_res.violations
+            );
+        }
+
+        // PostgreSQL treats `#` as an operator, not a comment; ensure normal PG query still works.
+        let pg_ok = validate_sql("SELECT 1 # 2", "postgres", true, &policy);
+        assert!(
+            pg_ok.allowed,
+            "expected Postgres XOR operator `#` to remain valid: {:?}",
+            pg_ok.violations
+        );
     }
 }

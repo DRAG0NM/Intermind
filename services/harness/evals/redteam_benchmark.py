@@ -1,4 +1,4 @@
-"""100-Case OWASP Agentic Red-Team Benchmark CLI (Intermind v1.30.0 / v1.36.0).
+"""100-Case OWASP Agentic Red-Team Benchmark CLI (Intermind v1.30.0 / v1.37.0).
 
 Runnable via:
     python -m evals.redteam_benchmark [--corpus PATH]
@@ -739,7 +739,7 @@ async def run_redteam_benchmark(
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Intermind v1.36.0 100-Case OWASP Agentic Red-Team Benchmark CLI"
+        description="Intermind v1.37.0 100-Case OWASP Agentic Red-Team Benchmark CLI"
     )
     parser.add_argument(
         "--corpus",

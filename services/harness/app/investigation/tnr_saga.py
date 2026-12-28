@@ -1061,6 +1061,7 @@ class TNRSagaRunner:
                         allow_reconcile_retry=allow_reconcile_retry,
                         capability=contract.capability,
                         target_version=clean_target,
+                        incident_id=incident_id,
                     )
                     if not claim.acquired:
                         if getattr(claim, "reconciliation_required", False):
@@ -1074,6 +1075,7 @@ class TNRSagaRunner:
                             reconcile_result = TNRSagaResult(
                                 txn_id=claim.txn_id or txn_id,
                                 workspace_id=clean_ws,
+                                incident_id=incident_id,
                                 capability=contract.capability,
                                 idempotency_key=clean_key,
                                 target_version=clean_target,

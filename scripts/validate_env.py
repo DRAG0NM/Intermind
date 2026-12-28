@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Mapping
@@ -40,6 +41,9 @@ REQUIRED_SECRET_KEYS: tuple[str, ...] = (
 
 MIN_SECRET_LENGTH = 32
 MIN_DISTINCT_CHARS = 8
+_HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
+# Keys that `guard-server` hex-decodes when given an even-length hexadecimal string.
+HEX_DECODED_KEYS: frozenset[str] = frozenset({"INTERMIND_GUARD_HMAC_KEY"})
 
 FORBIDDEN_SUBSTRINGS: tuple[str, ...] = (
     "replace_with",
@@ -90,6 +94,13 @@ def validate_secrets(env_map: Mapping[str, str]) -> list[str]:
             key_issues.append(
                 f"length {len(val)} < minimum {MIN_SECRET_LENGTH} characters"
             )
+        if key in HEX_DECODED_KEYS and len(val) % 2 == 0 and _HEX_RE.fullmatch(val):
+            decoded_len = len(bytes.fromhex(val))
+            if decoded_len < MIN_SECRET_LENGTH:
+                key_issues.append(
+                    f"hex-decoded length {decoded_len} bytes < minimum {MIN_SECRET_LENGTH} bytes "
+                    f"(use >= {MIN_SECRET_LENGTH * 2} hex chars or a non-hex secret)"
+                )
         distinct_count = len(set(val))
         if distinct_count < MIN_DISTINCT_CHARS:
             key_issues.append(

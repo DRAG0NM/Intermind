@@ -64,10 +64,17 @@ func (r *stubPgRows) Scan(dest ...any) error {
 	return nil
 }
 
+type stubPgRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r stubPgRow) Scan(dest ...any) error { return r.scanFn(dest...) }
+
 type stubTx struct {
 	execCalls  []recordedCall
 	queryCalls []recordedCall
 	queryFn    func(sql string, args ...any) (pgx.Rows, error)
+	queryRowFn func(sql string, args ...any) pgx.Row
 	committed  bool
 	rolledBack bool
 }
@@ -82,6 +89,13 @@ func (t *stubTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, er
 		return t.queryFn(sql, args...)
 	}
 	return &stubPgRows{}, nil
+}
+func (t *stubTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	t.queryCalls = append(t.queryCalls, recordedCall{sql: sql, args: args})
+	if t.queryRowFn != nil {
+		return t.queryRowFn(sql, args...)
+	}
+	return stubPgRow{scanFn: func(...any) error { return pgx.ErrNoRows }}
 }
 func (t *stubTx) Commit(_ context.Context) error   { t.committed = true; return nil }
 func (t *stubTx) Rollback(_ context.Context) error { t.rolledBack = true; return nil }
@@ -135,23 +149,61 @@ func TestPgxAuditRepoEnforcesRLSAndSQLContracts(t *testing.T) {
 
 	tx := &stubTx{}
 	r := &PgxAuditRepo{db: &stubPool{tx: tx}}
-	if err := r.AppendAudit(ctx, entry); err != nil {
-		t.Fatalf("AppendAudit failed: %v", err)
+	chained, err := r.AppendAuditChained(ctx, entry)
+	if err != nil {
+		t.Fatalf("AppendAuditChained failed: %v", err)
 	}
-	if !tx.committed || len(tx.execCalls) != 2 {
-		t.Fatalf("expected committed tx with 2 execs (set_config + insert), committed=%v calls=%d", tx.committed, len(tx.execCalls))
+	if !tx.committed || len(tx.execCalls) != 3 {
+		t.Fatalf("expected committed tx with 3 execs (set_config + advisory_lock + insert), committed=%v calls=%d", tx.committed, len(tx.execCalls))
 	}
 	if !strings.Contains(tx.execCalls[0].sql, "app.current_workspace_id") || tx.execCalls[0].args[0] != ws.String() {
 		t.Fatalf("expected set_config first with ws=%s, got %+v", ws, tx.execCalls[0])
 	}
-	if !strings.Contains(tx.execCalls[1].sql, "cp.compliance_audits") {
-		t.Fatalf("expected insert targeting cp.compliance_audits, got:\n%s", tx.execCalls[1].sql)
+	if !strings.Contains(tx.execCalls[1].sql, "pg_advisory_xact_lock") || tx.execCalls[1].args[0] != ws.String() {
+		t.Fatalf("expected pg_advisory_xact_lock second with ws=%s, got %+v", ws, tx.execCalls[1])
+	}
+	if !strings.Contains(tx.execCalls[2].sql, "cp.compliance_audits") || !strings.Contains(tx.execCalls[2].sql, "chain_hash") {
+		t.Fatalf("expected insert targeting cp.compliance_audits with chain_hash, got:\n%s", tx.execCalls[2].sql)
+	}
+	if chained.PrevHash != domain.AuditGenesisPrevHash || chained.ChainHash == "" {
+		t.Fatalf("expected chained genesis entry, got prev=%q chain=%q", chained.PrevHash, chained.ChainHash)
+	}
+
+	// Second entry links onto previous chain_hash.
+	entry2, err := domain.NewAuditEntry(
+		"audit-002",
+		ws,
+		"alice",
+		"compliance.verify",
+		"urn:evidence:b2",
+		"allow",
+		nil,
+		now.Add(time.Second),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx2 := &stubTx{
+		queryRowFn: func(sql string, _ ...any) pgx.Row {
+			return stubPgRow{scanFn: func(dest ...any) error {
+				*(dest[0].(*string)) = chained.ChainHash
+				return nil
+			}}
+		},
+	}
+	r.db = &stubPool{tx: tx2}
+	chained2, err := r.AppendAuditChained(ctx, entry2)
+	if err != nil {
+		t.Fatalf("second AppendAuditChained failed: %v", err)
+	}
+	if chained2.PrevHash != chained.ChainHash {
+		t.Fatalf("expected prev_hash=%q, got %q", chained.ChainHash, chained2.PrevHash)
 	}
 
 	listTx := &stubTx{
 		queryFn: func(sql string, _ ...any) (pgx.Rows, error) {
-			if !strings.Contains(sql, "cp.compliance_audits") {
-				t.Fatalf("expected query targeting cp.compliance_audits, got:\n%s", sql)
+			if !strings.Contains(sql, "cp.compliance_audits") || !strings.Contains(sql, "ORDER BY seq DESC") {
+				t.Fatalf("expected query targeting cp.compliance_audits ordered by seq DESC, got:\n%s", sql)
 			}
 			return &stubPgRows{
 				data: [][]any{
@@ -163,6 +215,8 @@ func TestPgxAuditRepoEnforcesRLSAndSQLContracts(t *testing.T) {
 						"urn:evidence:b1",
 						"allow",
 						[]byte(`{"file_count":2}`),
+						chained.PrevHash,
+						chained.ChainHash,
 						now,
 					},
 				},
@@ -174,7 +228,51 @@ func TestPgxAuditRepoEnforcesRLSAndSQLContracts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListAudit failed: %v", err)
 	}
-	if !listTx.committed || len(items) != 1 || items[0].ID != "audit-001" || items[0].Action != "compliance.export_evidence_bundle" {
+	if !listTx.committed || len(items) != 1 || items[0].ID != "audit-001" || items[0].ChainHash != chained.ChainHash {
 		t.Fatalf("unexpected listed audit items: %+v", items)
+	}
+
+	chronoTx := &stubTx{
+		queryFn: func(sql string, _ ...any) (pgx.Rows, error) {
+			if !strings.Contains(sql, "ORDER BY seq ASC") {
+				t.Fatalf("expected chronological query ordered by seq ASC, got:\n%s", sql)
+			}
+			return &stubPgRows{
+				data: [][]any{
+					{
+						"audit-001",
+						ws.String(),
+						"alice",
+						"compliance.export_evidence_bundle",
+						"urn:evidence:b1",
+						"allow",
+						[]byte(`{"file_count":2}`),
+						chained.PrevHash,
+						chained.ChainHash,
+						now,
+					},
+					{
+						"audit-002",
+						ws.String(),
+						"alice",
+						"compliance.verify",
+						"urn:evidence:b2",
+						"allow",
+						[]byte(`{}`),
+						chained2.PrevHash,
+						chained2.ChainHash,
+						now.Add(time.Second),
+					},
+				},
+			}, nil
+		},
+	}
+	r.db = &stubPool{tx: chronoTx}
+	chrono, err := r.ListAuditChronological(ctx, ws)
+	if err != nil {
+		t.Fatalf("ListAuditChronological failed: %v", err)
+	}
+	if n, err := domain.VerifyAuditChain(ws, chrono); err != nil || n != 2 {
+		t.Fatalf("expected VerifyAuditChain=2, got n=%d err=%v", n, err)
 	}
 }

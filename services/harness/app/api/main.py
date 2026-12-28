@@ -44,6 +44,7 @@ from ag_ui.core import (
 )
 from ag_ui.encoder import EventEncoder
 from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -128,7 +129,50 @@ _DEFAULT_LIVE_MONTY_CODE = (
     "{'metric_keys': list(prefetch.keys()), 'metric_count': len(prefetch), 'metrics': prefetch}"
 )
 _MIN_PRODUCTION_SECRET_BYTES = 32
-_MIN_PRODUCTION_UNIQUE_CHARS = 6
+_MIN_PRODUCTION_UNIQUE_CHARS = 8
+_DEV_DEFAULT_CORS_ORIGINS: tuple[str, ...] = (
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+)
+
+
+def _resolve_cors_origins() -> list[str]:
+    """Parse INTERMIND_CORS_ORIGINS; default to local Vite dev origins outside production."""
+    raw = os.getenv("INTERMIND_CORS_ORIGINS", "").strip()
+    if raw:
+        return [item.strip() for item in raw.split(",") if item.strip()]
+    if is_production_env():
+        return []
+    return list(_DEV_DEFAULT_CORS_ORIGINS)
+
+
+class SecurityHeadersMiddleware:
+    """Pure ASGI middleware adding baseline security headers (including SSE responses)."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: dict[str, Any], receive: Any, send: Any) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send_with_headers(message: dict[str, Any]) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers") or ())
+                existing = {k.lower() for k, _ in raw_headers}
+                defaults = (
+                    (b"x-content-type-options", b"nosniff"),
+                    (b"x-frame-options", b"DENY"),
+                    (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                )
+                for key, val in defaults:
+                    if key not in existing:
+                        raw_headers.append((key, val))
+                message = {**message, "headers": raw_headers}
+            await send(message)
+
+        await self.app(scope, receive, _send_with_headers)
 _FORBIDDEN_SECRET_PATTERNS: tuple[str, ...] = (
     "replace_with",
     "replace-with",
@@ -727,7 +771,10 @@ async def _stream_live_investigation_events(
 
     ws_uuid = UUID(workspace_id)
     now_utc = datetime.now(timezone.utc)
-    existing_incident: IncidentDTO | None = app_state.incident_service.get_incident(incident_id)
+    existing_incident: IncidentDTO | None = app_state.incident_service.get_incident(
+        incident_id,
+        workspace_id=workspace_id,
+    )
     if existing_incident is None and getattr(app_state, "incident_pg_repo", None) is not None:
         existing_incident = await app_state.incident_pg_repo.get_incident(workspace_id, incident_id)
         if existing_incident is not None:
@@ -1035,11 +1082,13 @@ def create_app(
     effective_auth_secret: str = (
         auth_secret if auth_secret is not None else (settings.auth_secret or secrets.token_hex(32))
     )
-    effective_eval_secret: str = (
-        eval_signing_secret
+    raw_eval_secret = (
+        eval_signing_secret.strip()
         if eval_signing_secret is not None
-        else (settings.eval_signing_secret or secrets.token_hex(32))
+        else settings.eval_signing_secret
     )
+    eval_signing_key_configured = bool(raw_eval_secret)
+    effective_eval_secret: str = raw_eval_secret or secrets.token_hex(32)
     effective_metrics_token: str | None = (
         metrics_token.strip() if metrics_token is not None else (settings.metrics_token or None)
     )
@@ -1075,114 +1124,121 @@ def create_app(
         worker_task: asyncio.Task[None] | None = None
         monty_warmed = False
 
-        if tnr_executor is None and settings.control_plane_url:
-            managed_tnr_executor = ControlPlaneTNRExecutor(
-                control_plane_url=settings.control_plane_url,
-                control_plane_token=settings.control_plane_token,
-                auth_secret=effective_auth_secret,
-                prometheus_url=settings.prometheus_url,
-                timeout_sec=settings.tnr_timeout_ms / 1000.0,
-            )
-            app_instance.state.tnr_executor = managed_tnr_executor
-            app_instance.state.tnr_executor_mode = "live_control_plane"
-            logger.info(
-                "Initialized live ControlPlaneTNRExecutor targeting %s",
-                settings.control_plane_url,
-            )
-
-        if not settings.disable_monty_warmup:
-            try:
-                await warm_codemode_pool()
-                monty_warmed = True
-                app_instance.state.monty_pool_warm = True
-            except Exception:
-                logger.warning(
-                    "AsyncMonty warmup failed during lifespan startup; will lazily retry on demand",
-                    exc_info=True,
-                )
-
-        if memory_store is None and settings.database_url_configured:
-            if pg_repo_factory is not None:
-                managed_pg_repo = pg_repo_factory(settings.database_url)
-            else:
-                managed_pg_repo = PgBiTemporalRepository(
-                    database_url=settings.database_url,
-                    max_scan_tuples=settings.hnsw_max_scan_tuples,
-                )
-            open_fn = getattr(managed_pg_repo, "open", None)
-            if callable(open_fn):
-                await open_fn()
-            app_instance.state.memory_store = managed_pg_repo
-            app_instance.state.storage_backend = "postgres"
-            logger.info("Initialized PostgreSQL bi-temporal memory repository")
-
-            shared_pool = getattr(managed_pg_repo, "_pool", None)
-            if pg_tnr_store_factory is not None:
-                managed_tnr_pg_store = pg_tnr_store_factory(settings.database_url)
-                open_tnr = getattr(managed_tnr_pg_store, "open", None)
-                if callable(open_tnr):
-                    await open_tnr()
-                owns_tnr_pg_store = True
-            elif shared_pool is not None:
-                managed_tnr_pg_store = PgTNRLedgerStore(pool=shared_pool)
-
-            if managed_tnr_pg_store is not None:
-                app_instance.state.tnr_pg_store = managed_tnr_pg_store
-                if hasattr(app_instance.state.tnr_runner, "set_pg_ledger_store"):
-                    app_instance.state.tnr_runner.set_pg_ledger_store(managed_tnr_pg_store)
-
-            if pg_incident_repo_factory is not None:
-                managed_incident_pg_repo = pg_incident_repo_factory(settings.database_url)
-                open_inc = getattr(managed_incident_pg_repo, "open", None)
-                if callable(open_inc):
-                    await open_inc()
-                owns_incident_pg_repo = True
-            elif shared_pool is not None:
-                managed_incident_pg_repo = PgIncidentRepository(pool=shared_pool)
-
-            if managed_incident_pg_repo is not None:
-                app_instance.state.incident_pg_repo = managed_incident_pg_repo
-                if hasattr(app_instance.state.incident_service, "set_pg_repo"):
-                    app_instance.state.incident_service.set_pg_repo(managed_incident_pg_repo)
-
-        if settings.nats_url_configured:
-            projector = TopologyEntityProjector(app_instance.state.memory_store)
-            alert_consumer = TelemetryAlertConsumer(app_instance.state.incident_service)
-            if events_worker_factory is not None:
-                worker = events_worker_factory(
-                    projector=projector,
-                    alert_consumer=alert_consumer,
-                    nats_url=settings.nats_url,
-                )
-            else:
-                worker = HarnessEventsWorker(
-                    projector=projector,
-                    alert_consumer=alert_consumer,
-                    nats_url=settings.nats_url,
-                    nats_token=settings.nats_token,
-                    nats_user=settings.nats_user,
-                    nats_password=settings.nats_password,
-                    nats_tls_enabled=settings.nats_tls_enabled,
-                    event_signing_secret=settings.event_signing_secret,
-                    strict_source_verification=settings.event_signing_strict or is_production_env(),
-                )
-            app_instance.state.events_worker = worker
-
-            async def _run_events_worker() -> None:
-                await worker.start()
-                app_instance.state.events_worker_active = True
-                stop_event = asyncio.Event()
-                await stop_event.wait()
-
-            worker_task = asyncio.create_task(
-                _run_events_worker(),
-                name="intermind-harness-events-worker",
-            )
-            app_instance.state.events_worker_task = worker_task
-            # Yield once so fast-starting workers bind immediately.
-            await asyncio.sleep(0)
-
         try:
+            if tnr_executor is None and settings.control_plane_url:
+                managed_tnr_executor = ControlPlaneTNRExecutor(
+                    control_plane_url=settings.control_plane_url,
+                    control_plane_token=settings.control_plane_token,
+                    auth_secret=effective_auth_secret,
+                    prometheus_url=settings.prometheus_url,
+                    timeout_sec=settings.tnr_timeout_ms / 1000.0,
+                )
+                app_instance.state.tnr_executor = managed_tnr_executor
+                app_instance.state.tnr_executor_mode = "live_control_plane"
+                logger.info(
+                    "Initialized live ControlPlaneTNRExecutor targeting %s",
+                    settings.control_plane_url,
+                )
+
+            if not settings.disable_monty_warmup:
+                try:
+                    await warm_codemode_pool()
+                    monty_warmed = True
+                    app_instance.state.monty_pool_warm = True
+                except Exception:
+                    logger.warning(
+                        "AsyncMonty warmup failed during lifespan startup; will lazily retry on demand",
+                        exc_info=True,
+                    )
+
+            if memory_store is None and settings.database_url_configured:
+                if pg_repo_factory is not None:
+                    managed_pg_repo = pg_repo_factory(settings.database_url)
+                else:
+                    managed_pg_repo = PgBiTemporalRepository(
+                        database_url=settings.database_url,
+                        max_scan_tuples=settings.hnsw_max_scan_tuples,
+                    )
+                open_fn = getattr(managed_pg_repo, "open", None)
+                if callable(open_fn):
+                    await open_fn()
+                app_instance.state.memory_store = managed_pg_repo
+                app_instance.state.storage_backend = "postgres"
+                logger.info("Initialized PostgreSQL bi-temporal memory repository")
+
+                shared_pool = getattr(managed_pg_repo, "_pool", None)
+                if pg_tnr_store_factory is not None:
+                    managed_tnr_pg_store = pg_tnr_store_factory(settings.database_url)
+                    open_tnr = getattr(managed_tnr_pg_store, "open", None)
+                    if callable(open_tnr):
+                        await open_tnr()
+                    owns_tnr_pg_store = True
+                elif shared_pool is not None:
+                    managed_tnr_pg_store = PgTNRLedgerStore(pool=shared_pool)
+
+                if managed_tnr_pg_store is not None:
+                    app_instance.state.tnr_pg_store = managed_tnr_pg_store
+                    if hasattr(app_instance.state.tnr_runner, "set_pg_ledger_store"):
+                        app_instance.state.tnr_runner.set_pg_ledger_store(managed_tnr_pg_store)
+
+                if pg_incident_repo_factory is not None:
+                    managed_incident_pg_repo = pg_incident_repo_factory(settings.database_url)
+                    open_inc = getattr(managed_incident_pg_repo, "open", None)
+                    if callable(open_inc):
+                        await open_inc()
+                    owns_incident_pg_repo = True
+                elif shared_pool is not None:
+                    managed_incident_pg_repo = PgIncidentRepository(pool=shared_pool)
+
+                if managed_incident_pg_repo is not None:
+                    app_instance.state.incident_pg_repo = managed_incident_pg_repo
+                    if hasattr(app_instance.state.incident_service, "set_pg_repo"):
+                        app_instance.state.incident_service.set_pg_repo(managed_incident_pg_repo)
+
+            if settings.nats_url_configured:
+                projector = TopologyEntityProjector(app_instance.state.memory_store)
+                alert_consumer = TelemetryAlertConsumer(app_instance.state.incident_service)
+                if events_worker_factory is not None:
+                    worker = events_worker_factory(
+                        projector=projector,
+                        alert_consumer=alert_consumer,
+                        nats_url=settings.nats_url,
+                    )
+                else:
+                    worker = HarnessEventsWorker(
+                        projector=projector,
+                        alert_consumer=alert_consumer,
+                        nats_url=settings.nats_url,
+                        nats_token=settings.nats_token,
+                        nats_user=settings.nats_user,
+                        nats_password=settings.nats_password,
+                        nats_tls_enabled=settings.nats_tls_enabled,
+                        event_signing_secret=settings.event_signing_secret,
+                        strict_source_verification=settings.event_signing_strict or is_production_env(),
+                    )
+                app_instance.state.events_worker = worker
+
+                async def _run_events_worker() -> None:
+                    try:
+                        await worker.start()
+                        app_instance.state.events_worker_active = True
+                        stop_event = asyncio.Event()
+                        await stop_event.wait()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        app_instance.state.events_worker_active = False
+                        logger.exception("HarnessEventsWorker failed during startup or runtime")
+                        raise
+
+                worker_task = asyncio.create_task(
+                    _run_events_worker(),
+                    name="intermind-harness-events-worker",
+                )
+                app_instance.state.events_worker_task = worker_task
+                # Yield once so fast-starting workers bind immediately.
+                await asyncio.sleep(0)
+
             yield
         finally:
             if worker_task is not None:
@@ -1235,13 +1291,23 @@ def create_app(
 
     fastapi_app = FastAPI(
         title="Intermind v1 Harness",
-        version="1.36.0",
+        version="1.37.0",
         lifespan=lifespan,
     )
     fastapi_app.add_middleware(BodySizeLimitMiddleware, max_body_bytes=body_limit)
     active_metrics: IntermindMetricsRegistry = metrics or metrics_registry
     fastapi_app.add_middleware(PrometheusMetricsMiddleware, registry=active_metrics)
     fastapi_app.add_middleware(RequestIDMiddleware)
+    cors_origins = _resolve_cors_origins()
+    if cors_origins:
+        fastapi_app.add_middleware(
+            CORSMiddleware,
+            allow_origins=cors_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["*"],
+        )
+    fastapi_app.add_middleware(SecurityHeadersMiddleware)
     fastapi_app.state.metrics_registry = active_metrics
 
     fastapi_app.state.memory_store = store
@@ -1262,6 +1328,7 @@ def create_app(
     fastapi_app.state.chatops_nonce_cache = ReplayNonceCache()
     fastapi_app.state.auth_secret = effective_auth_secret
     fastapi_app.state.eval_signing_secret = effective_eval_secret
+    fastapi_app.state.eval_signing_key_configured = eval_signing_key_configured
     fastapi_app.state.metrics_token = effective_metrics_token
     fastapi_app.state.offline_vcr_demo = effective_demo
     fastapi_app.state.default_workspace_id = settings.default_workspace_id
@@ -1297,7 +1364,7 @@ def create_app(
         return {
             "status": "ok",
             "service": "intermind-harness",
-            "version": "1.36.0",
+            "version": "1.37.0",
             "offlineVcrDemo": fastapi_app.state.offline_vcr_demo,
             "storageBackend": fastapi_app.state.storage_backend,
             "natsWorkerActive": bool(fastapi_app.state.events_worker_active),
@@ -1483,6 +1550,11 @@ def create_app(
                 if cached is None:
                     card, cases = await run_eval_suite(
                         signing_secret=fastapi_app.state.eval_signing_secret,
+                        signing_key_mode=(
+                            "configured_hmac"
+                            if fastapi_app.state.eval_signing_key_configured
+                            else "ephemeral_dev"
+                        ),
                         tnr_execution_mode=fastapi_app.state.tnr_executor_mode,
                     )
                     payload = {
@@ -1496,11 +1568,11 @@ def create_app(
 
         etag, raw_bytes = cached
         if request.headers.get("if-none-match") == etag:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=300"})
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=300"})
         return Response(
             content=raw_bytes,
             media_type="application/json",
-            headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+            headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
         )
 
     @fastapi_app.get("/api/v1/evals/retriever-ab")
@@ -1527,11 +1599,11 @@ def create_app(
 
         etag, raw_bytes = cached
         if request.headers.get("if-none-match") == etag:
-            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "public, max-age=300"})
+            return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "private, max-age=300"})
         return Response(
             content=raw_bytes,
             media_type="application/json",
-            headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+            headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
         )
 
     @fastapi_app.get("/api/v1/guard/status")
@@ -1572,7 +1644,12 @@ def create_app(
                 if cached is None:
                     try:
                         scorecard = await run_chaos_benchmark(
-                            signing_secret=fastapi_app.state.eval_signing_secret
+                            signing_secret=fastapi_app.state.eval_signing_secret,
+                            signing_key_mode=(
+                                "configured_hmac"
+                                if fastapi_app.state.eval_signing_key_configured
+                                else "ephemeral_dev"
+                            ),
                         )
                     except Exception as exc:
                         logger.exception("Chaos benchmark execution failed")
@@ -1581,7 +1658,7 @@ def create_app(
                             detail={
                                 "code": ErrorCode.COMMON_INTERNAL.value,
                                 "error": "chaos_benchmark_unavailable",
-                                "message": f"Chaos benchmark temporarily unavailable: {exc}",
+                                "message": "Chaos benchmark temporarily unavailable. Check server logs for details.",
                             },
                         ) from exc
                     raw_bytes = json.dumps(
@@ -1597,12 +1674,12 @@ def create_app(
         if request.headers.get("if-none-match") == etag:
             return Response(
                 status_code=304,
-                headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+                headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
             )
         return Response(
             content=raw_bytes,
             media_type="application/json",
-            headers={"ETag": etag, "Cache-Control": "public, max-age=300"},
+            headers={"ETag": etag, "Cache-Control": "private, max-age=300"},
         )
 
     @fastapi_app.post("/api/v1/memory/sleep/run")
@@ -1650,7 +1727,10 @@ def create_app(
         return data
 
     async def _require_workspace_incident(incident_id: str, workspace_id: str) -> IncidentDTO:
-        inc = fastapi_app.state.incident_service.get_incident(incident_id)
+        inc = fastapi_app.state.incident_service.get_incident(
+            incident_id,
+            workspace_id=workspace_id,
+        )
         if inc is None and fastapi_app.state.incident_pg_repo is not None:
             inc = await fastapi_app.state.incident_pg_repo.get_incident(workspace_id, incident_id)
             if inc is not None:
@@ -1877,17 +1957,10 @@ def create_app(
             allowed_roles=OPERATOR_ROLES,
             allow_demo_readonly=False,
         )
-        incident = fastapi_app.state.incident_service.get_incident(incident_id)
-        if incident is None and fastapi_app.state.incident_pg_repo is not None:
-            incident = await fastapi_app.state.incident_pg_repo.get_incident(
-                principal.workspace_id,
-                incident_id,
-            )
-            if incident is not None:
-                fastapi_app.state.incident_service.register_incident(incident)
+        incident = await _require_workspace_incident(incident_id, principal.workspace_id)
         target_urn = (
             str(body.args.get("urn") or "").strip()
-            or (incident.primary_urn if incident is not None else "")
+            or incident.primary_urn
         )
         active_executor: TNRExecutor | None = fastapi_app.state.tnr_executor
         try:
@@ -1924,6 +1997,7 @@ def create_app(
             updated_inc = fastapi_app.state.incident_service.update_status(
                 incident_id,
                 "mitigated",
+                workspace_id=principal.workspace_id,
             )
             if updated_inc is not None and fastapi_app.state.incident_pg_repo is not None:
                 await fastapi_app.state.incident_pg_repo.upsert_incident(updated_inc)
@@ -1938,6 +2012,7 @@ def create_app(
                     "approvedBy": result.approved_by,
                     "simulated": True,
                 },
+                workspace_id=principal.workspace_id,
             )
             if updated_inc is not None and fastapi_app.state.incident_pg_repo is not None:
                 await fastapi_app.state.incident_pg_repo.upsert_incident(updated_inc)
@@ -1952,7 +2027,7 @@ def create_app(
             allow_demo_readonly=True,
         )
         return {
-            "version": "1.36.0",
+            "version": "1.37.0",
             "tnr_executor_mode": fastapi_app.state.tnr_executor_mode,
             "tnrExecutorMode": fastapi_app.state.tnr_executor_mode,
             "control_plane_configured": fastapi_app.state.tnr_executor is not None
@@ -2017,6 +2092,7 @@ def create_app(
             updated_inc = fastapi_app.state.incident_service.update_status(
                 reconciled.incident_id,
                 "mitigated",
+                workspace_id=ws,
             )
             if updated_inc is None and fastapi_app.state.incident_pg_repo is not None:
                 existing_inc = await fastapi_app.state.incident_pg_repo.get_incident(
@@ -2027,6 +2103,7 @@ def create_app(
                     updated_inc = fastapi_app.state.incident_service.update_status(
                         reconciled.incident_id,
                         "mitigated",
+                        workspace_id=ws,
                     )
             if updated_inc is not None:
                 incident_mitigated_actual = True
@@ -2118,6 +2195,13 @@ def create_app(
 
         action_value = callback.action.value
         incident = fastapi_app.state.incident_service.get_incident(callback.incident_id)
+        if incident is None and fastapi_app.state.incident_pg_repo is not None:
+            incident = await fastapi_app.state.incident_pg_repo.get_incident(
+                fastapi_app.state.default_workspace_id,
+                callback.incident_id,
+            )
+            if incident is not None:
+                fastapi_app.state.incident_service.register_incident(incident)
         workspace_id = (
             str(incident.workspace_id)
             if incident is not None
@@ -2140,9 +2224,12 @@ def create_app(
                 updated = fastapi_app.state.incident_service.update_status(
                     callback.incident_id,
                     "investigating",
+                    workspace_id=workspace_id,
                 )
                 if updated is not None:
                     incident_status = updated.status
+                    if fastapi_app.state.incident_pg_repo is not None:
+                        await fastapi_app.state.incident_pg_repo.upsert_incident(updated)
             elif incident is None:
                 incident_status = "investigating"
             confirmation_note = f"Acknowledged by {verified_actor}."
@@ -2184,9 +2271,12 @@ def create_app(
                     updated = fastapi_app.state.incident_service.update_status(
                         callback.incident_id,
                         "mitigated",
+                        workspace_id=workspace_id,
                     )
                     if updated is not None:
                         incident_status = updated.status
+                        if fastapi_app.state.incident_pg_repo is not None:
+                            await fastapi_app.state.incident_pg_repo.upsert_incident(updated)
                 else:
                     incident_status = "mitigated"
             elif tnr_result.state == TNRState.SUCCEEDED and tnr_result.simulated:
@@ -2199,10 +2289,13 @@ def create_app(
                     "simulated": True,
                 }
                 if incident is not None:
-                    fastapi_app.state.incident_service.record_simulated_remediation(
+                    updated = fastapi_app.state.incident_service.record_simulated_remediation(
                         callback.incident_id,
                         last_simulated_remediation,
+                        workspace_id=workspace_id,
                     )
+                    if updated is not None and fastapi_app.state.incident_pg_repo is not None:
+                        await fastapi_app.state.incident_pg_repo.upsert_incident(updated)
             confirmation_note = (
                 f"TNR approved by {verified_actor}: txn={tnr_result.txn_id} "
                 f"state={tnr_result.state.value}"
@@ -2263,6 +2356,23 @@ def create_app(
         monty_code: str | None = None,
         can_persist_incident: bool = False,
     ) -> StreamingResponse:
+        # H-03: Reject cross-workspace incidents before opening the SSE stream.
+        ws_inc = fastapi_app.state.incident_service.get_incident(
+            incident_id,
+            workspace_id=workspace_id,
+        )
+        if ws_inc is None and fastapi_app.state.incident_service.has_incident_in_other_workspace(
+            incident_id,
+            workspace_id,
+        ):
+            raise HTTPException(
+                status_code=404,
+                detail={
+                    "code": ErrorCode.COMMON_INVALID_ARGUMENT.value,
+                    "error": "incident_not_found",
+                    "message": f"Incident '{incident_id}' not found in workspace '{workspace_id}'",
+                },
+            )
         encoder = EventEncoder(accept=request.headers.get("accept"))
         last_event_id = _parse_last_event_id(request.headers.get("last-event-id"))
         # M3-06: Scope replay cache strictly by (workspace_id, actor_id, incident_id, run_id)
@@ -2323,15 +2433,18 @@ def create_app(
                         continue
                     yield f"id: {seq}\n{encoder.encode(event)}"
             finally:
-                if next_task is not None and not next_task.done():
-                    next_task.cancel()
-                    try:
-                        await next_task
-                    except (asyncio.CancelledError, StopAsyncIteration):
-                        pass
-                aclose = getattr(stream_iter, "aclose", None)
-                if callable(aclose):
-                    await aclose()
+                try:
+                    if next_task is not None and not next_task.done():
+                        next_task.cancel()
+                        try:
+                            await next_task
+                        except (asyncio.CancelledError, StopAsyncIteration):
+                            pass
+                finally:
+                    # H-11: Always close stream_iter even if awaiting next_task raises.
+                    aclose = getattr(stream_iter, "aclose", None)
+                    if callable(aclose):
+                        await aclose()
 
             if recorded:
                 replay_cache[cache_key] = recorded
@@ -2362,6 +2475,17 @@ def create_app(
             allowed_roles=READER_ROLES,
             allow_demo_readonly=True,
         )
+        is_operator = (not principal.is_demo) and principal.has_any_role(OPERATOR_ROLES)
+        # H-10: Restrict caller-supplied ?monty_code= strictly to authenticated operators.
+        if monty_code is not None and monty_code.strip() and not is_operator:
+            raise HTTPException(
+                status_code=403,
+                detail={
+                    "code": ErrorCode.COMMON_INVALID_ARGUMENT.value,
+                    "error": "monty_code_forbidden",
+                    "message": "Caller-supplied monty_code requires an authenticated operator role",
+                },
+            )
         effective_thread_id = (thread_id or f"thread_{incident_id}").strip()
         effective_run_id = (run_id or f"run_{incident_id}").strip()
         messages = (

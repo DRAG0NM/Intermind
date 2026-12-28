@@ -232,7 +232,11 @@ func (c *RemoteGuardClient) postJSON(ctx context.Context, path string, payload a
 		return errors.New("intermind-guard response exceeded 1 MiB limit")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("intermind-guard %s returned status %d: %s", path, resp.StatusCode, strings.TrimSpace(string(body)))
+		msg := strings.TrimSpace(string(body))
+		if len(msg) > 512 {
+			msg = msg[:512]
+		}
+		return fmt.Errorf("intermind-guard %s returned status %d: %s", path, resp.StatusCode, msg)
 	}
 	if err := json.Unmarshal(body, out); err != nil {
 		return fmt.Errorf("decode guard response %s: %w", path, err)

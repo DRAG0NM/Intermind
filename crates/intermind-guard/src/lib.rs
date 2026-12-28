@@ -149,6 +149,99 @@ mod python_bindings {
     }
 }
 
+#[cfg(any(feature = "wasm", test))]
+fn load_policy_fail_closed(policy_yaml: Option<&str>) -> Result<GuardPolicy, GuardError> {
+    match policy_yaml {
+        Some(yaml) => GuardPolicy::from_yaml(yaml),
+        None => Ok(GuardPolicy::default()),
+    }
+}
+
+#[cfg(any(feature = "wasm", test))]
+fn validate_shell_json_impl(command: &str, policy_yaml: Option<&str>) -> String {
+    let policy = match load_policy_fail_closed(policy_yaml) {
+        Ok(p) => p,
+        Err(err) => {
+            let res = ShellValidationResult {
+                allowed: false,
+                violations: vec![PolicyViolation {
+                    rule_id: "POLICY_PARSE_ERROR".to_string(),
+                    message: format!("invalid policy_yaml: {err}"),
+                    token: String::new(),
+                }],
+                detected_binaries: Vec::new(),
+            };
+            return serde_json::to_string(&res).unwrap_or_else(|_| {
+                r#"{"allowed":false,"violations":[],"detected_binaries":[]}"#.to_string()
+            });
+        }
+    };
+    let res = crate::validate_shell(command, &policy.shell);
+    serde_json::to_string(&res).unwrap_or_else(|e| {
+        serde_json::json!({ "allowed": false, "error": e.to_string() }).to_string()
+    })
+}
+
+#[cfg(any(feature = "wasm", test))]
+fn validate_sql_json_impl(
+    sql: &str,
+    dialect: &str,
+    readonly_only: bool,
+    policy_yaml: Option<&str>,
+) -> String {
+    let policy = match load_policy_fail_closed(policy_yaml) {
+        Ok(p) => p,
+        Err(err) => {
+            let res = SqlValidationResult {
+                allowed: false,
+                normalized_sql: String::new(),
+                violations: vec![PolicyViolation {
+                    rule_id: "POLICY_PARSE_ERROR".to_string(),
+                    message: format!("invalid policy_yaml: {err}"),
+                    token: String::new(),
+                }],
+                limit_enforced: false,
+            };
+            return serde_json::to_string(&res).unwrap_or_else(|_| {
+                r#"{"allowed":false,"normalized_sql":"","violations":[],"limit_enforced":false}"#
+                    .to_string()
+            });
+        }
+    };
+    let res = crate::validate_sql(sql, dialect, readonly_only, &policy.sql);
+    serde_json::to_string(&res).unwrap_or_else(|e| {
+        serde_json::json!({ "allowed": false, "error": e.to_string() }).to_string()
+    })
+}
+
+#[cfg(any(feature = "wasm", test))]
+fn redact_text_json_impl(text: &str, session_key: &str, policy_yaml: Option<&str>) -> String {
+    let policy = match load_policy_fail_closed(policy_yaml) {
+        Ok(p) => p,
+        Err(err) => {
+            return serde_json::json!({
+                "allowed": false,
+                "redacted_text": "",
+                "entries": [],
+                "contains_secrets": true,
+                "error": format!("invalid policy_yaml: {err}")
+            })
+            .to_string();
+        }
+    };
+    let res = crate::redact_text(text, session_key.as_bytes(), &policy.redaction);
+    serde_json::to_string(&res).unwrap_or_else(|e| {
+        serde_json::json!({
+            "allowed": false,
+            "redacted_text": "",
+            "entries": [],
+            "contains_secrets": true,
+            "error": e.to_string()
+        })
+        .to_string()
+    })
+}
+
 #[cfg(feature = "wasm")]
 mod wasm_bindings {
     use super::*;
@@ -156,12 +249,7 @@ mod wasm_bindings {
 
     #[wasm_bindgen]
     pub fn validate_shell_json(command: &str, policy_yaml: Option<String>) -> String {
-        let policy = policy_yaml
-            .as_deref()
-            .and_then(|y| GuardPolicy::from_yaml(y).ok())
-            .unwrap_or_default();
-        let res = crate::validate_shell(command, &policy.shell);
-        serde_json::to_string(&res).unwrap_or_else(|e| format!(r#"{{"allowed":false,"error":"{e}"}}"#))
+        validate_shell_json_impl(command, policy_yaml.as_deref())
     }
 
     #[wasm_bindgen]
@@ -171,23 +259,12 @@ mod wasm_bindings {
         readonly_only: bool,
         policy_yaml: Option<String>,
     ) -> String {
-        let policy = policy_yaml
-            .as_deref()
-            .and_then(|y| GuardPolicy::from_yaml(y).ok())
-            .unwrap_or_default();
-        let res = crate::validate_sql(sql, dialect, readonly_only, &policy.sql);
-        serde_json::to_string(&res).unwrap_or_else(|e| format!(r#"{{"allowed":false,"error":"{e}"}}"#))
+        validate_sql_json_impl(sql, dialect, readonly_only, policy_yaml.as_deref())
     }
 
     #[wasm_bindgen]
     pub fn redact_text_json(text: &str, session_key: &str, policy_yaml: Option<String>) -> String {
-        let policy = policy_yaml
-            .as_deref()
-            .and_then(|y| GuardPolicy::from_yaml(y).ok())
-            .unwrap_or_default();
-        let res = crate::redact_text(text, session_key.as_bytes(), &policy.redaction);
-        serde_json::to_string(&res)
-            .unwrap_or_else(|e| format!(r#"{{"contains_secrets":false,"error":"{e}"}}"#))
+        redact_text_json_impl(text, session_key, policy_yaml.as_deref())
     }
 }
 
@@ -1500,5 +1577,33 @@ mod tests {
             );
             assert_eq!(res.redacted_text, benign);
         }
+    }
+
+    #[test]
+    fn wasm_json_helpers_fail_closed_on_invalid_policy_yaml() {
+        let bad_yaml = Some(":::invalid: [yaml");
+
+        let sh_raw = validate_shell_json_impl("ps aux", bad_yaml);
+        let sh: serde_json::Value = serde_json::from_str(&sh_raw).expect("valid shell JSON");
+        assert_eq!(sh["allowed"], false);
+        assert_eq!(sh["violations"][0]["rule_id"], "POLICY_PARSE_ERROR");
+
+        let sq_raw = validate_sql_json_impl("SELECT 1", "postgres", true, bad_yaml);
+        let sq: serde_json::Value = serde_json::from_str(&sq_raw).expect("valid sql JSON");
+        assert_eq!(sq["allowed"], false);
+        assert_eq!(sq["violations"][0]["rule_id"], "POLICY_PARSE_ERROR");
+
+        let rd_raw = redact_text_json_impl("password=supersecret", "sess-k", bad_yaml);
+        let rd: serde_json::Value = serde_json::from_str(&rd_raw).expect("valid redact JSON");
+        assert_eq!(rd["allowed"], false);
+        assert_eq!(rd["redacted_text"], "");
+        assert_eq!(rd["contains_secrets"], true);
+        assert!(rd["error"].as_str().is_some_and(|s| s.contains("invalid policy_yaml")));
+        assert!(!rd_raw.contains("supersecret"));
+
+        // Valid None policy still succeeds.
+        let ok_raw = validate_shell_json_impl("ps aux", None);
+        let ok: serde_json::Value = serde_json::from_str(&ok_raw).expect("valid shell JSON");
+        assert_eq!(ok["allowed"], true);
     }
 }

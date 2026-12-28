@@ -19,7 +19,7 @@ from app.shared.config import is_production_env
 from evals.pave_scorer import EvalCaseResult
 
 DEFAULT_EVALUATION_MODE = "deterministic_vcr_regression"
-PLATFORM_VERSION = "1.36.0"
+PLATFORM_VERSION = "1.37.0"
 SigningKeyMode = Literal["configured_hmac", "ephemeral_dev"]
 _ENV_SIGNING_SECRET = (
     os.getenv("INTERMIND_HARNESS_CARD_HMAC_SECRET", "").strip()
@@ -173,6 +173,7 @@ def build_harness_card(
     evaluation_provenance: EvaluationProvenance | None = None,
     platform_version: str = PLATFORM_VERSION,
     signing_secret: str | None = None,
+    signing_key_mode: SigningKeyMode | None = None,
     generated_at: datetime | None = None,
 ) -> HarnessCard:
     """Aggregate EvalCaseResult rows into a canonically HMAC-signed HarnessCard."""
@@ -227,7 +228,11 @@ def build_harness_card(
                 "INTERMIND_HARNESS_CARD_HMAC_SECRET or INTERMIND_EVAL_SIGNING_SECRET "
                 "must be at least 32 bytes when INTERMIND_ENV is production/prod"
             )
-    signing_key_mode: SigningKeyMode = "configured_hmac" if configured_secret else "ephemeral_dev"
+    effective_signing_key_mode: SigningKeyMode = (
+        signing_key_mode
+        if signing_key_mode is not None
+        else ("configured_hmac" if configured_secret else "ephemeral_dev")
+    )
     effective_secret = configured_secret or _EPHEMERAL_SIGNING_SECRET
 
     canonical = _canonical_card_bytes(
@@ -235,7 +240,7 @@ def build_harness_card(
         platform_version=platform_version,
         evaluation_mode=evaluation_mode,
         evaluation_provenance=provenance,
-        signing_key_mode=signing_key_mode,
+        signing_key_mode=effective_signing_key_mode,
         model_id=model_id,
         prompt_ver=prompt_ver,
         tool_manifest_hash=tool_manifest_hash,
@@ -263,7 +268,7 @@ def build_harness_card(
         platform_version=platform_version,
         evaluation_mode=evaluation_mode,
         evaluation_provenance=provenance,
-        signing_key_mode=signing_key_mode,
+        signing_key_mode=effective_signing_key_mode,
         model_id=model_id,
         prompt_ver=prompt_ver,
         tool_manifest_hash=tool_manifest_hash,

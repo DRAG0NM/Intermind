@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -135,9 +136,9 @@ func TestHealthHandlerDefaultWorkspaceAndFailure(t *testing.T) {
 		t.Fatalf("expected default workspace %q, got %q", app.DefaultWorkspaceID, resp.WorkspaceID)
 	}
 
-	// Failing DB pinger -> 503.
+	// Failing DB pinger -> 503 with redacted DSN.
 	failingSvc := app.NewService(nil).WithDBPinger(func(context.Context) error {
-		return errors.New("postgres down")
+		return errors.New("dial failed postgres://cp_role:supersecretpass@127.0.0.1:5432/intermind")
 	})
 	failRouter := gin.New()
 	failRouter.GET("/healthz", healthhttp.NewHandler(failingSvc, reg).Healthz)
@@ -145,6 +146,12 @@ func TestHealthHandlerDefaultWorkspaceAndFailure(t *testing.T) {
 	failRouter.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 when pinger fails, got %d: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "supersecretpass") {
+		t.Fatalf("expected 503 health response to redact DSN password, got: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] in 503 health message, got: %s", w.Body.String())
 	}
 
 	// Workspace-scoped repo receives exact actor workspace ID.

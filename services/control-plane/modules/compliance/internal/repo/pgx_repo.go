@@ -18,20 +18,34 @@ import (
 const (
 	sqlSetLocalWorkspace = `SELECT set_config('app.current_workspace_id', $1, true)`
 
+	sqlAdvisoryLockAuditChain = `SELECT pg_advisory_xact_lock(hashtextextended('cp_audit_chain:' || $1, 0))`
+
+	sqlLatestAuditChainHash = `
+SELECT chain_hash
+FROM cp.compliance_audits
+ORDER BY seq DESC
+LIMIT 1`
+
 	sqlInsertComplianceAudit = `
 INSERT INTO cp.compliance_audits (
-	workspace_id, audit_id, actor_id, action, resource_urn, outcome, payload, entry_hash, recorded_at
+	workspace_id, audit_id, actor_id, action, resource_urn, outcome, payload, entry_hash, prev_hash, chain_hash, recorded_at
 ) VALUES (
-	$1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8, $9
+	$1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11
 )
 ON CONFLICT (workspace_id, audit_id) DO NOTHING`
 
 	sqlListComplianceAudits = `
 SELECT
-	audit_id, workspace_id::text, actor_id, action, resource_urn, outcome, payload, recorded_at
+	audit_id, workspace_id::text, actor_id, action, resource_urn, outcome, payload, prev_hash, chain_hash, recorded_at
 FROM cp.compliance_audits
-ORDER BY recorded_at DESC
+ORDER BY seq DESC
 LIMIT $1`
+
+	sqlListComplianceAuditsChronological = `
+SELECT
+	audit_id, workspace_id::text, actor_id, action, resource_urn, outcome, payload, prev_hash, chain_hash, recorded_at
+FROM cp.compliance_audits
+ORDER BY seq ASC`
 
 	sqlUpsertLegalHold = `
 INSERT INTO cp.legal_holds (
@@ -55,6 +69,7 @@ ORDER BY created_at DESC`
 type pgxTx interface {
 	Exec(ctx context.Context, sql string, arguments ...any) error
 	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	Commit(ctx context.Context) error
 	Rollback(ctx context.Context) error
 }
@@ -78,6 +93,10 @@ func (a pgxTxAdapter) Exec(ctx context.Context, sql string, arguments ...any) er
 
 func (a pgxTxAdapter) Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error) {
 	return a.tx.Query(ctx, sql, args...)
+}
+
+func (a pgxTxAdapter) QueryRow(ctx context.Context, sql string, args ...any) pgx.Row {
+	return a.tx.QueryRow(ctx, sql, args...)
 }
 
 func (a pgxTxAdapter) Commit(ctx context.Context) error   { return a.tx.Commit(ctx) }
@@ -149,18 +168,37 @@ func (r *PgxAuditRepo) withWorkspaceTx(ctx context.Context, ws contracts.Workspa
 	return nil
 }
 
-func (r *PgxAuditRepo) AppendAudit(ctx context.Context, entry domain.AuditEntry) error {
+// AppendAuditChained appends entry onto its workspace SHA-256 hash chain inside a
+// serialized RLS transaction (using pg_advisory_xact_lock per workspace) and returns the chained entry.
+func (r *PgxAuditRepo) AppendAuditChained(ctx context.Context, entry domain.AuditEntry) (domain.AuditEntry, error) {
+	// Truncate to microsecond precision to match PostgreSQL TIMESTAMPTZ storage cleanly.
+	entry.RecordedAt = entry.RecordedAt.UTC().Truncate(time.Microsecond)
 	payload := []byte(`{}`)
 	if len(entry.Details) > 0 {
 		b, err := json.Marshal(entry.Details)
 		if err != nil {
-			return fmt.Errorf("marshal audit payload: %w", err)
+			return domain.AuditEntry{}, fmt.Errorf("marshal audit payload: %w", err)
 		}
 		payload = b
 	}
 	entryHash := ComputeAuditEntryHash(entry, payload)
-	return r.withWorkspaceTx(ctx, entry.WorkspaceID, func(tx pgxTx) error {
-		return tx.Exec(
+	var stored domain.AuditEntry
+	err := r.withWorkspaceTx(ctx, entry.WorkspaceID, func(tx pgxTx) error {
+		if err := tx.Exec(ctx, sqlAdvisoryLockAuditChain, entry.WorkspaceID.String()); err != nil {
+			return fmt.Errorf("acquire audit chain advisory lock: %w", err)
+		}
+		prevHash := domain.AuditGenesisPrevHash
+		var latest string
+		if err := tx.QueryRow(ctx, sqlLatestAuditChainHash).Scan(&latest); err != nil {
+			if !errors.Is(err, pgx.ErrNoRows) {
+				return fmt.Errorf("load latest audit chain hash: %w", err)
+			}
+		} else if latest != "" {
+			prevHash = latest
+		}
+		entry.PrevHash = prevHash
+		entry.ChainHash = domain.ComputeChainedAuditHash(prevHash, entry)
+		if err := tx.Exec(
 			ctx,
 			sqlInsertComplianceAudit,
 			entry.WorkspaceID.String(),
@@ -171,67 +209,116 @@ func (r *PgxAuditRepo) AppendAudit(ctx context.Context, entry domain.AuditEntry)
 			entry.Decision,
 			payload,
 			entryHash,
+			entry.PrevHash,
+			entry.ChainHash,
 			entry.RecordedAt.UTC(),
-		)
+		); err != nil {
+			return err
+		}
+		stored = entry
+		return nil
 	})
+	if err != nil {
+		return domain.AuditEntry{}, err
+	}
+	return stored, nil
+}
+
+func (r *PgxAuditRepo) AppendAudit(ctx context.Context, entry domain.AuditEntry) error {
+	_, err := r.AppendAuditChained(ctx, entry)
+	return err
+}
+
+func scanAuditRows(rows pgx.Rows) ([]domain.AuditEntry, error) {
+	out := make([]domain.AuditEntry, 0)
+	for rows.Next() {
+		var (
+			auditID     string
+			workspaceID string
+			actorID     string
+			action      string
+			resourceURN string
+			outcome     string
+			payload     []byte
+			prevHash    string
+			chainHash   string
+			recordedAt  time.Time
+		)
+		if err := rows.Scan(
+			&auditID,
+			&workspaceID,
+			&actorID,
+			&action,
+			&resourceURN,
+			&outcome,
+			&payload,
+			&prevHash,
+			&chainHash,
+			&recordedAt,
+		); err != nil {
+			return nil, err
+		}
+		var details map[string]any
+		if len(payload) > 0 {
+			if err := json.Unmarshal(payload, &details); err != nil {
+				return nil, err
+			}
+		}
+		entry, err := domain.NewAuditEntry(
+			auditID,
+			contracts.WorkspaceID(workspaceID),
+			actorID,
+			action,
+			resourceURN,
+			outcome,
+			details,
+			recordedAt,
+		)
+		if err != nil {
+			return nil, err
+		}
+		entry.PrevHash = prevHash
+		entry.ChainHash = chainHash
+		out = append(out, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// ListAuditChronological returns all audit entries for ws in chronological (seq ASC) order
+// for tamper-evident hash-chain verification on live PostgreSQL 17.
+func (r *PgxAuditRepo) ListAuditChronological(ctx context.Context, ws contracts.WorkspaceID) ([]domain.AuditEntry, error) {
+	var out []domain.AuditEntry
+	err := r.withWorkspaceTx(ctx, ws, func(tx pgxTx) error {
+		rows, err := tx.Query(ctx, sqlListComplianceAuditsChronological)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		out, err = scanAuditRows(rows)
+		return err
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (r *PgxAuditRepo) ListAudit(ctx context.Context, ws contracts.WorkspaceID, limit int) ([]domain.AuditEntry, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 50
 	}
-	out := make([]domain.AuditEntry, 0)
+	var out []domain.AuditEntry
 	err := r.withWorkspaceTx(ctx, ws, func(tx pgxTx) error {
 		rows, err := tx.Query(ctx, sqlListComplianceAudits, limit)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		for rows.Next() {
-			var (
-				auditID     string
-				workspaceID string
-				actorID     string
-				action      string
-				resourceURN string
-				outcome     string
-				payload     []byte
-				recordedAt  time.Time
-			)
-			if err := rows.Scan(
-				&auditID,
-				&workspaceID,
-				&actorID,
-				&action,
-				&resourceURN,
-				&outcome,
-				&payload,
-				&recordedAt,
-			); err != nil {
-				return err
-			}
-			var details map[string]any
-			if len(payload) > 0 {
-				if err := json.Unmarshal(payload, &details); err != nil {
-					return err
-				}
-			}
-			entry, err := domain.NewAuditEntry(
-				auditID,
-				contracts.WorkspaceID(workspaceID),
-				actorID,
-				action,
-				resourceURN,
-				outcome,
-				details,
-				recordedAt,
-			)
-			if err != nil {
-				return err
-			}
-			out = append(out, entry)
-		}
-		return rows.Err()
+		out, err = scanAuditRows(rows)
+		return err
 	})
 	if err != nil {
 		return nil, err

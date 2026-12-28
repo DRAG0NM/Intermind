@@ -843,7 +843,9 @@ class PgBiTemporalRepository:
                     else:
                         await cur.execute(
                             "UPDATE harness.bi_temporal_facts "
-                            "SET invalidated_at = now() "
+                            "SET invalidated_at = now(), "
+                            "    memtx_zone = 'quarantined', "
+                            "    taint_level = 'blocked' "
                             "WHERE workspace_id = %s "
                             "  AND recorded_at >= %s "
                             "  AND provenance_hash = ANY(%s::text[]) "

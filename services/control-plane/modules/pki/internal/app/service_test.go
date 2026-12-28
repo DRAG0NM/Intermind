@@ -211,3 +211,49 @@ func TestPKIServiceRevokeSVIDAndValidation(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestPKIServiceMemoryRevocationHardCapAndOnRevokedHook(t *testing.T) {
+	ctx := context.Background()
+	svc, err := app.NewService(domain.DefaultTrustDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.WithMaxRevocationEntries(3)
+
+	var hookedWS contracts.WorkspaceID
+	var hookedSerial, hookedAgent string
+	svc.SetOnRevoked(func(ws contracts.WorkspaceID, serial, agentID string) {
+		hookedWS = ws
+		hookedSerial = serial
+		hookedAgent = agentID
+	})
+
+	ws := contracts.WorkspaceID("ws_pki_cap")
+	issued := make([]app.IssuedSVID, 5)
+	for i := 0; i < 5; i++ {
+		svid, err := svc.IssueSVID(ws, "agent-cap", time.Hour, nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		issued[i] = svid
+		if err := svc.RevokeSVID(ctx, ws.String(), svid.Leaf.SerialNumber.String()); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Hook must receive the latest revoked SVID's agent metadata.
+	lastSerial := issued[4].Leaf.SerialNumber.String()
+	if hookedWS != ws || hookedSerial != lastSerial || hookedAgent != "agent-cap" {
+		t.Fatalf("unexpected onRevoked hook args: ws=%s serial=%s agent=%s", hookedWS, hookedSerial, hookedAgent)
+	}
+
+	// With FIFO cap=3, the newest 3 revocations remain enforced while the oldest 2 were evicted.
+	for i := 2; i < 5; i++ {
+		if _, err := svc.VerifySVID(issued[i].Leaf); !errors.Is(err, app.ErrSVIDRevoked) {
+			t.Fatalf("expected newest revoked serial[%d] to return ErrSVIDRevoked, got %v", i, err)
+		}
+	}
+	if _, err := svc.VerifySVID(issued[0].Leaf); err != nil {
+		t.Fatalf("expected oldest evicted serial[0] to no longer be in bounded revocation map, got %v", err)
+	}
+}

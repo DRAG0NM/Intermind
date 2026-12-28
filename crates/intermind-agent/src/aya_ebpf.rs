@@ -12,7 +12,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ebpf_probe::{AyaRingEvent, DependencyEdge, ProbeError};
+use crate::ebpf_probe::{AyaRingEvent, DependencyEdge, ProbeError, MAX_DISCOVERED_EDGES};
 
 pub const SOCK_CONNECT_EVENT_SIZE: usize = 32;
 pub const BPF_FS_PATH: &str = "/sys/fs/bpf";
@@ -149,7 +149,14 @@ impl SockConnectEvent {
                 frame_size: SOCK_CONNECT_EVENT_SIZE,
             });
         }
-        let mut out = Vec::with_capacity(bytes.len() / SOCK_CONNECT_EVENT_SIZE);
+        let count = bytes.len() / SOCK_CONNECT_EVENT_SIZE;
+        if count > MAX_DISCOVERED_EDGES {
+            return Err(ProbeError::BatchTooLarge {
+                count,
+                max: MAX_DISCOVERED_EDGES,
+            });
+        }
+        let mut out = Vec::with_capacity(count);
         for chunk in bytes.chunks_exact(SOCK_CONNECT_EVENT_SIZE) {
             out.push(Self::from_le_bytes(chunk)?);
         }
@@ -549,5 +556,19 @@ mod tests {
 
         // Live host probe must never panic.
         let _host = EbpfKernelCapabilities::probe();
+    }
+
+    #[test]
+    fn sock_connect_event_decode_batch_rejects_oversized_batch() {
+        let oversized = vec![0u8; (MAX_DISCOVERED_EDGES + 1) * SOCK_CONNECT_EVENT_SIZE];
+        let err = SockConnectEvent::decode_batch(&oversized)
+            .expect_err("oversized batch must fail before allocating");
+        assert!(matches!(
+            err,
+            ProbeError::BatchTooLarge {
+                count,
+                max,
+            } if count == MAX_DISCOVERED_EDGES + 1 && max == MAX_DISCOVERED_EDGES
+        ));
     }
 }

@@ -543,6 +543,35 @@ func TestPgOutboxStoreDiscoveryResumableCursorFairness(t *testing.T) {
 	}
 }
 
+func TestPgOutboxStoreBoundsTrackedMapsAndDeletesOnClaimLost(t *testing.T) {
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	store := NewPgOutboxStore(nil)
+	store.maxTrackedWorkspaces = 3
+	store.maxTrackedRecords = 4
+
+	for i := 1; i <= 6; i++ {
+		ws := contracts.WorkspaceID("01944000-0000-7000-8000-" + padHex12(i))
+		recID := "01945000-0000-7000-8000-" + padHex12(i)
+		store.trackRecordWorkspace(recID, ws)
+	}
+	if got := len(store.workspaces); got != 3 {
+		t.Fatalf("expected bounded workspaces=3, got %d", got)
+	}
+	if got := len(store.recordWS); got != 4 {
+		t.Fatalf("expected bounded recordWS=4, got %d", got)
+	}
+
+	// MarkPublished returning ErrOutboxClaimLost must delete the recordWS entry.
+	targetRec := "01945000-0000-7000-8000-" + padHex12(6)
+	store.db = &stubPgOutboxPool{tx: &stubPgOutboxTx{rowsAffected: 0}}
+	if err := store.MarkPublished(context.Background(), targetRec, now); !errors.Is(err, ErrOutboxClaimLost) {
+		t.Fatalf("expected ErrOutboxClaimLost, got %v", err)
+	}
+	if _, exists := store.recordWS[targetRec]; exists {
+		t.Fatalf("expected recordWS[%s] deleted on ErrOutboxClaimLost", targetRec)
+	}
+}
+
 func padHex12(n int) string {
 	const digits = "0123456789abcdef"
 	var b [12]byte

@@ -31,6 +31,14 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const HTTP_IO_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default maximum concurrent HTTP bridge requests.
 const DEFAULT_HTTP_MAX_CONCURRENCY: usize = 64;
+/// Maximum concurrent HTTP 503 overload rejection tasks spawned when saturated.
+const MAX_HTTP_OVERLOAD_REJECTION_TASKS: usize = 16;
+/// Maximum concurrent gRPC RPCs per HTTP/2 connection.
+const GRPC_CONCURRENCY_LIMIT_PER_CONNECTION: usize = 64;
+/// HTTP/2 keepalive ping interval for gRPC servers.
+const GRPC_HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// HTTP/2 keepalive timeout for gRPC servers.
+const GRPC_HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum number of HTTP request headers accepted per request (RFC 9112 DoS bound).
 const MAX_HTTP_HEADERS: usize = 64;
 
@@ -105,6 +113,7 @@ struct GuardState {
     allow_non_readonly_sql: bool,
     api_token: Option<Arc<Vec<u8>>>,
     http_semaphore: Arc<Semaphore>,
+    overload_semaphore: Arc<Semaphore>,
     metrics: Arc<GuardMetrics>,
 }
 
@@ -1025,21 +1034,28 @@ where
                 handle_http_stream(stream, state).await;
             });
         }
-        Err(_) => {
-            tokio::spawn(async move {
-                let resp = HttpResponse::error(
-                    503,
-                    "Service Unavailable",
-                    "guard HTTP concurrency limit exceeded",
-                );
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(500),
-                    resp.write_to(&mut stream),
-                )
-                .await;
-                let _ = tokio::time::timeout(Duration::from_millis(100), stream.shutdown()).await;
-            });
-        }
+        Err(_) => match state.overload_semaphore.clone().try_acquire_owned() {
+            Ok(reject_permit) => {
+                tokio::spawn(async move {
+                    let _reject_permit = reject_permit;
+                    let resp = HttpResponse::error(
+                        503,
+                        "Service Unavailable",
+                        "guard HTTP concurrency limit exceeded",
+                    );
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(500),
+                        resp.write_to(&mut stream),
+                    )
+                    .await;
+                    let _ = tokio::time::timeout(Duration::from_millis(100), stream.shutdown()).await;
+                });
+            }
+            Err(_) => {
+                // Overload rejection pool saturated; drop immediately to bound spawned tasks.
+                drop(stream);
+            }
+        },
     }
 }
 
@@ -1118,14 +1134,35 @@ pub(crate) fn is_production_env(raw: &str) -> bool {
 }
 
 /// Validate that production secrets meet minimum length, non-placeholder, and entropy
-/// requirements when `INTERMIND_ENV` is `"production"` or `"prod"` (case-insensitive).
+/// requirements when `INTERMIND_ENV` is `"production"` or `"prod"` (case-insensitive),
+/// and reject `INTERMIND_DEV_ALLOW_REQUEST_PUBKEY=true` in production mode.
+#[cfg(test)]
 pub(crate) fn validate_production_secrets(
     env_mode: &str,
     api_token: &str,
     hmac_key: &str,
 ) -> Result<(), String> {
+    validate_production_secrets_with_flags(
+        env_mode,
+        api_token,
+        hmac_key,
+        parse_env_bool("INTERMIND_DEV_ALLOW_REQUEST_PUBKEY"),
+    )
+}
+
+pub(crate) fn validate_production_secrets_with_flags(
+    env_mode: &str,
+    api_token: &str,
+    hmac_key: &str,
+    allow_request_biscuit_pubkey: bool,
+) -> Result<(), String> {
     if !is_production_env(env_mode) {
         return Ok(());
+    }
+    if allow_request_biscuit_pubkey {
+        return Err(
+            "INTERMIND_DEV_ALLOW_REQUEST_PUBKEY=true is forbidden in production mode".to_string(),
+        );
     }
     validate_secret_strength("INTERMIND_GUARD_API_TOKEN", api_token)?;
     validate_secret_strength("INTERMIND_GUARD_HMAC_KEY", hmac_key)?;
@@ -1215,16 +1252,26 @@ fn default_listen_addr() -> String {
     }
 }
 
-fn load_biscuit_pubkey() -> Option<PublicKey> {
-    let raw = env::var("INTERMIND_GUARD_BISCUIT_PUBKEY_HEX")
-        .or_else(|_| env::var("INTERMIND_GUARD_BISCUIT_PUBKEY"))
-        .ok()?;
+fn parse_biscuit_pubkey(raw: Option<&str>) -> Result<Option<PublicKey>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return None;
+        return Ok(None);
     }
-    let bytes = hex::decode(trimmed).ok()?;
-    PublicKey::from_bytes(&bytes).ok()
+    let bytes = hex::decode(trimmed)
+        .map_err(|e| format!("invalid INTERMIND_GUARD_BISCUIT_PUBKEY_HEX hex: {e}"))?;
+    let pk = PublicKey::from_bytes(&bytes)
+        .map_err(|e| format!("invalid INTERMIND_GUARD_BISCUIT_PUBKEY_HEX Ed25519 key: {e}"))?;
+    Ok(Some(pk))
+}
+
+fn load_biscuit_pubkey() -> Result<Option<PublicKey>, String> {
+    let raw = env::var("INTERMIND_GUARD_BISCUIT_PUBKEY_HEX")
+        .or_else(|_| env::var("INTERMIND_GUARD_BISCUIT_PUBKEY"))
+        .ok();
+    parse_biscuit_pubkey(raw.as_deref())
 }
 
 fn resolve_max_concurrency(env_val: Option<&str>) -> usize {
@@ -1263,21 +1310,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Fail-closed: refuse to start if policy file is missing or invalid YAML.
     let policy = Arc::new(GuardPolicy::from_file(&policy_path)?);
 
+    let allow_non_readonly_sql = parse_env_bool("INTERMIND_GUARD_ALLOW_NON_READONLY_SQL");
+    let allow_request_biscuit_pubkey = parse_env_bool("INTERMIND_DEV_ALLOW_REQUEST_PUBKEY");
     let env_mode = env::var("INTERMIND_ENV").unwrap_or_default();
     let env_api_token = env::var("INTERMIND_GUARD_API_TOKEN").unwrap_or_default();
     let env_hmac_key = env::var("INTERMIND_GUARD_HMAC_KEY").ok();
-    validate_production_secrets(
+    validate_production_secrets_with_flags(
         &env_mode,
         &env_api_token,
         env_hmac_key.as_deref().unwrap_or_default(),
+        allow_request_biscuit_pubkey,
     )?;
 
     let allow_ephemeral = parse_env_bool("INTERMIND_DEV_ALLOW_EPHEMERAL_KEY");
     let hmac_key = Arc::new(resolve_hmac_key(env_hmac_key.as_deref(), allow_ephemeral)?);
 
-    let allow_non_readonly_sql = parse_env_bool("INTERMIND_GUARD_ALLOW_NON_READONLY_SQL");
-    let allow_request_biscuit_pubkey = parse_env_bool("INTERMIND_DEV_ALLOW_REQUEST_PUBKEY");
-    let biscuit_public_key = load_biscuit_pubkey();
+    let biscuit_public_key = load_biscuit_pubkey()?;
     let api_token = load_api_token();
     let max_concurrency =
         resolve_max_concurrency(env::var("INTERMIND_GUARD_MAX_CONCURRENCY").ok().as_deref());
@@ -1290,6 +1338,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         allow_non_readonly_sql,
         api_token,
         http_semaphore: Arc::new(Semaphore::new(max_concurrency)),
+        overload_semaphore: Arc::new(Semaphore::new(MAX_HTTP_OVERLOAD_REJECTION_TASKS)),
         metrics: Arc::new(GuardMetrics::default()),
     };
 
@@ -1368,7 +1417,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
             let stream = UnixListenerStream::new(uds);
             Server::builder()
-                .add_service(GuardServiceServer::new(svc))
+                .timeout(HTTP_IO_TIMEOUT)
+                .concurrency_limit_per_connection(GRPC_CONCURRENCY_LIMIT_PER_CONNECTION)
+                .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+                .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+                .add_service(GuardServiceServer::new(svc).max_decoding_message_size(MAX_HTTP_BODY_BYTES))
                 .serve_with_incoming_shutdown(stream, grpc_shutdown)
                 .await?;
             let _ = std::fs::remove_file(path);
@@ -1383,7 +1436,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else if let Some(tcp_addr) = addr.strip_prefix("tcp://") {
         let socket_addr: SocketAddr = tcp_addr.parse()?;
         Server::builder()
-            .add_service(GuardServiceServer::new(svc))
+            .timeout(HTTP_IO_TIMEOUT)
+            .concurrency_limit_per_connection(GRPC_CONCURRENCY_LIMIT_PER_CONNECTION)
+            .http2_keepalive_interval(Some(GRPC_HTTP2_KEEPALIVE_INTERVAL))
+            .http2_keepalive_timeout(Some(GRPC_HTTP2_KEEPALIVE_TIMEOUT))
+            .add_service(GuardServiceServer::new(svc).max_decoding_message_size(MAX_HTTP_BODY_BYTES))
             .serve_with_shutdown(socket_addr, grpc_shutdown)
             .await?;
     } else {
@@ -1401,7 +1458,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(err) => {
+                eprintln!("warning: failed to install SIGTERM handler: {err}");
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 #[cfg(test)]
@@ -1420,6 +1496,7 @@ mod tests {
             allow_non_readonly_sql: false,
             api_token: None,
             http_semaphore: Arc::new(Semaphore::new(DEFAULT_HTTP_MAX_CONCURRENCY)),
+            overload_semaphore: Arc::new(Semaphore::new(MAX_HTTP_OVERLOAD_REJECTION_TASKS)),
             metrics: Arc::new(GuardMetrics::default()),
         }
     }
@@ -2530,5 +2607,71 @@ mod tests {
             wire_str.contains("\r\nX-Content-Type-Options: nosniff\r\n"),
             "missing X-Content-Type-Options header in:\n{wire_str}"
         );
+    }
+
+    #[test]
+    fn r06_parse_biscuit_pubkey_fails_closed_on_malformed_input() {
+        assert!(parse_biscuit_pubkey(None).unwrap().is_none());
+        assert!(parse_biscuit_pubkey(Some("")).unwrap().is_none());
+        assert!(parse_biscuit_pubkey(Some("   ")).unwrap().is_none());
+
+        assert!(parse_biscuit_pubkey(Some("not-valid-hex!")).is_err());
+        assert!(parse_biscuit_pubkey(Some("deadbeef")).is_err());
+
+        let kp = generate_keypair();
+        let valid_hex = hex::encode(kp.public().to_bytes());
+        let parsed = parse_biscuit_pubkey(Some(&valid_hex))
+            .expect("valid Ed25519 pubkey hex must parse")
+            .expect("non-empty valid key must return Some");
+        assert_eq!(parsed, kp.public());
+    }
+
+    #[test]
+    fn r06_rejects_dev_allow_request_pubkey_in_production() {
+        let strong_token = "9f8e7d6c5b4a39281706f5e4d3c2b1a0_guard_tok";
+        let strong_hmac = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef013579bdf2468ace0";
+
+        for mode in ["production", "prod", "PRODUCTION", "Prod"] {
+            let err = validate_production_secrets_with_flags(mode, strong_token, strong_hmac, true)
+                .expect_err("INTERMIND_DEV_ALLOW_REQUEST_PUBKEY=true must be rejected in prod");
+            assert!(
+                err.contains("INTERMIND_DEV_ALLOW_REQUEST_PUBKEY"),
+                "unexpected error for mode {mode}: {err}"
+            );
+        }
+
+        assert!(
+            validate_production_secrets_with_flags("dev", strong_token, strong_hmac, true).is_ok()
+        );
+        assert!(
+            validate_production_secrets_with_flags("production", strong_token, strong_hmac, false)
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn r05_overload_semaphore_drops_excess_connections_without_spawning() {
+        let mut state = test_state();
+        state.http_semaphore = Arc::new(Semaphore::new(0));
+        state.overload_semaphore = Arc::new(Semaphore::new(0));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let server_task = tokio::spawn(serve_http_tcp(listener, state, shutdown_rx));
+
+        let mut client = TcpStream::connect(addr).await.expect("connect");
+        let mut buf = Vec::new();
+        let read_res = tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut buf))
+            .await
+            .expect("dropped connection must close promptly");
+        // Clean EOF or connection reset are both expected when dropped immediately.
+        assert!(read_res.is_ok() || read_res.is_err());
+        assert!(buf.is_empty(), "saturated overload pool must drop without writing 503");
+
+        let _ = shutdown_tx.send(true);
+        let _ = server_task.await;
     }
 }

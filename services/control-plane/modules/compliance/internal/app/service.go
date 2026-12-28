@@ -66,6 +66,10 @@ type auditChainReader interface {
 	ListAuditChronological(ctx context.Context, ws contracts.WorkspaceID) ([]domain.AuditEntry, error)
 }
 
+type auditChainAnchorReader interface {
+	AuditChainAnchor(ws contracts.WorkspaceID) string
+}
+
 type Service struct {
 	repo      ComplianceRepository
 	pubKey    ed25519.PublicKey
@@ -150,6 +154,14 @@ func (s *Service) WithMaxBufferedLegalHolds(maxHolds int) *Service {
 	return s
 }
 
+// WithMaxBufferedAudits overrides the bounded in-memory audit log limit.
+func (s *Service) WithMaxBufferedAudits(maxAudits int) *Service {
+	if mr, ok := s.repo.(*MemoryComplianceRepository); ok && maxAudits > 0 {
+		mr.setMaxAudits(maxAudits)
+	}
+	return s
+}
+
 func (s *Service) AppendAudit(ctx context.Context, ws contracts.WorkspaceID, actorID, action, resourceURN, decision string, details map[string]any) (domain.AuditEntry, error) {
 	id, err := newUUID()
 	if err != nil {
@@ -191,7 +203,13 @@ func (s *Service) VerifyAuditChain(ctx context.Context, ws contracts.WorkspaceID
 	if err != nil {
 		return 0, err
 	}
-	return domain.VerifyAuditChain(ws, entries)
+	anchor := domain.AuditGenesisPrevHash
+	if anchorReader, ok := s.repo.(auditChainAnchorReader); ok {
+		if a := anchorReader.AuditChainAnchor(ws); a != "" {
+			anchor = a
+		}
+	}
+	return domain.VerifyAuditChainFromAnchor(ws, anchor, entries)
 }
 
 func (s *Service) ListAudit(ctx context.Context, ws contracts.WorkspaceID, limit int) ([]domain.AuditEntry, error) {
@@ -279,20 +297,22 @@ func (s *Service) VerifyEvidenceBundle(bundle domain.EvidenceBundle) error {
 // MemoryComplianceRepository is the concurrency-safe in-memory ComplianceRepository
 // with atomic per-workspace SHA-256 audit hash chaining and bounded FIFO buffers.
 type MemoryComplianceRepository struct {
-	mu        sync.RWMutex
-	maxAudits int
-	maxHolds  int
-	audits    []domain.AuditEntry
-	chainTips map[contracts.WorkspaceID]string
-	holds     []domain.LegalHold
+	mu                  sync.RWMutex
+	maxAudits           int
+	maxHolds            int
+	audits              []domain.AuditEntry
+	chainTips           map[contracts.WorkspaceID]string
+	evictedBasePrevHash map[contracts.WorkspaceID]string
+	holds               []domain.LegalHold
 }
 
 // NewMemoryComplianceRepository constructs a concurrency-safe hash-chained in-memory repository.
 func NewMemoryComplianceRepository() *MemoryComplianceRepository {
 	return &MemoryComplianceRepository{
-		maxAudits: DefaultMaxBufferedAudits,
-		maxHolds:  DefaultMaxBufferedLegalHolds,
-		chainTips: make(map[contracts.WorkspaceID]string),
+		maxAudits:           DefaultMaxBufferedAudits,
+		maxHolds:            DefaultMaxBufferedLegalHolds,
+		chainTips:           make(map[contracts.WorkspaceID]string),
+		evictedBasePrevHash: make(map[contracts.WorkspaceID]string),
 	}
 }
 
@@ -330,12 +350,52 @@ func (m *MemoryComplianceRepository) setMaxHolds(maxHolds int) {
 	}
 }
 
+func (m *MemoryComplianceRepository) setMaxAudits(maxAudits int) {
+	if maxAudits <= 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.maxAudits = maxAudits
+	if m.evictedBasePrevHash == nil {
+		m.evictedBasePrevHash = make(map[contracts.WorkspaceID]string)
+	}
+	if len(m.audits) > maxAudits {
+		drop := len(m.audits) - maxAudits
+		for i := 0; i < drop; i++ {
+			m.evictedBasePrevHash[m.audits[i].WorkspaceID] = m.audits[i].ChainHash
+		}
+		copy(m.audits, m.audits[drop:])
+		var zero domain.AuditEntry
+		for i := len(m.audits) - drop; i < len(m.audits); i++ {
+			m.audits[i] = zero
+		}
+		m.audits = m.audits[:len(m.audits)-drop]
+	}
+}
+
+// AuditChainAnchor returns the prev_hash anchor preceding the oldest retained entry for ws.
+// When no entries for ws have been evicted, it returns AuditGenesisPrevHash.
+func (m *MemoryComplianceRepository) AuditChainAnchor(ws contracts.WorkspaceID) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.evictedBasePrevHash != nil {
+		if anchor := m.evictedBasePrevHash[ws]; anchor != "" {
+			return anchor
+		}
+	}
+	return domain.AuditGenesisPrevHash
+}
+
 // AppendAuditChained links entry onto its workspace SHA-256 hash chain atomically and returns the chained entry.
 func (m *MemoryComplianceRepository) AppendAuditChained(_ context.Context, entry domain.AuditEntry) (domain.AuditEntry, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.chainTips == nil {
 		m.chainTips = make(map[contracts.WorkspaceID]string)
+	}
+	if m.evictedBasePrevHash == nil {
+		m.evictedBasePrevHash = make(map[contracts.WorkspaceID]string)
 	}
 	stored := cloneAuditEntry(entry)
 	prev := m.chainTips[stored.WorkspaceID]
@@ -352,6 +412,9 @@ func (m *MemoryComplianceRepository) AppendAuditChained(_ context.Context, entry
 	}
 	if len(m.audits) >= limit {
 		drop := len(m.audits) - limit + 1
+		for i := 0; i < drop; i++ {
+			m.evictedBasePrevHash[m.audits[i].WorkspaceID] = m.audits[i].ChainHash
+		}
 		copy(m.audits, m.audits[drop:])
 		var zero domain.AuditEntry
 		for i := len(m.audits) - drop; i < len(m.audits); i++ {

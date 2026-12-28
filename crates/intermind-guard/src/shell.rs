@@ -13,6 +13,7 @@ use crate::policy::ShellPolicy;
 use crate::{PolicyViolation, ShellValidationResult};
 
 const MAX_SUBSTITUTION_DEPTH: usize = 8;
+pub const MAX_SHELL_NESTING_DEPTH: usize = 32;
 pub const MAX_SHELL_COMMAND_BYTES: usize = 16 * 1024;
 const MAX_POLICY_CACHE_ENTRIES: usize = 64;
 
@@ -358,6 +359,7 @@ pub fn validate_shell(command: &str, policy: &ShellPolicy) -> ShellValidationRes
         detected_binaries: Vec::new(),
         seen_binaries: HashSet::new(),
         depth: 0,
+        ast_depth: 0,
     };
 
     ctx.parse_and_walk(trimmed);
@@ -376,6 +378,221 @@ struct ShellCheckContext<'a> {
     detected_binaries: Vec<String>,
     seen_binaries: HashSet<String>,
     depth: usize,
+    ast_depth: usize,
+}
+
+/// O(N) time, O(1) stack lexical nesting pre-check executed before `brush-parser`
+/// so deeply nested sub-16 KiB scripts fail closed without overflowing a 2 MiB stack.
+fn exceeds_lexical_shell_depth(script: &str) -> bool {
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut cmd_pos = true;
+    let mut at_word_start = true;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut keyword_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut dq_sub_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                dq_sub_depth += 1;
+                if paren_depth + brace_depth + keyword_depth + dq_sub_depth
+                    > MAX_SHELL_NESTING_DEPTH
+                {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            if dq_sub_depth > 0 && b == b'(' {
+                dq_sub_depth += 1;
+                if paren_depth + brace_depth + keyword_depth + dq_sub_depth
+                    > MAX_SHELL_NESTING_DEPTH
+                {
+                    return true;
+                }
+                i += 1;
+                continue;
+            }
+            if dq_sub_depth > 0 && b == b')' {
+                dq_sub_depth = dq_sub_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if b == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                bracket_depth += 1;
+                if bracket_depth > MAX_SHELL_NESTING_DEPTH {
+                    return true;
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+
+        // Backslash escape outside quotes.
+        if b == b'\\' && i + 1 < bytes.len() {
+            cmd_pos = false;
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+
+        // Comment `#` starts only at a word boundary.
+        if b == b'#' && at_word_start {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            cmd_pos = true;
+            at_word_start = true;
+            continue;
+        }
+
+        if b.is_ascii_whitespace() {
+            if b == b'\n' {
+                cmd_pos = true;
+            }
+            at_word_start = true;
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'\'' => {
+                in_single = true;
+                cmd_pos = false;
+                at_word_start = false;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                cmd_pos = false;
+                at_word_start = false;
+                i += 1;
+            }
+            b';' | b'|' | b'&' => {
+                cmd_pos = true;
+                at_word_start = true;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                if paren_depth + brace_depth + keyword_depth + dq_sub_depth
+                    > MAX_SHELL_NESTING_DEPTH
+                {
+                    return true;
+                }
+                cmd_pos = true;
+                at_word_start = true;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                cmd_pos = false;
+                at_word_start = true;
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                if paren_depth + brace_depth + keyword_depth + dq_sub_depth
+                    > MAX_SHELL_NESTING_DEPTH
+                {
+                    return true;
+                }
+                cmd_pos = true;
+                at_word_start = true;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                cmd_pos = false;
+                at_word_start = true;
+                i += 1;
+            }
+            b'[' => {
+                bracket_depth += 1;
+                if bracket_depth > MAX_SHELL_NESTING_DEPTH {
+                    return true;
+                }
+                cmd_pos = false;
+                at_word_start = false;
+                i += 1;
+            }
+            b']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                cmd_pos = false;
+                at_word_start = false;
+                i += 1;
+            }
+            _ if at_word_start && b.is_ascii_alphabetic() => {
+                let start = i;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'-')
+                {
+                    i += 1;
+                }
+                let word = &script[start..i];
+                if cmd_pos {
+                    match word {
+                        "if" | "case" | "do" => {
+                            keyword_depth += 1;
+                            if paren_depth + brace_depth + keyword_depth + dq_sub_depth
+                                > MAX_SHELL_NESTING_DEPTH
+                            {
+                                return true;
+                            }
+                            cmd_pos = true;
+                        }
+                        "fi" | "esac" | "done" => {
+                            keyword_depth = keyword_depth.saturating_sub(1);
+                            cmd_pos = false;
+                        }
+                        "then" | "else" | "elif" => {
+                            cmd_pos = true;
+                        }
+                        _ => {
+                            cmd_pos = false;
+                        }
+                    }
+                }
+                at_word_start = false;
+            }
+            _ => {
+                cmd_pos = false;
+                at_word_start = false;
+                i += 1;
+            }
+        }
+    }
+
+    false
+}
+
+/// Match GNU `getopt_long` unambiguous prefix abbreviations (e.g. `--rec` for `--recursive`).
+fn matches_gnu_long_prefix(candidate: &str, full: &str, min_prefix: &str) -> bool {
+    candidate.starts_with(min_prefix) && full.starts_with(candidate)
 }
 
 impl<'a> ShellCheckContext<'a> {
@@ -385,6 +602,17 @@ impl<'a> ShellCheckContext<'a> {
                 rule_id: "SHELL_NESTING_LIMIT".to_string(),
                 message: "command substitution nesting exceeded maximum depth".to_string(),
                 token: script.to_string(),
+            });
+            return;
+        }
+
+        if exceeds_lexical_shell_depth(script) {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_NESTING_LIMIT".to_string(),
+                message: format!(
+                    "shell nesting depth exceeded maximum allowed ({MAX_SHELL_NESTING_DEPTH})"
+                ),
+                token: format!("depth>{MAX_SHELL_NESTING_DEPTH}"),
             });
             return;
         }
@@ -731,6 +959,18 @@ impl<'a> ShellCheckContext<'a> {
     }
 
     fn walk_compound_command(&mut self, compound: &CompoundCommand) {
+        self.ast_depth += 1;
+        if self.ast_depth > MAX_SHELL_NESTING_DEPTH {
+            self.violations.push(PolicyViolation {
+                rule_id: "SHELL_NESTING_LIMIT".to_string(),
+                message: format!(
+                    "shell AST compound nesting depth exceeded maximum allowed ({MAX_SHELL_NESTING_DEPTH})"
+                ),
+                token: format!("depth>{MAX_SHELL_NESTING_DEPTH}"),
+            });
+            self.ast_depth -= 1;
+            return;
+        }
         match compound {
             CompoundCommand::BraceGroup(ast::BraceGroupCommand(list))
             | CompoundCommand::Subshell(ast::SubshellCommand(list)) => {
@@ -802,6 +1042,7 @@ impl<'a> ShellCheckContext<'a> {
                 self.scan_arithmetic_expr(&arith.expr.value, "SHELL_FORBIDDEN_ARITHMETIC");
             }
         }
+        self.ast_depth -= 1;
     }
 
     fn walk_compound_list(&mut self, list: &ast::CompoundList) {
@@ -1350,17 +1591,26 @@ impl<'a> ShellCheckContext<'a> {
             }
 
             if unq.starts_with("--") {
-                if unq == "--recursive" || unq == "--dereference-recursive" {
+                if matches_gnu_long_prefix(unq, "--recursive", "--rec")
+                    || matches_gnu_long_prefix(unq, "--dereference-recursive", "--der")
+                {
                     is_recursive = true;
                 } else if let Some((flag, val)) = unq.split_once('=') {
-                    if flag == "--directories" && val.eq_ignore_ascii_case("recurse") {
+                    let val_lc = val.to_ascii_lowercase();
+                    if matches_gnu_long_prefix(flag, "--directories", "--dir")
+                        && (val_lc == "recurse"
+                            || (val_lc.len() >= 3 && "recurse".starts_with(&val_lc)))
+                    {
                         is_recursive = true;
                     } else if matches!(flag, "--regexp" | "--file") {
                         has_explicit_pattern = true;
                     }
-                } else if unq == "--directories" {
+                } else if matches_gnu_long_prefix(unq, "--directories", "--dir") {
                     if let Some(next) = unquoted_args.get(idx + 1) {
-                        if next.eq_ignore_ascii_case("recurse") {
+                        let next_lc = next.to_ascii_lowercase();
+                        if next_lc == "recurse"
+                            || (next_lc.len() >= 3 && "recurse".starts_with(&next_lc))
+                        {
                             is_recursive = true;
                         }
                         idx += 2;
@@ -3136,5 +3386,111 @@ mod tests {
                 res.violations
             );
         }
+    }
+
+    #[test]
+    fn shell_blocks_r02_gnu_grep_long_flag_prefix_abbreviations() {
+        let policy = GuardPolicy::default().shell;
+        for cmd in [
+            "grep --rec secret /etc",
+            "grep --recu secret /etc",
+            "grep --deref secret /etc",
+            "grep --der secret /etc",
+            "grep --dir=recurse secret /etc",
+            "grep --dir=rec secret /etc",
+            "grep --directories=rec secret /etc",
+            "grep --dir recurse secret /etc",
+        ] {
+            let res = validate_shell(cmd, &policy);
+            assert!(
+                !res.allowed,
+                "expected GNU grep prefix abbreviation to be blocked: {cmd}, got {res:?}"
+            );
+            assert!(
+                res.violations
+                    .iter()
+                    .any(|v| v.rule_id == "SHELL_FORBIDDEN_GREP_TARGET"),
+                "expected SHELL_FORBIDDEN_GREP_TARGET for {cmd}, got {:?}",
+                res.violations
+            );
+        }
+
+        // Same abbreviated flags targeting safe /var/log or /tmp/intermind remain allowed.
+        for cmd in [
+            "grep --rec ERROR /var/log/app",
+            "grep --deref ERROR /tmp/intermind/logs",
+            "grep --dir=recurse ERROR /var/log/app",
+            "grep --directories=read ERROR /etc/hosts",
+        ] {
+            let res = validate_shell(cmd, &policy);
+            assert!(
+                res.allowed,
+                "expected safe grep command to pass: {cmd}, got {:?}",
+                res.violations
+            );
+        }
+    }
+
+    #[test]
+    fn shell_blocks_r03_deep_nesting_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .name("shell-depth-r03-2mib".to_string())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let policy = GuardPolicy::default().shell;
+                let depth = MAX_SHELL_NESTING_DEPTH + 10;
+                for cmd in [
+                    format!("{}ps{}", "(".repeat(depth), ")".repeat(depth)),
+                    format!("{}ps; {}", "{ ".repeat(depth), " }".repeat(depth)),
+                    format!(
+                        "{}ps{}",
+                        "if true; then ".repeat(depth),
+                        "; fi".repeat(depth)
+                    ),
+                    format!(
+                        "{}ps{}",
+                        "while true; do ".repeat(depth),
+                        "; done".repeat(depth)
+                    ),
+                    format!(
+                        "echo \"{}\"",
+                        "$(echo ".repeat(depth) + "hi" + &")".repeat(depth)
+                    ),
+                    format!("echo {}1{}", "[".repeat(depth), "]".repeat(depth)),
+                ] {
+                    let res = validate_shell(&cmd, &policy);
+                    assert!(
+                        !res.allowed,
+                        "expected deeply nested shell command blocked: {cmd}, got {res:?}"
+                    );
+                    assert!(
+                        res.violations
+                            .iter()
+                            .any(|v| v.rule_id == "SHELL_NESTING_LIMIT"),
+                        "expected SHELL_NESTING_LIMIT for {cmd}, got {:?}",
+                        res.violations
+                    );
+                }
+
+                // Benign shallow nesting and keywords used as grep pattern remain allowed.
+                for cmd in [
+                    "if ps aux; then grep nginx /var/log/syslog; fi",
+                    "{ ps aux; } | grep nginx",
+                    "grep if /var/log/syslog",
+                    "grep case /var/log/syslog",
+                ] {
+                    let res = validate_shell(cmd, &policy);
+                    assert!(
+                        res.allowed,
+                        "expected benign shell command allowed: {cmd}, got {:?}",
+                        res.violations
+                    );
+                }
+            })
+            .expect("spawn 2 MiB shell depth thread");
+
+        handle
+            .join()
+            .expect("2 MiB shell depth thread panicked or overflowed stack");
     }
 }

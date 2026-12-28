@@ -51,7 +51,7 @@ func (h *Handler) Healthz(c *gin.Context) {
 		writeSonicJSON(c, http.StatusServiceUnavailable, gin.H{
 			"status":     "unhealthy",
 			"error_code": "HEALTH_CHECK_FAILED",
-			"message":    err.Error(),
+			"message":    kernel.RedactDSN(err.Error()),
 		})
 		return
 	}

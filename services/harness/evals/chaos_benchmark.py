@@ -2330,6 +2330,7 @@ async def run_chaos_benchmark(
     *,
     scenarios_dir: Path | None = None,
     signing_secret: str | None = None,
+    signing_key_mode: SigningKeyMode | None = None,
     generated_at: datetime | None = None,
 ) -> ChaosBenchmarkScorecard:
     """Execute the full Multi-Agent Chaos Lab + TNR Dual-Path benchmark and sign the scorecard."""
@@ -2371,13 +2372,17 @@ async def run_chaos_benchmark(
     explicit_secret = (signing_secret or "").strip()
     env_secret = os.getenv("INTERMIND_EVAL_SIGNING_SECRET", "").strip()
     configured_secret = explicit_secret or env_secret
-    signing_key_mode: SigningKeyMode = "configured_hmac" if configured_secret else "ephemeral_dev"
+    effective_signing_key_mode: SigningKeyMode = (
+        signing_key_mode
+        if signing_key_mode is not None
+        else ("configured_hmac" if configured_secret else "ephemeral_dev")
+    )
     effective_secret = configured_secret or _EPHEMERAL_SIGNING_SECRET
 
     canonical = _canonical_scorecard_bytes(
         benchmark_version="1.4.0",
         evaluation_mode="chaos_lab_multi_agent",
-        signing_key_mode=signing_key_mode,
+        signing_key_mode=effective_signing_key_mode,
         scenarios_source=source,
         scenario_count=count,
         passed_count=passed_count,
@@ -2402,7 +2407,7 @@ async def run_chaos_benchmark(
     return ChaosBenchmarkScorecard(
         benchmark_version="1.4.0",
         evaluation_mode="chaos_lab_multi_agent",
-        signing_key_mode=signing_key_mode,
+        signing_key_mode=effective_signing_key_mode,
         scenarios_source=source,
         scenario_count=count,
         passed_count=passed_count,

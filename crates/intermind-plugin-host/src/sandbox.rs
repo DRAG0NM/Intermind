@@ -442,9 +442,15 @@ impl PluginHost {
             .linker
             .instantiate(&mut store, &plugin.module)
             .map_err(|e| PluginError::Instantiate(e.to_string()))?;
-        let instance = instance_pre
-            .start(&mut store)
-            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+        let instance = instance_pre.start(&mut store).map_err(|e| {
+            self.metrics.record_denial();
+            if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
+                return PluginError::FuelExhausted {
+                    fuel_budget: self.limits.fuel_budget,
+                };
+            }
+            PluginError::Instantiate(e.to_string())
+        })?;
 
         let instantiation_time = inst_start.elapsed();
 
@@ -556,9 +562,15 @@ impl PluginHost {
             .linker
             .instantiate(&mut store, &plugin.module)
             .map_err(|e| PluginError::Instantiate(e.to_string()))?;
-        let instance = instance_pre
-            .start(&mut store)
-            .map_err(|e| PluginError::Instantiate(e.to_string()))?;
+        let instance = instance_pre.start(&mut store).map_err(|e| {
+            self.metrics.record_denial();
+            if e.as_trap_code() == Some(TrapCode::OutOfFuel) {
+                return PluginError::FuelExhausted {
+                    fuel_budget: self.limits.fuel_budget,
+                };
+            }
+            PluginError::Instantiate(e.to_string())
+        })?;
 
         let instantiation_time = inst_start.elapsed();
 
@@ -828,4 +840,47 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_function_out_of_fuel_maps_to_fuel_exhausted_and_records_denial() {
+        let wat = r#"
+            (module
+                (func $spin (loop $l (br $l)))
+                (start $spin)
+                (memory (export "memory") 1)
+                (func (export "alloc") (param i32) (result i32) (i32.const 0))
+                (func (export "run") (param i32 i32) (result i64) (i64.const 0))
+                (func (export "ping") (param i32) (result i32) (i32.const 1))
+            )
+        "#;
+        let limits = SandboxLimits {
+            fuel_budget: 500,
+            ..SandboxLimits::default()
+        };
+        let host = PluginHost::new(limits).expect("create sandbox host");
+        let plugin = host.compile_wat("start-spin", wat).expect("compile wat");
+
+        let typed_err = host
+            .call_typed::<i32, i32>(&plugin, "ping", 0)
+            .expect_err("start infinite loop must exhaust fuel in call_typed");
+        assert!(
+            matches!(typed_err, PluginError::FuelExhausted { fuel_budget: 500 }),
+            "expected FuelExhausted in call_typed, got {typed_err:?}"
+        );
+        assert_eq!(host.metrics_snapshot().denied_total, 1);
+
+        let json_err = host
+            .call_json(&plugin, "run", "{}")
+            .expect_err("start infinite loop must exhaust fuel in call_json");
+        assert!(
+            matches!(json_err, PluginError::FuelExhausted { fuel_budget: 500 }),
+            "expected FuelExhausted in call_json, got {json_err:?}"
+        );
+        assert_eq!(host.metrics_snapshot().denied_total, 2);
+    }
 }

@@ -319,6 +319,13 @@ async def run_codemode_sandbox(
             error_msg=str(exc),
             duration_seconds=time.perf_counter() - started,
         )
+    except Exception as exc:
+        # H-13: Contain unexpected sandbox exceptions (never swallow CancelledError/BaseException).
+        return _sandbox_error_result(
+            status="sandbox_crashed",
+            error_msg=f"unexpected sandbox error: {type(exc).__name__}",
+            duration_seconds=time.perf_counter() - started,
+        )
 
     try:
         output_bytes = len(json.dumps(raw_summary, default=str).encode("utf-8"))

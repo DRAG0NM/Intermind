@@ -18,12 +18,14 @@ import (
 )
 
 const (
-	defaultOutboxBatchSize    = 100
-	defaultDiscoveryPageSize  = 100
-	maxDiscoveryWorkspacesCap = 10000
-	defaultBaseBackoff        = 500 * time.Millisecond
-	defaultMaxBackoff         = 30 * time.Second
-	defaultClaimLease         = 30 * time.Second
+	defaultOutboxBatchSize      = 100
+	defaultDiscoveryPageSize    = 100
+	maxDiscoveryWorkspacesCap   = 10000
+	defaultMaxTrackedWorkspaces = 4096
+	defaultMaxTrackedRecords    = 16384
+	defaultBaseBackoff          = 500 * time.Millisecond
+	defaultMaxBackoff           = 30 * time.Second
+	defaultClaimLease           = 30 * time.Second
 
 	sqlAppendOutbox = `
 INSERT INTO cp.outbox_events (
@@ -177,7 +179,11 @@ type PgOutboxStore struct {
 
 	mu                       sync.RWMutex
 	workspaces               map[contracts.WorkspaceID]struct{}
+	workspaceOrder           []contracts.WorkspaceID
 	recordWS                 map[string]contracts.WorkspaceID
+	recordWSOrder            []string
+	maxTrackedWorkspaces     int
+	maxTrackedRecords        int
 	maxDiscoveryCap          int
 	discoveryCursorUpdatedAt *time.Time
 	discoveryCursorWS        string
@@ -203,10 +209,12 @@ func NewPgOutboxStore(pool *pgxpool.Pool, workspaces ...contracts.WorkspaceID) *
 		leaseDuration: defaultClaimLease,
 		baseBackoff:   defaultBaseBackoff,
 		maxBackoff:    defaultMaxBackoff,
-		nowFn:           func() time.Time { return time.Now().UTC() },
-		workspaces:      make(map[contracts.WorkspaceID]struct{}),
-		recordWS:        make(map[string]contracts.WorkspaceID),
-		maxDiscoveryCap: maxDiscoveryWorkspacesCap,
+		nowFn:                func() time.Time { return time.Now().UTC() },
+		workspaces:           make(map[contracts.WorkspaceID]struct{}),
+		recordWS:             make(map[string]contracts.WorkspaceID),
+		maxTrackedWorkspaces: defaultMaxTrackedWorkspaces,
+		maxTrackedRecords:    defaultMaxTrackedRecords,
+		maxDiscoveryCap:      maxDiscoveryWorkspacesCap,
 	}
 	s.WithWorkspaces(workspaces...)
 	return s
@@ -228,16 +236,89 @@ func (s *PgOutboxStore) WithLeaseDuration(d time.Duration) *PgOutboxStore {
 	return s
 }
 
+func (s *PgOutboxStore) addWorkspaceLocked(ws contracts.WorkspaceID) {
+	if s.workspaces == nil {
+		s.workspaces = make(map[contracts.WorkspaceID]struct{})
+	}
+	if _, exists := s.workspaces[ws]; exists {
+		return
+	}
+	capLimit := s.maxTrackedWorkspaces
+	if capLimit <= 0 {
+		capLimit = defaultMaxTrackedWorkspaces
+	}
+	for len(s.workspaces) >= capLimit && len(s.workspaceOrder) > 0 {
+		oldest := s.workspaceOrder[0]
+		s.workspaceOrder[0] = ""
+		s.workspaceOrder = s.workspaceOrder[1:]
+		delete(s.workspaces, oldest)
+	}
+	if len(s.workspaces) >= capLimit {
+		for oldest := range s.workspaces {
+			delete(s.workspaces, oldest)
+			break
+		}
+	}
+	s.workspaces[ws] = struct{}{}
+	s.workspaceOrder = append(s.workspaceOrder, ws)
+}
+
+func (s *PgOutboxStore) pruneRecordWSOrderLocked() {
+	if len(s.recordWSOrder) <= len(s.recordWS)*2 {
+		return
+	}
+	kept := s.recordWSOrder[:0]
+	for _, id := range s.recordWSOrder {
+		if _, ok := s.recordWS[id]; ok {
+			kept = append(kept, id)
+		}
+	}
+	s.recordWSOrder = kept
+}
+
+func (s *PgOutboxStore) addRecordWSLocked(id string, ws contracts.WorkspaceID) {
+	if s.recordWS == nil {
+		s.recordWS = make(map[string]contracts.WorkspaceID)
+	}
+	if _, exists := s.recordWS[id]; exists {
+		s.recordWS[id] = ws
+		return
+	}
+	capLimit := s.maxTrackedRecords
+	if capLimit <= 0 {
+		capLimit = defaultMaxTrackedRecords
+	}
+	for len(s.recordWS) >= capLimit && len(s.recordWSOrder) > 0 {
+		oldest := s.recordWSOrder[0]
+		s.recordWSOrder[0] = ""
+		s.recordWSOrder = s.recordWSOrder[1:]
+		delete(s.recordWS, oldest)
+	}
+	if len(s.recordWS) >= capLimit {
+		for oldest := range s.recordWS {
+			delete(s.recordWS, oldest)
+			break
+		}
+	}
+	s.recordWS[id] = ws
+	s.recordWSOrder = append(s.recordWSOrder, id)
+}
+
+func (s *PgOutboxStore) deleteRecordWSLocked(id string) {
+	if s.recordWS == nil {
+		return
+	}
+	delete(s.recordWS, id)
+	s.pruneRecordWSOrderLocked()
+}
+
 // WithWorkspaces registers workspace IDs that this relay polls under FORCE RLS.
 func (s *PgOutboxStore) WithWorkspaces(workspaces ...contracts.WorkspaceID) *PgOutboxStore {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.workspaces == nil {
-		s.workspaces = make(map[contracts.WorkspaceID]struct{})
-	}
 	for _, ws := range workspaces {
 		if err := ws.ValidateUUID(); err == nil {
-			s.workspaces[ws] = struct{}{}
+			s.addWorkspaceLocked(ws)
 		}
 	}
 	return s
@@ -309,15 +390,9 @@ func (s *PgOutboxStore) effectiveLeaseSeconds() int {
 func (s *PgOutboxStore) trackRecordWorkspace(id string, ws contracts.WorkspaceID) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.workspaces == nil {
-		s.workspaces = make(map[contracts.WorkspaceID]struct{})
-	}
-	if s.recordWS == nil {
-		s.recordWS = make(map[string]contracts.WorkspaceID)
-	}
 	if err := ws.ValidateUUID(); err == nil {
-		s.workspaces[ws] = struct{}{}
-		s.recordWS[id] = ws
+		s.addWorkspaceLocked(ws)
+		s.addRecordWSLocked(id, ws)
 	}
 }
 
@@ -717,6 +792,9 @@ func (s *PgOutboxStore) MarkPublished(ctx context.Context, id string, publishedA
 		return fmt.Errorf("mark outbox record %q published: %w", id, err)
 	}
 	if affected != 1 {
+		s.mu.Lock()
+		s.deleteRecordWSLocked(id)
+		s.mu.Unlock()
 		return fmt.Errorf("%w: record %q affected %d rows", ErrOutboxClaimLost, id, affected)
 	}
 	if _, err := tx.Exec(ctx, sqlCleanupPendingOutboxWorkspace, ws.String()); err != nil {
@@ -726,7 +804,7 @@ func (s *PgOutboxStore) MarkPublished(ctx context.Context, id string, publishedA
 		return fmt.Errorf("commit outbox publish tx: %w", err)
 	}
 	s.mu.Lock()
-	delete(s.recordWS, id)
+	s.deleteRecordWSLocked(id)
 	s.mu.Unlock()
 	return nil
 }

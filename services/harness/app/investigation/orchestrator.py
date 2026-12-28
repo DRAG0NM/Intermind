@@ -424,15 +424,22 @@ class InvestigationOrchestrator:
                             conf_val = max(0.0, min(1.0, float(conf)))
                         except (TypeError, ValueError):
                             conf_val = 0.5
-                        ev_ids = tuple(
-                            str(x)
-                            for x in (raw_h.get("evidenceIds") or raw_h.get("evidence_ids") or ())
-                            if str(x).strip()
+                        # H-14: Require list/tuple so string scalars are never char-split.
+                        raw_ev_ids = raw_h.get("evidenceIds")
+                        if raw_ev_ids is None:
+                            raw_ev_ids = raw_h.get("evidence_ids")
+                        ev_ids = (
+                            tuple(str(x) for x in raw_ev_ids if str(x).strip())
+                            if isinstance(raw_ev_ids, (list, tuple))
+                            else ()
                         )
-                        sop_refs = tuple(
-                            str(x)
-                            for x in (raw_h.get("sopRefs") or raw_h.get("sop_refs") or ())
-                            if str(x).strip()
+                        raw_sop_refs = raw_h.get("sopRefs")
+                        if raw_sop_refs is None:
+                            raw_sop_refs = raw_h.get("sop_refs")
+                        sop_refs = (
+                            tuple(str(x) for x in raw_sop_refs if str(x).strip())
+                            if isinstance(raw_sop_refs, (list, tuple))
+                            else ()
                         )
                         candidate_hypotheses.append(
                             HypothesisEntry(

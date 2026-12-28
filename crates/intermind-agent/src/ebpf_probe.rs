@@ -180,9 +180,9 @@ impl ProcNetTcpFallbackProbe {
         let (ip_hex, port_hex) = addr_port
             .split_once(':')
             .ok_or_else(|| ProbeError::Parse(format!("missing ':' in address `{addr_port}`")))?;
-        if ip_hex.len() != 32 {
+        if ip_hex.len() != 32 || !ip_hex.is_ascii() {
             return Err(ProbeError::Parse(format!(
-                "expected 32 hex digits for IPv6 address, got `{ip_hex}`"
+                "expected 32 ASCII hex digits for IPv6 address, got `{ip_hex}`"
             )));
         }
         let mut octets = [0u8; 16];
@@ -552,6 +552,10 @@ impl TopologyDiscoveryEmitter {
                 workspaceid: self.workspace_id.clone(),
                 data: edge.clone(),
             };
+            if self.seen.len() >= MAX_DISCOVERED_EDGES {
+                // Reset dedup cache when full so ephemeral IP/port churn cannot grow memory unboundedly.
+                self.seen.clear();
+            }
             self.seen.insert(key, edge);
             emitted.push(event);
         }
@@ -862,5 +866,40 @@ mod tests {
                 max,
             } if count == MAX_DISCOVERED_EDGES + 1 && max == MAX_DISCOVERED_EDGES
         ));
+    }
+
+    #[test]
+    fn proc_net_tcp6_rejects_32_byte_multibyte_utf8_without_panicking() {
+        // 10 * 3-byte UTF-8 chars + 2 ASCII bytes = 32 bytes; byte offset 8 falls inside a char.
+        let utf8_32_bytes = format!("{}{}:0050", "中".repeat(10), "ab");
+        assert_eq!(utf8_32_bytes.split_once(':').unwrap().0.len(), 32);
+        let err = ProcNetTcpFallbackProbe::decode_hex_addr_v6(&utf8_32_bytes)
+            .expect_err("non-ASCII 32-byte IPv6 token must return Parse error");
+        assert!(matches!(err, ProbeError::Parse(_)));
+    }
+
+    #[test]
+    fn topology_emitter_bounds_seen_map_at_max_discovered_edges() {
+        let mut emitter = TopologyDiscoveryEmitter::new("ws-prod", "agent-bound");
+        let total = MAX_DISCOVERED_EDGES + 250;
+        let edges: Vec<DependencyEdge> = (0..total)
+            .map(|i| DependencyEdge {
+                src_pid: 1,
+                src_service: "svc".to_string(),
+                dst_ip: format!("10.{}.{}.{}", (i / 65_536) % 256, (i / 256) % 256, i % 256),
+                dst_port: (1000 + (i % 50_000)) as u16,
+                protocol: "tcp".to_string(),
+                tx_queue_bytes: 0,
+                observed_at_ms: 1_760_000_000_000 + i as u64,
+            })
+            .collect();
+
+        let emitted = emitter.ingest(edges);
+        assert_eq!(emitted.len(), total);
+        assert!(
+            emitter.tracked_edge_count() <= MAX_DISCOVERED_EDGES,
+            "seen map grew to {}, exceeding MAX_DISCOVERED_EDGES ({MAX_DISCOVERED_EDGES})",
+            emitter.tracked_edge_count()
+        );
     }
 }

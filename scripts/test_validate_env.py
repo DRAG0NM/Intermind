@@ -68,6 +68,36 @@ class ValidateEnvSecretsTests(unittest.TestCase):
         self.assertIn("low entropy", errors[0])
         self.assertNotIn(low_entropy, errors[0])
 
+    def test_guard_hmac_hex_decoded_length_enforced(self) -> None:
+        # 32-char hex string decodes to only 16 bytes (rejected by guard-server at boot).
+        env = make_valid_secrets()
+        short_hex = "0123456789abcdef0123456789abcdef"  # 32 hex chars == 16 bytes
+        env["INTERMIND_GUARD_HMAC_KEY"] = short_hex
+
+        errors = validate_env.validate_secrets(env)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("INTERMIND_GUARD_HMAC_KEY", errors[0])
+        self.assertIn("hex-decoded length 16 bytes < minimum 32 bytes", errors[0])
+        self.assertNotIn(short_hex, errors[0])
+
+        # 62-char hex string decodes to 31 bytes (< 32).
+        env["INTERMIND_GUARD_HMAC_KEY"] = "0123456789abcdef" * 3 + "fedcba98765432"
+        errors = validate_env.validate_secrets(env)
+        self.assertEqual(len(errors), 1)
+        self.assertIn("hex-decoded length 31 bytes < minimum 32 bytes", errors[0])
+
+        # 64-char hex string decodes to 32 bytes (passes).
+        env["INTERMIND_GUARD_HMAC_KEY"] = hashlib.sha256(b"guard-hmac-64-hex").hexdigest()
+        self.assertEqual(validate_env.validate_secrets(env), [])
+
+        # 32-byte non-hex high-entropy string is used as raw bytes (passes).
+        env["INTERMIND_GUARD_HMAC_KEY"] = "gH!kL9#mN2$pQ5%rT8&vX1*zB4@dF7^j"
+        self.assertEqual(validate_env.validate_secrets(env), [])
+
+        # Odd-length hex string falls back to raw UTF-8 bytes in Rust hex::decode (passes).
+        env["INTERMIND_GUARD_HMAC_KEY"] = "0123456789abcdef0123456789abcdef1"
+        self.assertEqual(validate_env.validate_secrets(env), [])
+
     def test_placeholder_substring_fails(self) -> None:
         env = make_valid_secrets()
         placeholder_val = "0123456789abcdef_ChangeMe_fedcba9876543210"

@@ -30,10 +30,23 @@ const (
 	MaxIdleTimeout = 30 * time.Second
 	// KeepAlivePeriod keeps UDP NAT bindings alive.
 	KeepAlivePeriod = 10 * time.Second
+	// DefaultHandshakeTimeout caps the TLS 1.3 mTLS handshake duration on Yamux fallback sockets.
+	DefaultHandshakeTimeout = 10 * time.Second
+	// DefaultMaxConcurrentHandshakes bounds concurrent in-flight Yamux TLS handshakes.
+	DefaultMaxConcurrentHandshakes = 64
 )
+
+// PeerCertVerifier validates a verified SPIFFE peer certificate (e.g., checking SVID revocation).
+type PeerCertVerifier func(cert *x509.Certificate) error
 
 // BuildServerTLSConfig builds a strict TLS 1.3 mTLS config verifying client SPIFFE SVIDs.
 func BuildServerTLSConfig(serverCert tls.Certificate, rootPool *x509.CertPool, expectedTrustDomain string) (*tls.Config, error) {
+	return BuildServerTLSConfigWithVerifier(serverCert, rootPool, expectedTrustDomain, nil)
+}
+
+// BuildServerTLSConfigWithVerifier builds a strict TLS 1.3 mTLS config verifying client
+// SPIFFE SVIDs and invoking verifier (when non-nil) to reject revoked certificates during handshake.
+func BuildServerTLSConfigWithVerifier(serverCert tls.Certificate, rootPool *x509.CertPool, expectedTrustDomain string, verifier PeerCertVerifier) (*tls.Config, error) {
 	if rootPool == nil {
 		return nil, errors.New("rootPool is required for mTLS")
 	}
@@ -47,8 +60,16 @@ func BuildServerTLSConfig(serverCert tls.Certificate, rootPool *x509.CertPool, e
 			if len(cs.PeerCertificates) == 0 {
 				return errors.New("client did not present a SPIFFE SVID certificate")
 			}
-			_, err := domain.ExtractPeerSPIFFEIdentity(cs.PeerCertificates[0], rootPool, expectedTrustDomain)
-			return err
+			leaf := cs.PeerCertificates[0]
+			if _, err := domain.ExtractPeerSPIFFEIdentity(leaf, rootPool, expectedTrustDomain); err != nil {
+				return err
+			}
+			if verifier != nil {
+				if err := verifier(leaf); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}, nil
 }
@@ -84,13 +105,19 @@ type QUICTunnelServer struct {
 	rootPool            *x509.CertPool
 	expectedTrustDomain string
 	onConnected         PeerConnectedFunc
+	verifier            PeerCertVerifier
 	mu                  sync.Mutex
 	closed              bool
 }
 
 // ListenQUIC binds a UDP socket and starts a QUIC mTLS listener.
 func ListenQUIC(addr string, serverCert tls.Certificate, rootPool *x509.CertPool, expectedTrustDomain string, onConnected PeerConnectedFunc) (*QUICTunnelServer, error) {
-	tlsCfg, err := BuildServerTLSConfig(serverCert, rootPool, expectedTrustDomain)
+	return ListenQUICWithVerifier(addr, serverCert, rootPool, expectedTrustDomain, onConnected, nil)
+}
+
+// ListenQUICWithVerifier binds a UDP socket and starts a QUIC mTLS listener enforcing verifier.
+func ListenQUICWithVerifier(addr string, serverCert tls.Certificate, rootPool *x509.CertPool, expectedTrustDomain string, onConnected PeerConnectedFunc, verifier PeerCertVerifier) (*QUICTunnelServer, error) {
+	tlsCfg, err := BuildServerTLSConfigWithVerifier(serverCert, rootPool, expectedTrustDomain, verifier)
 	if err != nil {
 		return nil, err
 	}
@@ -103,6 +130,7 @@ func ListenQUIC(addr string, serverCert tls.Certificate, rootPool *x509.CertPool
 		rootPool:            rootPool,
 		expectedTrustDomain: expectedTrustDomain,
 		onConnected:         onConnected,
+		verifier:            verifier,
 	}, nil
 }
 
@@ -131,6 +159,12 @@ func (s *QUICTunnelServer) AcceptOne(ctx context.Context) (quic.Connection, doma
 	if err != nil {
 		_ = conn.CloseWithError(0x03, "invalid svid")
 		return nil, domain.PeerIdentity{}, err
+	}
+	if s.verifier != nil {
+		if err := s.verifier(leaf); err != nil {
+			_ = conn.CloseWithError(0x04, "revoked svid")
+			return nil, domain.PeerIdentity{}, err
+		}
 	}
 	if s.onConnected != nil {
 		s.onConnected(peer, domain.ProtocolQUIC, conn.RemoteAddr().String(), leaf.NotAfter.UTC())
@@ -178,13 +212,20 @@ type YamuxTunnelServer struct {
 	rootPool            *x509.CertPool
 	expectedTrustDomain string
 	onConnected         PeerConnectedFunc
+	verifier            PeerCertVerifier
+	handshakeTimeout    time.Duration
 	mu                  sync.Mutex
 	closed              bool
 }
 
 // ListenYamux binds a TCP/TLS 1.3 mTLS listener for Yamux fallback sessions.
 func ListenYamux(addr string, serverCert tls.Certificate, rootPool *x509.CertPool, expectedTrustDomain string, onConnected PeerConnectedFunc) (*YamuxTunnelServer, error) {
-	tlsCfg, err := BuildServerTLSConfig(serverCert, rootPool, expectedTrustDomain)
+	return ListenYamuxWithVerifier(addr, serverCert, rootPool, expectedTrustDomain, onConnected, nil)
+}
+
+// ListenYamuxWithVerifier binds a TCP/TLS 1.3 mTLS listener enforcing verifier.
+func ListenYamuxWithVerifier(addr string, serverCert tls.Certificate, rootPool *x509.CertPool, expectedTrustDomain string, onConnected PeerConnectedFunc, verifier PeerCertVerifier) (*YamuxTunnelServer, error) {
+	tlsCfg, err := BuildServerTLSConfigWithVerifier(serverCert, rootPool, expectedTrustDomain, verifier)
 	if err != nil {
 		return nil, err
 	}
@@ -197,7 +238,28 @@ func ListenYamux(addr string, serverCert tls.Certificate, rootPool *x509.CertPoo
 		rootPool:            rootPool,
 		expectedTrustDomain: expectedTrustDomain,
 		onConnected:         onConnected,
+		verifier:            verifier,
+		handshakeTimeout:    DefaultHandshakeTimeout,
 	}, nil
+}
+
+// WithHandshakeTimeout overrides the per-connection TLS handshake deadline.
+func (s *YamuxTunnelServer) WithHandshakeTimeout(d time.Duration) *YamuxTunnelServer {
+	if d > 0 {
+		s.mu.Lock()
+		s.handshakeTimeout = d
+		s.mu.Unlock()
+	}
+	return s
+}
+
+func (s *YamuxTunnelServer) effectiveHandshakeTimeout() time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.handshakeTimeout > 0 {
+		return s.handshakeTimeout
+	}
+	return DefaultHandshakeTimeout
 }
 
 // Addr returns the bound TCP address.
@@ -205,20 +267,35 @@ func (s *YamuxTunnelServer) Addr() net.Addr {
 	return s.listener.Addr()
 }
 
-// AcceptOne accepts one TLS 1.3 connection, verifies its SPIFFE SVID, and upgrades to Yamux.
-func (s *YamuxTunnelServer) AcceptOne() (*yamux.Session, domain.PeerIdentity, error) {
+// AcceptRaw accepts the next raw TLS connection without blocking on its TLS handshake.
+func (s *YamuxTunnelServer) AcceptRaw() (*tls.Conn, error) {
 	rawConn, err := s.listener.Accept()
 	if err != nil {
-		return nil, domain.PeerIdentity{}, err
+		return nil, err
 	}
 	tlsConn, ok := rawConn.(*tls.Conn)
 	if !ok {
 		_ = rawConn.Close()
-		return nil, domain.PeerIdentity{}, errors.New("expected tls connection")
+		return nil, errors.New("expected tls connection")
+	}
+	return tlsConn, nil
+}
+
+// HandshakeAndUpgrade enforces a strict TLS handshake deadline, validates the peer SPIFFE SVID
+// (including any configured revocation verifier), clears the deadline, and upgrades to Yamux.
+func (s *YamuxTunnelServer) HandshakeAndUpgrade(tlsConn *tls.Conn) (*yamux.Session, domain.PeerIdentity, error) {
+	timeout := s.effectiveHandshakeTimeout()
+	if err := tlsConn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		_ = tlsConn.Close()
+		return nil, domain.PeerIdentity{}, fmt.Errorf("set yamux handshake deadline: %w", err)
 	}
 	if err := tlsConn.Handshake(); err != nil {
 		_ = tlsConn.Close()
 		return nil, domain.PeerIdentity{}, fmt.Errorf("yamux tls handshake: %w", err)
+	}
+	if err := tlsConn.SetDeadline(time.Time{}); err != nil {
+		_ = tlsConn.Close()
+		return nil, domain.PeerIdentity{}, fmt.Errorf("clear yamux handshake deadline: %w", err)
 	}
 	state := tlsConn.ConnectionState()
 	if len(state.PeerCertificates) == 0 {
@@ -231,6 +308,12 @@ func (s *YamuxTunnelServer) AcceptOne() (*yamux.Session, domain.PeerIdentity, er
 		_ = tlsConn.Close()
 		return nil, domain.PeerIdentity{}, err
 	}
+	if s.verifier != nil {
+		if err := s.verifier(leaf); err != nil {
+			_ = tlsConn.Close()
+			return nil, domain.PeerIdentity{}, err
+		}
+	}
 	cfg := yamux.DefaultConfig()
 	cfg.KeepAliveInterval = KeepAlivePeriod
 	session, err := yamux.Server(tlsConn, cfg)
@@ -242,6 +325,16 @@ func (s *YamuxTunnelServer) AcceptOne() (*yamux.Session, domain.PeerIdentity, er
 		s.onConnected(peer, domain.ProtocolYamux, tlsConn.RemoteAddr().String(), leaf.NotAfter.UTC())
 	}
 	return session, peer, nil
+}
+
+// AcceptOne accepts one TLS 1.3 connection, verifies its SPIFFE SVID under a handshake deadline,
+// and upgrades to Yamux.
+func (s *YamuxTunnelServer) AcceptOne() (*yamux.Session, domain.PeerIdentity, error) {
+	tlsConn, err := s.AcceptRaw()
+	if err != nil {
+		return nil, domain.PeerIdentity{}, err
+	}
+	return s.HandshakeAndUpgrade(tlsConn)
 }
 
 // Close closes the TCP/TLS listener.

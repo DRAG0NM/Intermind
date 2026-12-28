@@ -216,3 +216,24 @@ func TestRemoteGuardClientRejectsOversizedResponse(t *testing.T) {
 		t.Fatalf("expected 1 MiB limit error, got %v", err)
 	}
 }
+
+func TestRemoteGuardClientCapsNon2xxErrorSnippet(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(strings.Repeat("E", 2048)))
+	}))
+	defer srv.Close()
+
+	addr, err := kernel.ParseGuardAddr("tcp://" + strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatalf("ParseGuardAddr failed: %v", err)
+	}
+	client := kernel.NewRemoteGuardClient(addr)
+	dec, err := client.CheckShell(context.Background(), "ps aux")
+	if err == nil || dec.Allowed {
+		t.Fatalf("expected non-2xx guard response to fail closed, got dec=%+v err=%v", dec, err)
+	}
+	if len(err.Error()) > 600 {
+		t.Fatalf("expected non-2xx error snippet capped at 512 bytes, got len=%d", len(err.Error()))
+	}
+}

@@ -81,10 +81,20 @@ func ComputeChainedAuditHash(prevHash string, entry AuditEntry) string {
 // exclusively to ws, link cleanly from AuditGenesisPrevHash via PrevHash/ChainHash, and
 // match recomputed SHA-256 digests. Returns the verified entry count or ErrAuditChainTampered.
 func VerifyAuditChain(ws contracts.WorkspaceID, entries []AuditEntry) (int, error) {
+	return VerifyAuditChainFromAnchor(ws, AuditGenesisPrevHash, entries)
+}
+
+// VerifyAuditChainFromAnchor verifies that entries (in chronological oldest-to-newest order)
+// belong exclusively to ws, link cleanly from expectedPrevHash (defaulting to AuditGenesisPrevHash
+// when empty), and match recomputed SHA-256 digests.
+func VerifyAuditChainFromAnchor(ws contracts.WorkspaceID, expectedPrevHash string, entries []AuditEntry) (int, error) {
 	if err := ws.Validate(); err != nil {
 		return 0, err
 	}
-	expectedPrev := AuditGenesisPrevHash
+	expectedPrev := expectedPrevHash
+	if expectedPrev == "" {
+		expectedPrev = AuditGenesisPrevHash
+	}
 	for i, entry := range entries {
 		if entry.WorkspaceID != ws {
 			return 0, fmt.Errorf("%w: cross-workspace entry at index %d (got %s, want %s)", ErrAuditChainTampered, i, entry.WorkspaceID, ws)

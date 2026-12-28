@@ -28,6 +28,7 @@ type Module struct {
 	registry            *kernel.CapabilityRegistry
 	rootPool            *x509.CertPool
 	expectedTrustDomain string
+	peerCertVerifier    adapter.PeerCertVerifier
 }
 
 func New(db *gorm.DB, registry *kernel.CapabilityRegistry, rootPool *x509.CertPool, expectedTrustDomain string) *Module {
@@ -45,8 +46,17 @@ func New(db *gorm.DB, registry *kernel.CapabilityRegistry, rootPool *x509.CertPo
 	}
 }
 
+// WithPeerCertVerifier configures an additional peer certificate check (such as
+// SPIFFE SVID revocation checking) enforced during mTLS handshakes and AcceptOne.
+func (m *Module) WithPeerCertVerifier(verifier func(cert *x509.Certificate) error) *Module {
+	if verifier != nil {
+		m.peerCertVerifier = verifier
+	}
+	return m
+}
+
 func (m *Module) ListenQUIC(addr string, serverCert tls.Certificate) (*adapter.QUICTunnelServer, error) {
-	return adapter.ListenQUIC(addr, serverCert, m.rootPool, m.expectedTrustDomain, func(peer domain.PeerIdentity, protocol domain.TunnelProtocol, remoteAddr string, certExpiresAt time.Time) {
+	return adapter.ListenQUICWithVerifier(addr, serverCert, m.rootPool, m.expectedTrustDomain, func(peer domain.PeerIdentity, protocol domain.TunnelProtocol, remoteAddr string, certExpiresAt time.Time) {
 		_, _ = m.svc.RegisterTunnel(context.Background(), app.RegisterTunnelInput{
 			WorkspaceID:   peer.WorkspaceID,
 			AgentID:       peer.AgentID,
@@ -55,11 +65,11 @@ func (m *Module) ListenQUIC(addr string, serverCert tls.Certificate) (*adapter.Q
 			RemoteAddr:    remoteAddr,
 			CertExpiresAt: certExpiresAt,
 		})
-	})
+	}, m.peerCertVerifier)
 }
 
 func (m *Module) ListenYamux(addr string, serverCert tls.Certificate) (*adapter.YamuxTunnelServer, error) {
-	return adapter.ListenYamux(addr, serverCert, m.rootPool, m.expectedTrustDomain, func(peer domain.PeerIdentity, protocol domain.TunnelProtocol, remoteAddr string, certExpiresAt time.Time) {
+	return adapter.ListenYamuxWithVerifier(addr, serverCert, m.rootPool, m.expectedTrustDomain, func(peer domain.PeerIdentity, protocol domain.TunnelProtocol, remoteAddr string, certExpiresAt time.Time) {
 		_, _ = m.svc.RegisterTunnel(context.Background(), app.RegisterTunnelInput{
 			WorkspaceID:   peer.WorkspaceID,
 			AgentID:       peer.AgentID,
@@ -68,7 +78,7 @@ func (m *Module) ListenYamux(addr string, serverCert tls.Certificate) (*adapter.
 			RemoteAddr:    remoteAddr,
 			CertExpiresAt: certExpiresAt,
 		})
-	})
+	}, m.peerCertVerifier)
 }
 
 // TunnelListener represents a running mTLS reverse tunnel listener managed by the gateway module.
@@ -129,19 +139,22 @@ func (m *Module) StartQUIC(ctx context.Context, addr string, serverCert tls.Cert
 
 // StartYamux binds the TCP/TLS 1.3 Yamux fallback listener and accepts verified peer
 // connections in the background until ctx is canceled or Close is called.
+// TLS handshakes are dispatched concurrently behind a bounded semaphore so one stalled
+// client can never block new Yamux accepts.
 func (m *Module) StartYamux(ctx context.Context, addr string, serverCert tls.Certificate, onError func(error)) (TunnelListener, error) {
 	srv, err := m.ListenYamux(addr, serverCert)
 	if err != nil {
 		return nil, err
 	}
 	managed := &managedTunnelListener{inner: srv}
+	sem := make(chan struct{}, adapter.DefaultMaxConcurrentHandshakes)
 	go func() {
 		<-ctx.Done()
 		_ = managed.Close()
 	}()
 	go func() {
 		for {
-			sess, peer, err := srv.AcceptOne()
+			tlsConn, err := srv.AcceptRaw()
 			if err != nil {
 				if managed.stopped.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 					return
@@ -151,15 +164,35 @@ func (m *Module) StartYamux(ctx context.Context, addr string, serverCert tls.Cer
 				}
 				continue
 			}
-			m.svc.RegisterActiveConn(peer.WorkspaceID, peer.AgentID, sess)
-			go func() {
+			select {
+			case sem <- struct{}{}:
+			default:
+				_ = tlsConn.Close()
+				if onError != nil {
+					onError(errors.New("yamux concurrent handshake limit reached"))
+				}
+				continue
+			}
+			go func(conn *tls.Conn) {
+				defer func() { <-sem }()
+				sess, peer, err := srv.HandshakeAndUpgrade(conn)
+				if err != nil {
+					if managed.stopped.Load() || ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+						return
+					}
+					if onError != nil {
+						onError(err)
+					}
+					return
+				}
+				m.svc.RegisterActiveConn(peer.WorkspaceID, peer.AgentID, sess)
 				select {
 				case <-ctx.Done():
 					_ = sess.Close()
 				case <-sess.CloseChan():
 				}
 				m.svc.UnregisterActiveConn(peer.WorkspaceID, peer.AgentID, sess)
-			}()
+			}(tlsConn)
 		}
 	}()
 	return managed, nil

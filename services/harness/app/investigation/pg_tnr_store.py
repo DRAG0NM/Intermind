@@ -120,9 +120,33 @@ def _parse_result_json(raw: Any) -> TNRSagaResult | None:
         parsed = raw
     else:
         return None
-    if not parsed:
+    if not parsed or not isinstance(parsed, dict):
+        return None
+    # H-06: Initial in_progress rows may store metadata like {"incident_id": "..."}.
+    if "txn_id" not in parsed or "state" not in parsed:
         return None
     return TNRSagaResult.model_validate(parsed)
+
+
+def _extract_incident_id(raw: Any) -> str | None:
+    """Extract preserved ``incident_id`` from ``result_json`` metadata or full result."""
+    if not raw:
+        return None
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    elif isinstance(raw, dict):
+        parsed = raw
+    else:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    inc_id = parsed.get("incident_id")
+    if isinstance(inc_id, str) and inc_id.strip():
+        return inc_id.strip()
+    return None
 
 
 class PgTNRLedgerStore:
@@ -210,6 +234,7 @@ class PgTNRLedgerStore:
         allow_reconcile_retry: bool = False,
         capability: str = "",
         target_version: str = "",
+        incident_id: str | None = None,
     ) -> TNRLedgerClaim:
         """Atomically claim ``(workspace_id, idempotency_key)`` or wait for/return existing result.
 
@@ -238,6 +263,12 @@ class PgTNRLedgerStore:
                 async with conn.transaction():
                     async with conn.cursor() as cur:
                         canonical_ws = await self._set_local_workspace(cur, workspace_id)
+                        clean_incident_id = (incident_id or "").strip() or None
+                        initial_meta_json = (
+                            json.dumps({"incident_id": clean_incident_id})
+                            if clean_incident_id
+                            else "{}"
+                        )
                         await cur.execute(
                             "INSERT INTO harness.tnr_ledger ("
                             "  workspace_id, idempotency_key, request_fingerprint, txn_id, "
@@ -245,7 +276,7 @@ class PgTNRLedgerStore:
                             "  lease_expires_at, updated_at"
                             ") VALUES ("
                             "  %s, %s, %s, %s, "
-                            "  %s, %s, '{}'::jsonb, %s, 1, "
+                            "  %s, %s, %s::jsonb, %s, 1, "
                             "  NOW() + (%s * INTERVAL '1 second'), NOW()"
                             ") ON CONFLICT (workspace_id, idempotency_key) DO NOTHING "
                             "RETURNING txn_id, lease_epoch",
@@ -256,6 +287,7 @@ class PgTNRLedgerStore:
                                 txn_id,
                                 _IN_PROGRESS_STATE,
                                 bool(simulated),
+                                initial_meta_json,
                                 self._owner_instance,
                                 self._lease_seconds,
                             ),
@@ -369,9 +401,14 @@ class PgTNRLedgerStore:
                                     f"Prior worker lease expired after external mutation started at "
                                     f"{started_label}; refusing duplicate execution (operator reconciliation required)."
                                 )
+                                preserved_incident_id = (
+                                    _extract_incident_id(row[4])
+                                    or ((incident_id or "").strip() or None)
+                                )
                                 reconcile_result = TNRSagaResult(
                                     txn_id=existing_txn_id,
                                     workspace_id=canonical_ws,
+                                    incident_id=preserved_incident_id,
                                     capability=capability.strip() or "unknown",
                                     idempotency_key=clean_key,
                                     target_version=target_version.strip() or "unknown",
@@ -672,6 +709,7 @@ class PgTNRLedgerStore:
                         existing_result = TNRSagaResult(
                             txn_id=existing_txn_id,
                             workspace_id=canonical_ws,
+                            incident_id=_extract_incident_id(row[3]),
                             capability="unknown",
                             idempotency_key=clean_key,
                             target_version="unknown",
@@ -680,9 +718,12 @@ class PgTNRLedgerStore:
                             simulated=existing_simulated,
                         )
                     elif existing_result.state != TNRState.RECONCILIATION_REQUIRED:
-                        existing_result = existing_result.model_copy(
-                            update={"state": TNRState.RECONCILIATION_REQUIRED}
-                        )
+                        updates: dict[str, Any] = {"state": TNRState.RECONCILIATION_REQUIRED}
+                        if not existing_result.incident_id:
+                            extracted_inc = _extract_incident_id(row[3])
+                            if extracted_inc:
+                                updates["incident_id"] = extracted_inc
+                        existing_result = existing_result.model_copy(update=updates)
 
                     reconciled = build_reconciled_tnr_result(
                         existing_result,

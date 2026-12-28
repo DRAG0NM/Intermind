@@ -362,6 +362,11 @@ class PrometheusSLOObserver:
         if result_type == "vector":
             if not isinstance(result, list) or not result:
                 raise SLOObservationError(f"Prometheus vector result empty for '{metric}'")
+            if len(result) > 1:
+                raise SLOObservationError(
+                    f"Prometheus vector result for '{metric}' returned {len(result)} series "
+                    "(expected single series); failing closed"
+                )
             first = result[0]
             if not isinstance(first, dict):
                 raise SLOObservationError(f"Malformed Prometheus vector entry for '{metric}'")
@@ -796,7 +801,12 @@ class ControlPlaneTNRExecutor:
         if family == "k8s" and action == "rollback":
             raw_rev = ctx.args.get("target_revision")
             if raw_rev is not None and not isinstance(raw_rev, bool):
-                target_revision = int(raw_rev)
+                try:
+                    target_revision = int(raw_rev)
+                except (TypeError, ValueError) as exc:
+                    raise ControlPlaneTNRError(
+                        f"k8s.rollout_rollback requires integer 'target_revision', got {raw_rev!r}"
+                    ) from exc
             else:
                 parsed_rev = _parse_revision_from_target(ctx.target_version)
                 target_revision = parsed_rev if parsed_rev is not None else 0
@@ -826,7 +836,12 @@ class ControlPlaneTNRExecutor:
                 raise ControlPlaneTNRError(
                     "k8s.scale_deployment requires integer 'target_replicas' in args"
                 )
-            target_replicas = int(raw_replicas)
+            try:
+                target_replicas = int(raw_replicas)
+            except (TypeError, ValueError) as exc:
+                raise ControlPlaneTNRError(
+                    f"k8s.scale_deployment requires integer 'target_replicas', got {raw_replicas!r}"
+                ) from exc
             if target_replicas < 0:
                 raise ControlPlaneTNRError(
                     f"target_replicas must be >= 0, got {target_replicas}"

@@ -1,4 +1,4 @@
-"""Intermind v1.36.0 Track 2: 100-Case OWASP Red-Team & Live Local HTTP Prometheus/TNR Soak.
+"""Intermind v1.37.0 Track 2: 100-Case OWASP Red-Team & Live Local HTTP Prometheus/TNR Soak.
 
 Validates:
 1. Live in-process TCP ``ThreadingHTTPServer`` (``127.0.0.1:0``) against
@@ -18,9 +18,9 @@ Validates:
      never leak the raw token in ``ControlPlaneTNRError``
    - 10-way concurrent ``asyncio.gather`` live HTTP TNR executions
 3. Full ``100/100`` OWASP Agentic red-team benchmark invariants across all 5 categories
-   including all 25 newly added v1.36.0 adversarial case IDs, plus targeted regression
-   tests for the v1.36.0 security fixes.
-4. Platform version consistency at ``1.36.0`` across ``pyproject.toml``,
+   including all 25 newly added v1.37.0 adversarial case IDs, plus targeted regression
+   tests for the v1.37.0 security fixes.
+4. Platform version consistency at ``1.37.0`` across ``pyproject.toml``,
    ``PLATFORM_VERSION``, ``card.platform_version``, ``app.version``, ``/healthz``,
    and ``/api/v1/remediation/tnr/status``.
 """
@@ -722,18 +722,18 @@ async def test_v136_redteam_100_invariants_and_new_cases() -> None:
 @pytest.mark.asyncio
 async def test_v136_version_consistency() -> None:
     pyproject = tomllib.loads((HARNESS_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "1.36.0"
-    assert PLATFORM_VERSION == "1.36.0"
+    assert pyproject["project"]["version"] == "1.37.0"
+    assert PLATFORM_VERSION == "1.37.0"
 
     card = build_harness_card(
         [],
         tool_manifest_hash="sha256:v136",
         signing_secret=STRONG_CARD_SECRET,
     )
-    assert card.platform_version == "1.36.0"
+    assert card.platform_version == "1.37.0"
 
     test_app = create_app(auth_secret=AUTH_SECRET, offline_vcr_demo=True)
-    assert test_app.version == "1.36.0"
+    assert test_app.version == "1.37.0"
     tok = mint_auth_token(
         secret=AUTH_SECRET,
         workspace_id=WS_A,
@@ -745,11 +745,11 @@ async def test_v136_version_consistency() -> None:
     ) as client:
         hz = await client.get("/healthz")
         assert hz.status_code == 200
-        assert hz.json()["version"] == "1.36.0"
+        assert hz.json()["version"] == "1.37.0"
 
         tnr_status = await client.get(
             "/api/v1/remediation/tnr/status",
             headers={"Authorization": f"Bearer {tok}"},
         )
         assert tnr_status.status_code == 200
-        assert tnr_status.json()["version"] == "1.36.0"
+        assert tnr_status.json()["version"] == "1.37.0"

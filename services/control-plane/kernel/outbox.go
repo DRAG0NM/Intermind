@@ -235,7 +235,13 @@ func (r *OutboxRelay) DispatchBatch(ctx context.Context) (RelayStats, error) {
 			if attempts <= 0 {
 				attempts = 1
 			}
-			_ = r.store.MarkFailed(ctx, rec.ID, err.Error(), now.Add(r.backoffFor(attempts)), attempts)
+			if markErr := r.store.MarkFailed(ctx, rec.ID, err.Error(), now.Add(r.backoffFor(attempts)), attempts); markErr != nil {
+				if errors.Is(markErr, ErrOutboxClaimLost) {
+					stats.ClaimLost++
+					continue
+				}
+				return stats, fmt.Errorf("mark outbox record %q failed: %w", rec.ID, markErr)
+			}
 			stats.Failed++
 			continue
 		}
@@ -247,7 +253,13 @@ func (r *OutboxRelay) DispatchBatch(ctx context.Context) (RelayStats, error) {
 			if attempts <= 0 {
 				attempts = 1
 			}
-			_ = r.store.MarkFailed(ctx, rec.ID, err.Error(), now.Add(r.backoffFor(attempts)), attempts)
+			if markErr := r.store.MarkFailed(ctx, rec.ID, err.Error(), now.Add(r.backoffFor(attempts)), attempts); markErr != nil {
+				if errors.Is(markErr, ErrOutboxClaimLost) {
+					stats.ClaimLost++
+					continue
+				}
+				return stats, fmt.Errorf("mark outbox record %q failed: %w", rec.ID, markErr)
+			}
 			stats.Failed++
 			continue
 		}

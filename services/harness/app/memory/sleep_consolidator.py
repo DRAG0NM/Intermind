@@ -435,6 +435,8 @@ class SleepConsolidationWorker:
                 self._on_skill_promoted(candidate_skill)
 
         # 3. Emit Negative Lessons from falsified hypotheses and failed TNR attempts.
+        # H-09: Evaluate every negative lesson candidate through MemTXGate so prompt
+        # injections are blocked/quarantined and secrets are redacted before emission.
         negative_lessons: list[ConsolidatedNegativeLesson] = []
         for ep in scoped_episodes:
             if ep.taint_level == TaintLevel.BLOCKED:
@@ -442,17 +444,48 @@ class SleepConsolidationWorker:
             for idx, hyp in enumerate(ep.falsified_hypotheses):
                 title = str(hyp.get("title") or "Falsified hypothesis").strip()
                 rationale = str(hyp.get("rationale") or "Refuted by collected evidence.").strip()
+                rec_alt = str(
+                    hyp.get("recommended_alternative")
+                    or "Validate upstream causal chain and deployment diffs before acting."
+                )
+                anti_pattern = f"Assuming '{title}' without verifying telemetry evidence"
+                lesson_title = f"Avoid false lead: {title}"
                 lesson_hash = _sha256_text(f"hyp:{ep.episode_id}:{title}")[:10]
+                lesson_probe = BiTemporalFactDTO(
+                    workspace_id=ws_uuid,
+                    entity_urn=str(hyp.get("applies_to_urn") or ep.primary_urn),
+                    fact_key=f"negative_lesson.hyp.{lesson_hash}",
+                    fact_value={
+                        "title": lesson_title,
+                        "anti_pattern": anti_pattern,
+                        "reason": rationale,
+                        "recommended_alternative": rec_alt,
+                    },
+                    summary_text=f"{lesson_title}\n{anti_pattern}\n{rationale}\n{rec_alt}",
+                    valid_from=ensure_utc(ep.resolved_at),
+                    memtx_zone=MemTXZone.VERIFIED,
+                    taint_level=ep.taint_level,
+                    source_type="sleep_negative_lesson",
+                    author_actor=f"{self._db_role}:consolidator",
+                    provenance_hash=_sha256_text(f"hyp:{ep.episode_id}:{title}:{rationale}"),
+                )
+                lesson_verdict = self._memtx_gate.evaluate(lesson_probe)
+                if lesson_verdict.decision in (MemTXDecision.BLOCK, MemTXDecision.QUARANTINE):
+                    continue
+                sanitized_val = (
+                    lesson_verdict.sanitized_fact.fact_value
+                    if lesson_verdict.sanitized_fact is not None
+                    else lesson_probe.fact_value
+                )
                 lesson = ConsolidatedNegativeLesson(
                     lesson_id=f"nl_hyp_{lesson_hash}",
                     workspace_id=ws_uuid,
                     applies_to_urn=str(hyp.get("applies_to_urn") or ep.primary_urn),
-                    title=f"Avoid false lead: {title}",
-                    anti_pattern=f"Assuming '{title}' without verifying telemetry evidence",
-                    reason=rationale,
+                    title=str(sanitized_val.get("title", lesson_title)),
+                    anti_pattern=str(sanitized_val.get("anti_pattern", anti_pattern)),
+                    reason=str(sanitized_val.get("reason", rationale)),
                     recommended_alternative=str(
-                        hyp.get("recommended_alternative")
-                        or "Validate upstream causal chain and deployment diffs before acting."
+                        sanitized_val.get("recommended_alternative", rec_alt)
                     ),
                     severity="medium",
                     source_episode_id=ep.episode_id,
@@ -466,17 +499,50 @@ class SleepConsolidationWorker:
                 capability = str(tnr.get("capability") or "remediation").strip()
                 target_ver = str(tnr.get("target_version") or "unknown").strip()
                 reason = str(tnr.get("reason") or "Post-change invariant degraded.").strip()
+                rec_alt = str(
+                    tnr.get("recommended_alternative")
+                    or "Run dry-run verification and escalate via HITL before retrying."
+                )
+                lesson_title = f"Failed TNR attempt: {capability} -> {target_ver}"
+                anti_pattern = f"Executing {capability} targeting {target_ver} under similar symptoms"
                 lesson_hash = _sha256_text(f"tnr:{ep.episode_id}:{capability}:{target_ver}")[:10]
+                lesson_probe = BiTemporalFactDTO(
+                    workspace_id=ws_uuid,
+                    entity_urn=str(tnr.get("applies_to_urn") or ep.primary_urn),
+                    fact_key=f"negative_lesson.tnr.{lesson_hash}",
+                    fact_value={
+                        "title": lesson_title,
+                        "anti_pattern": anti_pattern,
+                        "reason": reason,
+                        "recommended_alternative": rec_alt,
+                    },
+                    summary_text=f"{lesson_title}\n{anti_pattern}\n{reason}\n{rec_alt}",
+                    valid_from=ensure_utc(ep.resolved_at),
+                    memtx_zone=MemTXZone.VERIFIED,
+                    taint_level=ep.taint_level,
+                    source_type="sleep_negative_lesson",
+                    author_actor=f"{self._db_role}:consolidator",
+                    provenance_hash=_sha256_text(
+                        f"tnr:{ep.episode_id}:{capability}:{target_ver}:{reason}"
+                    ),
+                )
+                lesson_verdict = self._memtx_gate.evaluate(lesson_probe)
+                if lesson_verdict.decision in (MemTXDecision.BLOCK, MemTXDecision.QUARANTINE):
+                    continue
+                sanitized_val = (
+                    lesson_verdict.sanitized_fact.fact_value
+                    if lesson_verdict.sanitized_fact is not None
+                    else lesson_probe.fact_value
+                )
                 lesson = ConsolidatedNegativeLesson(
                     lesson_id=f"nl_tnr_{lesson_hash}",
                     workspace_id=ws_uuid,
                     applies_to_urn=str(tnr.get("applies_to_urn") or ep.primary_urn),
-                    title=f"Failed TNR attempt: {capability} -> {target_ver}",
-                    anti_pattern=f"Executing {capability} targeting {target_ver} under similar symptoms",
-                    reason=reason,
+                    title=str(sanitized_val.get("title", lesson_title)),
+                    anti_pattern=str(sanitized_val.get("anti_pattern", anti_pattern)),
+                    reason=str(sanitized_val.get("reason", reason)),
                     recommended_alternative=str(
-                        tnr.get("recommended_alternative")
-                        or "Run dry-run verification and escalate via HITL before retrying."
+                        sanitized_val.get("recommended_alternative", rec_alt)
                     ),
                     severity="high",
                     source_episode_id=ep.episode_id,

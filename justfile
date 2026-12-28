@@ -19,8 +19,10 @@ check-public-hygiene:
     python3 scripts/check_public_hygiene.py
 
 # Lint and generate cross-language protobuf stubs from contracts/
+[working-directory: 'contracts']
 gen:
-    cd contracts && buf lint && buf generate
+    buf lint
+    buf generate
 
 # Start local PostgreSQL 17 (pgvector) + PgBouncer + NATS JetStream
 dev-infra:
@@ -43,31 +45,46 @@ test-rust:
     cargo test --workspace
 
 # Run Go control-plane tests
+[working-directory: 'services/control-plane']
 test-go:
-    cd services/control-plane && go test ./...
+    go test ./...
 
 # Run Python harness tests
+[working-directory: 'services/harness']
 test-py:
-    cd services/harness && uv run pytest
+    uv run pytest
 
 # Run Web frontend typecheck & tests
+[working-directory: 'apps/web']
 test-web:
-    cd apps/web && pnpm typecheck && pnpm test
+    pnpm typecheck
+    pnpm test
 
 # Run four-language architecture boundary gates
-lint-arch:
-    cd services/control-plane && go-arch-lint check
-    cd services/harness && uv run tach check
-    cd apps/web && pnpm exec depcruise src --config .dependency-cruiser.cjs
+lint-arch: lint-arch-go lint-arch-py lint-arch-web
+
+[working-directory: 'services/control-plane']
+lint-arch-go:
+    go-arch-lint check
+
+[working-directory: 'services/harness']
+lint-arch-py:
+    uv run tach check
+
+[working-directory: 'apps/web']
+lint-arch-web:
+    pnpm exec depcruise src --config .dependency-cruiser.cjs
 
 # Verify SHA-256 integrity of vendored open-source benchmark datasets
 verify-datasets:
     python3 scripts/fetch_datasets.py --verify
 
 # Run open-source dataset benchmark (Loghub-2k + RCAEval + OpenRCA)
+[working-directory: 'services/harness']
 eval-datasets:
-    cd services/harness && uv run python -m evals.dataset_benchmark
+    uv run python -m evals.dataset_benchmark
 
 # Run 50-case OWASP agentic red-team benchmark
+[working-directory: 'services/harness']
 eval-redteam:
-    cd services/harness && uv run python -m evals.redteam_benchmark
+    uv run python -m evals.redteam_benchmark

@@ -458,3 +458,44 @@ func TestOutboxRelayDrainTickRespectsMaxDrainBatchesCapAndClamp(t *testing.T) {
 		t.Fatalf("expected WithMaxDrainBatches(0) to clamp to 1 batch (%d), got %+v", batchSize, statsOne)
 	}
 }
+
+type failingMarkFailedStore struct {
+	records []kernel.OutboxRecord
+	err     error
+}
+
+func (s *failingMarkFailedStore) Append(_ context.Context, _ kernel.OutboxRecord) error { return nil }
+func (s *failingMarkFailedStore) ListUnpublished(_ context.Context, _ time.Time, _ int) ([]kernel.OutboxRecord, error) {
+	return s.records, nil
+}
+func (s *failingMarkFailedStore) MarkPublished(_ context.Context, _ string, _ time.Time) error {
+	return nil
+}
+func (s *failingMarkFailedStore) MarkFailed(_ context.Context, _ string, _ string, _ time.Time, _ int) error {
+	return s.err
+}
+
+func TestOutboxRelayPropagatesMarkFailedErrorsAndHandlesClaimLost(t *testing.T) {
+	ctx := context.Background()
+	rec := makeTestOutboxRecord(t, "rec-mf")
+	pub := &flakyPublisher{failCount: 5, transientEr: errors.New("broker down")}
+
+	// Unexpected MarkFailed error must propagate cleanly.
+	dbErr := errors.New("db mark failed boom")
+	storeErr := &failingMarkFailedStore{records: []kernel.OutboxRecord{rec}, err: dbErr}
+	relayErr := kernel.NewOutboxRelay(storeErr, pub, 5, time.Second, 5*time.Second)
+	if _, err := relayErr.DispatchBatch(ctx); !errors.Is(err, dbErr) {
+		t.Fatalf("expected MarkFailed error %v to propagate, got %v", dbErr, err)
+	}
+
+	// ErrOutboxClaimLost on MarkFailed increments ClaimLost and returns nil.
+	storeLost := &failingMarkFailedStore{records: []kernel.OutboxRecord{rec}, err: kernel.ErrOutboxClaimLost}
+	relayLost := kernel.NewOutboxRelay(storeLost, pub, 5, time.Second, 5*time.Second)
+	stats, err := relayLost.DispatchBatch(ctx)
+	if err != nil {
+		t.Fatalf("expected nil error on MarkFailed claim lost, got %v", err)
+	}
+	if stats.ClaimLost != 1 || stats.Failed != 0 {
+		t.Fatalf("expected ClaimLost=1 Failed=0, got %+v", stats)
+	}
+}

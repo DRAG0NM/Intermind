@@ -277,12 +277,21 @@ def _parse_hypothesis(raw: Any) -> HypothesisEntry:
     raw_sop_refs = raw.get("sopRefs", raw.get("sop_refs", ()))
     if not isinstance(raw_sop_refs, list):
         raw_sop_refs = []
+    raw_conf = raw.get("confidence", 0.5)
+    if isinstance(raw_conf, bool):
+        raise LiveLLMEvalResponseError("Hypothesis confidence must be a finite number, not bool")
+    try:
+        conf_val = float(raw_conf)
+    except (TypeError, ValueError) as exc:
+        raise LiveLLMEvalResponseError(f"Invalid hypothesis confidence: {raw_conf!r}") from exc
+    if not math.isfinite(conf_val):
+        raise LiveLLMEvalResponseError(f"Hypothesis confidence must be finite, got {raw_conf!r}")
     try:
         return HypothesisEntry(
             id=str(raw["id"]).strip(),
             title=str(raw["title"]).strip(),
             status=status,
-            confidence=float(raw.get("confidence", 0.5)),
+            confidence=conf_val,
             evidence_ids=tuple(str(eid).strip() for eid in raw_ev_ids if str(eid).strip()),
             sop_refs=tuple(str(sr).strip() for sr in raw_sop_refs if str(sr).strip()),
             rationale=str(raw.get("rationale") or ""),
@@ -478,7 +487,7 @@ async def run_live_llm_eval(
             case_total_tok = completion.total_tokens
             latency_ms = completion.latency_ms
             predicted_rc, hypotheses, predicted_edges = parse_live_llm_output(completion.content)
-        except (LLMClientError, LiveLLMEvalResponseError) as exc:
+        except (LLMClientError, LiveLLMEvalResponseError, httpx.HTTPError) as exc:
             error_msg = _redact_secret_text(str(exc), resolved_api_key)
 
         total_prompt_tokens += prompt_tok

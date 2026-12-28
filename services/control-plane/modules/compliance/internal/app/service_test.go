@@ -212,3 +212,57 @@ func TestComplianceEvidenceBundleSizeBounds(t *testing.T) {
 		t.Fatalf("expected ErrEvidenceBundleTooLarge for >%d total bytes, got %v", app.MaxEvidenceBundleTotalBytes, err)
 	}
 }
+
+func TestComplianceMemoryAuditFIFOEvictionPreservesChainAnchor(t *testing.T) {
+	ctx := context.Background()
+	ws := contracts.WorkspaceID("ws_comp_evict")
+	wsOther := contracts.WorkspaceID("ws_comp_other")
+	svc, err := app.NewServiceWithEnv(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.WithMaxBufferedAudits(4)
+
+	for i := 0; i < 7; i++ {
+		if _, err := svc.AppendAudit(ctx, ws, "auditor", "policy.check", fmt.Sprintf("urn:res:%d", i), "allow", map[string]any{"i": i}); err != nil {
+			t.Fatalf("AppendAudit %d failed: %v", i, err)
+		}
+		if i == 2 {
+			if _, err := svc.AppendAudit(ctx, wsOther, "auditor", "other.check", "urn:other:0", "allow", nil); err != nil {
+				t.Fatalf("AppendAudit wsOther failed: %v", err)
+			}
+		}
+	}
+
+	// Retained entries for ws must verify cleanly from the evictedBasePrevHash anchor.
+	n, err := svc.VerifyAuditChain(ctx, ws)
+	if err != nil {
+		t.Fatalf("expected VerifyAuditChain to succeed after FIFO eviction, got %v", err)
+	}
+	if n != 4 {
+		t.Fatalf("expected 4 retained entries for ws, got %d", n)
+	}
+
+	// wsOther was completely evicted so VerifyAuditChain returns (0, nil).
+	if m, err := svc.VerifyAuditChain(ctx, wsOther); err != nil || m != 0 {
+		t.Fatalf("expected (0, nil) for evicted wsOther, got (%d, %v)", m, err)
+	}
+
+	// Default >4096 boundary check: appending 4100 entries with default cap still verifies.
+	defaultSvc, err := app.NewServiceWithEnv(nil, func(string) string { return "" })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < app.DefaultMaxBufferedAudits+5; i++ {
+		if _, err := defaultSvc.AppendAudit(ctx, ws, "auditor", "bulk.check", "urn:bulk", "allow", nil); err != nil {
+			t.Fatalf("bulk AppendAudit %d failed: %v", i, err)
+		}
+	}
+	count, err := defaultSvc.VerifyAuditChain(ctx, ws)
+	if err != nil {
+		t.Fatalf("expected VerifyAuditChain to succeed after >%d entries, got %v", app.DefaultMaxBufferedAudits, err)
+	}
+	if count != app.DefaultMaxBufferedAudits {
+		t.Fatalf("expected %d retained entries, got %d", app.DefaultMaxBufferedAudits, count)
+	}
+}
