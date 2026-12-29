@@ -21,7 +21,7 @@
       <circle cx="43" cy="37" r="4.6" fill="#0F172A" />
       <circle cx="32" cy="22" r="5.8" fill="#2563EB" />
     </g>
-    <text x="48" y="15" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="16" font-weight="700">图 1 · Intermind 系统架构与隔离边界</text>
+    <text x="48" y="15" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="16" font-weight="700">Intermind 系统架构与隔离边界</text>
     <text x="48" y="34" fill="#64748B" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="12">基础设施执行控制面（cp.*）与认知研判记忆面（harness.*）在进程、协议与数据库角色三层物理隔离</text>
   </g>
   <line x1="36" y1="72" x2="1244" y2="72" stroke="#E2E8F0" stroke-width="1" />
@@ -55,7 +55,7 @@
 
   <rect x="336" y="256" width="268" height="84" rx="7" fill="#FFFFFF" stroke="#2563EB" stroke-opacity="0.5" />
   <text x="350" y="277" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="12.5" font-weight="600">CaMeL + Monty 沙箱编排</text>
-  <text x="350" y="296" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">P-LLM / Q-LLM 污点隔离 · ~1.4ms 预热池</text>
+  <text x="350" y="296" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">P-LLM / Q-LLM 污点隔离 · 0.56 ms 预热池</text>
   <text x="350" y="314" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">Top-3 假设证伪 · STRATUS TNR 事务</text>
   <text x="350" y="331" fill="#2563EB" font-family="'JetBrains Mono', 'SFMono-Regular', Consolas, Menlo, monospace" font-size="10">app/investigation</text>
 

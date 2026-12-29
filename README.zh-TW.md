@@ -156,17 +156,28 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
 
 <table>
   <tr>
-    <td width="56%" valign="top">
-      <img src="./docs/brand/intermind-security-loop.zh-CN.svg" alt="零信任控制流隔離與交易式無退步（TNR）執行閉環" width="100%" />
+    <td width="33%" valign="top">
+      <b>控制流與資料流隔離</b><br /><br />
+      非受信任遙測資料依來源強制標記 <code>tainted=true</code>，並於預熱 <code>AsyncMonty</code> 沙箱池（中位數 <code>0.56 ms</code>）中執行。受污染資料在未持有伺服器簽發之單次 HITL 核准權杖前，絕無法傳入寫入工具參數。
     </td>
-    <td width="44%" valign="top">
-      <b>寫入執行階段，而非寫在提示詞建議裡</b><br /><br />
-      • <b>控制流與資料流隔離：</b>非受信任遙測資料依來源強制標記 <code>tainted=true</code>，並於預熱 <code>AsyncMonty</code> 沙箱池（中位數 <code>0.56 ms</code>）中執行。受污染資料在未持有伺服器簽發之單次 HITL 核准權杖前，絕無法傳入寫入工具參數。<br /><br />
-      • <b>Rust 雙 AST、Biscuit 與 Wasm 閘門：</b>純 Rust <code>brush-parser</code> 與 <code>sqlparser</code> 阻斷 Shell 包裝器繞過、ANSI-C 跳脫、MySQL 可執行註解、具副作用 SQL 函式與深層巢狀 DoS；Ed25519 Biscuit 離線驗簽僅需 <code>~95 µs</code>；簽章 <code>wasmi</code> 微外掛冷啟動僅 <code>61.1 µs</code>。<br /><br />
-      • <b>雜湊引用核驗與自動回滾：</b>每條因果邊皆須與權威 SHA-256 證據雜湊核對一致後方可輸出修復建議；正式變更強制執行伺服器前置快照、Singleflight 鎖定、請求指紋冪等性與 fail-closed SLO 指標監測，一旦退步或出現 <code>NaN</code> 立即觸發自動回滾。
+    <td width="33%" valign="top">
+      <b>Rust 雙 AST、Biscuit 與 Wasm 閘門</b><br /><br />
+      純 Rust <code>brush-parser</code> 與 <code>sqlparser</code> 阻斷 Shell 包裝器繞過、ANSI-C 跳脫、MySQL 可執行註解、具副作用 SQL 函式與深層巢狀 DoS；Ed25519 Biscuit 離線驗簽僅需 <code>~95 µs</code>；簽章 <code>wasmi</code> 微外掛冷啟動僅 <code>61.1 µs</code>。
+    </td>
+    <td width="34%" valign="top">
+      <b>雜湊引用核驗與自動回滾</b><br /><br />
+      每條因果邊皆須與權威 SHA-256 證據雜湊核對一致後方可輸出修復建議；正式變更強制執行伺服器前置快照、Singleflight 鎖定、請求指紋冪等性與 fail-closed SLO 指標監測，一旦退步或出現 <code>NaN</code> 立即觸發自動回滾。
     </td>
   </tr>
 </table>
+
+<details>
+<summary>展開檢視 5 階段零信任控制流與污點隔離詳細原理圖</summary>
+<br />
+<p align="center">
+  <img src="./docs/brand/intermind-security-loop.zh-CN.svg" alt="零信任控制流隔離與交易式無退步（TNR）執行閉環" width="100%" />
+</p>
+</details>
 
 ### 3. 4+1 雙時態記憶體與寫入防投毒治理
 
@@ -174,9 +185,18 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
   <img src="./docs/brand/intermind-memory-layers.zh-CN.svg" alt="4+1 雙時態認知記憶體與 OWASP ASI06 寫入防投毒治理" width="100%" />
 </p>
 
-當 `checkout-api` 在 `04:41Z` 由 `rev41` 滾動更新至 `rev42`（將 `db.max_pool_size` 由 `250` 調降至 `100`）時，投影器會為舊事實寫入 `valid_to = 04:41Z`、拒絕亂序過期覆寫，並附加一筆新的有效資料列（`valid_to = NULL`）。以 `AS OF 02:00Z` 回溯查詢仍精確回傳 `pool=250`，即時查詢則回傳 `pool=100`。
-
-在寫入路徑上，所有候選記憶皆須通過四態 `MemTX` 閘門（`allow / redact / quarantine / block`），執行 NFKC 正規化、同形字 / 百分比編碼 / Base64 / HTML 註解檢查、遞迴機密遮罩與 SHA-256 `provenance_hash` 綁定。依血緣範圍執行時光回溯清除時，僅將受污染記錄標記隔離而不抹除歷史系統時間快照；並搭配可插拔檢索器（`Hybrid`、圖快取 `HippoRAG` 與反向索引 `A-MEM`）以及離線 `SleepConsolidationWorker` 持續沉澱長期經驗。
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>雙時態 <code>AS OF</code> 時間回溯</b><br /><br />
+      當 <code>checkout-api</code> 在 <code>04:41Z</code> 由 <code>rev41</code> 滾動更新至 <code>rev42</code>（將 <code>db.max_pool_size</code> 由 <code>250</code> 調降至 <code>100</code>）時，投影器會為舊事實寫入 <code>valid_to = 04:41Z</code>、拒絕亂序過期覆寫，並附加一筆新的有效資料列（<code>valid_to = NULL</code>）。以 <code>AS OF 02:00Z</code> 回溯查詢仍精確回傳 <code>pool=250</code>，即時查詢則回傳 <code>pool=100</code>。
+    </td>
+    <td width="50%" valign="top">
+      <b>四態 <code>MemTX</code> 閘門與血緣時光清除</b><br /><br />
+      所有候選記憶皆須通過四態 <code>MemTX</code> 閘門（<code>allow / redact / quarantine / block</code>），執行 NFKC 正規化、同形字 / 百分比編碼 / Base64 / HTML 註解檢查、遞迴機密遮罩與 SHA-256 <code>provenance_hash</code> 綁定。依血緣範圍執行時光回溯清除時，僅標記隔離而不抹除歷史系統時間快照，並搭配可插拔檢索器（<code>Hybrid</code>、<code>HippoRAG</code>、<code>A-MEM</code>）與離線 <code>SleepConsolidationWorker</code>。
+    </td>
+  </tr>
+</table>
 
 ---
 

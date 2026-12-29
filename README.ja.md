@@ -156,17 +156,28 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
 
 <table>
   <tr>
-    <td width="56%" valign="top">
-      <img src="./docs/brand/intermind-security-loop.svg" alt="ゼロトラスト制御フロー分離とトランザクション非退行ループ" width="100%" />
+    <td width="33%" valign="top">
+      <b>制御フローとデータフローの分離</b><br /><br />
+      信頼できないテレメトリは由来に応じて <code>tainted=true</code> とマークされ、事前ウォーム済みの <code>AsyncMonty</code> 隔離サンドボックスプール（中央値 <code>0.56 ms</code>）内で実行されます。汚染データはサーバー発行の使い捨て HITL トークンなしに書き込みツールの引数へ流入できません。
     </td>
-    <td width="44%" valign="top">
-      <b>プロンプトの指示ではなく、ランタイムによる強制保証</b><br /><br />
-      • <b>制御フローとデータフローの分離：</b>信頼できないテレメトリは由来に応じて <code>tainted=true</code> とマークされ、事前ウォーム済みの <code>AsyncMonty</code> 隔離サンドボックスプール（中央値 <code>0.56 ms</code>）内で実行されます。汚染データはサーバー発行の使い捨て HITL トークンなしに書き込みツールの引数へ流入できません。<br /><br />
-      • <b>Rust AST、Biscuit、Wasm L1 ゲート：</b>純 Rust 製の <code>brush-parser</code> と <code>sqlparser</code> がシェルラッパー迂回、ANSI-C エスケープ、MySQL 実行可能コメント、副作用のある SQL 関数、深層ネスト DoS を遮断します。Ed25519 Biscuit はオフラインで <code>~95 µs</code> 検証、署名付き <code>wasmi</code> L1 プラグインは <code>61.1 µs</code> でコールドスタートします。<br /><br />
-      • <b>ハッシュ検証済み RCA と自動ロールバック：</b>すべての因果エッジは修復案提示前に権威ある SHA-256 エビデンスハッシュと照合されます。本番変更ではサーバー事前スナップショット、singleflight ロック、リクエスト指紋による冪等性、fail-closed な SLO 監視を強制し、劣化や <code>NaN</code> 検出時に自動ロールバックを実行します。
+    <td width="33%" valign="top">
+      <b>Rust AST、Biscuit、Wasm L1 ゲート</b><br /><br />
+      純 Rust 製の <code>brush-parser</code> と <code>sqlparser</code> がシェルラッパー迂回、ANSI-C エスケープ、MySQL 実行可能コメント、副作用のある SQL 関数、深層ネスト DoS を遮断します。Ed25519 Biscuit はオフラインで <code>~95 µs</code> 検証、署名付き <code>wasmi</code> L1 プラグインは <code>61.1 µs</code> でコールドスタートします。
+    </td>
+    <td width="34%" valign="top">
+      <b>ハッシュ検証済み RCA と自動ロールバック</b><br /><br />
+      すべての因果エッジは修復案提示前に権威ある SHA-256 エビデンスハッシュと照合されます。本番変更ではサーバー事前スナップショット、singleflight ロック、リクエスト指紋による冪等性、fail-closed な SLO 監視を強制し、劣化や <code>NaN</code> 検出時に自動ロールバックを実行します。
     </td>
   </tr>
 </table>
+
+<details>
+<summary>5 段階ゼロトラスト制御フロー・汚染分離の詳細構成図を表示</summary>
+<br />
+<p align="center">
+  <img src="./docs/brand/intermind-security-loop.svg" alt="ゼロトラスト制御フロー分離とトランザクション非退行ループ" width="100%" />
+</p>
+</details>
 
 ### 3. 4+1 双時間メモリと書き込みガバナンス
 
@@ -174,9 +185,18 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
   <img src="./docs/brand/intermind-memory-layers.svg" alt="4+1 双時間認知メモリと OWASP ASI06 書き込み経路ガバナンス" width="100%" />
 </p>
 
-`checkout-api` が `04:41Z` に `rev41` から `rev42` へロールアウトし `db.max_pool_size` を `250` から `100` に下げた場合、プロジェクタは旧レコードに `valid_to = 04:41Z` を設定して順序逆転の古い上書きを拒否し、新しい有効行（`valid_to = NULL`）を追記します。`AS OF 02:00Z` での時点検索は現在も `pool=250` を正確に返し、ライブ検索は `pool=100` を返します。
-
-すべての書き込み候補は 4 状態 `MemTX` ゲート（`allow / redact / quarantine / block`）を通過し、NFKC 正規化、ホモグリフ / パーセント / Base64 / HTML コメント検査、再帰的な機密マスキング、SHA-256 `provenance_hash` バインディングが適用されます。由来単位の Temporal Rollback は履歴のシステム時刻スナップショットを消去せずに汚染レコードだけを隔離します。さらにプラガブルなリトリーバー（`Hybrid`、グラフキャッシュ型 `HippoRAG`、転置インデックス型 `A-MEM`）とオフラインの `SleepConsolidationWorker` を組み合わせています。
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>双時間 <code>AS OF</code> タイムトラベル</b><br /><br />
+      <code>checkout-api</code> が <code>04:41Z</code> に <code>rev41</code> から <code>rev42</code> へロールアウトし <code>db.max_pool_size</code> を <code>250</code> から <code>100</code> に下げた場合、プロジェクタは旧レコードに <code>valid_to = 04:41Z</code> を設定して順序逆転の古い上書きを拒否し、新しい有効行（<code>valid_to = NULL</code>）を追記します。<code>AS OF 02:00Z</code> 検索は現在も <code>pool=250</code> を正確に返し、ライブ検索は <code>pool=100</code> を返します。
+    </td>
+    <td width="50%" valign="top">
+      <b>4 状態 <code>MemTX</code> ゲートと由来ベース巻き戻し</b><br /><br />
+      すべての書き込み候補は 4 状態 <code>MemTX</code> ゲート（<code>allow / redact / quarantine / block</code>）を通過し、NFKC 正規化、ホモグリフ / パーセント / Base64 / HTML コメント検査、再帰的機密マスキング、SHA-256 <code>provenance_hash</code> バインディングが適用されます。由来単位の Temporal Rollback は履歴スナップショットを消去せず汚染レコードのみを隔離し、プラガブル検索器（<code>Hybrid</code>、<code>HippoRAG</code>、<code>A-MEM</code>）と <code>SleepConsolidationWorker</code> を連携させます。
+    </td>
+  </tr>
+</table>
 
 ---
 

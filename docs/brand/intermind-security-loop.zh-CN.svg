@@ -9,7 +9,7 @@
   </defs>
 
   <rect width="1280" height="350" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
-  <text x="36" y="42" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="16" font-weight="700">图 2 · 零信任控制流隔离与事务无回退（TNR）执行闭环</text>
+  <text x="36" y="42" fill="#0F172A" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="16" font-weight="700">零信任控制流隔离与事务无回退（TNR）执行闭环</text>
   <text x="36" y="62" fill="#64748B" font-family="'PingFang SC', 'Microsoft YaHei', 'Noto Sans SC', Inter, sans-serif" font-size="12">外部不可信遥测经运行时污点追踪、密码学权限衰减与前置快照隔离，防止间接提示词注入触发越权变更。</text>
   <line x1="36" y1="76" x2="1244" y2="76" stroke="#E2E8F0" stroke-width="1" />
 
@@ -32,7 +32,7 @@
   <text x="300" y="186" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">中并发取证；Q-LLM 返回值</text>
   <text x="300" y="204" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">一律打标 tainted=true</text>
   <rect x="300" y="216" width="186" height="28" rx="5" fill="#EFF6FF" stroke="#BFDBFE" />
-  <text x="393" y="234" text-anchor="middle" fill="#1D4ED8" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="600">预热池中位 ~1.4 ms</text>
+  <text x="393" y="234" text-anchor="middle" fill="#1D4ED8" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5" font-weight="600">预热池中位 0.56 ms</text>
 
   <line x1="502" y1="178" x2="534" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#s-arr-dark)" />
 
@@ -44,7 +44,7 @@
   <text x="554" y="186" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">Ed25519 Datalog 令牌验签</text>
   <text x="554" y="204" fill="#475569" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="11.5">子任务权限离线单调衰减</text>
   <rect x="554" y="216" width="186" height="28" rx="5" fill="#FFFFFF" stroke="#CBD5E1" />
-  <text x="647" y="234" text-anchor="middle" fill="#334155" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5">~145 µs 离线验签</text>
+  <text x="647" y="234" text-anchor="middle" fill="#334155" font-family="'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="10.5">~95 µs 离线验签</text>
 
   <line x1="756" y1="178" x2="788" y2="178" stroke="#475569" stroke-width="1.5" marker-end="url(#s-arr-dark)" />
 

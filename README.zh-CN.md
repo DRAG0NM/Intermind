@@ -156,17 +156,28 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
 
 <table>
   <tr>
-    <td width="56%" valign="top">
-      <img src="./docs/brand/intermind-security-loop.zh-CN.svg" alt="零信任控制流隔离与事务无回退（TNR）执行闭环" width="100%" />
+    <td width="33%" valign="top">
+      <b>控制流与数据流隔离</b><br /><br />
+      外部遥测强制标记 <code>tainted=true</code> 并在预热 <code>AsyncMonty</code> 沙箱池（中位 <code>0.56 ms</code>）执行。带污点的数据无法流入写工具参数，变更必须校验服务端签发的一次性 HITL 审批令牌。
     </td>
-    <td width="44%" valign="top">
-      <b>写进运行时，而不是写在提示词里</b><br /><br />
-      • <b>控制流与数据流隔离：</b>外部遥测强制标记 <code>tainted=true</code> 并在预热 <code>AsyncMonty</code> 沙箱池（中位 <code>0.56 ms</code>）执行。带污点的数据无法流入写工具参数，变更必须校验服务端签发的一次性 HITL 审批令牌。<br /><br />
-      • <b>Rust 双 AST、Biscuit 与 Wasm 门禁：</b>纯 Rust <code>brush-parser</code> 与 <code>sqlparser</code> 拦截包装器绕过、ANSI-C 转义、MySQL 可执行注释、副作用 SQL 函数与深嵌套 DoS；Ed25519 Biscuit 离线验签 <code>~95 µs</code>；签名 <code>wasmi</code> 微插件冷启动 <code>61.1 µs</code>。<br /><br />
-      • <b>哈希引用核验与自动回滚：</b>因果链逐条核验权威证据 SHA-256 哈希；任何非预演变更强制执行服务端前置快照、单飞锁、请求指纹幂等与 fail-closed SLO 指标观测，一旦恶化或指标异常即自动回滚。
+    <td width="33%" valign="top">
+      <b>Rust 双 AST、Biscuit 与 Wasm 门禁</b><br /><br />
+      纯 Rust <code>brush-parser</code> 与 <code>sqlparser</code> 拦截包装器绕过、ANSI-C 转义、MySQL 可执行注释、副作用 SQL 函数与深嵌套 DoS；Ed25519 Biscuit 离线验签 <code>~95 µs</code>；签名 <code>wasmi</code> 微插件冷启动 <code>61.1 µs</code>。
+    </td>
+    <td width="34%" valign="top">
+      <b>哈希引用核验与自动回滚</b><br /><br />
+      因果链逐条核验权威证据 SHA-256 哈希；任何非预演变更强制执行服务端前置快照、单飞锁、请求指纹幂等与 fail-closed SLO 指标观测，一旦恶化或指标异常即自动回滚。
     </td>
   </tr>
 </table>
+
+<details>
+<summary>展开查看 5 阶段零信任控制流与污点隔离详细原理图</summary>
+<br />
+<p align="center">
+  <img src="./docs/brand/intermind-security-loop.zh-CN.svg" alt="零信任控制流隔离与事务无回退（TNR）执行闭环" width="100%" />
+</p>
+</details>
 
 ### 3. 4+1 双时态记忆与写入防投毒治理
 
@@ -174,9 +185,18 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
   <img src="./docs/brand/intermind-memory-layers.zh-CN.svg" alt="4+1 双时态认知记忆与 OWASP ASI06 写入防投毒治理" width="100%" />
 </p>
 
-当 `checkout-api` 在 `04:41Z` 从 `rev41` 滚动到 `rev42`（将 `db.max_pool_size` 从 `250` 改为 `100`）时，投影器给旧版本补上 `valid_to = 04:41Z` 并拒绝乱序旧事件覆盖，随后追加新有效行（`valid_to = NULL`）。按 `AS OF 02:00Z` 查历史仍精确返回 `pool=250`，查当前返回 `pool=100`。
-
-写路径上，所有候选记忆均经过四态 `MemTX` 门禁（`allow / redact / quarantine / block`），执行 NFKC 归一、同形字/百分号/Base64/HTML 注释多层解码检测、递归凭据脱敏与 SHA-256 `provenance_hash` 绑定。按血缘执行时光清毒时只追加隔离失效标记、绝不篡改历史系统时间快照；配合可插拔检索器（`Hybrid`、图缓存 `HippoRAG` 与倒排 `A-MEM`）和离线 `SleepConsolidationWorker` 沉淀长期经验。
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>双时态 <code>AS OF</code> 时间回溯</b><br /><br />
+      当 <code>checkout-api</code> 在 <code>04:41Z</code> 从 <code>rev41</code> 滚动到 <code>rev42</code>（将 <code>db.max_pool_size</code> 从 <code>250</code> 改为 <code>100</code>）时，投影器给旧版本补上 <code>valid_to = 04:41Z</code> 并拒绝乱序旧事件覆盖，随后追加新有效行（<code>valid_to = NULL</code>）。按 <code>AS OF 02:00Z</code> 查历史仍精确返回 <code>pool=250</code>，查当前返回 <code>pool=100</code>。
+    </td>
+    <td width="50%" valign="top">
+      <b>四态 <code>MemTX</code> 门禁与血缘时光清毒</b><br /><br />
+      所有候选记忆均经过四态 <code>MemTX</code> 门禁（<code>allow / redact / quarantine / block</code>），执行 NFKC 归一、同形字/百分号/Base64/HTML 注释多层解码检测、递归凭据脱敏与 SHA-256 <code>provenance_hash</code> 绑定。按血缘执行时光清毒时只追加隔离失效标记、绝不篡改历史快照，配合可插拔检索器（<code>Hybrid</code>、<code>HippoRAG</code>、<code>A-MEM</code>）与离线 <code>SleepConsolidationWorker</code> 沉淀经验。
+    </td>
+  </tr>
+</table>
 
 ---
 

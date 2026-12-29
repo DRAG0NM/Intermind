@@ -156,17 +156,28 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
 
 <table>
   <tr>
-    <td width="56%" valign="top">
-      <img src="./docs/brand/intermind-security-loop.svg" alt="Zero-Trust Control-Flow Isolation and Transactional No-Regression Loop" width="100%" />
+    <td width="33%" valign="top">
+      <b>Control &amp; Data Flow Isolation</b><br /><br />
+      Untrusted telemetry is tagged <code>tainted=true</code> by provenance and executes inside a pre-warmed <code>AsyncMonty</code> sandbox pool (<code>0.56 ms</code> median). Tainted values cannot enter write arguments without a verified server-issued single-use HITL token.
     </td>
-    <td width="44%" valign="top">
-      <b>Runtime Guarantees (Not Prompt Suggestions)</b><br /><br />
-      • <b>Control &amp; data flow isolation:</b> Untrusted telemetry is tagged <code>tainted=true</code> by provenance and executes inside a pre-warmed <code>AsyncMonty</code> sandbox pool (<code>0.56 ms</code> median). Tainted values cannot enter write arguments without a verified server-issued single-use HITL token.<br /><br />
-      • <b>Rust AST, Biscuit &amp; Wasm L1 gate:</b> Pure-Rust <code>brush-parser</code> &amp; <code>sqlparser</code> block shell wrappers, ANSI-C escapes, MySQL executable comments, side-effect SQL functions, and deep-nesting DoS; Ed25519 Biscuit verifies offline in <code>~95 µs</code>; signed <code>wasmi</code> L1 plugins cold-start in <code>61.1 µs</code>.<br /><br />
-      • <b>Hash-verified RCA &amp; auto-rollback:</b> Every causal edge is checked against authoritative SHA-256 evidence hashes before surfacing remediation. Live mutations enforce server pre-snapshots, singleflight locks, request-fingerprint idempotency, and fail-closed SLO checks with automatic rollback on regression or <code>NaN</code>.
+    <td width="33%" valign="top">
+      <b>Rust AST, Biscuit &amp; Wasm L1 Gate</b><br /><br />
+      Pure-Rust <code>brush-parser</code> &amp; <code>sqlparser</code> block shell wrappers, ANSI-C escapes, MySQL executable comments, side-effect SQL functions, and deep-nesting DoS; Ed25519 Biscuit verifies offline in <code>~95 µs</code>; signed <code>wasmi</code> L1 plugins cold-start in <code>61.1 µs</code>.
+    </td>
+    <td width="34%" valign="top">
+      <b>Hash-Verified RCA &amp; Auto-Rollback</b><br /><br />
+      Every causal edge is checked against authoritative SHA-256 evidence hashes before surfacing remediation. Live mutations enforce server pre-snapshots, singleflight locks, request-fingerprint idempotency, and fail-closed SLO checks with automatic rollback on regression or <code>NaN</code>.
     </td>
   </tr>
 </table>
+
+<details>
+<summary>View detailed 5-stage zero-trust enforcement schematic</summary>
+<br />
+<p align="center">
+  <img src="./docs/brand/intermind-security-loop.svg" alt="Zero-Trust Control-Flow Isolation and Transactional No-Regression Loop" width="100%" />
+</p>
+</details>
 
 ### 3. 4+1 Bi-Temporal Memory & Write Governance
 
@@ -174,9 +185,18 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
   <img src="./docs/brand/intermind-memory-layers.svg" alt="4+1 Bi-Temporal Cognitive Memory and OWASP ASI06 Write-Path Governance" width="100%" />
 </p>
 
-When `checkout-api` rolls from `rev41` to `rev42` at `04:41Z` (cutting `db.max_pool_size` from `250` to `100`), the projector closes `valid_to = 04:41Z` on the prior fact, rejects stale out-of-order overwrites, and appends a new active row (`valid_to = NULL`). Querying `AS OF 02:00Z` still returns `pool=250`, while live queries return `pool=100`.
-
-Every candidate write passes through the four-state `MemTX` gate (`allow / redact / quarantine / block`) with NFKC normalization, homoglyph/percent/base64/HTML-comment inspection, recursive secret redaction, and SHA-256 `provenance_hash` binding. Provenance-scoped Temporal Rollback quarantines poisoned records without erasing historical system-time snapshots, while pluggable retrievers (`Hybrid`, graph-cached `HippoRAG`, and inverted-index `A-MEM`) pair with an offline `SleepConsolidationWorker`.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Bi-Temporal <code>AS OF</code> Time-Travel</b><br /><br />
+      When <code>checkout-api</code> rolls from <code>rev41</code> to <code>rev42</code> at <code>04:41Z</code> (cutting <code>db.max_pool_size</code> from <code>250</code> to <code>100</code>), the projector closes <code>valid_to = 04:41Z</code> on the prior fact, rejects stale out-of-order overwrites, and appends a new active row (<code>valid_to = NULL</code>). Querying <code>AS OF 02:00Z</code> still returns <code>pool=250</code>, while live queries return <code>pool=100</code>.
+    </td>
+    <td width="50%" valign="top">
+      <b>4-State <code>MemTX</code> Gate &amp; Provenance Rollback</b><br /><br />
+      Every candidate write passes through the four-state <code>MemTX</code> gate (<code>allow / redact / quarantine / block</code>) with NFKC normalization, homoglyph/percent/base64/HTML-comment inspection, recursive secret redaction, and SHA-256 <code>provenance_hash</code> binding. Provenance-scoped Temporal Rollback quarantines poisoned records without erasing historical snapshots, paired with pluggable retrievers (<code>Hybrid</code>, <code>HippoRAG</code>, <code>A-MEM</code>) and offline <code>SleepConsolidationWorker</code>.
+    </td>
+  </tr>
+</table>
 
 ---
 

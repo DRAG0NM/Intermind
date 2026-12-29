@@ -9,7 +9,7 @@
   </defs>
 
   <rect width="1280" height="380" rx="14" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.5" />
-  <text x="36" y="42" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="16" font-weight="700">Figure 3 · 4+1 Bi-Temporal Cognitive Memory &amp; OWASP ASI06 Write-Path Governance</text>
+  <text x="36" y="42" fill="#0F172A" font-family="Inter, -apple-system, sans-serif" font-size="16" font-weight="700">4+1 Bi-Temporal Cognitive Memory &amp; OWASP ASI06 Write-Path Governance</text>
   <text x="36" y="62" fill="#64748B" font-family="Inter, sans-serif" font-size="12">Append-only Valid Time × System Time state prevents post-rollout context drift and enables provenance-scoped rollback.</text>
   <line x1="36" y1="76" x2="1244" y2="76" stroke="#E2E8F0" stroke-width="1" />
 

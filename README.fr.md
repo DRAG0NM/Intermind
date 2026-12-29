@@ -158,17 +158,28 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
 
 <table>
   <tr>
-    <td width="56%" valign="top">
-      <img src="./docs/brand/intermind-security-loop.svg" alt="Isolation du flux de contrôle zero-trust et boucle Transactionnelle sans Régression" width="100%" />
+    <td width="33%" valign="top">
+      <b>Isolation des flux de contrôle et de données</b><br /><br />
+      La télémétrie non fiable est marquée <code>tainted=true</code> par provenance et s'exécute dans un pool de bacs à sable <code>AsyncMonty</code> préchauffé (<code>0.56 ms</code> médiane). Les valeurs contaminées ne peuvent atteindre aucun argument d'écriture sans jeton HITL à usage unique vérifié et émis par le serveur.
     </td>
-    <td width="44%" valign="top">
-      <b>Garanties à l'exécution (pas de simples suggestions de prompt)</b><br /><br />
-      • <b>Isolation des flux de contrôle et de données :</b> La télémétrie non fiable est marquée <code>tainted=true</code> par provenance et s'exécute dans un pool de bacs à sable <code>AsyncMonty</code> préchauffé (<code>0.56 ms</code> médiane). Les valeurs contaminées ne peuvent atteindre aucun argument d'écriture sans jeton HITL à usage unique vérifié et émis par le serveur.<br /><br />
-      • <b>Barrière Rust AST, Biscuit et Wasm L1 :</b> Les analyseurs en pur Rust <code>brush-parser</code> et <code>sqlparser</code> bloquent les wrappers shell, les échappements ANSI-C, les commentaires exécutables MySQL, les fonctions SQL à effets de bord et les attaques DoS par imbrication profonde ; les jetons Biscuit Ed25519 sont vérifiés hors ligne en <code>~95 µs</code> ; les greffons L1 <code>wasmi</code> signés démarrent à froid en <code>61.1 µs</code>.<br /><br />
-      • <b>RCA vérifiée par hachage et rollback automatique :</b> Chaque arête causale est contrôlée par rapport aux hachages SHA-256 faisant autorité avant de proposer une remédiation. Les mutations en direct imposent un pré-instantané serveur, des verrous singleflight, une idempotence par empreinte de requête et des contrôles SLO fail-closed avec rollback automatique en cas de régression ou de valeur <code>NaN</code>.
+    <td width="33%" valign="top">
+      <b>Barrière Rust AST, Biscuit et Wasm L1</b><br /><br />
+      Les analyseurs en pur Rust <code>brush-parser</code> et <code>sqlparser</code> bloquent les wrappers shell, les échappements ANSI-C, les commentaires exécutables MySQL, les fonctions SQL à effets de bord et les attaques DoS par imbrication profonde ; Biscuit Ed25519 est vérifié hors ligne en <code>~95 µs</code> ; les greffons L1 <code>wasmi</code> signés démarrent à froid en <code>61.1 µs</code>.
+    </td>
+    <td width="34%" valign="top">
+      <b>RCA vérifiée par hachage et rollback automatique</b><br /><br />
+      Chaque arête causale est contrôlée par rapport aux hachages SHA-256 faisant autorité avant de proposer une remédiation. Les mutations en direct imposent un pré-instantané serveur, des verrous singleflight, une idempotence par empreinte de requête et des contrôles SLO fail-closed avec rollback automatique en cas de régression ou de valeur <code>NaN</code>.
     </td>
   </tr>
 </table>
+
+<details>
+<summary>Afficher le schéma détaillé d'application zero-trust en 5 étapes</summary>
+<br />
+<p align="center">
+  <img src="./docs/brand/intermind-security-loop.svg" alt="Isolation du flux de contrôle zero-trust et boucle Transactionnelle sans Régression" width="100%" />
+</p>
+</details>
 
 ### 3. Mémoire bitemporelle 4+1 et gouvernance d'écriture
 
@@ -176,9 +187,18 @@ cd apps/web && pnpm install --frozen-lockfile && pnpm audit --audit-level=high &
   <img src="./docs/brand/intermind-memory-layers.svg" alt="Mémoire cognitive bitemporelle 4+1 et gouvernance du chemin d'écriture OWASP ASI06" width="100%" />
 </p>
 
-Lorsque `checkout-api` bascule de `rev41` à `rev42` à `04:41Z` (ramenant `db.max_pool_size` de `250` à `100`), le projecteur ferme `valid_to = 04:41Z` sur le fait précédent, rejette les écrasements obsolètes hors ordre et ajoute une nouvelle ligne active (`valid_to = NULL`). Une requête `AS OF 02:00Z` renvoie toujours `pool=250`, tandis que les requêtes courantes retournent `pool=100`.
-
-Chaque écriture candidate traverse la porte `MemTX` à quatre états (`allow / redact / quarantine / block`) avec normalisation NFKC, inspection des homoglyphes, encodages pourcentage, base64 et commentaires HTML, masquage récursif des secrets et liaison `provenance_hash` en SHA-256. Le rollback temporel scopé par provenance met les enregistrements empoisonnés en quarantaine sans effacer les instantanés historiques en temps système, tandis que des modules de récupération enfichables (`Hybrid`, `HippoRAG` avec cache de graphe et `A-MEM` à index inversé) fonctionnent de pair avec le travailleur hors ligne `SleepConsolidationWorker`.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <b>Voyage temporel bitemporel <code>AS OF</code></b><br /><br />
+      Lorsque <code>checkout-api</code> bascule de <code>rev41</code> à <code>rev42</code> à <code>04:41Z</code> (ramenant <code>db.max_pool_size</code> de <code>250</code> à <code>100</code>), le projecteur ferme <code>valid_to = 04:41Z</code> sur le fait précédent, rejette les écrasements obsolètes hors ordre et ajoute une nouvelle ligne active (<code>valid_to = NULL</code>). Une requête <code>AS OF 02:00Z</code> renvoie toujours <code>pool=250</code>, tandis que les requêtes courantes retournent <code>pool=100</code>.
+    </td>
+    <td width="50%" valign="top">
+      <b>Porte <code>MemTX</code> à 4 états et rollback par provenance</b><br /><br />
+      Chaque écriture candidate traverse la porte <code>MemTX</code> à quatre états (<code>allow / redact / quarantine / block</code>) avec normalisation NFKC, inspection des homoglyphes, encodages pourcentage, base64 et commentaires HTML, masquage récursif des secrets et liaison <code>provenance_hash</code> en SHA-256. Le rollback temporel scopé par provenance isole les enregistrements empoisonnés sans effacer les instantanés historiques, en binôme avec les récupérateurs enfichables (<code>Hybrid</code>, <code>HippoRAG</code>, <code>A-MEM</code>) et <code>SleepConsolidationWorker</code>.
+    </td>
+  </tr>
+</table>
 
 ---
 
