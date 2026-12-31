@@ -147,7 +147,7 @@ def verify_datasets(
             errors.append(f"Invalid dataset entry: {dataset!r}")
             continue
         ds_id = str(dataset.get("id", "<unknown>"))
-        files = dataset.get("files") or []
+        files = dataset.get("files", [])
         if not isinstance(files, list):
             errors.append(f"{ds_id}: 'files' must be a list")
             continue
