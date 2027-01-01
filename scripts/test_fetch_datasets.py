@@ -47,6 +47,24 @@ class FetchDatasetsTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("OK: verified 16/16", stdout.getvalue())
 
+    def test_verify_rejects_falsy_non_list_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            (base / "sample.log").write_bytes(b"ok")
+            entry = {"path": "sample.log", "bytes": 2, "sha256": hashlib.sha256(b"ok").hexdigest()}
+            valid = {"id": "valid", "files": [entry]}
+            for files in (None, False, 0, "", {}):
+                with self.subTest(files=files):
+                    manifest = _write_manifest(base, [valid, {"id": "broken", "files": files}])
+                    count, errors = fetch_datasets.verify_datasets(manifest, base)
+                    self.assertEqual(count, 1)
+                    self.assertEqual(errors, ["broken: 'files' must be a list"])
+
+            manifest = _write_manifest(
+                base, [valid, {"id": "external"}, {"id": "empty", "files": []}]
+            )
+            self.assertEqual(fetch_datasets.verify_datasets(manifest, base), (1, []))
+
     def test_verify_fails_on_tampered_file(self) -> None:
         payload = b"original log line\n"
         digest = hashlib.sha256(payload).hexdigest()
